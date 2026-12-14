@@ -949,6 +949,7 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                             .child(
                                 view()
                                     .flex_row()
+                                    .flex_wrap()
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
@@ -1866,6 +1867,15 @@ fn kb_hit_inspector_body(store: AppStore, hit: KbHitView) -> impl IntoElement {
 
 /// Renders the right-hand contextual `活页` pane when `app.inspector.is_some()`.
 pub(crate) fn inspector_panel(store: AppStore) -> impl IntoElement {
+    inspector_panel_inner(store, false)
+}
+
+/// Renders the contextual `活页` pane as a full-screen mobile sheet with safe-area insets.
+pub(crate) fn inspector_panel_mobile(store: AppStore) -> impl IntoElement {
+    inspector_panel_inner(store, true)
+}
+
+fn inspector_panel_inner(store: AppStore, mobile: bool) -> impl IntoElement {
     let width_preset = computed(move || store.read(|app| app.inspector_width));
     let outbox_slot = computed(move || {
         store.read(|app| match &app.inspector {
@@ -1896,25 +1906,36 @@ pub(crate) fn inspector_panel(store: AppStore) -> impl IntoElement {
     });
 
     let custom_width = computed(move || store.read(|app| app.inspector_custom_width));
-    view()
-        .test_id("right-inspector")
-        // Share of the stage, as the prototype's 55% / 70% presets, or the width it was dragged to.
-        .w(move || -> Length {
-            match custom_width.get() {
-                Some(w) => px(w).into(),
-                None => relative(width_preset.get().fraction()).into(),
-            }
-        })
-        .flex_shrink_0()
-        .min_w(px(INSPECTOR_MIN_WIDTH))
-        .on_layout(move |b: &Bounds<Points>| {
-            if store.inspector_width_px.get_untracked() != b.size.width.0 {
-                store.inspector_width_px.set(b.size.width.0);
-            }
-        })
-        .border_l_1()
-        .border_color(ui::border_color)
-        .bg(ui::surface_bg)
+    let root = if mobile {
+        view()
+            .test_id("right-inspector")
+            .flex_1()
+            .w_full()
+            .pt(move || safe_area().top)
+            .pb(move || safe_area().bottom)
+            .bg(ui::surface_bg)
+    } else {
+        view()
+            .test_id("right-inspector")
+            // Share of the stage, as the prototype's 55% / 70% presets, or the width it was dragged to.
+            .w(move || -> Length {
+                match custom_width.get() {
+                    Some(w) => px(w).into(),
+                    None => relative(width_preset.get().fraction()).into(),
+                }
+            })
+            .flex_shrink_0()
+            .min_w(px(INSPECTOR_MIN_WIDTH))
+            .on_layout(move |b: &Bounds<Points>| {
+                if store.inspector_width_px.get_untracked() != b.size.width.0 {
+                    store.inspector_width_px.set(b.size.width.0);
+                }
+            })
+            .border_l_1()
+            .border_color(ui::border_color)
+            .bg(ui::surface_bg)
+    };
+    root
         // Shared inspector header (`title` + `½` / `⅔` + `×`)
         .child(
             view()
@@ -1926,31 +1947,57 @@ pub(crate) fn inspector_panel(store: AppStore) -> impl IntoElement {
                 .border_b_1()
                 .border_color(ui::border_color)
                 .child(
-                    text(move || {
-                        store.read(|app| match &app.inspector {
-                            Some(InspectorState::Outbox(_)) => SharedString::from("发件箱核对"),
-                            Some(InspectorState::Approval(_)) => SharedString::from("待你定夺"),
-                            Some(InspectorState::ThreadArtifact(
-                                ThreadArtifactTab::HtmlPreview { .. },
-                            )) => SharedString::from("HTML 产物预览"),
-                            Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Diff)) => {
-                                SharedString::from("活页 · Diff")
-                            }
-                            Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Progress)) => {
-                                SharedString::from("活页 · 进度")
-                            }
-                            Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Files)) => {
-                                SharedString::from("活页 · 产物与文件")
-                            }
-                            Some(InspectorState::Event(_)) => SharedString::from("事件原话与出处"),
-                            Some(InspectorState::KbHit(_)) => SharedString::from("知识库 · 只读"),
-                            None => SharedString::from("活页"),
-                        })
-                    })
-                    .test_id("inspector-title")
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(ui::fg),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(when(
+                            move || mobile,
+                            move || {
+                                quiet_button(
+                                    "mobile-inspector-back-btn",
+                                    "← 返回",
+                                    || false,
+                                    || false,
+                                    move || store.close_inspector(),
+                                )
+                            },
+                        ))
+                        .child(
+                            text(move || {
+                                store.read(|app| match &app.inspector {
+                                    Some(InspectorState::Outbox(_)) => {
+                                        SharedString::from("发件箱核对")
+                                    }
+                                    Some(InspectorState::Approval(_)) => {
+                                        SharedString::from("待你定夺")
+                                    }
+                                    Some(InspectorState::ThreadArtifact(
+                                        ThreadArtifactTab::HtmlPreview { .. },
+                                    )) => SharedString::from("HTML 产物预览"),
+                                    Some(InspectorState::ThreadArtifact(
+                                        ThreadArtifactTab::Diff,
+                                    )) => SharedString::from("活页 · Diff"),
+                                    Some(InspectorState::ThreadArtifact(
+                                        ThreadArtifactTab::Progress,
+                                    )) => SharedString::from("活页 · 进度"),
+                                    Some(InspectorState::ThreadArtifact(
+                                        ThreadArtifactTab::Files,
+                                    )) => SharedString::from("活页 · 产物与文件"),
+                                    Some(InspectorState::Event(_)) => {
+                                        SharedString::from("事件原话与出处")
+                                    }
+                                    Some(InspectorState::KbHit(_)) => {
+                                        SharedString::from("知识库 · 只读")
+                                    }
+                                    None => SharedString::from("活页"),
+                                })
+                            })
+                            .test_id("inspector-title")
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ui::fg),
+                        ),
                 )
                 .child(
                     view()
@@ -1969,50 +2016,61 @@ pub(crate) fn inspector_panel(store: AppStore) -> impl IntoElement {
                                 )
                             },
                         ))
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .p(px(2.0))
-                                .gap(px(2.0))
-                                .rounded(ui::radius)
-                                .bg(ui::muted_bg)
-                                .child(quiet_button(
-                                    "inspector-width-half",
-                                    InspectorWidthPreset::Half.label(),
-                                    move || {
-                                        store.read(|app| {
-                                            app.inspector_preset_selected(
-                                                InspectorWidthPreset::Half,
-                                            )
-                                        })
-                                    },
+                        .child(when(
+                            move || !mobile,
+                            move || {
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .p(px(2.0))
+                                    .gap(px(2.0))
+                                    .rounded(ui::radius)
+                                    .bg(ui::muted_bg)
+                                    .child(quiet_button(
+                                        "inspector-width-half",
+                                        InspectorWidthPreset::Half.label(),
+                                        move || {
+                                            store.read(|app| {
+                                                app.inspector_preset_selected(
+                                                    InspectorWidthPreset::Half,
+                                                )
+                                            })
+                                        },
+                                        || false,
+                                        move || {
+                                            store.set_inspector_width(InspectorWidthPreset::Half)
+                                        },
+                                    ))
+                                    .child(quiet_button(
+                                        "inspector-width-wide",
+                                        InspectorWidthPreset::TwoThirds.label(),
+                                        move || {
+                                            store.read(|app| {
+                                                app.inspector_preset_selected(
+                                                    InspectorWidthPreset::TwoThirds,
+                                                )
+                                            })
+                                        },
+                                        || false,
+                                        move || {
+                                            store
+                                                .set_inspector_width(InspectorWidthPreset::TwoThirds);
+                                        },
+                                    ))
+                            },
+                        ))
+                        .child(when(
+                            move || !mobile,
+                            move || {
+                                icon_button(
+                                    "inspector-close-btn",
+                                    Icon::Close,
+                                    "收起活页（⌘\\）",
                                     || false,
-                                    move || store.set_inspector_width(InspectorWidthPreset::Half),
-                                ))
-                                .child(quiet_button(
-                                    "inspector-width-wide",
-                                    InspectorWidthPreset::TwoThirds.label(),
-                                    move || {
-                                        store.read(|app| {
-                                            app.inspector_preset_selected(
-                                                InspectorWidthPreset::TwoThirds,
-                                            )
-                                        })
-                                    },
                                     || false,
-                                    move || {
-                                        store.set_inspector_width(InspectorWidthPreset::TwoThirds);
-                                    },
-                                )),
-                        )
-                        .child(icon_button(
-                            "inspector-close-btn",
-                            Icon::Close,
-                            "收起活页（⌘\\）",
-                            || false,
-                            || false,
-                            move || store.close_inspector(),
+                                    move || store.close_inspector(),
+                                )
+                            },
                         )),
                 ),
         )

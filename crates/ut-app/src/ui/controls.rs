@@ -6,6 +6,7 @@
 use nsh_base::{ButtonElement, SelectEntry, SelectItem, button, input, select, theme, tooltip};
 use nsh_core::{
     element::{Composition, IntoTooltip, SubmitBehavior},
+    platform::Os,
     prelude::*,
 };
 
@@ -650,8 +651,9 @@ where
     FC: Fn(&str) + 'static,
     FS: Fn(&str) + 'static,
 {
+    let auto_focus = !(cfg!(target_os = "android") || os() == Os::Android);
     ime_input(test_id, placeholder, disabled, value, on_change, on_submit)
-        .auto_focus(true)
+        .auto_focus(auto_focus)
         .element_ref(&input_ref)
 }
 
@@ -956,18 +958,64 @@ pub fn pick_directory_async(title: &'static str, on_picked: impl FnOnce(String) 
     });
 }
 
-/// Native multi-file picker (`rfd`, main thread on macOS like [`pick_directory_async`]); nothing
+/// Native multi-file picker (`rfd` on desktop; `ACTION_OPEN_DOCUMENT` via nsh on Android); nothing
 /// is delivered when the user cancels.
 pub fn pick_files_async(
     title: &'static str,
     on_picked: impl FnOnce(Vec<std::path::PathBuf>) + 'static,
 ) {
-    spawn(async move {
-        let picked = run_on_main_thread(move || ut_client::platform::pick_files(title)).await;
-        if let Ok(paths) = picked
-            && !paths.is_empty()
-        {
-            on_picked(paths);
-        }
-    });
+    #[cfg(target_os = "android")]
+    {
+        let _ = title;
+        spawn(async move {
+            let req = nsh_core::picker::FilePickRequest::new(true, 10)
+                .max_size(ut_client::blob_spool::DEFAULT_MAX_ATTACHMENT_BYTES);
+            let files = pick_files(req).await;
+            if files.is_empty() {
+                return;
+            }
+            let mut paths = Vec::new();
+            let tmp_root = std::env::temp_dir().join("ut-picked");
+            let _ = std::fs::create_dir_all(&tmp_root);
+            for (idx, file) in files.into_iter().enumerate() {
+                if file.status != nsh_core::picker::PickedStatus::Read {
+                    continue;
+                }
+                let safe_name: String = file
+                    .name
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let safe_name = if safe_name.is_empty() {
+                    format!("attachment-{idx}")
+                } else {
+                    safe_name
+                };
+                let dest = tmp_root.join(format!("{}-{safe_name}", nsh_core::time::unix_ms()));
+                if std::fs::write(&dest, file.data.bytes()).is_ok() {
+                    paths.push(dest);
+                }
+            }
+            if !paths.is_empty() {
+                on_picked(paths);
+            }
+        });
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        spawn(async move {
+            let picked = run_on_main_thread(move || ut_client::platform::pick_files(title)).await;
+            if let Ok(paths) = picked
+                && !paths.is_empty()
+            {
+                on_picked(paths);
+            }
+        });
+    }
 }

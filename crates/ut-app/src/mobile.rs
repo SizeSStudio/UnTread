@@ -1,0 +1,1345 @@
+//! Mobile-first Android shell (`docs/tech/12-rust-migration.md` §5.2).
+//!
+//! Shares 100% of [`AppStore`], `ut_client::app_state::DesktopAppState`, Noise NK transport,
+//! Android Keystore signing, outbox hash-lock confirmation, and streaming Markdown with desktop,
+//! wrapped in a single-column touch navigation shell (bottom tabs, stack drill-down into project
+//! dossiers & threads, full-screen `活页` sheet, edge-to-edge `safe_area()`, and Android Back).
+
+use nsh_base::button;
+use nsh_core::prelude::*;
+use ut_client::app_state::{
+    DesktopRoute, ProjectMode, ToastTone, format_seat_badge, format_thread_status,
+};
+use ut_protocol::api::types::{AgentSlot, LaneId};
+use ut_protocol::api::views::{
+    OutboxStatus, PatrolStatus, ProjectView, SeatPhase, ThreadStatus, ThreadView,
+};
+
+use crate::store::AppStore;
+use crate::ui::{
+    self,
+    controls::{
+        clickable_row, empty_state, filter_pill, icon_button, ime_input_field, pill_badge,
+        quiet_button, status_dot,
+    },
+    icons::{Icon, logo},
+    probe::{attach_probe_hooks, note_first_layout},
+};
+use crate::views::{
+    assist::skills_panel,
+    inspector::inspector_panel_mobile,
+    main_chat::main_chat_view,
+    pairing::pairing_panel,
+    project::project_workbench_view,
+    seat::seat_panel,
+    today::today_view,
+};
+
+/// How often the mobile UI drains inbound hub frames and write receipts.
+const EVENT_PUMP_PERIOD: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Max threads listed inline per project card before showing an expand button.
+const MOBILE_THREAD_PREVIEW_LIMIT: usize = 4;
+
+/// Top-level bottom-bar destinations in the mobile shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MobileTab {
+    Today,
+    Projects,
+    MainChat,
+    Connect,
+}
+
+/// Sub-tab inside the mobile `连接` tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectSubTab {
+    Pairing,
+    Seat,
+    Skills,
+}
+
+fn thread_title_or_id(t: &ThreadView) -> String {
+    t.title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&t.id.0)
+        .to_owned()
+}
+
+fn thread_sort_ts(t: &ThreadView) -> i64 {
+    t.last_item_at.unwrap_or(t.created_at)
+}
+
+fn sanitize_mobile_id(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn seat_dot_color(app: &ut_client::app_state::DesktopAppState) -> AdaptiveColor {
+    if app.is_unpaired() || app.is_connection_refused() {
+        return ui::status_danger_color();
+    }
+    if let Some(seat) = &app.session.store.seat {
+        if seat.phase == SeatPhase::Blocked {
+            return ui::status_danger_color();
+        }
+        if seat.slot == AgentSlot::Fallback || !seat.on_preferred {
+            return ui::status_pending_color();
+        }
+    }
+    if !app.session.connection.state().is_connected() {
+        return ui::status_pending_color();
+    }
+    ui::status_online_color()
+}
+
+fn project_dot_color(
+    app: &ut_client::app_state::DesktopAppState,
+    project: &ProjectView,
+) -> AdaptiveColor {
+    if project.patrol.status == PatrolStatus::Failed || project.config.error.is_some() {
+        return ui::status_danger_color();
+    }
+    let has_pending = project.outbox_pending > 0
+        || app
+            .session
+            .store
+            .outbox_for_project(&project.id)
+            .into_iter()
+            .any(|o| {
+                matches!(
+                    o.status,
+                    OutboxStatus::QueuedUnsent
+                        | OutboxStatus::AwaitingAuth
+                        | OutboxStatus::Failed
+                        | OutboxStatus::Unknown
+                )
+            })
+        || !app
+            .session
+            .store
+            .waiting_for_project(&project.id)
+            .is_empty();
+    if has_pending {
+        return ui::status_pending_color();
+    }
+    let has_running = app
+        .session
+        .store
+        .threads_for_project(&project.id)
+        .into_iter()
+        .any(|t| t.current_run.is_some() || t.status == ThreadStatus::Running);
+    if has_running || project.patrol.status == PatrolStatus::Running {
+        return ui::status_online_color();
+    }
+    ui::muted_fg()
+}
+
+/// Mobile top navigation header with `safe_area().top` clearance.
+fn mobile_top_bar(store: AppStore, active_tab: Signal<MobileTab>) -> impl IntoElement {
+    let route = computed(move || store.read(|app| app.route.clone()));
+    let is_project_dossier = computed(move || {
+        matches!(
+            route.get(),
+            DesktopRoute::Project {
+                mode: ProjectMode::Dossier,
+                ..
+            }
+        )
+    });
+    let is_project_thread = computed(move || {
+        matches!(
+            route.get(),
+            DesktopRoute::Project {
+                mode: ProjectMode::Thread,
+                ..
+            }
+        )
+    });
+    let active_project_name = computed(move || {
+        store.read(|app| {
+            app.active_project()
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "项目".to_owned())
+        })
+    });
+    let active_thread_name = computed(move || {
+        store.read(|app| {
+            app.active_thread()
+                .map(thread_title_or_id)
+                .unwrap_or_else(|| "线程".to_owned())
+        })
+    });
+    let is_dark = computed(move || store.read(|app| app.theme_dark));
+
+    view()
+        .test_id("mobile-top-bar")
+        .pt(move || safe_area().top)
+        .bg(ui::surface_bg)
+        .border_b_1()
+        .border_color(ui::border_color)
+        .child(
+            view()
+                .h(px(48.0))
+                .px_3()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                // Left slot: Back button when drilled in, else UnTread brand mark + tab title.
+                .child(when(
+                    move || is_project_thread.get(),
+                    move || {
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(quiet_button(
+                                "mobile-back-to-dossier",
+                                "← 档案",
+                                || false,
+                                || false,
+                                move || store.set_project_mode(ProjectMode::Dossier),
+                            ))
+                            .child(
+                                text(move || SharedString::from(active_thread_name.get()))
+                                    .test_id("mobile-header-title")
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ui::fg),
+                            )
+                    },
+                ))
+                .child(when(
+                    move || is_project_dossier.get(),
+                    move || {
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(quiet_button(
+                                "mobile-back-to-projects",
+                                "← 项目",
+                                || false,
+                                || false,
+                                move || {
+                                    active_tab.set(MobileTab::Projects);
+                                    store.open_today();
+                                },
+                            ))
+                            .child(
+                                text(move || SharedString::from(active_project_name.get()))
+                                    .test_id("mobile-header-title")
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ui::fg),
+                            )
+                    },
+                ))
+                .child(when(
+                    move || !is_project_dossier.get() && !is_project_thread.get(),
+                    move || {
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(logo(18.0))
+                            .child(
+                                text(move || match active_tab.get() {
+                                    MobileTab::Today => SharedString::from("今日"),
+                                    MobileTab::Projects => SharedString::from("项目"),
+                                    MobileTab::MainChat => SharedString::from("主对话"),
+                                    MobileTab::Connect => SharedString::from("连接与席位"),
+                                })
+                                .test_id("mobile-header-title")
+                                .text_base()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(ui::fg),
+                            )
+                    },
+                ))
+                // Right slot: contextual action or seat badge + theme toggle.
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .flex_shrink_0()
+                        .child(when(
+                            move || is_project_dossier.get(),
+                            move || {
+                                quiet_button(
+                                    "mobile-new-thread-btn",
+                                    "+ 派活",
+                                    || false,
+                                    move || store.read(|app| app.is_unpaired()),
+                                    move || {
+                                        let pid = store.read_untracked(|app| app.active_project_id());
+                                        store.start_thread_intent(pid);
+                                    },
+                                )
+                            },
+                        ))
+                        .child(when(
+                            move || is_project_thread.get(),
+                            move || {
+                                quiet_button(
+                                    "mobile-thread-inspector-btn",
+                                    "活页",
+                                    move || store.read(|app| app.inspector.is_some()),
+                                    || false,
+                                    move || store.toggle_inspector_shortcut(),
+                                )
+                            },
+                        ))
+                        .child(when(
+                            move || !is_project_dossier.get() && !is_project_thread.get(),
+                            move || {
+                                clickable_row(
+                                    "mobile-seat-pill",
+                                    || false,
+                                    move || active_tab.set(MobileTab::Connect),
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(ui::border_color)
+                                        .bg(ui::card_bg)
+                                        .child(status_dot(move || store.read(seat_dot_color)))
+                                        .child(
+                                            text(move || {
+                                                SharedString::from(store.read(|app| {
+                                                    if app.is_unpaired() {
+                                                        "未配对".to_owned()
+                                                    } else if !app
+                                                        .session
+                                                        .connection
+                                                        .state()
+                                                        .is_connected()
+                                                    {
+                                                        app.connection_status_label()
+                                                    } else {
+                                                        format_seat_badge(
+                                                            app.session.store.seat.as_ref(),
+                                                        )
+                                                    }
+                                                }))
+                                            })
+                                            .text_xs()
+                                            .text_color(ui::muted_fg),
+                                        ),
+                                )
+                            },
+                        ))
+                        .child(icon_button(
+                            "mobile-theme-toggle",
+                            if is_dark.get_untracked() {
+                                Icon::Sun
+                            } else {
+                                Icon::Moon
+                            },
+                            "切换深浅色主题",
+                            || false,
+                            || false,
+                            move || store.toggle_theme(),
+                        )),
+                ),
+        )
+}
+
+/// Mobile-first projects & threads directory (`项目` tab).
+fn mobile_projects_view(store: AppStore, active_tab: Signal<MobileTab>) -> impl IntoElement {
+    let quick_jump = computed(move || {
+        store.read(|app| {
+            let mut list: Vec<(ThreadView, bool, bool)> = app
+                .session
+                .store
+                .threads
+                .values()
+                .filter(|t| t.status != ThreadStatus::Archived && t.project_id.is_some())
+                .filter_map(|t| {
+                    let unread = app.is_thread_unread(&t.id);
+                    let running =
+                        t.current_run.is_some() || t.status == ThreadStatus::Running;
+                    if unread || running {
+                        Some((t.clone(), unread, running))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            list.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| thread_sort_ts(&b.0).cmp(&thread_sort_ts(&a.0)))
+            });
+            list
+        })
+    });
+
+    let projects = computed(move || {
+        store.read(|app| {
+            let q = app.sidebar_filter.trim().to_ascii_lowercase();
+            let active_only = app.sidebar_active_only;
+            let mut list: Vec<ProjectView> = app
+                .session
+                .store
+                .projects
+                .values()
+                .filter(|p| {
+                    let threads = app.session.store.threads_for_project(&p.id);
+                    let has_active = p.outbox_pending > 0
+                        || p.patrol.status == PatrolStatus::Running
+                        || !app.session.store.waiting_for_project(&p.id).is_empty()
+                        || threads.iter().any(|t| {
+                            t.current_run.is_some()
+                                || t.status == ThreadStatus::Running
+                                || app.is_thread_unread(&t.id)
+                        });
+                    if active_only && !has_active {
+                        return false;
+                    }
+                    if q.is_empty() {
+                        return true;
+                    }
+                    p.name.to_ascii_lowercase().contains(&q)
+                        || p.group
+                            .as_deref()
+                            .is_some_and(|g| g.to_ascii_lowercase().contains(&q))
+                        || threads
+                            .iter()
+                            .any(|t| thread_title_or_id(t).to_ascii_lowercase().contains(&q))
+                })
+                .cloned()
+                .collect();
+            list.sort_by(|a, b| a.name.cmp(&b.name));
+            list
+        })
+    });
+
+    scroll().test_id("mobile-projects-view").flex_1().bg(ui::surface_bg).child(
+        view()
+            .w_full()
+            .p_3()
+            .gap_3()
+            // Search & active-only bar
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        view().flex_1().min_w(px(0.0)).child(ime_input_field(
+                            "mobile-project-filter",
+                            "筛选项目或线程…",
+                            || false,
+                            move || store.read(|app| app.sidebar_filter.clone()),
+                            move |v: &str| store.set_sidebar_filter(v.to_owned()),
+                            |_| {},
+                        )),
+                    )
+                    .child(filter_pill(
+                        "mobile-active-only-pill",
+                        "仅活跃",
+                        move || store.read(|app| app.sidebar_active_only),
+                        move || store.toggle_sidebar_active_only(),
+                    )),
+            )
+            // Running / Unread quick-jump strip
+            .child(when(
+                move || !quick_jump.with(Vec::is_empty),
+                move || {
+                    view()
+                        .test_id("mobile-quick-jump")
+                        .p_3()
+                        .gap_2()
+                        .rounded(ui::radius)
+                        .border_1()
+                        .border_color(ui::border_color)
+                        .bg(ui::card_bg)
+                        .child(
+                            text("新回复 · 运行中")
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ui::muted_fg),
+                        )
+                        .child(each(
+                            quick_jump,
+                            |(t, _, _)| t.id.0.clone(),
+                            move |row_sig, _| {
+                                let (t, unread, running) = row_sig.get_untracked();
+                                let lane_id = t.id.clone();
+                                let pid = t.project_id.clone();
+                                let row_tid = format!(
+                                    "mobile-jump-{}",
+                                    sanitize_mobile_id(&t.id.0)
+                                );
+                                clickable_row(
+                                    &row_tid,
+                                    || false,
+                                    move || {
+                                        if let Some(p) = pid.clone() {
+                                            active_tab.set(MobileTab::Projects);
+                                            store.open_project(p, ProjectMode::Thread);
+                                        }
+                                        store.select_thread(lane_id.clone());
+                                    },
+                                    view()
+                                        .w_full()
+                                        .min_h(px(40.0))
+                                        .px_2()
+                                        .py_1p5()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            view()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(status_dot(move || {
+                                                    if unread {
+                                                        ui::status_pending_color()
+                                                    } else {
+                                                        ui::status_online_color()
+                                                    }
+                                                }))
+                                                .child(
+                                                    text(thread_title_or_id(&t))
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(ui::fg),
+                                                ),
+                                        )
+                                        .child(pill_badge(
+                                            if unread {
+                                                "新回复"
+                                            } else if running {
+                                                "运行中"
+                                            } else {
+                                                "活跃"
+                                            },
+                                            unread,
+                                        )),
+                                )
+                            },
+                        ))
+                },
+            ))
+            // Empty state when no projects match
+            .child(when(
+                move || projects.with(Vec::is_empty),
+                || empty_state("暂无匹配项目"),
+            ))
+            // Project cards
+            .child(each(
+                projects,
+                |p: &ProjectView| p.id.0.clone(),
+                move |p_sig, _| mobile_project_card(store, active_tab, p_sig.get_untracked()),
+            )),
+    )
+}
+
+fn mobile_project_card(
+    store: AppStore,
+    active_tab: Signal<MobileTab>,
+    project: ProjectView,
+) -> impl IntoElement {
+    let pid = project.id.clone();
+    let pid_open = pid.clone();
+    let pid_threads = pid.clone();
+    let pid_unread = pid.clone();
+    let pid_dot = pid.clone();
+    let pid_expand = pid.clone();
+    let pid_more = pid.clone();
+    let card_tid = format!("mobile-project-card-{}", sanitize_mobile_id(&pid.0));
+    let open_tid = format!("mobile-project-open-{}", sanitize_mobile_id(&pid.0));
+
+    let threads = computed(move || {
+        store.read(|app| {
+            let mut list: Vec<ThreadView> = app
+                .session
+                .store
+                .threads_for_project(&pid_threads)
+                .into_iter()
+                .filter(|t| t.status != ThreadStatus::Archived)
+                .cloned()
+                .collect();
+            list.sort_by_key(|a| std::cmp::Reverse(thread_sort_ts(a)));
+            list
+        })
+    });
+    let show_all = computed(move || store.read(|app| app.show_all_threads.contains(&pid_expand)));
+    let visible_threads = computed(move || {
+        let all = threads.get();
+        if show_all.get() || all.len() <= MOBILE_THREAD_PREVIEW_LIMIT {
+            all
+        } else {
+            all.into_iter().take(MOBILE_THREAD_PREVIEW_LIMIT).collect()
+        }
+    });
+    let unread_count = computed(move || store.read(|app| app.project_unread_count(&pid_unread)));
+    let group_name = project
+        .group
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    view()
+        .test_id(&card_tid)
+        .rounded(ui::radius)
+        .border_1()
+        .border_color(ui::border_color)
+        .bg(ui::card_bg)
+        .overflow_hidden()
+        // Tappable project header -> Project Dossier
+        .child(clickable_row(
+            &open_tid,
+            || false,
+            move || {
+                active_tab.set(MobileTab::Projects);
+                store.open_project(pid_open.clone(), ProjectMode::Dossier);
+            },
+            view()
+                .w_full()
+                .min_h(px(52.0))
+                .px_3p5()
+                .py_3()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(status_dot(move || {
+                            store.read(|app| {
+                                app.session
+                                    .store
+                                    .projects
+                                    .get(&pid_dot)
+                                    .map(|p| project_dot_color(app, p))
+                                    .unwrap_or_else(ui::muted_fg)
+                            })
+                        }))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap_0p5()
+                                .child(
+                                    text(project.name.clone())
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ui::fg),
+                                )
+                                .child(when(
+                                    {
+                                        let has_group = group_name.is_some();
+                                        move || has_group
+                                    },
+                                    {
+                                        let g = group_name.clone().unwrap_or_default();
+                                        move || {
+                                            text(g.clone())
+                                                .text_xs()
+                                                .text_color(ui::muted_fg)
+                                        }
+                                    },
+                                )),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .flex_shrink_0()
+                        .child(when(
+                            move || unread_count.get() > 0,
+                            move || {
+                                pill_badge(
+                                    move || SharedString::from(format!("未读 {}", unread_count.get())),
+                                    true,
+                                )
+                            },
+                        ))
+                        .child(when(
+                            move || project.outbox_pending > 0,
+                            move || {
+                                pill_badge(
+                                    SharedString::from(format!("待批 {}", project.outbox_pending)),
+                                    true,
+                                )
+                            },
+                        ))
+                        .child(text("档案 ›").text_xs().text_color(ui::muted_fg)),
+                ),
+        ))
+        // Inline thread list
+        .child(when(
+            move || !visible_threads.with(Vec::is_empty),
+            move || {
+                let pid_row = pid.clone();
+                view()
+                    .border_t_1()
+                    .border_color(ui::border_color)
+                    .px_2()
+                    .py_1()
+                    .gap_0p5()
+                    .child(each(
+                        visible_threads,
+                        |t: &ThreadView| t.id.0.clone(),
+                        move |t_sig, _| {
+                            let t = t_sig.get_untracked();
+                            let lane_id: LaneId = t.id.clone();
+                            let lane_check = lane_id.clone();
+                            let p_for_click = pid_row.clone();
+                            let thread_tid = format!(
+                                "mobile-thread-{}",
+                                sanitize_mobile_id(&lane_id.0)
+                            );
+                            let is_unread =
+                                computed(move || store.read(|app| app.is_thread_unread(&lane_check)));
+                            let is_running =
+                                t.current_run.is_some() || t.status == ThreadStatus::Running;
+                            let status_label = format_thread_status(t.status);
+
+                            clickable_row(
+                                &thread_tid,
+                                || false,
+                                move || {
+                                    active_tab.set(MobileTab::Projects);
+                                    store.open_project(p_for_click.clone(), ProjectMode::Thread);
+                                    store.select_thread(lane_id.clone());
+                                },
+                                view()
+                                    .w_full()
+                                    .min_h(px(40.0))
+                                    .px_2()
+                                    .py_1p5()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(status_dot(move || {
+                                                if is_unread.get() {
+                                                    ui::status_pending_color()
+                                                } else if is_running {
+                                                    ui::status_online_color()
+                                                } else {
+                                                    ui::muted_fg()
+                                                }
+                                            }))
+                                            .child(
+                                                text(thread_title_or_id(&t))
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .text_sm()
+                                                    .text_color(ui::fg),
+                                            ),
+                                    )
+                                    .child(
+                                        text(move || {
+                                            if is_unread.get() {
+                                                SharedString::from("新回复")
+                                            } else {
+                                                SharedString::from(status_label)
+                                            }
+                                        })
+                                        .text_xs()
+                                        .text_color(move || {
+                                            if is_unread.get() {
+                                                ui::status_pending_color()
+                                            } else {
+                                                ui::muted_fg()
+                                            }
+                                        }),
+                                    ),
+                            )
+                        },
+                    ))
+                    .child(when(
+                        move || threads.with(Vec::len) > MOBILE_THREAD_PREVIEW_LIMIT,
+                        {
+                            let pid_outer = pid_more.clone();
+                            move || {
+                                let pid_btn = pid_outer.clone();
+                                let expand_tid = format!(
+                                    "mobile-expand-threads-{}",
+                                    sanitize_mobile_id(&pid_btn.0)
+                                );
+                                view().px_2().py_1().child(quiet_button(
+                                    &expand_tid,
+                                    move || {
+                                        if show_all.get() {
+                                            SharedString::from("收起线程")
+                                        } else {
+                                            SharedString::from(format!(
+                                                "展开全部 {} 条线程",
+                                                threads.with(Vec::len)
+                                            ))
+                                        }
+                                    },
+                                    || false,
+                                    || false,
+                                    move || store.toggle_show_all_threads(pid_btn.clone()),
+                                ))
+                            }
+                        },
+                    ))
+            },
+        ))
+}
+
+/// Mobile `连接` tab: Pairing / Android Keystore, Seat & Nodes, and Skills.
+fn mobile_connect_view(store: AppStore) -> impl IntoElement {
+    let sub = signal(ConnectSubTab::Pairing);
+    view()
+        .test_id("mobile-connect-view")
+        .flex_1()
+        .bg(ui::surface_bg)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(ui::border_color)
+                .child(filter_pill(
+                    "mobile-connect-pairing",
+                    "配对与钥匙串",
+                    move || sub.get() == ConnectSubTab::Pairing,
+                    move || sub.set(ConnectSubTab::Pairing),
+                ))
+                .child(filter_pill(
+                    "mobile-connect-seat",
+                    "席位与节点",
+                    move || sub.get() == ConnectSubTab::Seat,
+                    move || sub.set(ConnectSubTab::Seat),
+                ))
+                .child(filter_pill(
+                    "mobile-connect-skills",
+                    "技能",
+                    move || sub.get() == ConnectSubTab::Skills,
+                    move || sub.set(ConnectSubTab::Skills),
+                )),
+        )
+        .child(when(
+            move || sub.get() == ConnectSubTab::Pairing,
+            move || pairing_panel(store, true),
+        ))
+        .child(when(
+            move || sub.get() == ConnectSubTab::Seat,
+            move || seat_panel(store, true),
+        ))
+        .child(when(
+            move || sub.get() == ConnectSubTab::Skills,
+            move || skills_panel(store),
+        ))
+}
+
+/// Single bottom tab button with >= 48pt touch height.
+fn bottom_tab_item(
+    test_id: &'static str,
+    label: &'static str,
+    selected: impl Fn() -> bool + Copy + 'static,
+    badge: impl Fn() -> Option<String> + Copy + 'static,
+    dot_color: impl Fn() -> Option<AdaptiveColor> + Copy + 'static,
+    on_tap: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    let selected_memo = computed(selected);
+    button()
+        .test_id(test_id)
+        .flex_1()
+        .min_h(px(52.0))
+        .py_1p5()
+        .items_center()
+        .justify_center()
+        .gap_0p5()
+        .on_press(on_tap)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .child(
+                    text(label)
+                        .text_sm()
+                        .font_weight(FontWeight::NORMAL)
+                        .style_when(selected_memo, |s| s.font_weight(FontWeight::SEMIBOLD))
+                        .text_color(move || if selected() { ui::fg() } else { ui::muted_fg() }),
+                )
+                .child(when(
+                    move || badge().is_some(),
+                    move || {
+                        view()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(ui::status_pending_color)
+                            .child(
+                                text(move || SharedString::from(badge().unwrap_or_default()))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ui::surface_bg),
+                            )
+                    },
+                ))
+                .child(when(
+                    move || badge().is_none() && dot_color().is_some(),
+                    move || {
+                        status_dot(move || dot_color().unwrap_or_else(ui::muted_fg))
+                    },
+                )),
+        )
+        .child(
+            view()
+                .w(px(20.0))
+                .h(px(2.0))
+                .rounded_full()
+                .bg(move || {
+                    if selected() {
+                        ui::fg()
+                    } else {
+                        AdaptiveColor::new(rgba(0x0000_0000), rgba(0x0000_0000))
+                    }
+                }),
+        )
+}
+
+/// Persistent mobile bottom navigation bar (`今日` · `项目` · `主对话` · `连接`).
+fn mobile_bottom_bar(store: AppStore, active_tab: Signal<MobileTab>) -> impl IntoElement {
+    let waiting_count = computed(move || store.read(|app| app.waiting_count()));
+    let project_unread = computed(move || {
+        store.read(|app| {
+            app.session
+                .store
+                .projects
+                .keys()
+                .map(|id| app.project_unread_count(id))
+                .sum::<usize>()
+        })
+    });
+    let main_unread = computed(move || {
+        store.read(|app| {
+            app.session
+                .store
+                .main_thread()
+                .is_some_and(|t| app.is_thread_unread(&t.id))
+        })
+    });
+
+    view()
+        .test_id("mobile-bottom-bar")
+        .pb(move || safe_area().bottom)
+        .bg(ui::sidebar_bg)
+        .border_t_1()
+        .border_color(ui::border_color)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .child(bottom_tab_item(
+                    "mobile-tab-today",
+                    "今日",
+                    move || active_tab.get() == MobileTab::Today,
+                    move || {
+                        let n = waiting_count.get();
+                        (n > 0).then(|| n.to_string())
+                    },
+                    || None,
+                    move || {
+                        active_tab.set(MobileTab::Today);
+                        store.open_today();
+                    },
+                ))
+                .child(bottom_tab_item(
+                    "mobile-tab-projects",
+                    "项目",
+                    move || active_tab.get() == MobileTab::Projects,
+                    move || {
+                        let n = project_unread.get();
+                        (n > 0).then(|| n.to_string())
+                    },
+                    || None,
+                    move || {
+                        active_tab.set(MobileTab::Projects);
+                        store.open_today();
+                    },
+                ))
+                .child(bottom_tab_item(
+                    "mobile-tab-main-chat",
+                    "主对话",
+                    move || active_tab.get() == MobileTab::MainChat,
+                    || None,
+                    move || main_unread.get().then(ui::status_pending_color),
+                    move || {
+                        active_tab.set(MobileTab::MainChat);
+                        store.open_main_chat();
+                    },
+                ))
+                .child(bottom_tab_item(
+                    "mobile-tab-connect",
+                    "连接",
+                    move || active_tab.get() == MobileTab::Connect,
+                    || None,
+                    move || Some(store.read(seat_dot_color)),
+                    move || {
+                        active_tab.set(MobileTab::Connect);
+                        store.open_today();
+                    },
+                )),
+        )
+}
+
+fn mobile_toast_overlay(store: AppStore) -> impl IntoElement {
+    view()
+        .test_id("toast-banner")
+        .absolute()
+        .top(move || safe_area().top + px(54.0))
+        .left_3()
+        .right_3()
+        .z_index(50)
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .rounded(ui::radius)
+        .border_1()
+        .border_color(ui::border_color)
+        .bg(ui::card_bg)
+        .child(status_dot(move || {
+            store.read(|app| match app.toast.as_ref().map(|t| t.tone) {
+                Some(ToastTone::Positive) => ui::status_online_color(),
+                Some(ToastTone::Pending) => ui::status_pending_color(),
+                Some(ToastTone::Danger) => ui::status_danger_color(),
+                _ => ui::muted_fg(),
+            })
+        }))
+        .child(
+            text(move || {
+                store.read(|app| {
+                    SharedString::from(
+                        app.toast
+                            .as_ref()
+                            .map(|t| t.text.clone())
+                            .unwrap_or_default(),
+                    )
+                })
+            })
+            .test_id("toast-text")
+            .flex_1()
+            .min_w(px(0.0))
+            .text_xs()
+            .text_color(ui::fg),
+        )
+        .child(icon_button(
+            "toast-dismiss-btn",
+            Icon::Close,
+            "关闭提示",
+            || false,
+            || false,
+            move || store.dismiss_toast(),
+        ))
+}
+
+/// Mobile root view mounted directly on Android (no desktop `app_window()`).
+pub(crate) fn mobile_shell(show_demo_controls: bool) -> impl IntoElement {
+    let store = AppStore::startup(show_demo_controls);
+    mobile_shell_with_store(store)
+}
+
+pub(crate) fn mobile_shell_with_store(store: AppStore) -> impl IntoElement {
+    provide_context(store);
+    set_interval(EVENT_PUMP_PERIOD, move || store.poll_events());
+
+    let initial_tab = store.read_untracked(|app| {
+        if app.is_unpaired() && !app.is_demo_mode {
+            MobileTab::Connect
+        } else {
+            MobileTab::Today
+        }
+    });
+    let active_tab = signal(initial_tab);
+
+    // Sync `active_tab` if an inner view navigates to Project / MainChat / Pairing / Seat.
+    effect(move || {
+        let route = store.read(|app| app.route.clone());
+        match route {
+            DesktopRoute::Project { .. } => {
+                if active_tab.get_untracked() != MobileTab::Projects {
+                    active_tab.set(MobileTab::Projects);
+                }
+            }
+            DesktopRoute::MainChat => {
+                if active_tab.get_untracked() != MobileTab::MainChat {
+                    active_tab.set(MobileTab::MainChat);
+                }
+            }
+            DesktopRoute::Pairing | DesktopRoute::Seat => {
+                if active_tab.get_untracked() != MobileTab::Connect {
+                    active_tab.set(MobileTab::Connect);
+                }
+            }
+            DesktopRoute::Today | DesktopRoute::Waiting => {}
+        }
+    });
+
+    // Android hardware / gesture back button handler.
+    on_back_press(move || {
+        if store.dismiss_assist_popovers() {
+            return true;
+        }
+        let (modal_open, insp_open, route) = store.read_untracked(|app| {
+            (app.seat_modal_open, app.inspector.is_some(), app.route.clone())
+        });
+        if modal_open {
+            store.close_seat_modal();
+            return true;
+        }
+        if insp_open {
+            store.close_inspector();
+            return true;
+        }
+        match route {
+            DesktopRoute::Project {
+                mode: ProjectMode::Thread,
+                ..
+            } => {
+                store.set_project_mode(ProjectMode::Dossier);
+                true
+            }
+            DesktopRoute::Project {
+                mode: ProjectMode::Dossier,
+                ..
+            } => {
+                active_tab.set(MobileTab::Projects);
+                store.open_today();
+                true
+            }
+            _ => {
+                if active_tab.get_untracked() != MobileTab::Today {
+                    active_tab.set(MobileTab::Today);
+                    store.open_today();
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    });
+
+    attach_probe_hooks();
+
+    let route = computed(move || store.read(|app| app.route.clone()));
+    let inspector_open = computed(move || store.read(|app| app.inspector.is_some()));
+    let in_project_route = computed(move || matches!(route.get(), DesktopRoute::Project { .. }));
+    let in_thread_route = computed(move || {
+        matches!(
+            route.get(),
+            DesktopRoute::Project {
+                mode: ProjectMode::Thread,
+                ..
+            }
+        )
+    });
+
+    view()
+        .test_id("mobile-shell")
+        .relative()
+        .flex_1()
+        .bg(ui::surface_bg)
+        .text_color(ui::fg)
+        .on_layout(|_: &Bounds<Points>| note_first_layout())
+        .child(mobile_top_bar(store, active_tab))
+        .child(
+            view()
+                .test_id("mobile-stage")
+                .flex_1()
+                .min_h(px(0.0))
+                .bg(ui::surface_bg)
+                .on_layout(move |b: &Bounds<Points>| {
+                    if store.stage_width.get_untracked() != b.size.width.0 {
+                        store.stage_width.set(b.size.width.0);
+                    }
+                })
+                .child(when(
+                    move || in_project_route.get(),
+                    move || project_workbench_view(store),
+                ))
+                .child(when(
+                    move || !in_project_route.get() && active_tab.get() == MobileTab::Today,
+                    move || today_view(store),
+                ))
+                .child(when(
+                    move || !in_project_route.get() && active_tab.get() == MobileTab::Projects,
+                    move || mobile_projects_view(store, active_tab),
+                ))
+                .child(when(
+                    move || !in_project_route.get() && active_tab.get() == MobileTab::MainChat,
+                    move || main_chat_view(store),
+                ))
+                .child(when(
+                    move || !in_project_route.get() && active_tab.get() == MobileTab::Connect,
+                    move || mobile_connect_view(store),
+                )),
+        )
+        // Hide bottom bar while inside a full-screen Thread so keyboard & composer have full height.
+        .child(when(
+            move || !in_thread_route.get(),
+            move || mobile_bottom_bar(store, active_tab),
+        ))
+        // Full-screen contextual `活页` sheet (Outbox / Approval / Diff / Progress / HTML / Files).
+        .child(when(
+            move || inspector_open.get(),
+            move || {
+                view()
+                    .test_id("mobile-inspector-overlay")
+                    .absolute()
+                    .inset_0()
+                    .z_index(30)
+                    .bg(ui::surface_bg)
+                    .child(inspector_panel_mobile(store))
+            },
+        ))
+        .child(when(
+            move || store.read(|app| app.toast.is_some()),
+            move || mobile_toast_overlay(store),
+        ))
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_engine::{EngineConfig, Points, Root, Size};
+    use nsh_testing::Headless;
+
+    use super::*;
+
+    #[component]
+    fn MobileTestApp() -> impl IntoElement {
+        let mut state = ut_client::app_state::DesktopAppState::new_connected_demo();
+        state.open_today();
+        let store = AppStore::from_state(state);
+        mobile_shell_with_store(store)
+    }
+
+    #[test]
+    fn mobile_shell_navigates_tabs_projects_threads_and_fullscreen_inspector() -> Result<(), String> {
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(Points(390.0), Points(844.0)),
+            ..EngineConfig::new(Root::of::<MobileTestApp>())
+        })
+        .expect("mobile headless start");
+
+        // Starts on `今日` tab with bottom tab bar visible.
+        app.wait_for("id:mobile-shell")?;
+        app.wait_for("id:mobile-bottom-bar")?;
+        app.wait_for("今日")?;
+
+        // Switch to `项目` tab and verify demo project cards render.
+        app.press("id:mobile-tab-projects")?;
+        app.wait_for("id:mobile-projects-view")?;
+        app.wait_for("id:mobile-project-card-proj-harbor-roster")?;
+
+        // Drill into project dossier and verify back button + `+ 派活` action.
+        app.press("id:mobile-project-open-proj-harbor-roster")?;
+        app.wait_for("id:mobile-back-to-projects")?;
+        app.wait_for("id:mobile-new-thread-btn")?;
+
+        // Switching directly to `连接` tab from inside a project dossier exits the dossier cleanly.
+        app.press("id:mobile-tab-connect")?;
+        app.wait_for("id:mobile-connect-view")?;
+        app.press("id:mobile-tab-projects")?;
+        app.wait_for("id:mobile-projects-view")?;
+        app.press("id:mobile-project-open-proj-harbor-roster")?;
+        app.wait_for("id:mobile-back-to-projects")?;
+
+        // Return to projects directory and drill directly into a thread.
+        app.press("id:mobile-back-to-projects")?;
+        app.wait_for("id:mobile-projects-view")?;
+        app.press("id:mobile-thread-th_harbor_sched")?;
+        app.wait_for("id:thread-workbench")?;
+        app.wait_for("id:mobile-back-to-dossier")?;
+
+        // Open full-screen `活页` sheet inside thread and close it with `← 返回`.
+        app.press("id:mobile-thread-inspector-btn")?;
+        app.wait_for("id:mobile-inspector-overlay")?;
+        app.press("id:mobile-inspector-back-btn")?;
+        assert!(!app.screen().matches("id:mobile-inspector-overlay")?);
+
+        // Pop back to dossier, then projects, then switch to `主对话` and verify compact composer.
+        app.press("id:mobile-back-to-dossier")?;
+        app.wait_for("id:mobile-back-to-projects")?;
+        app.press("id:mobile-tab-main-chat")?;
+        app.wait_for("主对话")?;
+        app.wait_for("id:composer-capsule")?;
+        let capsule_h = app
+            .screen()
+            .layout("id:composer-capsule")?
+            .expect("composer-capsule layout")
+            .bounds
+            .size
+            .height
+            .0;
+        assert!(
+            capsule_h <= 96.0,
+            "mobile composer capsule should stay compact when empty (<=96pt), got {capsule_h}pt"
+        );
+        app.press("id:composer-options-toggle")?;
+        app.wait_for("id:composer-options-tray")?;
+        app.press("id:composer-options-toggle")?;
+        assert!(!app.screen().matches("id:composer-options-tray")?);
+
+        app.press("id:mobile-tab-connect")?;
+        app.wait_for("id:mobile-connect-view")?;
+        app.wait_for("id:mobile-connect-pairing")?;
+        app.press("id:mobile-connect-seat")?;
+        app.wait_for("席位与节点")?;
+
+        Ok(())
+    }
+}

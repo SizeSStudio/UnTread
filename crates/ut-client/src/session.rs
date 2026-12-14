@@ -1012,10 +1012,14 @@ impl<T: HubTransport> ClientSession<T> {
     }
 }
 
-/// Default desktop `VersionReport` reported on `ChannelHello`.
+/// Default client `VersionReport` reported on `ChannelHello` (Desktop or Android).
 pub fn default_desktop_version() -> VersionReport {
     VersionReport {
-        component: Component::Desktop,
+        component: if cfg!(target_os = "android") {
+            Component::Android
+        } else {
+            Component::Desktop
+        },
         version: env!("CARGO_PKG_VERSION").to_owned(),
         commit: option_env!("UT_GIT_SHA").unwrap_or("dev-local").to_owned(),
         build_seq: None,

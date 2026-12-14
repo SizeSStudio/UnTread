@@ -91,7 +91,11 @@ impl DesktopAppState {
             conflict_notice: None,
             key_store,
             pairing_link_input: Zeroizing::new(String::new()),
-            pairing_device_name: "我的桌面设备".to_owned(),
+            pairing_device_name: if cfg!(target_os = "android") {
+                "我的安卓手机".to_owned()
+            } else {
+                "我的桌面设备".to_owned()
+            },
             generated_invite_link: None,
             confirming_action: None,
             notice: None,

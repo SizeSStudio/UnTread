@@ -9,7 +9,7 @@
 //! The old `档案 | 线程 | 发件箱 | 动作` tab bar is gone: outbox review lives in the `活页`, actions
 //! in a compact header strip, and threads in the sidebar.
 
-use nsh_core::{element::PasteEvent, keymap::When, prelude::*};
+use nsh_core::{element::PasteEvent, keymap::When, platform::Os, prelude::*};
 use ut_client::app_state::{
     DesktopAppState, DesktopRoute, DossierComposerMode, InspectorState, NOTE_CATEGORIES,
     ProjectMode, ProjectTimelineFilter, TimelineDayGroup, UNGROUPED_PROJECT_LABEL, civil_from_days,
@@ -75,14 +75,14 @@ fn group_label(p: &ProjectView) -> String {
 
 /// Header bar shared by dossier and thread workbench (`dir-a-header`).
 fn header_bar(left: impl IntoElement, right: impl IntoElement) -> impl IntoElement {
+    let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
     view()
         .test_id("route-header")
         .flex_row()
         .items_center()
         .justify_between()
-        .gap_3()
-        .px_5()
-        .h(px(48.0))
+        .style_when(is_mobile, |s| s.flex_wrap().gap_2().px_3().py_1p5().min_h(px(44.0)))
+        .style_when(!is_mobile, |s| s.gap_3().px_5().h(px(48.0)))
         .flex_shrink_0()
         .border_b_1()
         .border_color(ui::border_color)
@@ -174,9 +174,10 @@ fn dossier_header(store: AppStore) -> impl IntoElement {
         );
     let right = view()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .gap_1()
-        .child(view().flex_row().items_center().gap_0p5().child(each(
+        .child(view().flex_row().flex_wrap().items_center().gap_0p5().child(each(
             actions,
             |a: &ActionView| a.id.0.clone(),
             move |act, _| {
@@ -1749,24 +1750,30 @@ fn dossier_composer(store: AppStore) -> impl IntoElement {
         |_: &PasteEvent| {},
     );
 
+    let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
+    let mobile_branch_open = signal(false);
     let spawn_mode = move || mode.get() == DossierComposerMode::SpawnThread;
     let left = view()
+        .w_full()
+        .min_w(px(0.0))
         .flex_row()
         .flex_wrap()
         .items_center()
         .gap_1()
         .child(filter_pill(
             "dossier-intent-thread",
-            "派活开线程",
+            if is_mobile { "派活" } else { "派活开线程" },
             move || mode.get() == DossierComposerMode::SpawnThread,
             move || {
                 store.set_dossier_composer_mode(DossierComposerMode::SpawnThread);
-                input_ref.focus();
+                if !is_mobile {
+                    input_ref.focus();
+                }
             },
         ))
         .child(filter_pill(
             "dossier-intent-note",
-            "记一笔决定",
+            if is_mobile { "记决定" } else { "记一笔决定" },
             move || matches!(mode.get(), DossierComposerMode::RecordNote { .. }),
             move || {
                 if !matches!(mode.get_untracked(), DossierComposerMode::RecordNote { .. }) {
@@ -1774,7 +1781,9 @@ fn dossier_composer(store: AppStore) -> impl IntoElement {
                         category: ProjectEventCategory::Decision,
                     });
                 }
-                input_ref.focus();
+                if !is_mobile {
+                    input_ref.focus();
+                }
             },
         ))
         .child(when(
@@ -1804,77 +1813,110 @@ fn dossier_composer(store: AppStore) -> impl IntoElement {
                     }))
             },
         ))
+        .child(when(
+            move || is_mobile && spawn_mode(),
+            move || {
+                quiet_button(
+                    "dossier-options-toggle",
+                    move || {
+                        if mobile_branch_open.get() {
+                            SharedString::from("收起")
+                        } else {
+                            SharedString::from("⎇ 分支")
+                        }
+                    },
+                    move || mobile_branch_open.get(),
+                    || false,
+                    move || mobile_branch_open.update(|v| *v = !*v),
+                )
+            },
+        ))
         // Where the spawned thread works: its own worktree, and which branch.
-        .child(when(spawn_mode, move || {
-            view()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .pl_1p5()
-                .ml_0p5()
-                .border_l_1()
-                .border_color(ui::border_color)
-                .child(filter_pill(
-                    "dossier-worktree-toggle",
-                    "独立 worktree",
-                    move || store.read(|app| app.assist.dossier_worktree),
-                    move || store.toggle_dossier_worktree(),
-                ))
-                .child(menu_select(
-                    "dossier-branch-select",
-                    "新线程的分支",
-                    move || {
-                        store.read(|app| {
-                            SharedString::from(match &app.assist.dossier_branch {
-                                Some(b) => format!("⎇ {b}"),
-                                None => "当前分支".to_owned(),
-                            })
-                        })
-                    },
-                    128.0,
-                    move || {
-                        store.read(|app| {
-                            let (current, branches) = app.dossier_branches();
-                            let mut out = vec![MenuOption::new(
-                                BRANCH_CURRENT,
-                                match current {
-                                    Some(c) => format!("当前分支（{c}）"),
+        .child(when(
+            move || spawn_mode() && (!is_mobile || mobile_branch_open.get()),
+            move || {
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .pl_1p5()
+                    .ml_0p5()
+                    .border_l_1()
+                    .border_color(ui::border_color)
+                    .child(filter_pill(
+                        "dossier-worktree-toggle",
+                        "独立 worktree",
+                        move || store.read(|app| app.assist.dossier_worktree),
+                        move || store.toggle_dossier_worktree(),
+                    ))
+                    .child(menu_select(
+                        "dossier-branch-select",
+                        "新线程的分支",
+                        move || {
+                            store.read(|app| {
+                                SharedString::from(match &app.assist.dossier_branch {
+                                    Some(b) => format!("⎇ {b}"),
                                     None => "当前分支".to_owned(),
-                                },
-                            )];
-                            out.extend(
-                                branches
-                                    .into_iter()
-                                    .map(|b| MenuOption::new(b.clone(), b).group("本地分支")),
-                            );
-                            out
-                        })
-                    },
-                    move || {
-                        store.read(|app| {
-                            Some(
-                                app.assist
-                                    .dossier_branch
-                                    .clone()
-                                    .unwrap_or_else(|| BRANCH_CURRENT.to_owned()),
-                            )
-                        })
-                    },
-                    move || store.read(|app| app.is_unpaired()),
-                    move |v: &str| {
-                        store.set_dossier_branch((v != BRANCH_CURRENT).then(|| v.to_owned()));
-                    },
-                ))
-        }))
-        .child(view().w(px(1.0)).h(px(14.0)).mx_0p5().bg(ui::border_color))
-        .child(assist_buttons(store));
+                                })
+                            })
+                        },
+                        120.0,
+                        move || {
+                            store.read(|app| {
+                                let (current, branches) = app.dossier_branches();
+                                let mut out = vec![MenuOption::new(
+                                    BRANCH_CURRENT,
+                                    match current {
+                                        Some(c) => format!("当前分支（{c}）"),
+                                        None => "当前分支".to_owned(),
+                                    },
+                                )];
+                                out.extend(
+                                    branches
+                                        .into_iter()
+                                        .map(|b| MenuOption::new(b.clone(), b).group("本地分支")),
+                                );
+                                out
+                            })
+                        },
+                        move || {
+                            store.read(|app| {
+                                Some(
+                                    app.assist
+                                        .dossier_branch
+                                        .clone()
+                                        .unwrap_or_else(|| BRANCH_CURRENT.to_owned()),
+                                )
+                            })
+                        },
+                        move || store.read(|app| app.is_unpaired()),
+                        move |v: &str| {
+                            store.set_dossier_branch((v != BRANCH_CURRENT).then(|| v.to_owned()));
+                        },
+                    ))
+            },
+        ))
+        .child(when(
+            move || !is_mobile,
+            move || {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(view().w(px(1.0)).h(px(14.0)).mx_0p5().bg(ui::border_color))
+                    .child(assist_buttons(store))
+            },
+        ));
 
     let right = icon_label_button(
         "dossier-composer-send",
         Icon::Send,
         move || {
             SharedString::from(match mode.get() {
+                DossierComposerMode::SpawnThread if is_mobile => "派活",
                 DossierComposerMode::SpawnThread => "开线程跟进",
+                DossierComposerMode::RecordNote { .. } if is_mobile => "记入",
                 DossierComposerMode::RecordNote { .. } => "记入时间线",
             })
         },
@@ -1892,10 +1934,8 @@ fn dossier_composer(store: AppStore) -> impl IntoElement {
     );
 
     view()
-        .px_6()
-        .pb_4()
-        .pt_2()
-        .gap_1p5()
+        .style_when(is_mobile, |s| s.px_3().pb_2().pt_1().gap_1())
+        .style_when(!is_mobile, |s| s.px_6().pb_3().pt_1p5().gap_1p5())
         .items_center()
         .child(assist_popovers(store))
         .child(glass_capsule(
@@ -1962,46 +2002,58 @@ fn thread_workbench_view(store: AppStore) -> impl IntoElement {
                 .is_some_and(|t| app.can_toggle_thread_archive(t))
         })
     });
+    let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
     let left = view()
         .flex_row()
         .items_center()
         .gap_2()
-        .flex_1()
+        .style_when(is_mobile, |s| s.flex_wrap())
+        .style_when(!is_mobile, |s| s.flex_1())
         .min_w(px(0.0))
-        .child(quiet_button(
-            "thread-crumb-project",
+        .child(when(
+            move || !is_mobile,
             move || {
-                store.read(|app| {
-                    SharedString::from(
-                        app.active_project()
-                            .map(|p| p.name.clone())
-                            .unwrap_or_else(|| "项目".to_owned()),
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .min_w(px(0.0))
+                    .child(quiet_button(
+                        "thread-crumb-project",
+                        move || {
+                            store.read(|app| {
+                                SharedString::from(
+                                    app.active_project()
+                                        .map(|p| p.name.clone())
+                                        .unwrap_or_else(|| "项目".to_owned()),
+                                )
+                            })
+                        },
+                        || false,
+                        || false,
+                        move || store.set_project_mode(ProjectMode::Dossier),
+                    ))
+                    .child(crumb_sep())
+                    .child(
+                        text(move || {
+                            store.read(|app| {
+                                SharedString::from(
+                                    app.active_thread()
+                                        .map(|t| t.title.clone().unwrap_or_else(|| t.id.0.clone()))
+                                        .unwrap_or_default(),
+                                )
+                            })
+                        })
+                        .test_id("thread-crumb-title")
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .number_of_lines(1)
+                        .text_color(ui::fg),
                     )
-                })
             },
-            || false,
-            || false,
-            move || store.set_project_mode(ProjectMode::Dossier),
         ))
-        .child(crumb_sep())
-        .child(
-            text(move || {
-                store.read(|app| {
-                    SharedString::from(
-                        app.active_thread()
-                            .map(|t| t.title.clone().unwrap_or_else(|| t.id.0.clone()))
-                            .unwrap_or_default(),
-                    )
-                })
-            })
-            .test_id("thread-crumb-title")
-            .flex_shrink(1.0)
-            .min_w(px(0.0))
-            .text_sm()
-            .font_weight(FontWeight::SEMIBOLD)
-            .number_of_lines(1)
-            .text_color(ui::fg),
-        )
         .child(when(
             move || is_archived.get(),
             || pill_badge("已归档", false),
@@ -2027,6 +2079,7 @@ fn thread_workbench_view(store: AppStore) -> impl IntoElement {
         ));
     let right = view()
         .flex_row()
+        .style_when(is_mobile, |s| s.flex_wrap())
         .items_center()
         .gap_1()
         .flex_shrink_0()

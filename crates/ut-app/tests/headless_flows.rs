@@ -2352,3 +2352,50 @@ fn pending_outbox_can_be_deleted_from_today_dossier_and_inspector() -> Result<()
     );
     Ok(())
 }
+
+#[test]
+fn android_os_launches_mobile_shell_and_opens_outbox_in_fullscreen_sheet() -> Result<(), String> {
+    let _guard = STARTUP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    ut_app::disable_os_browser_spawn_for_tests();
+    let dir = tempfile::TempDir::new().expect("temp profile dir");
+    let keystore = DeviceKeyStore::new_mock(KeystoreBackend::AndroidHardwareKeystore);
+    let slot = Mutex::new(Some(ut_app::StartupBackend {
+        profile_store: Some(PairedProfileStore::new(dir.path())),
+        keystore,
+    }));
+    ut_app::set_startup_provider_for_tests(move || {
+        slot.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .expect("test startup provider must be consumed once")
+    });
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(Points(390.0), Points(844.0)),
+        environment: Environment {
+            os: Os::Android,
+            ..Environment::default()
+        },
+        ..EngineConfig::new(Root::of::<ut_app::App>())
+    })
+    .expect("android mobile headless start");
+
+    // `App` automatically selects the mobile-first shell on `Os::Android` (no desktop sidebar).
+    app.wait_for("id:mobile-shell")?;
+    ut_app::clear_startup_provider_for_tests();
+    app.wait_for("id:mobile-bottom-bar")?;
+    assert!(!app.screen().matches("id:sidebar-pane")?);
+
+    // Tap a pending outbox action on `今日` -> opens full-screen mobile `活页` sheet.
+    app.wait_for("text:/排班助手项目群/")?;
+    app.press("核对并发出 → >> nth=0")?;
+    app.wait_for("id:mobile-inspector-overlay")?;
+    app.wait_for("id:mobile-inspector-back-btn")?;
+    app.press("id:mobile-inspector-back-btn")?;
+    assert!(!app.screen().matches("id:mobile-inspector-overlay")?);
+
+    // Switch to `连接` tab and confirm Android pairing/seat UI is accessible.
+    app.press("id:mobile-tab-connect")?;
+    app.wait_for("id:mobile-connect-view")?;
+    app.wait_for("id:pairing-keystore-info")?;
+    Ok(())
+}

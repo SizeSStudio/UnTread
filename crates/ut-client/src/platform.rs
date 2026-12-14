@@ -273,7 +273,17 @@ fn spawn_os_opener(target: &str) -> Result<(), BrowserOpenError> {
         c.arg(target);
         c
     };
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "android")]
+    {
+        return crate::ffi::android_open_url(target).map_err(BrowserOpenError::SpawnFailed);
+    }
+
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "android"
+    )))]
     return Err(BrowserOpenError::SpawnFailed(
         "当前平台不支持系统浏览器唤起".to_owned(),
     ));
@@ -293,16 +303,32 @@ fn spawn_os_opener(target: &str) -> Result<(), BrowserOpenError> {
 ///
 /// On macOS, callers must invoke this on the main thread (e.g. via `nsh_core::prelude::run_on_main_thread`).
 pub fn pick_directory(title: &str) -> Option<PathBuf> {
-    rfd::FileDialog::new().set_title(title).pick_folder()
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    {
+        rfd::FileDialog::new().set_title(title).pick_folder()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = title;
+        None
+    }
 }
 
 /// Opens the native OS multi-file picker via `rfd` (composer `📎`); same main-thread rule as
 /// [`pick_directory`].
 pub fn pick_files(title: &str) -> Vec<PathBuf> {
-    rfd::FileDialog::new()
-        .set_title(title)
-        .pick_files()
-        .unwrap_or_default()
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    {
+        rfd::FileDialog::new()
+            .set_title(title)
+            .pick_files()
+            .unwrap_or_default()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = title;
+        Vec::new()
+    }
 }
 
 /// MIME type of a picked attachment, from its extension (the hub re-checks what it stores).
