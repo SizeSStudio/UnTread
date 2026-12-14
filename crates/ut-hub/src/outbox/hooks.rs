@@ -75,7 +75,7 @@ impl CommandHooks for OutboxHooks {
                 };
                 decide_in_tx(tx, &click)
                     .map_err(to_api)
-                    .and_then(|(outcome, _)| decided(outcome))
+                    .and_then(|(outcome, _)| decided(tx, &approval.0, outcome))
             }
             Command::OutboxEdit {
                 outbox,
@@ -122,26 +122,41 @@ impl CommandHooks for OutboxHooks {
     }
 }
 
-fn decided(outcome: DecideOutcome) -> Result<WriteResult, Box<ApiError>> {
-    let (code, msg) = match outcome {
-        DecideOutcome::Applied { .. } | DecideOutcome::Duplicate => return Ok(WriteResult::Done),
-        DecideOutcome::UnknownApproval => (ErrorCode::NotFound, "no such approval".to_owned()),
-        DecideOutcome::NotApplied(NotApplied::StaleVersion { current }) => (
-            ErrorCode::Conflict,
-            format!("the card changed; current version is {current}"),
-        ),
+fn decided(
+    tx: &WriteTx<'_>,
+    approval_id: &str,
+    outcome: DecideOutcome,
+) -> Result<WriteResult, Box<ApiError>> {
+    match outcome {
+        DecideOutcome::Applied { .. } | DecideOutcome::Duplicate => Ok(WriteResult::Done),
+        DecideOutcome::UnknownApproval => {
+            Err(Box::new(api_error(ErrorCode::NotFound, "no such approval".to_owned())))
+        }
+        DecideOutcome::NotApplied(NotApplied::StaleVersion { current }) => {
+            let latest = views::approval(tx, approval_id)
+                .ok()
+                .flatten()
+                .map(EntityView::Approval);
+            Err(Box::new(conflict(
+                format!("the card changed; current version is {current}"),
+                latest,
+            )))
+        }
         DecideOutcome::NotApplied(NotApplied::AlreadyDecided(s)) => {
-            (ErrorCode::Conflict, format!("already decided ({s:?})"))
+            let latest = views::approval(tx, approval_id)
+                .ok()
+                .flatten()
+                .map(EntityView::Approval);
+            Err(Box::new(conflict(format!("already decided ({s:?})"), latest)))
         }
         DecideOutcome::NotApplied(NotApplied::NotOwner) => {
-            (ErrorCode::Forbidden, "not the owner".to_owned())
+            Err(Box::new(api_error(ErrorCode::Forbidden, "not the owner".to_owned())))
         }
-        DecideOutcome::NotApplied(NotApplied::Unsupported) => (
+        DecideOutcome::NotApplied(NotApplied::Unsupported) => Err(Box::new(api_error(
             ErrorCode::BadRequest,
             "this card does not offer that answer".to_owned(),
-        ),
-    };
-    Err(Box::new(api_error(code, msg)))
+        ))),
+    }
 }
 
 fn to_api_with_latest(tx: &WriteTx<'_>, outbox_id: &str, e: OutboxError) -> Box<ApiError> {

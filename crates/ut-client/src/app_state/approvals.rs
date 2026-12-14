@@ -397,7 +397,9 @@ impl DesktopAppState {
                 self.poll_events();
             }
             Err(err) => {
-                self.notice = Some(err.to_string());
+                let msg = err.to_string();
+                self.notice = Some(msg.clone());
+                self.push_toast(msg, ToastTone::Danger);
             }
         }
     }
@@ -573,7 +575,9 @@ impl DesktopAppState {
         rendered_version: Option<u32>,
     ) {
         if self.is_approval_busy(&approval_id) {
-            self.notice = Some("该审批正在提交中，请勿重复点击".to_owned());
+            let msg = "该审批正在提交中，请勿重复点击".to_owned();
+            self.notice = Some(msg.clone());
+            self.push_toast(msg, ToastTone::Pending);
             return;
         }
         let Some(version) =
@@ -620,7 +624,9 @@ impl DesktopAppState {
                 }
             }
             Err(err) => {
-                self.notice = Some(err.to_string());
+                let msg = err.to_string();
+                self.notice = Some(msg.clone());
+                self.push_toast(msg, ToastTone::Danger);
             }
         }
     }

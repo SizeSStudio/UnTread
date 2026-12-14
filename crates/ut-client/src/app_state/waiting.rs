@@ -637,20 +637,26 @@ impl DesktopAppState {
                                     detail: effective.detail,
                                 },
                             );
-                            self.notice = Some(format!(
+                            let msg = format!(
                                 "该审批卡已在别处处理（当前状态：{}），无需重复操作",
                                 format_approval_status(status)
-                            ));
+                            );
+                            self.notice = Some(msg.clone());
+                            self.push_toast(msg, ToastTone::Danger);
                         } else {
                             self.conflict_notice = Some(ConflictNotice {
                                 approval_id: aid,
                                 server_version: effective.draft_version,
                                 server_text: effective.detail,
                             });
-                            self.notice = Some("草稿已被外部更新，请先确认最新版后再批".to_owned());
+                            let msg = "草稿已被外部更新，请先确认最新版后再批".to_owned();
+                            self.notice = Some(msg.clone());
+                            self.push_toast(msg, ToastTone::Danger);
                         }
                     } else {
+                        let msg = format!("审批操作失败：{}", error.message);
                         self.notice = Some(error.message);
+                        self.push_toast(msg, ToastTone::Danger);
                     }
                 }
                 Some(PendingWriteAction::PreflightOutbox { .. }) => {
