@@ -703,6 +703,14 @@ fn transition_on_owner_reply(c: &Connection, mail: &MailRecord, now: i64) -> rus
     Ok(true)
 }
 
+struct ExistingMailEvent {
+    id: i64,
+    state: String,
+    level: String,
+    due_at: Option<i64>,
+    meta_raw: Option<String>,
+}
+
 fn upsert_incoming_mail(
     c: &Connection,
     mail: &MailRecord,
@@ -710,17 +718,32 @@ fn upsert_incoming_mail(
     projects: &ProjectIndex,
     now: i64,
 ) -> rusqlite::Result<IncomingOutcome> {
-    let existing: Option<(i64, String, String, Option<i64>, Option<String>)> = c
+    let existing: Option<ExistingMailEvent> = c
         .query_row(
             "SELECT id, state, level, due_at, meta_json FROM events
              WHERE source = 'email' AND thread_ref = ?1
              ORDER BY id DESC LIMIT 1",
             [&mail.thread_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok(ExistingMailEvent {
+                    id: r.get(0)?,
+                    state: r.get(1)?,
+                    level: r.get(2)?,
+                    due_at: r.get(3)?,
+                    meta_raw: r.get(4)?,
+                })
+            },
         )
         .optional()?;
 
-    if let Some((id, state, level, old_due, meta_raw)) = existing {
+    if let Some(ExistingMailEvent {
+        id,
+        state,
+        level,
+        due_at: old_due,
+        meta_raw,
+    }) = existing
+    {
         let mut meta: MailEventMeta = meta_raw
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
