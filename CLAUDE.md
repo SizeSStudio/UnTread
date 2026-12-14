@@ -19,10 +19,10 @@
 ## 流程
 
 - 每个改动一个分支、一个 PR，squash 合并；不直接推集成分支或受保护的 `main`。
-- PR 描述写清动了什么、对应 12 的哪一节/哪一波、怎么验证的。动到闸门、审批、鉴权、设备配对和权限、控制台入口、`deploy/` 的，在描述开头单独标出来并等用户合并。
-- Claude 开的 v0.30 PR：非上述类别、门禁全绿可自己合入 `refactor/rust-v030`。SStudioBot/UT 自己开的 PR、S1 切换和合回 `main` 的 PR 一律等用户合并。
+- PR 描述写清动了什么、对应 12 的哪一节/哪一波、怎么验证的。
+- **v0.30 敏捷迭代闭环**（2026-12-14 用户拍板，取消 `refactor/rust-v030` 敏感文件路径门禁）：面向 `refactor/rust-v030` 的非 Draft、无 `hold`/`do-not-merge`/`manual-merge` 标签的 PR，提完 PR 后立即运行 `bash scripts/v030-pr-autopilot.sh --watch <PR>`——CI 红了自动拉失败日志就地修推（单条 PR 最多自动修 2 轮），门禁全绿且无冲突后直接自动 squash 合入 `refactor/rust-v030`。S1 切换和合回 `main` 的 PR 仍拦下等用户合并。
 - 门禁：
-  - Rust：`cargo check --workspace --all-targets`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`；
+  - Rust：推送前先对改动 crate 跑 `cargo clippy --workspace --all-targets -- -D warnings` 与对应 `cargo test`，避免低级 lint 打红 CI；全量门禁为 `cargo check --workspace --all-targets`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`；
   - `bash scripts/leak-guard.sh`；动到 TS 时同跑 `npm test`、`npm run import-check`、`npm run protocol-check`；
   - 冒烟：在服务器上跑，每次用一个新的一次性 home（`core/test/vps-test-home.sh` 顶部有用法）；端口 7829–7831 可以并行；不要删 testhomes。
 - 上线：服务器上不编译 Rust（12 §7.2 G1），CI 产出签名单二进制，`ut-deploy` 验签、原子切换、15 秒不健康自动回滚。切换前线上照旧：合到 `main` 后旧的自动部署只在 `core/` 变了时上线。`deploy/` 下的东西合并后要手动在服务器上跑对应的 `install.sh`，PR 描述里写明。客户端单独发布，不随主上线。
