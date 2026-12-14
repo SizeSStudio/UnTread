@@ -412,6 +412,27 @@ impl UntreadMcp {
                     serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
                 tools::exec_waiting_list(&self.store, run, &access, params.limit).await
             }
+            ToolId::ProjectsList => tools::exec_projects_list(&self.store).await,
+            ToolId::ThreadLaunch => {
+                let params: ut_protocol::mcp::ThreadLaunchArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+                tools::exec_thread_launch(&self.store, run, &access, params, call_id).await
+            }
+            ToolId::ThreadList => {
+                let params: ut_protocol::mcp::ThreadListArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+                tools::exec_thread_list(&self.store, &access, params).await
+            }
+            ToolId::ThreadRead => {
+                let params: ut_protocol::mcp::ThreadReadArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+                tools::exec_thread_read(&self.store, run, &access, params).await
+            }
+            ToolId::ThreadSend => {
+                let params: ut_protocol::mcp::ThreadSendArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+                tools::exec_thread_send(&self.store, run, &access, params, call_id).await
+            }
         }
     }
 

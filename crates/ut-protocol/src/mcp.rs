@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use sha2::{Digest, Sha256};
 
-use crate::api::types::{OutboundId, ProjectId, TsMs};
+use crate::api::types::{AgentSpec, OutboundId, ProjectId, RoleName, TsMs};
 use crate::api::views::{ChannelKind, Identity, OutboxMeta};
 use crate::node::ManagedRules;
 
@@ -40,11 +40,16 @@ pub enum McpTool {
     WaitingList,
     RolesList,
     ProjectEventAdd,
+    ProjectsList,
+    ThreadLaunch,
+    ThreadList,
+    ThreadRead,
+    ThreadSend,
 }
 
 impl McpTool {
     /// 固定的列出顺序。
-    pub const ALL: [McpTool; 18] = [
+    pub const ALL: [McpTool; 23] = [
         Self::Whoami,
         Self::Send,
         Self::SelfProfile,
@@ -63,6 +68,11 @@ impl McpTool {
         Self::WaitingList,
         Self::RolesList,
         Self::ProjectEventAdd,
+        Self::ProjectsList,
+        Self::ThreadLaunch,
+        Self::ThreadList,
+        Self::ThreadRead,
+        Self::ThreadSend,
     ];
 
     /// `tools/list` 里公布的名字：不带前缀。服务器本身叫 `untread`，客户端按服务器名加命名空间
@@ -89,6 +99,11 @@ impl McpTool {
             Self::WaitingList => "waiting_list",
             Self::RolesList => "roles_list",
             Self::ProjectEventAdd => "project_event_add",
+            Self::ProjectsList => "projects_list",
+            Self::ThreadLaunch => "thread_launch",
+            Self::ThreadList => "thread_list",
+            Self::ThreadRead => "thread_read",
+            Self::ThreadSend => "thread_send",
         }
     }
 
@@ -115,6 +130,11 @@ impl McpTool {
             "waiting_list" => Some(Self::WaitingList),
             "roles_list" => Some(Self::RolesList),
             "project_event_add" => Some(Self::ProjectEventAdd),
+            "projects_list" => Some(Self::ProjectsList),
+            "thread_launch" | "thread_create" => Some(Self::ThreadLaunch),
+            "thread_list" => Some(Self::ThreadList),
+            "thread_read" => Some(Self::ThreadRead),
+            "thread_send" => Some(Self::ThreadSend),
             _ => None,
         }
     }
@@ -136,6 +156,8 @@ impl McpTool {
                 | Self::RulesWrite
                 | Self::ProgressUpdate
                 | Self::ProjectEventAdd
+                | Self::ThreadLaunch
+                | Self::ThreadSend
         )
     }
 
@@ -189,6 +211,21 @@ impl McpTool {
             Self::ProjectEventAdd => {
                 "Record a project timeline event (decision, blocker, progress, milestone, note, other) on a work project."
             }
+            Self::ProjectsList => {
+                "List active work projects (id, slug, name, group, root_path, default_role, node_id) for targeting threads or project events."
+            }
+            Self::ThreadLaunch => {
+                "Create a new top-level ACP thread/process under a project (or inherit this thread's project) and optionally send an initial message to start its run immediately. Reuse client_request_id on retry for idempotency. Owner sessions only."
+            }
+            Self::ThreadList => {
+                "List threads newest first, optionally filtered by project (id, slug, or name). Outside owner DM/client, returns work-domain threads only."
+            }
+            Self::ThreadRead => {
+                "Read a thread's status and recent timeline items (user prompts, agent replies, notices). Outside owner DM/client, work-domain threads only."
+            }
+            Self::ThreadSend => {
+                "Send a prompt message to an existing thread and wake its ACP run. Refuses Feishu mirrors and console:main; outside owner DM/client, work-domain threads only. Owner sessions only."
+            }
         }
     }
 
@@ -199,7 +236,8 @@ impl McpTool {
             | Self::SelfProfile
             | Self::SelfList
             | Self::RulesRead
-            | Self::RolesList => schema_of::<EmptyArgs>(),
+            | Self::RolesList
+            | Self::ProjectsList => schema_of::<EmptyArgs>(),
             Self::Send => schema_of::<SendArgs>(),
             Self::SelfRead | Self::MemoryRead => schema_of::<PathReadArgs>(),
             Self::SelfWrite | Self::MemoryWrite => schema_of::<PathWriteArgs>(),
@@ -211,6 +249,10 @@ impl McpTool {
             Self::MessagesSearch => schema_of::<MessagesSearchArgs>(),
             Self::WaitingList => schema_of::<WaitingListArgs>(),
             Self::ProjectEventAdd => schema_of::<ProjectEventAddArgs>(),
+            Self::ThreadLaunch => schema_of::<ThreadLaunchArgs>(),
+            Self::ThreadList => schema_of::<ThreadListArgs>(),
+            Self::ThreadRead => schema_of::<ThreadReadArgs>(),
+            Self::ThreadSend => schema_of::<ThreadSendArgs>(),
         }
     }
 
@@ -379,6 +421,80 @@ pub struct MessagesSearchArgs {
 pub struct WaitingListArgs {
     #[serde(default)]
     pub limit: Option<u32>,
+}
+
+/// `thread_launch`：在指定项目下创建新顶级 ACP 线程并可选立即发首条消息启动运行（参考 t3-code `t3_thread_launch`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadLaunchArgs {
+    /// Target project id, slug, or display name. Omit to inherit the caller thread's project.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// Short thread title (max 200 chars).
+    pub title: String,
+    /// Optional initial prompt; when provided, queues immediately and starts the thread's ACP run.
+    #[serde(default)]
+    pub message: Option<String>,
+    /// Optional session role (`main`, `fallback`, `review`, `patrol`); defaults to project's `default_role` or `main`.
+    #[serde(default)]
+    pub role: Option<RoleName>,
+    /// Optional agent override for this thread (`{ "agent": "claude", "model": "..." }`).
+    #[serde(default)]
+    pub agent: Option<AgentSpec>,
+    /// Optional working directory override; defaults to the project's `root_path`.
+    #[serde(default)]
+    pub workdir: Option<String>,
+    /// Optional git branch; defaults to the project's configured branch for that workdir.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// Create an isolated git worktree checkout for this thread.
+    #[serde(default)]
+    pub worktree: bool,
+    /// Optional idempotency key; retrying with the same key from the same lane returns the same thread.
+    #[serde(default)]
+    pub client_request_id: Option<String>,
+}
+
+/// `thread_list`：列出线程，按最近活动倒序。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadListArgs {
+    /// Optional project filter (id, slug, or display name).
+    #[serde(default)]
+    pub project: Option<String>,
+    /// Include archived threads (default false).
+    #[serde(default)]
+    pub include_archived: bool,
+    /// Max results (default 20, max 100).
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// `thread_read`：读取单个线程状态及最近时间线消息。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadReadArgs {
+    /// Target thread lane id (e.g. `th_...`).
+    pub lane: String,
+    /// Optional pagination cursor (`in:<id>` or item id) to read older entries.
+    #[serde(default)]
+    pub before: Option<String>,
+    /// Max timeline items to return (default 20, max 100).
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// `thread_send`：向已有线程追加一条指令并唤醒其 ACP 进程。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadSendArgs {
+    /// Target thread lane id (e.g. `th_...`).
+    pub lane: String,
+    /// Prompt text to enqueue on the target thread.
+    pub message: String,
+    /// Optional idempotency key to prevent duplicate enqueue on retry.
+    #[serde(default)]
+    pub client_request_id: Option<String>,
 }
 
 // ---------------------------------------------------------------- §4.3 托管段

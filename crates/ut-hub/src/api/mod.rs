@@ -23,7 +23,7 @@ mod devices;
 mod query;
 mod session;
 mod stream;
-mod write;
+pub(crate) mod write;
 
 #[cfg(test)]
 mod tests;

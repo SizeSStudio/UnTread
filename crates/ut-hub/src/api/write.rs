@@ -334,7 +334,7 @@ pub(crate) fn norm_dir_for_tests(p: &str) -> String {
 
 /// The `branch` the project file sets on the `dirs` entry that is `workdir` (relative entries resolve
 /// against the project root).
-fn dir_default_branch(root: &str, config_json: &str, workdir: &str) -> Option<String> {
+pub(crate) fn dir_default_branch(root: &str, config_json: &str, workdir: &str) -> Option<String> {
     let file: ut_protocol::api::project::ProjectFile = serde_json::from_str(config_json).ok()?;
     let want = norm_dir(workdir);
     file.dirs.iter().find_map(|d| {
