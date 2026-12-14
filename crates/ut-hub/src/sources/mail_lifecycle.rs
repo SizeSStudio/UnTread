@@ -179,12 +179,15 @@ pub fn analyze_mail(mail: &MailRecord, owner: &OwnerIdentity, tz: &TimeZone) -> 
     let relevant = owner.is_relevant(mail);
     let combined = format!("{}\n{}", mail.subject, mail.body);
     let is_contract_review = detect_contract_review(&mail.subject, &mail.body);
+    let is_report_noise = !is_contract_review && is_report_or_minutes_subject(&mail.subject);
     let has_deadline_cue = detect_deadline_cue(&combined);
     let silent_consent = detect_silent_consent(&mail.body);
     let due_at = parse_deadline_ms(&mail.subject, mail.ts_ms, tz)
         .or_else(|| parse_deadline_ms(&mail.body, mail.ts_ms, tz));
 
-    let actionable = relevant && (is_contract_review || (has_deadline_cue && due_at.is_some()));
+    let actionable = relevant
+        && !is_report_noise
+        && (is_contract_review || (has_deadline_cue && due_at.is_some()));
     let candidate_project = extract_project_name(&mail.subject, &mail.body);
     let suggested_aliases = candidate_project
         .as_deref()
@@ -251,18 +254,28 @@ fn detect_contract_review(subject: &str, body: &str) -> bool {
     has_contract && has_review
 }
 
+fn is_report_or_minutes_subject(subject: &str) -> bool {
+    const REPORT_TAGS: &[&str] = &["日报", "周报", "月报", "会议纪要", "战报", "简报"];
+    if REPORT_TAGS.iter().any(|k| subject.contains(k)) {
+        return true;
+    }
+    let lower = subject.to_ascii_lowercase();
+    lower.contains("daily report")
+        || lower.contains("weekly report")
+        || lower.contains("meeting notes")
+        || lower.contains("meeting minutes")
+}
+
 fn detect_deadline_cue(text: &str) -> bool {
     const CUES: &[&str] = &[
         "前回复",
         "前反馈",
         "前确认",
         "前提交",
-        "前完成",
         "加急审批",
         "加急审核",
         "截止时间",
         "截止日期",
-        "请于",
     ];
     if CUES.iter().any(|k| text.contains(k)) {
         return true;
@@ -1016,8 +1029,9 @@ pub fn record_from_kb_artifact(
 
     Some(MailRecord {
         message_id: message_id.to_owned(),
-        // KB artifacts did not store thread_id separately; use message_id as fallback key.
-        thread_id: message_id.to_owned(),
+        // Legacy KB artifacts did not persist thread_id; group replies sharing the same
+        // normalized subject under a deterministic thread key so colleague replies merge cleanly.
+        thread_id: canonical_subject_thread_key(clean_title, message_id),
         folder: "INBOX".into(),
         from_name,
         from_addr,
@@ -1030,6 +1044,26 @@ pub fn record_from_kb_artifact(
         unread: false,
         source_path,
     })
+}
+
+fn canonical_subject_thread_key(subject: &str, fallback_id: &str) -> String {
+    let mut s = subject.trim();
+    loop {
+        let next = ["Re:", "RE:", "re:", "Fw:", "FW:", "fw:", "Fwd:", "FWD:", "回复：", "回复:", "转发：", "转发:"]
+            .iter()
+            .find_map(|p| s.strip_prefix(p).map(str::trim_start));
+        match next {
+            Some(n) if n.len() < s.len() => s = n,
+            _ => break,
+        }
+    }
+    let norm = clean_spaces(s);
+    if norm.chars().count() < 4 {
+        return fallback_id.to_owned();
+    }
+    use sha2::{Digest, Sha256};
+    let hash = hex::encode(Sha256::digest(norm.as_bytes()));
+    format!("subj:{}", &hash[..16])
 }
 
 fn split_name_addr(raw: &str) -> (String, String) {
@@ -1410,5 +1444,39 @@ mod tests {
         assert_eq!(loaded[0].from_addr, "lin@localhost");
         assert_eq!(loaded[0].attachments, vec!["合同.docx".to_owned()]);
         assert!(loaded[0].body.contains("超期未收到视为无异议"));
+    }
+
+    #[test]
+    fn ignores_daily_reports_and_groups_kb_replies_by_normalized_subject() {
+        let tz = shanghai();
+        let owner = sample_owner();
+        let ts = zoned_ms(2026, 12, 11, 18, 0, &tz).unwrap();
+
+        let report = MailRecord {
+            message_id: "m-daily".into(),
+            thread_id: "th-daily".into(),
+            folder: "INBOX".into(),
+            from_name: "张工程".into(),
+            from_addr: "zhang@localhost".into(),
+            to: vec!["alex.chen@localhost".into()],
+            cc: vec![],
+            subject: "星港项目日报-12月11日".into(),
+            body: "计划于12月12日18:00前完成联调。".into(),
+            ts_ms: ts,
+            attachments: vec![],
+            unread: false,
+            source_path: None,
+        };
+        assert!(!analyze_mail(&report, &owner, &tz).actionable);
+
+        let k1 = canonical_subject_thread_key(
+            "Re: 【合同预评审】【请于 [12月4日18点] 前回复】【海湾码头项目】",
+            "id-1",
+        );
+        let k2 = canonical_subject_thread_key(
+            "回复：【合同预评审】【请于 [12月4日18点] 前回复】【海湾码头项目】",
+            "id-2",
+        );
+        assert_eq!(k1, k2);
     }
 }
