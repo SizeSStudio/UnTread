@@ -37,7 +37,7 @@ pub fn filter_content_lines(body: &str, title: &str) -> Vec<String> {
         if is_divider_line(trimmed) || is_markdown_table_sep(trimmed) {
             continue;
         }
-        if in_header_block && is_metadata_header(trimmed) {
+        if in_header_block && (is_metadata_header(trimmed) || is_email_address_continuation(trimmed)) {
             continue;
         }
         let cleaned = clean_line_markup(trimmed);
@@ -48,7 +48,7 @@ pub fn filter_content_lines(body: &str, title: &str) -> Vec<String> {
             continue;
         }
         let stripped = strip_leading_greeting(&cleaned);
-        if stripped.is_empty() || is_filler_line(&stripped) {
+        if stripped.is_empty() || is_filler_line(&stripped) || is_email_address_continuation(&stripped) {
             continue;
         }
         in_header_block = false;
@@ -130,7 +130,7 @@ pub fn distill_excerpt(title: &str, body: &str, max_chars: usize) -> Option<Stri
         if trimmed.starts_with('>') || is_divider_line(trimmed) {
             continue;
         }
-        if in_header_block && is_metadata_header(trimmed) {
+        if in_header_block && (is_metadata_header(trimmed) || is_email_address_continuation(trimmed)) {
             continue;
         }
         let plain = clean_line_markup(trimmed);
@@ -435,6 +435,23 @@ fn is_metadata_header(line: &str) -> bool {
     ZH_HEADERS.iter().any(|p| line.starts_with(p))
 }
 
+/// Catches wrapped `To:` / `Cc:` lines or chunk-split address fragments (`Name <a@b>, Name2 <c@d>`).
+fn is_email_address_continuation(line: &str) -> bool {
+    let s = line.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let at_count = s.matches('@').count();
+    let angle_email = s.contains('<') && s.contains('>') && s.contains('@');
+    if at_count >= 2 && (angle_email || s.contains(',')) {
+        return true;
+    }
+    if angle_email && (s.contains(">,") || s.starts_with(|c: char| c.is_ascii_lowercase())) && s.contains(',') {
+        return true;
+    }
+    false
+}
+
 fn is_reply_boundary(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     if lower.contains("original message")
@@ -587,7 +604,18 @@ fn is_filler_line(line: &str) -> bool {
         "please find attached",
     ];
     let lower = s.to_ascii_lowercase();
-    FILLERS.iter().any(|f| lower == *f)
+    if FILLERS.iter().any(|f| lower == *f) {
+        return true;
+    }
+    // Short transmittal cover lines ("本日xx进展，烦请各位查收，感谢~！").
+    if s.chars().count() <= 48
+        && ["请查收", "烦请各位查收", "请各位查收", "敬请查收", "请查收，感谢", "烦请查收"]
+            .iter()
+            .any(|p| s.contains(p))
+    {
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -638,6 +666,25 @@ From: Bob <bob@localhost>
         );
         assert!(needs_distillation(body, "验收评审通知"));
         assert!(!needs_distillation(&summary, "验收评审通知"));
+    }
+
+    #[test]
+    fn skips_wrapped_cc_address_lists_and_transmittal_cover_lines() {
+        let body = "\
+# 泊位日报
+
+From: Alice <alice@localhost>
+Cc: Bob <bob@localhost>, Carol <carol@localhost>
+example.test>, Dave <dave@localhost>, Eve <eve@localhost>
+
+本日泊位项目进展，烦请各位查收，感谢！
+1. 岸桥联调完成，平均节拍提升至 38 TEU/h
+2. 遗留风险：网络切换演练顺延至周五";
+        let summary = distill_summary("泊位日报", body, "", 240);
+        assert!(!summary.contains("dave@localhost"), "{summary}");
+        assert!(!summary.contains("请查收"), "{summary}");
+        assert!(summary.contains("岸桥联调完成"), "{summary}");
+        assert!(summary.contains("网络切换演练"), "{summary}");
     }
 
     #[test]
