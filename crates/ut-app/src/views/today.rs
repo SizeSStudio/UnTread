@@ -22,8 +22,8 @@ use crate::ui::{
     self,
     controls::{
         ButtonTone, MenuOption, accent_row, action_button, activity_strip, clickable_row,
-        eyebrow_text, filter_pill, icon_label_button, menu_select, quiet_button, section_heading,
-        status_dot,
+        danger_button, eyebrow_text, filter_pill, icon_label_button, menu_select, quiet_button,
+        section_heading, status_dot,
     },
     icons::Icon,
 };
@@ -271,6 +271,8 @@ fn failed_outbox_row(store: AppStore, ob: ReadSignal<OutboxView>) -> impl IntoEl
     let id_open = id.clone();
     let id_retry = id.clone();
     let id_can = id.clone();
+    let id_discard = id.clone();
+    let id_can_discard = id.clone();
     let id_dismiss = id.clone();
     let id_has_dismiss = id.clone();
     view()
@@ -344,6 +346,12 @@ fn failed_outbox_row(store: AppStore, ob: ReadSignal<OutboxView>) -> impl IntoEl
                             true,
                             move || !store.read(|app| app.can_retry_outbox(&id_can)),
                             move || store.retry_outbox(id_retry.clone()),
+                        ))
+                        .child(danger_button(
+                            &format!("today-discard-failed-{clean}"),
+                            "删除",
+                            move || !store.read(|app| app.can_discard_outbox(&id_can_discard)),
+                            move || store.discard_outbox(id_discard.clone()),
                         ))
                         .child(when(
                             move || {
@@ -526,6 +534,40 @@ fn waiting_row(store: AppStore, w_sig: ReadSignal<WaitingView>) -> impl IntoElem
                                             let w = w_sig.get_untracked();
                                             if let Some(eid) = parse_mail_event_id(&w) {
                                                 store.resolve_mail_event(eid, "done");
+                                            }
+                                        },
+                                    )
+                                }
+                            },
+                        ))
+                        .child(when(
+                            move || {
+                                let w = w_sig.get();
+                                store.read(|app| {
+                                    resolve_waiting_outbox(app, &w)
+                                        .is_some_and(|ob_id| app.can_discard_outbox(&ob_id))
+                                })
+                            },
+                            {
+                                let clean = clean.clone();
+                                move || {
+                                    danger_button(
+                                        &format!("today-discard-outbox-{clean}"),
+                                        "删除",
+                                        move || {
+                                            let w = w_sig.get();
+                                            store.read(|app| {
+                                                resolve_waiting_outbox(app, &w).is_none_or(
+                                                    |ob_id| !app.can_discard_outbox(&ob_id),
+                                                )
+                                            })
+                                        },
+                                        move || {
+                                            let w = w_sig.get_untracked();
+                                            if let Some(ob_id) = store
+                                                .read_untracked(|app| resolve_waiting_outbox(app, &w))
+                                            {
+                                                store.discard_outbox(ob_id);
                                             }
                                         },
                                     )

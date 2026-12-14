@@ -4154,3 +4154,68 @@
         assert_eq!(toast.tone, ToastTone::Danger);
         assert!(toast.text.contains("审批操作失败"), "{:?}", toast.text);
     }
+
+    #[test]
+    fn discard_outbox_removes_pending_and_awaiting_auth_items_and_closes_inspector() {
+        let mut app = DesktopAppState::new_connected_demo();
+
+        // 1. QueuedUnsent outbox with pending approval -> discarded cleanly, inspector closes, waiting removed.
+        let pending_ob = app
+            .session
+            .store
+            .outbox
+            .values()
+            .find(|o| o.status == OutboxStatus::QueuedUnsent && o.approval_id.is_some())
+            .cloned()
+            .expect("demo must contain a queued_unsent outbox");
+        let pending_ap = pending_ob.approval_id.clone().unwrap();
+        app.open_outbox_inspector(pending_ob.id.clone());
+        assert_eq!(
+            app.inspector,
+            Some(InspectorState::Outbox(pending_ob.id.clone()))
+        );
+        assert!(app.can_discard_outbox(&pending_ob.id));
+        assert!(app.discard_outbox(pending_ob.id.clone()));
+        assert_eq!(
+            app.session.store.outbox[&pending_ob.id].status,
+            OutboxStatus::Rejected
+        );
+        assert_eq!(
+            app.session.store.approvals[&pending_ap].status,
+            ApprovalStatus::Rejected
+        );
+        assert!(
+            !app.session
+                .store
+                .waiting
+                .contains_key(&format!("approval:{}", pending_ap.0))
+        );
+        assert!(app.inspector.is_none());
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|t| t.tone == ToastTone::Positive && t.text.contains("已删除待发消息"))
+        );
+
+        // 2. AwaitingAuth outbox (no pending approval) -> also discardable directly.
+        let auth_ob = app
+            .session
+            .store
+            .outbox
+            .values()
+            .find(|o| o.status == OutboxStatus::AwaitingAuth)
+            .cloned()
+            .expect("demo must contain an awaiting_auth outbox");
+        assert!(app.can_discard_outbox(&auth_ob.id));
+        assert!(app.discard_outbox(auth_ob.id.clone()));
+        assert_eq!(
+            app.session.store.outbox[&auth_ob.id].status,
+            OutboxStatus::Rejected
+        );
+        assert!(
+            !app.session
+                .store
+                .waiting
+                .contains_key(&format!("outbox:{}", auth_ob.id.0))
+        );
+    }

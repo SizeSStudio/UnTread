@@ -15,7 +15,7 @@ use ut_protocol::api::{ApiError, Command, ErrorCode, WriteResult};
 
 use super::{
     Click, DecideOutcome, EditBy, NotApplied, Outbox, OutboxError, Surface, decide_in_tx,
-    edit_in_tx, load_outbox, preflight_in_tx, retry_in_tx,
+    discard_in_tx, edit_in_tx, load_outbox, preflight_in_tx, retry_in_tx,
 };
 use crate::api::{CommandHooks, WriteCtx, api_error, conflict, views};
 use crate::store::WriteTx;
@@ -100,6 +100,16 @@ impl CommandHooks for OutboxHooks {
             } => preflight_in_tx(tx, &outbox.0, *draft_version)
                 .map(WriteResult::Preflight)
                 .map_err(|e| to_api_with_latest(tx, &outbox.0, e)),
+            Command::OutboxDiscard { outbox } => {
+                let surface = if ctx.surface == "android" {
+                    Surface::Android
+                } else {
+                    Surface::Desktop
+                };
+                discard_in_tx(tx, &outbox.0, surface, &ctx.device.0)
+                    .map(|_| WriteResult::Done)
+                    .map_err(|e| to_api_with_latest(tx, &outbox.0, e))
+            }
             _ => return None,
         };
         Some(r)
@@ -112,6 +122,7 @@ impl CommandHooks for OutboxHooks {
         if matches!(
             cmd,
             Command::OutboxRetry { .. }
+                | Command::OutboxDiscard { .. }
                 | Command::ApprovalDecide { .. }
                 | Command::OutboxEdit { .. }
                 | Command::OutboxAiRevise { .. }

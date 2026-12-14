@@ -143,6 +143,7 @@ impl WriteQueue {
                 | Command::OutboxPreflight { .. }
                 | Command::OutboxAiRevise { .. }
                 | Command::OutboxRetry { .. }
+                | Command::OutboxDiscard { .. }
         )
     }
 
@@ -528,6 +529,19 @@ impl WriteQueue {
         })
     }
 
+    /// Returns `true` if any `OutboxDiscard` for `outbox_id` is currently active
+    /// (`Pending`, `InFlight`, or `AckedWaitingStream`) so duplicate clicks are ignored.
+    pub fn has_active_outbox_discard(&self, outbox_id: &OutboxId) -> bool {
+        self.entries.iter().any(|e| {
+            matches!(
+                e.status,
+                QueuedWriteStatus::Pending
+                    | QueuedWriteStatus::InFlight { .. }
+                    | QueuedWriteStatus::AckedWaitingStream { .. }
+            ) && matches!(&e.command, Command::OutboxDiscard { outbox } if outbox == outbox_id)
+        })
+    }
+
     /// Returns the most recent `Failed` or `OutcomeUnknown` entry for `approval_id`, if any.
     pub fn latest_failed_or_unknown_for_approval(
         &self,
@@ -553,6 +567,7 @@ impl WriteQueue {
             ) && matches!(
                 &e.command,
                 Command::OutboxRetry { outbox, .. }
+                    | Command::OutboxDiscard { outbox }
                     | Command::OutboxEdit { outbox, .. }
                     | Command::OutboxPreflight { outbox, .. }
                     | Command::OutboxAiRevise { outbox, .. }
@@ -585,6 +600,7 @@ impl WriteQueue {
             ) && matches!(
                 &e.command,
                 Command::OutboxRetry { outbox, .. }
+                    | Command::OutboxDiscard { outbox }
                     | Command::OutboxEdit { outbox, .. }
                     | Command::OutboxPreflight { outbox, .. }
                     | Command::OutboxAiRevise { outbox, .. }

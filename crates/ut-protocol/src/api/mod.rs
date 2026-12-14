@@ -395,6 +395,11 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         confirm_maybe_sent: Option<bool>,
     },
+    /// 删除/丢弃一条尚未发出的发件箱草稿（`queued_unsent | approved | awaiting_auth | failed | expired | unknown | invalidated`）：
+    /// 置为 `rejected` 并同步关闭其绑定的待决审批卡；已发出或发送中的返回 `conflict`，已为 `rejected` 时幂等返回 `done`。
+    OutboxDiscard {
+        outbox: OutboxId,
+    },
     /// 把一个目录加成项目；目录在哪台节点上由 `node` 指。
     ProjectAdd {
         path: String,

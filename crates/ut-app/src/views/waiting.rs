@@ -15,7 +15,8 @@ use crate::store::AppStore;
 use crate::ui::{
     self,
     controls::{
-        action_button, empty_state, icon_button, pill_badge, sidebar_row, tab_button, text_field,
+        action_button, danger_button, empty_state, icon_button, pill_badge, sidebar_row,
+        tab_button, text_field,
     },
     icons::Icon,
     markdown::streaming_markdown_view,
@@ -484,6 +485,8 @@ fn outbox_waiting_detail(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
     let ob_offline = outbox_id.clone();
     let ob_inflight = outbox_id.clone();
     let ob_failed = outbox_id.clone();
+    let ob_discard = outbox_id.clone();
+    let ob_discard_dis = outbox_id.clone();
     let ob_retry = outbox_id;
 
     let is_queued_offline =
@@ -595,13 +598,25 @@ fn outbox_waiting_detail(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
             .text_base()
             .text_color(ui::fg),
         )
-        .child(action_button(
-            "waiting-retry-outbox-btn",
-            "续期后立即重试",
-            true,
-            move || !store.read(|app| app.can_retry_outbox(&ob_dis)),
-            move || store.retry_outbox(ob_retry.clone()),
-        ))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(action_button(
+                    "waiting-retry-outbox-btn",
+                    "续期后立即重试",
+                    true,
+                    move || !store.read(|app| app.can_retry_outbox(&ob_dis)),
+                    move || store.retry_outbox(ob_retry.clone()),
+                ))
+                .child(danger_button(
+                    "waiting-discard-outbox-btn",
+                    "删除待发",
+                    move || !store.read(|app| app.can_discard_outbox(&ob_discard_dis)),
+                    move || store.discard_outbox(ob_discard.clone()),
+                )),
+        )
 }
 
 /// Renders the global `等你 N` operational inbox with filters and interactive cards.

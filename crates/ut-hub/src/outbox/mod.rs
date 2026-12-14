@@ -40,14 +40,14 @@ use ut_protocol::api::Decision;
 use ut_protocol::api::policy::{outbox_preimage_v2, outbox_retryable};
 use ut_protocol::api::types::{LaneId, Origin, OriginKind, OutboundId, ProjectId, RunId};
 use ut_protocol::api::views::{
-    ApprovalOption, ApprovalOptionKind, ApprovalStatus, ChannelKind, Identity, OutboxMeta,
-    OutboxStatus, Preflight, PreflightCheck,
+    ApprovalOption, ApprovalOptionKind, ApprovalStatus, ChannelKind, EntityKind, Identity,
+    OutboxMeta, OutboxStatus, Preflight, PreflightCheck,
 };
 
 use crate::feishu::internal_id::{contains_internal_id, replace_internal_ids};
 use crate::lane::{InputKind, InputPayload, LaneError, LaneEvent, note_side_effect, post_in_tx};
 use crate::mcp::{ConfirmOutcome, confirm_outbound};
-use crate::store::{Store, StoreError, WriteTx, ids};
+use crate::store::{ChangeOp, Store, StoreError, WriteTx, ids};
 
 #[cfg(test)]
 mod model_tests;
@@ -1636,6 +1636,11 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<(DecideOutcome, bool)
                      WHERE id = ?1",
                     params![click.approval_id, superseded_by, tx.now()],
                 )?;
+                tx.emit(
+                    EntityKind::Waiting,
+                    &format!("approval:{}", click.approval_id),
+                    ChangeOp::Delete,
+                )?;
                 record(
                     &click.approval_id,
                     false,
@@ -1711,6 +1716,11 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<(DecideOutcome, bool)
         click.surface.as_str(),
         tx.now(),
     ])?;
+    tx.emit(
+        EntityKind::Waiting,
+        &format!("approval:{approval_id}"),
+        ChangeOp::Delete,
+    )?;
 
     let mut outbox_change = None;
     if let Some(row) = row {
@@ -1935,4 +1945,97 @@ pub(crate) fn preflight_in_tx(
     tx.prepare_cached("UPDATE outbox SET preflight_json = ?2, updated_at = ?3 WHERE id = ?1")?
         .execute(params![row.id, json, now])?;
     Ok(preflight)
+}
+
+/// Discards any unsent outbox item (`queued_unsent | approved | awaiting_auth | failed | expired |
+/// unknown | invalidated`) directly to `rejected` and closes any linked pending `approvals`.
+///
+/// - Already `rejected`: closes any stray pending approval and returns `Ok(false)` idempotently.
+/// - `sent` / `sending`: refused with [`OutboxError::NotEditable`] (mapped to `Conflict` + latest).
+pub(crate) fn discard_in_tx(
+    tx: &WriteTx<'_>,
+    id: &str,
+    surface: Surface,
+    actor_ref: &str,
+) -> Result<bool, OutboxError> {
+    let row = load_outbox(tx, id)?.ok_or_else(|| OutboxError::NotFound(id.to_owned()))?;
+    let status: Option<OutboxStatus> = parse_tag(&row.status);
+    if matches!(status, Some(OutboxStatus::Sent | OutboxStatus::Sending)) {
+        return Err(OutboxError::NotEditable {
+            id: row.id,
+            status: row.status,
+        });
+    }
+
+    let now = tx.now();
+    let reason = "本人删除待发消息";
+    let device = matches!(surface, Surface::Desktop | Surface::Android).then_some(actor_ref);
+    let decision_json = serde_json::to_string(&Decision::Reject {
+        reason: Some(reason.to_owned()),
+    })?;
+
+    // Collect every pending approval bound to this outbox (either via `approvals.outbox_id` or `outbox.approval_id`).
+    let mut pending_approvals: Vec<String> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT id FROM approvals
+             WHERE status = 'pending' AND (outbox_id = ?1 OR (?2 IS NOT NULL AND id = ?2))",
+        )?;
+        stmt.query_map(params![row.id, row.approval_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    pending_approvals.sort();
+    pending_approvals.dedup();
+
+    for aid in &pending_approvals {
+        tx.prepare_cached(
+            "UPDATE approvals SET status = 'rejected', decision_json = ?2, decided_by_device = ?3,
+                    decided_via = ?4, decided_at = ?5
+             WHERE id = ?1 AND status = 'pending'",
+        )?
+        .execute(params![aid, decision_json, device, surface.as_str(), now])?;
+        tx.emit(
+            EntityKind::Waiting,
+            &format!("approval:{aid}"),
+            ChangeOp::Delete,
+        )?;
+    }
+
+    if status == Some(OutboxStatus::Rejected) {
+        return Ok(false);
+    }
+
+    tx.prepare_cached(
+        "UPDATE outbox SET status = 'rejected', next_try_at = NULL, error_json = ?2, updated_at = ?3
+         WHERE id = ?1",
+    )?
+    .execute(params![
+        row.id,
+        json!({ "reason": reason }).to_string(),
+        now
+    ])?;
+    tx.emit(
+        EntityKind::Waiting,
+        &format!("outbox:{}", row.id),
+        ChangeOp::Delete,
+    )?;
+
+    // Record audit input on the originating lane without waking the agent.
+    let key = format!("{}:v{}:discarded", row.id, row.draft_version);
+    lane_event(
+        tx,
+        &row.origin_lane,
+        &key,
+        InputKind::Outbox,
+        format!("发到「{}」的待发消息已被本人删除", row.target_display),
+        json!({
+            "outbox_id": row.id,
+            "status": "rejected",
+            "target": row.target_display,
+            "draft_version": row.draft_version,
+            "reason": reason,
+            "via": surface.as_str(),
+        }),
+        false,
+    )?;
+    Ok(true)
 }

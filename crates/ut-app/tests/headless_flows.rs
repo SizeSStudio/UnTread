@@ -2319,3 +2319,36 @@ fn project_dossier_displays_and_controls_long_running_automations() -> Result<()
     assert!(!app.screen().matches("id:dossier-automations")?);
     Ok(())
 }
+
+#[test]
+fn pending_outbox_can_be_deleted_from_today_dossier_and_inspector() -> Result<(), String> {
+    let mut app = start_desktop();
+
+    // 1. Delete a pending send directly from the `今日` queue without opening the inspector.
+    app.wait_for("id:today-discard-outbox-approval-ap_send_vendor")?;
+    app.press("id:today-discard-outbox-approval-ap_send_vendor")?;
+    app.wait_for("已删除待发消息")?;
+    assert!(
+        !app.screen()
+            .matches("id:today-waiting-approval-ap_send_vendor")?
+    );
+
+    // 2. Open the project dossier and delete an awaiting_auth outbox row directly.
+    app.press("id:project-proj-harbor-roster")?;
+    app.wait_for("id:dossier-discard-outbox-ob_harbor_auth_3")?;
+    app.press("id:dossier-discard-outbox-ob_harbor_auth_3")?;
+    app.wait_for("已删除待发消息")?;
+    assert!(!app.screen().matches("id:dossier-outbox-ob_harbor_auth_3")?);
+
+    // 3. Open an `unknown` outbox row in the right-hand inspector and delete it via `删除待发`.
+    app.press("id:dossier-outbox-ob_harbor_unknown_4")?;
+    app.wait_for("id:inspector-outbox-reject-btn")?;
+    app.press("id:inspector-outbox-reject-btn")?;
+    app.wait_for("已删除待发消息")?;
+    assert!(!app.screen().matches("id:right-inspector")?);
+    assert!(
+        !app.screen()
+            .matches("id:dossier-outbox-ob_harbor_unknown_4")?
+    );
+    Ok(())
+}

@@ -627,9 +627,15 @@ impl ClientStore {
                 self.upsert_timeline_item(item);
             }
             EntityView::Approval(a) => {
+                if a.status != ApprovalStatus::Pending {
+                    self.waiting.remove(&format!("approval:{}", a.id.0));
+                }
                 self.approvals.insert(a.id.clone(), a);
             }
             EntityView::Outbox(o) => {
+                if o.status != ut_protocol::api::views::OutboxStatus::AwaitingAuth {
+                    self.waiting.remove(&format!("outbox:{}", o.id.0));
+                }
                 self.outbox.insert(o.id.clone(), o);
             }
             EntityView::Task(t) => {

@@ -689,6 +689,9 @@ enum PendingWriteAction {
     RetryOutbox {
         outbox_id: OutboxId,
     },
+    DiscardOutbox {
+        outbox_id: OutboxId,
+    },
     DecideApproval {
         approval_id: ApprovalId,
         is_send_approve: bool,
