@@ -3023,6 +3023,62 @@
         assert!(!app.command_palette_open);
     }
 
+    #[test]
+    fn approval_queue_groups_includes_not_installed_and_review_verdict() {
+        let mut app = DesktopAppState::new_connected_demo();
+        app.session.store.waiting.clear();
+        app.session.store.outbox.clear();
+        app.session.store.waiting.insert(
+            "delivery:1".into(),
+            WaitingView {
+                id: "delivery:1".into(),
+                kind: WaitingKind::NotInstalled,
+                title: "新版本待安装".into(),
+                target: ut_protocol::api::views::EntityRef {
+                    entity: ut_protocol::api::views::EntityKind::Waiting,
+                    id: "1".into(),
+                },
+                lane: None,
+                project_id: None,
+                since: 100,
+                rank: 35,
+                due_at: None,
+                silent_consent: false,
+                suggested_project: None,
+                detail: None,
+                source_path: None,
+            },
+        );
+        app.session.store.waiting.insert(
+            "rev:1".into(),
+            WaitingView {
+                id: "rev:1".into(),
+                kind: WaitingKind::ReviewVerdict,
+                title: "待复核结论".into(),
+                target: ut_protocol::api::views::EntityRef {
+                    entity: ut_protocol::api::views::EntityKind::Approval,
+                    id: "ap_rev".into(),
+                },
+                lane: None,
+                project_id: None,
+                since: 200,
+                rank: 40,
+                due_at: None,
+                silent_consent: false,
+                suggested_project: None,
+                detail: None,
+                source_path: None,
+            },
+        );
+        assert_eq!(app.waiting_count(), 2);
+        let groups = app.approval_queue_groups();
+        let needs_you = groups
+            .iter()
+            .find(|g| g.id == "needs-you")
+            .expect("needs-you group must be present when NotInstalled/ReviewVerdict exist");
+        assert_eq!(needs_you.count, 2);
+    }
+
     // ------------------------------------------------------------ Direction A v8 folio (PR #412 APIs)
 
     #[test]

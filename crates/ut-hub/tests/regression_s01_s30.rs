@@ -624,6 +624,8 @@ fn s16_waiting_includes_deliveries_and_s30_jobs_keep_structured_domains() {
     db.write_blocking(|tx| {
         tx.execute("INSERT INTO lanes(id,kind,domain,role,created_at) VALUES ('console:main','main','personal','main',1)", [])?;
         tx.execute("INSERT INTO deliveries(title,commit_sha,components_json,status,created_at) VALUES ('Install fixture build','fixture-commit','[\"hub\"]','pending',2)", [])?;
+        // Legacy triage digest rows accidentally written to `deliveries` must never surface as pending installs.
+        tx.execute("INSERT INTO deliveries(title,commit_sha,components_json,status,created_at) VALUES ('分拣摘要','triage','{\"owner\":\"triage\"}','pending',3)", [])?;
         Ok::<_, StoreError>(())
     }).unwrap();
     let waiting_rows = db
@@ -633,6 +635,10 @@ fn s16_waiting_includes_deliveries_and_s30_jobs_keep_structured_domains() {
         waiting_rows
             .iter()
             .any(|w| w.kind == WaitingKind::NotInstalled && w.title == "Install fixture build")
+    );
+    assert!(
+        !waiting_rows.iter().any(|w| w.title == "分拣摘要"),
+        "legacy triage rows in deliveries must not pollute waiting list: {waiting_rows:?}"
     );
 
     let jobs_path = dir.path().join("jobs.yaml");
