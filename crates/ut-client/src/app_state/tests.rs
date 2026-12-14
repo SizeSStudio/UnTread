@@ -2412,6 +2412,7 @@
                     },
                     actions: Vec::new(),
                     sources: Vec::new(),
+                    automations: Vec::new(),
                     default_role: RoleName::Main,
                     outbox_pending: 0,
                     summary: None,
@@ -4107,4 +4108,36 @@
         restored.restore_cache(&exported).expect("restore cache");
         assert!(restored.unread_threads.contains(&sched));
         assert_eq!(restored.thread_read_at.get(&sched), Some(&prev_read));
+    }
+
+    #[test]
+    fn project_automations_can_be_triggered_and_toggled() {
+        use ut_protocol::api::views::ProjectAutomationStatus;
+
+        let mut app = DesktopAppState::new_connected_demo();
+        let pid = ProjectId::from("proj-harbor-roster");
+        let auto_id = "pr-autopilot".to_owned();
+
+        let proj = app.session.store.projects.get(&pid).expect("harbor project");
+        assert_eq!(proj.automations.len(), 1);
+        assert_eq!(proj.automations[0].id, auto_id);
+        assert_eq!(proj.automations[0].status, ProjectAutomationStatus::Active);
+
+        // Trigger immediately -> updates last_summary + positive toast.
+        assert!(app.run_project_automation(pid.clone(), auto_id.clone()));
+        let proj = app.session.store.projects.get(&pid).unwrap();
+        assert_eq!(
+            proj.automations[0].last_summary.as_deref(),
+            Some("手动触发完成")
+        );
+
+        // Pause -> status flips to Paused.
+        assert!(app.toggle_project_automation(pid.clone(), auto_id.clone(), false));
+        let proj = app.session.store.projects.get(&pid).unwrap();
+        assert_eq!(proj.automations[0].status, ProjectAutomationStatus::Paused);
+
+        // Resume -> status flips back to Active.
+        assert!(app.toggle_project_automation(pid.clone(), auto_id.clone(), true));
+        let proj = app.session.store.projects.get(&pid).unwrap();
+        assert_eq!(proj.automations[0].status, ProjectAutomationStatus::Active);
     }

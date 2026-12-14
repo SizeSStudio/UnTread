@@ -415,6 +415,17 @@ pub enum Command {
         project: ProjectId,
         action: ActionId,
     },
+    /// 立即触发一次项目级长运行机制（如定时巡检脚本）。
+    ProjectAutomationRun {
+        project: ProjectId,
+        automation_id: String,
+    },
+    /// 暂停或恢复项目级长运行机制。
+    ProjectAutomationToggle {
+        project: ProjectId,
+        automation_id: String,
+        enabled: bool,
+    },
     DeviceRename {
         device: DeviceId,
         name: String,

@@ -51,6 +51,8 @@ pub enum TimerKind {
     Release,
     /// Outbox deadline / resend.
     Outbox,
+    /// Project-level recurring automation script.
+    Automation,
 }
 
 /// When a timer fires.

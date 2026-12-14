@@ -2993,6 +2993,66 @@ impl DesktopAppState {
         }
     }
 
+    /// Triggers one immediate run of a project-level long-running automation.
+    pub fn run_project_automation(
+        &mut self,
+        project: ProjectId,
+        automation_id: String,
+    ) -> bool {
+        if self.is_unpaired() {
+            return false;
+        }
+        match self.session.send_command(Command::ProjectAutomationRun {
+            project,
+            automation_id,
+        }) {
+            Ok(op_id) => {
+                self.pending_actions
+                    .insert(op_id, PendingWriteAction::RunProjectAutomation);
+                self.poll_events();
+                true
+            }
+            Err(err) => {
+                self.push_toast(format!("触发运行机制失败：{err}"), ToastTone::Danger);
+                false
+            }
+        }
+    }
+
+    /// Pauses or resumes a project-level long-running automation.
+    pub fn toggle_project_automation(
+        &mut self,
+        project: ProjectId,
+        automation_id: String,
+        enabled: bool,
+    ) -> bool {
+        if self.is_unpaired() {
+            return false;
+        }
+        match self.session.send_command(Command::ProjectAutomationToggle {
+            project,
+            automation_id,
+            enabled,
+        }) {
+            Ok(op_id) => {
+                self.pending_actions
+                    .insert(op_id, PendingWriteAction::ToggleProjectAutomation { enabled });
+                self.poll_events();
+                true
+            }
+            Err(err) => {
+                self.push_toast(
+                    format!(
+                        "{}机制失败：{err}",
+                        if enabled { "恢复" } else { "暂停" }
+                    ),
+                    ToastTone::Danger,
+                );
+                false
+            }
+        }
+    }
+
     /// Demo control: the active thread's turn is cut off, so `继续本轮` shows.
     pub fn simulate_interrupted_turn_on_active_lane(&mut self) {
         let Some(fake) = self.session.transport.fake_mut() else {

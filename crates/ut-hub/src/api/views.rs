@@ -811,6 +811,7 @@ pub fn project(c: &Connection, id: &str) -> rusqlite::Result<Option<ProjectView>
             "SELECT COUNT(*) FROM outbox WHERE project_id = ?1 AND status IN {OUTBOX_OPEN}"
         ))?
         .query_row([&id], |r| r.get(0))?;
+    let automations = crate::boot::automations::views_for_project(c, &id, file.as_ref())?;
     let activity_7d = project_activity_7d(c, &id)?;
     Ok(Some(ProjectView {
         id: ProjectId(id),
@@ -835,6 +836,7 @@ pub fn project(c: &Connection, id: &str) -> rusqlite::Result<Option<ProjectView>
         },
         actions,
         sources,
+        automations,
         default_role: wire_parse(&role).unwrap_or(RoleName::Main),
         outbox_pending: outbox_pending.max(0) as u32,
         summary,

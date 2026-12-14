@@ -19,8 +19,9 @@ use ut_client::app_state::{
 };
 use ut_protocol::api::types::RoleName;
 use ut_protocol::api::views::{
-    ActionView, Identity, OutboxStatus, OutboxView, PatrolStatus, ProjectEventCategory,
-    ProjectEventView, ProjectStatusSnapshot, ProjectView, ThreadStatus, ThreadView,
+    ActionView, Identity, OutboxStatus, OutboxView, PatrolStatus, ProjectAutomationStatus,
+    ProjectAutomationView, ProjectEventCategory, ProjectEventView, ProjectStatusSnapshot,
+    ProjectView, ThreadStatus, ThreadView,
 };
 
 use crate::store::AppStore;
@@ -733,6 +734,289 @@ fn definition_section(store: AppStore) -> impl IntoElement {
         .child(meta)
         .child(archived_panel)
         .child(prose)
+}
+
+// ---------------------------------------------------------------- Section 1.5 · 运行机制
+
+fn automation_status_color(status: ProjectAutomationStatus) -> AdaptiveColor {
+    match status {
+        ProjectAutomationStatus::Running => ui::status_pending_color(),
+        ProjectAutomationStatus::Active => ui::status_online_color(),
+        ProjectAutomationStatus::Paused | ProjectAutomationStatus::Other => ui::muted_fg(),
+        ProjectAutomationStatus::Failing => ui::status_danger_color(),
+    }
+}
+
+fn automation_status_badge(status: ProjectAutomationStatus) -> Option<&'static str> {
+    match status {
+        ProjectAutomationStatus::Running => Some("运行中"),
+        ProjectAutomationStatus::Paused => Some("已暂停"),
+        ProjectAutomationStatus::Failing => Some("异常"),
+        ProjectAutomationStatus::Active | ProjectAutomationStatus::Other => None,
+    }
+}
+
+fn automation_row(
+    store: AppStore,
+    auto_sig: ReadSignal<ProjectAutomationView>,
+) -> impl IntoElement {
+    let initial = auto_sig.get_untracked();
+    let auto_id = initial.id;
+    let row_tid = format!("dossier-auto-{auto_id}");
+    let run_tid = format!("auto-run-{auto_id}");
+    let toggle_tid = format!("auto-toggle-{auto_id}");
+    let log_tid = format!("auto-log-{auto_id}");
+    let run_id = auto_id.clone();
+    let toggle_id = auto_id;
+
+    view()
+        .test_id(&row_tid)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .px_3()
+        .py_2p5()
+        .border_b_1()
+        .border_color(ui::border_color)
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap_0p5()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .child(status_dot(move || {
+                            auto_sig.with(|a| automation_status_color(a.status))
+                        }))
+                        .child(
+                            text(move || auto_sig.with(|a| SharedString::from(a.title.clone())))
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ui::fg),
+                        )
+                        .child(pill_badge(
+                            move || auto_sig.with(|a| SharedString::from(a.cadence.clone())),
+                            false,
+                        ))
+                        .child(when(
+                            move || auto_sig.with(|a| automation_status_badge(a.status).is_some()),
+                            move || {
+                                view()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(999.0))
+                                    .bg(move || {
+                                        auto_sig.with(|a| match a.status {
+                                            ProjectAutomationStatus::Failing => {
+                                                ui::status_danger_soft()
+                                            }
+                                            ProjectAutomationStatus::Running => {
+                                                ui::status_pending_soft()
+                                            }
+                                            _ => ui::muted_bg(),
+                                        })
+                                    })
+                                    .child(
+                                        text(move || {
+                                            auto_sig.with(|a| {
+                                                SharedString::from(
+                                                    automation_status_badge(a.status).unwrap_or(""),
+                                                )
+                                            })
+                                        })
+                                        .text_xs()
+                                        .text_color(move || {
+                                            auto_sig.with(|a| automation_status_color(a.status))
+                                        }),
+                                    )
+                            },
+                        )),
+                )
+                .child(
+                    text(move || {
+                        let offset = store.read(|app| app.timeline_utc_offset_minutes);
+                        auto_sig.with(|a| {
+                            let mut parts: Vec<String> = Vec::new();
+                            if let Some(ts) = a.last_at {
+                                parts.push(format!("上次 {}", format_clock(ts, offset)));
+                            }
+                            if let Some(summary) = a
+                                .last_summary
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                parts.push(summary.to_owned());
+                            } else if let Some(desc) = a
+                                .description
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                parts.push(desc.to_owned());
+                            }
+                            if parts.is_empty() {
+                                SharedString::from("尚未运行")
+                            } else {
+                                SharedString::from(parts.join(" · "))
+                            }
+                        })
+                    })
+                    .text_xs()
+                    .tabular_nums()
+                    .number_of_lines(1)
+                    .text_color(ui::muted_fg),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .flex_shrink_0()
+                .child(when(
+                    move || auto_sig.with(|a| a.controllable),
+                    move || {
+                        let run_id_btn = run_id.clone();
+                        let toggle_id_btn = toggle_id.clone();
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(quiet_button(
+                                &run_tid,
+                                "立即跑",
+                                || false,
+                                move || {
+                                    store.read(|app| app.is_unpaired())
+                                        || auto_sig
+                                            .with(|a| a.status == ProjectAutomationStatus::Running)
+                                },
+                                move || {
+                                    if let Some(pid) =
+                                        store.read_untracked(|app| app.active_project_id())
+                                    {
+                                        store.run_project_automation(pid, run_id_btn.clone());
+                                    }
+                                },
+                            ))
+                            .child(quiet_button(
+                                &toggle_tid,
+                                move || {
+                                    auto_sig.with(|a| {
+                                        SharedString::from(
+                                            if a.status == ProjectAutomationStatus::Paused {
+                                                "恢复"
+                                            } else {
+                                                "暂停"
+                                            },
+                                        )
+                                    })
+                                },
+                                || false,
+                                move || store.read(|app| app.is_unpaired()),
+                                move || {
+                                    let resume = auto_sig
+                                        .with_untracked(|a| {
+                                            a.status == ProjectAutomationStatus::Paused
+                                        });
+                                    if let Some(pid) =
+                                        store.read_untracked(|app| app.active_project_id())
+                                    {
+                                        store.toggle_project_automation(
+                                            pid,
+                                            toggle_id_btn.clone(),
+                                            resume,
+                                        );
+                                    }
+                                },
+                            ))
+                    },
+                ))
+                .child(when(
+                    move || auto_sig.with(|a| a.log_path.is_some()),
+                    move || {
+                        quiet_button(
+                            &log_tid,
+                            "日志",
+                            || false,
+                            || false,
+                            move || {
+                                if let Some(path) = auto_sig.with_untracked(|a| a.log_path.clone())
+                                {
+                                    store.open_file_preview(path);
+                                }
+                            },
+                        )
+                    },
+                )),
+        )
+}
+
+fn automations_section(store: AppStore) -> impl IntoElement {
+    let automations = computed(move || {
+        store.read(|app| {
+            app.active_project()
+                .map(|p| p.automations.clone())
+                .unwrap_or_default()
+        })
+    });
+    when(
+        move || automations.with(|list| !list.is_empty()),
+        move || {
+            view()
+                .test_id("dossier-automations")
+                .gap_2p5()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(section_heading("运行机制"))
+                        .child(
+                            text(move || {
+                                automations.with(|list| {
+                                    let active = list
+                                        .iter()
+                                        .filter(|a| {
+                                            matches!(
+                                                a.status,
+                                                ProjectAutomationStatus::Active
+                                                    | ProjectAutomationStatus::Running
+                                            )
+                                        })
+                                        .count();
+                                    SharedString::from(format!(
+                                        "{active}/{} 运行中",
+                                        list.len()
+                                    ))
+                                })
+                            })
+                            .text_xs()
+                            .tabular_nums()
+                            .text_color(ui::muted_fg),
+                        ),
+                )
+                .child(
+                    view()
+                        .rounded(ui::radius)
+                        .border_1()
+                        .border_color(ui::border_color)
+                        .bg(ui::surface_bg)
+                        .overflow_hidden()
+                        .child(each(
+                            automations,
+                            |a: &ProjectAutomationView| a.id.clone(),
+                            move |auto_sig, _| automation_row(store, auto_sig),
+                        )),
+                )
+        },
+    )
 }
 
 // ---------------------------------------------------------------- Section 2 · 现状判断
@@ -1621,6 +1905,7 @@ fn project_dossier_view(store: AppStore) -> impl IntoElement {
                         .max_w(px(FOLIO_MAX_W))
                         .gap_8()
                         .child(definition_section(store))
+                        .child(automations_section(store))
                         .child(verdict_section(store))
                         .child(timeline_section(store)),
                 ),

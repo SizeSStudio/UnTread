@@ -2257,3 +2257,38 @@ fn dossier_shows_status_snapshots_and_event_digest_in_inspector() -> Result<(), 
     app.wait_for("text:/下周三前给切换时间/")?;
     Ok(())
 }
+
+#[test]
+fn project_dossier_displays_and_controls_long_running_automations() -> Result<(), String> {
+    let mut app = start_desktop();
+
+    // A project with automations shows `运行机制` and lets the owner run or pause/resume them.
+    app.press("id:project-proj-harbor-roster")?;
+    app.wait_for("id:dossier-automations")?;
+    app.wait_for("id:dossier-auto-pr-autopilot")?;
+    app.wait_for("PR 自动巡检与合入")?;
+    app.wait_for("每 5 分钟")?;
+    app.wait_for("text:/正常（无待处理 PR）/")?;
+
+    // Trigger immediately.
+    app.press("id:auto-run-pr-autopilot")?;
+    app.wait_for("已触发运行机制")?;
+    app.wait_for("text:/手动触发完成/")?;
+
+    // Pause -> badge shows `已暂停` and button flips to `恢复`.
+    app.press("id:auto-toggle-pr-autopilot")?;
+    app.wait_for("已暂停运行机制")?;
+    app.wait_for("id:dossier-auto-pr-autopilot >> text:已暂停")?;
+    app.wait_for("id:auto-toggle-pr-autopilot >> text:恢复")?;
+
+    // Resume -> returns to active (`暂停`).
+    app.press("id:auto-toggle-pr-autopilot")?;
+    app.wait_for("已恢复运行机制")?;
+    app.wait_for("id:auto-toggle-pr-autopilot >> text:暂停")?;
+
+    // A project without automations does not show the section.
+    app.press("id:project-proj-ops-handbook")?;
+    app.wait_for("id:dossier-definition")?;
+    assert!(!app.screen().matches("id:dossier-automations")?);
+    Ok(())
+}

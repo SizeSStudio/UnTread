@@ -27,7 +27,8 @@ use ut_protocol::api::views::{
     DeviceView, DiffFileStat, DiffPayload, EntityKind, EntityRef, EntityView, ExecSegment,
     FileLocation, HubInfo, HubStatus, Identity, ItemKind, ItemStatus, KbHitView, McpServerSummary,
     NodeView, OutboxMeta, OutboxPage, OutboxStatus, OutboxView, PatrolStatus, PatrolView,
-    Preflight, PreflightCheck, ProgressView, ProjectConfigState, ProjectDirView,
+    Preflight, PreflightCheck, ProgressView, ProjectAutomationKind, ProjectAutomationStatus,
+    ProjectAutomationView, ProjectConfigState, ProjectDirView,
     ProjectEventCategory, ProjectEventView, ProjectEventsReply, ProjectStatusPage,
     ProjectStatusSnapshot, ProjectView,
     ReviewStatus, ReviewVerdict, ReviewView, ReviewsPage, RolesView, RunView, SeatPhase,
@@ -238,6 +239,23 @@ impl FakeHub {
                 outbox_pending: 3,
                 summary: Some("排班助手的工作背景与当前边界。".to_owned()),
                 activity_7d: vec![1, 2, 1, 0, 3, 2, 4],
+                automations: vec![ProjectAutomationView {
+                    id: "pr-autopilot".to_owned(),
+                    title: "PR 自动巡检与合入".to_owned(),
+                    kind: ProjectAutomationKind::Script,
+                    cadence: "每 5 分钟".to_owned(),
+                    status: ProjectAutomationStatus::Active,
+                    description: Some(
+                        "每 5 分钟检查 open PR：非敏感且 CI 全绿自动合并，异常写进时间线"
+                            .to_owned(),
+                    ),
+                    last_at: Some(base_ts - 4 * 60_000),
+                    next_due_at: Some(base_ts + 60_000),
+                    last_summary: Some("正常（无待处理 PR）".to_owned()),
+                    log_path: None,
+                    failures: 0,
+                    controllable: true,
+                }],
             },
         );
         projects.insert(
@@ -277,6 +295,7 @@ impl FakeHub {
                 outbox_pending: 0,
                 summary: Some("运维手册与发布校对工作区。".to_owned()),
                 activity_7d: vec![0, 1, 0, 2, 1, 0, 1],
+                automations: Vec::new(),
             },
         );
 
@@ -2923,6 +2942,7 @@ impl FakeHub {
                     outbox_pending: 0,
                     summary: None,
                     activity_7d: Vec::new(),
+                    automations: Vec::new(),
                 };
                 self.projects.insert(id.clone(), project.clone());
                 events.push(self.emit_durable(Change::Upsert {
@@ -2978,6 +2998,60 @@ impl FakeHub {
                     agent: self.seat.agent.clone(),
                 };
                 self.status_pages.insert(project, page);
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Project(proj_clone)),
+                }));
+                Ok((WriteResult::Done, None))
+            }
+            Command::ProjectAutomationRun {
+                project,
+                automation_id,
+            } => {
+                let Some(proj) = self.projects.get_mut(&project) else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该项目"));
+                };
+                let ts = self.now_ms + 1000;
+                self.now_ms = ts;
+                let Some(auto) = proj
+                    .automations
+                    .iter_mut()
+                    .find(|a| a.id == automation_id)
+                else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该运行机制"));
+                };
+                auto.last_at = Some(ts);
+                auto.last_summary = Some("手动触发完成".to_owned());
+                if auto.status == ProjectAutomationStatus::Failing {
+                    auto.status = ProjectAutomationStatus::Active;
+                }
+                auto.failures = 0;
+                let proj_clone = proj.clone();
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Project(proj_clone)),
+                }));
+                Ok((WriteResult::Done, None))
+            }
+            Command::ProjectAutomationToggle {
+                project,
+                automation_id,
+                enabled,
+            } => {
+                let Some(proj) = self.projects.get_mut(&project) else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该项目"));
+                };
+                let Some(auto) = proj
+                    .automations
+                    .iter_mut()
+                    .find(|a| a.id == automation_id)
+                else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该运行机制"));
+                };
+                auto.status = if enabled {
+                    ProjectAutomationStatus::Active
+                } else {
+                    ProjectAutomationStatus::Paused
+                };
+                let proj_clone = proj.clone();
                 events.push(self.emit_durable(Change::Upsert {
                     data: Box::new(EntityView::Project(proj_clone)),
                 }));
