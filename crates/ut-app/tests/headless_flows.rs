@@ -1089,7 +1089,8 @@ fn today_folio_renders_briefing_project_board_and_unassigned_events() -> Result<
     app.press("id:misc-event-ev_misc_supplier_call")?;
     app.wait_for("id:inspector-event")?;
     app.wait_for("text:/月底对账还按原来的口径走吗/")?;
-    app.wait_for("id:inspector-event-assign-proj-harbor-roster")?;
+    app.wait_for("id:inspector-event-assign-menu")?;
+    app.wait_for("id:inspector-event-dismiss")?;
     app.press("id:inspector-close-btn")?;
 
     // `归入项目…` is one compact dropdown per row, never a row of per-project chips.
@@ -1364,11 +1365,17 @@ fn event_inspector_assigns_only_after_commit_and_follows_up_unassigned() -> Resu
     app.wait_for("id:inspector-event-footer")?;
     app.wait_for("就此开线程跟进")?;
 
-    // P0-2: chips disappear once the hub committed the assignment.
-    app.press("id:inspector-event-assign-proj-harbor-roster")?;
+    // P0-2: compact assign dropdown + dismiss button disappear once the hub committed the assignment.
+    app.press("id:inspector-event-assign-menu")?;
+    app.wait_for("role:listbox")?;
+    app.press("role:option[港口排班助手]")?;
     app.wait_for("已归入「港口排班助手」")?;
     app.wait_for_gone(
-        "id:inspector-event-assign-proj-harbor-roster",
+        "id:inspector-event-assign-menu",
+        std::time::Duration::from_secs(5),
+    )?;
+    app.wait_for_gone(
+        "id:inspector-event-dismiss",
         std::time::Duration::from_secs(5),
     )?;
     app.wait_for("开线程跟进")?;

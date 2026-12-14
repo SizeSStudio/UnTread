@@ -473,7 +473,7 @@ fn v5_to_v6_migration_is_lossless_and_adds_projects_group_name() {
 /// sha256 of each landed migration section (trailing whitespace trimmed, so appending the next marker
 /// after a blank line or not does not count as an edit). Landed sections never change: to alter the
 /// schema, append `-- @migration <n>` at the end of `schema.sql` and add its hash here.
-const FROZEN_SECTIONS: [&str; 8] = [
+const FROZEN_SECTIONS: [&str; 9] = [
     "6d1a88a9bcf011c1e48b65ab59eec6d479cb1763dd28962b527a4f6385d99049",
     "e24a91eb9be873c88232bb3a8533c73cffdff4d6e165b3e77791a1bc269ca3ad",
     // 3: outbox status/lock/fixed-column triggers + outbox.retries (#364, round 3).
@@ -488,6 +488,8 @@ const FROZEN_SECTIONS: [&str; 8] = [
     "f20ab19468f90451865a65125a9920cc29ba6ad8f0d59c9bcfd0a2f7945424f5",
     // 8: lanes.context_used / context_size / available_commands_json (Wave 5).
     "84904e700bea1d2b19381a18288eff80c3772810d6c83c05d2ee9c326045f7d8",
+    // 9: project_events.dismissed_at (dismiss unassigned misc events).
+    "86eda5a6fa2710c3e9e1740fda19201077aa343b4daf244dea17cf25832dea83",
 ];
 
 fn section_hash(sql: &str) -> String {

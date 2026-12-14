@@ -666,6 +666,9 @@ enum PendingWriteAction {
         event_id: String,
         project_id: ProjectId,
     },
+    DismissMiscEvent {
+        event_id: String,
+    },
     RetryOutbox {
         outbox_id: OutboxId,
     },

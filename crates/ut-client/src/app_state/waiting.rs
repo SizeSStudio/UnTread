@@ -473,7 +473,8 @@ impl DesktopAppState {
                             action @ (PendingWriteAction::RefreshBriefing
                             | PendingWriteAction::SaveProjectDefinition { .. }
                             | PendingWriteAction::AddProjectNote { .. }
-                            | PendingWriteAction::AssignMiscEvent { .. }),
+                            | PendingWriteAction::AssignMiscEvent { .. }
+                            | PendingWriteAction::DismissMiscEvent { .. }),
                         ),
                         _,
                     ) => self.on_folio_write_committed(action),
