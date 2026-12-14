@@ -397,7 +397,17 @@ async fn s10_session_replacement_voids_pending_approval_and_old_click_cannot_exe
         })
         .await
         .unwrap();
-    let approval = receipt.approval_id.unwrap();
+    let send_approval = receipt.approval_id.unwrap();
+    db.write(|tx| {
+        tx.execute(
+            "INSERT INTO approvals(id, kind, status, origin_lane, run_id, draft_version, attempt, title, detail, options_json, created_at)
+             VALUES ('ap_ask_replaced', 'ask', 'pending', 'console:main', 'run-replaced', 1, 1, 'Need input', 'continue?', '[]', 1)",
+            [],
+        )?;
+        Ok::<_, StoreError>(())
+    })
+    .await
+    .unwrap();
     let changed = db
         .write(|tx| {
             close_session(tx, "console:main", 1, "session_replaced")
@@ -406,21 +416,21 @@ async fn s10_session_replacement_voids_pending_approval_and_old_click_cannot_exe
         .await
         .unwrap();
     assert!(changed);
-    let approval_for_read = approval.clone();
-    let status: String = db
-        .read(move |c| {
+    // In-run `ask` approval tied to the replaced session must be voided and refuse late clicks.
+    let ask_status: String = db
+        .read(|c| {
             Ok::<_, StoreError>(c.query_row(
-                "SELECT status FROM approvals WHERE id=?1",
-                [&approval_for_read],
+                "SELECT status FROM approvals WHERE id='ap_ask_replaced'",
+                [],
                 |r| r.get(0),
             )?)
         })
         .await
         .unwrap();
-    assert_eq!(status, "voided");
+    assert_eq!(ask_status, "voided");
     let click = outbox
         .decide(Click {
-            approval_id: approval,
+            approval_id: "ap_ask_replaced".into(),
             surface: Surface::Desktop,
             actor_ref: "fixture-device".into(),
             is_owner: true,
@@ -434,6 +444,18 @@ async fn s10_session_replacement_voids_pending_approval_and_old_click_cannot_exe
         click,
         ut_hub::outbox::DecideOutcome::NotApplied(ut_hub::outbox::NotApplied::AlreadyDecided(_))
     ));
+    // Durable async `send` outbox confirmation survives session replacement so the owner can still decide.
+    let send_status: String = db
+        .read(move |c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT status FROM approvals WHERE id=?1",
+                [&send_approval],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(send_status, "pending");
 }
 
 #[derive(Default)]
