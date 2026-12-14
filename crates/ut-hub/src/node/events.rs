@@ -29,7 +29,7 @@ use ut_protocol::node::{
 use super::launch::{apply_stale, give_back, not_applied, store_err};
 use super::{EVENTS_LOST_MAX_SPAN, GAP_GIVE_UP_BEATS, NodeHub, Pending, lock, seat};
 use crate::lane::{
-    Accept, InputKind, LaneError, RunEnd, StaleWhy, accept_event, check_fence, end_run, finish_run,
+    Accept, LaneError, RunEnd, StaleWhy, accept_event, check_fence, end_run, finish_run,
     interject_result, set_session_ref, wire_str,
 };
 use crate::store::{ChangeOp, StoreError, WriteTx, ids, now_ms};
@@ -783,15 +783,30 @@ fn apply(
                     }],
                 )?;
             }
-            crate::outbox::lane_event(
-                tx,
-                &ev.fence.lane.0,
-                &format!("{}:agent-error:{}", ev.fence.run.0, ev.seq),
-                InputKind::System,
-                format!("当前会话遇到 {reason}，已记录并暂停当前轮次。{}", retry_at.map(|t| format!("预计恢复时间：{t}")).unwrap_or_default()),
-                serde_json::json!({"run_id": ev.fence.run.0, "class": class, "fingerprint": fingerprint, "retry_at": retry_at, "marker": reason}),
-                true,
-            ).map_err(|e| LaneError::Store(crate::store::StoreError::Io(std::io::Error::other(e.to_string()))))?;
+            // Record a timeline notice without queuing a lane input, so an error never appears as
+            // a user bubble or wakes a bogus follow-up agent turn once the current run ends.
+            let notice = format!(
+                "当前会话遇到 {reason}，已记录并暂停当前轮次。{}",
+                retry_at
+                    .map(|t| format!("预计恢复时间：{t}"))
+                    .unwrap_or_default()
+            );
+            tx.execute(
+                "INSERT INTO run_items(lane, run_id, node_item, kind, status, ts, ended_at, text)
+                 VALUES (?1, ?2, ?3, 'notice', 'done', ?4, ?4, ?5)
+                 ON CONFLICT(run_id, node_item) DO NOTHING",
+                params![
+                    ev.fence.lane.0,
+                    ev.fence.run.0,
+                    format!("ut:agent_error:{}:{}", ev.fence.attempt, ev.seq),
+                    ev.ts,
+                    notice,
+                ],
+            )?;
+            tx.execute(
+                "UPDATE lanes SET last_item_at = ?2 WHERE id = ?1",
+                params![ev.fence.lane.0, ev.ts],
+            )?;
         }
         AgentEvent::Usage {
             input_tokens,

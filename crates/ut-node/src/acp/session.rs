@@ -26,8 +26,10 @@ use crate::redact::Redactor;
 const INIT_TIMEOUT: Duration = Duration::from_secs(30);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(60);
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(15);
-/// Same ceiling the TS runner used for one `session/prompt`.
+/// Idle silence ceiling for one `session/prompt` (reset on every inbound ACP update or steer).
+/// A generous hard wall-clock cap (`PROMPT_HARD_CAP_MULTIPLIER * timeout`) still bounds runaway loops.
 pub const PROMPT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const PROMPT_HARD_CAP_MULTIPLIER: u32 = 16;
 const COMPACT_TIMEOUT: Duration = Duration::from_secs(180);
 /// Notifications that raced the prompt's response are still drained this long after it.
 const DRAIN_QUIET: Duration = Duration::from_millis(60);
@@ -664,10 +666,17 @@ impl Lane {
         let main_handle = handle.clone();
         let fut = async move {
             main_handle
-                .request_typed("session/prompt", &req, timeout)
+                .request_typed_unbounded("session/prompt", &req)
                 .await
         };
         tokio::pin!(fut);
+        // Idle deadline resets whenever ACP sends an update or a steer arrives/completes, so long
+        // active turns (builds, multi-step tools) are never killed while making progress.
+        let idle_deadline = tokio::time::sleep(timeout);
+        tokio::pin!(idle_deadline);
+        let hard_cap = timeout.saturating_mul(PROMPT_HARD_CAP_MULTIPLIER);
+        let hard_deadline = tokio::time::sleep(hard_cap);
+        tokio::pin!(hard_deadline);
         let stop_fut = async {
             if let Some(c) = control {
                 c.wait_for_stop().await
@@ -701,7 +710,24 @@ impl Lane {
                     steers.abort_all();
                     break;
                 }
+                () = &mut idle_deadline => {
+                    let _ = self.handle().cancel();
+                    if main.is_none() {
+                        main = Some(Err(AcpError::timeout("session/prompt", timeout)));
+                    }
+                    steers.abort_all();
+                    break;
+                }
+                () = &mut hard_deadline => {
+                    let _ = self.handle().cancel();
+                    if main.is_none() {
+                        main = Some(Err(AcpError::timeout("session/prompt", hard_cap)));
+                    }
+                    steers.abort_all();
+                    break;
+                }
                 r = &mut fut, if main.is_none() => {
+                    idle_deadline.as_mut().reset(tokio::time::Instant::now() + timeout);
                     if let Err(ref e) = r
                         && e.is_timeout
                     {
@@ -713,6 +739,7 @@ impl Lane {
                     main = Some(r);
                 }
                 Some(sreq) = steer_rx.recv() => {
+                    idle_deadline.as_mut().reset(tokio::time::Instant::now() + timeout);
                     let idx = out.steers.len();
                     out.steers.push(SteerRecord { text: sreq.text.clone(), sent: started.elapsed(), answered: None, stop_reason: None });
                     let h = handle.clone();
@@ -725,10 +752,11 @@ impl Lane {
                     }
                     steers.spawn(async move {
                         let req = PromptRequest::new(sid, vec![text_block(&text)]);
-                        (idx, h.request_typed("session/prompt", &req, timeout).await, reply)
+                        (idx, h.request_typed_unbounded("session/prompt", &req).await, reply)
                     });
                 }
                 Some(done) = steers.join_next(), if !steers.is_empty() => {
+                    idle_deadline.as_mut().reset(tokio::time::Instant::now() + timeout);
                     if let Ok((idx, r, reply)) = done {
                         if let Err(ref e) = r
                             && e.is_timeout
@@ -748,12 +776,19 @@ impl Lane {
                     }
                 }
                 ev = self.inbound.recv() => match ev {
-                    Some(ev) => self.on_inbound(ev, started, policy.get(), &mut out, &mut translator, event_tx, redactor),
+                    Some(ev) => {
+                        idle_deadline.as_mut().reset(tokio::time::Instant::now() + timeout);
+                        self.on_inbound(ev, started, policy.get(), &mut out, &mut translator, event_tx, redactor);
+                    }
                     None => {
                         self.closed.get_or_insert_with(|| "inbound ended".into());
                         if main.is_none() {
                             // The SDK will fail the request too; don't spin on a closed channel meanwhile.
-                            main = Some(fut.as_mut().await);
+                            main = Some(
+                                tokio::time::timeout(Duration::from_secs(5), fut.as_mut())
+                                    .await
+                                    .unwrap_or_else(|_| Err(AcpError::transport("inbound ended"))),
+                            );
                         }
                         steers.abort_all();
                         break;

@@ -3740,3 +3740,96 @@ async fn thread_branch_attachments_context_and_compact_reach_the_node() {
         "an empty command list in the answer keeps the known one"
     );
 }
+
+/// Live 12-14 regression: `AgentEvent::Error` must write a `kind = 'notice'` timeline item rather
+/// than queuing a `lane_inputs` row with `wake = true`, so it never renders as a user bubble or
+/// starts a bogus follow-up agent turn after the run ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_error_records_notice_without_queuing_a_followup_input() {
+    let r = rig_with(fast()).await;
+    let mut node = connect(&r.hub, None);
+    node.granted().await;
+
+    r.lanes.post(user("err-1", "do work")).await.unwrap();
+    let start = loop {
+        let c = node.command().await;
+        if let NodeCmd::StartSession(s) = c.cmd {
+            node.send(NodeFrame::Result(CommandResult {
+                id: c.id,
+                outcome: CommandOutcome::Ok,
+            }))
+            .await;
+            break *s;
+        }
+    };
+    let inputs_before: i64 = val(
+        &r.store,
+        "SELECT COUNT(*) FROM inputs WHERE lane = 'console:main'".into(),
+    )
+    .await;
+
+    node.event(
+        &start.fence,
+        1,
+        AgentEvent::Error {
+            class: ErrorClass::Network,
+            fingerprint: "network:deadbeef".into(),
+            message: "session/prompt timed out after 900s".into(),
+            retry_at: None,
+        },
+    )
+    .await;
+    eventually(
+        &r.store,
+        "SELECT COUNT(*) FROM run_items WHERE lane = 'console:main' AND kind = 'notice' AND text LIKE '%agent_error%'",
+        1,
+    )
+    .await;
+
+    // Duplicate replay of the same error seq stays idempotent.
+    node.event(
+        &start.fence,
+        1,
+        AgentEvent::Error {
+            class: ErrorClass::Network,
+            fingerprint: "network:deadbeef".into(),
+            message: "session/prompt timed out after 900s".into(),
+            retry_at: None,
+        },
+    )
+    .await;
+
+    node.event(&start.fence, 2, turn_end_ev()).await;
+    eventually(
+        &r.store,
+        "SELECT COUNT(*) FROM runs WHERE lane = 'console:main' AND status = 'done'",
+        1,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let inputs_after: i64 = val(
+        &r.store,
+        "SELECT COUNT(*) FROM inputs WHERE lane = 'console:main'".into(),
+    )
+    .await;
+    assert_eq!(
+        inputs_after, inputs_before,
+        "AgentEvent::Error must not insert into inputs"
+    );
+    let notices: i64 = val(
+        &r.store,
+        "SELECT COUNT(*) FROM run_items WHERE lane = 'console:main' AND kind = 'notice' AND text LIKE '%agent_error%'".into(),
+    )
+    .await;
+    assert_eq!(notices, 1, "idempotent notice row");
+    let total_runs: i64 = val(
+        &r.store,
+        "SELECT COUNT(*) FROM runs WHERE lane = 'console:main'".into(),
+    )
+    .await;
+    assert_eq!(
+        total_runs, 1,
+        "AgentEvent::Error must not trigger a follow-up agent run"
+    );
+}
