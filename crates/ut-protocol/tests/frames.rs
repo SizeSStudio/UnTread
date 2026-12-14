@@ -244,6 +244,8 @@ fn every_folio_query_result_roundtrips_through_internal_tags() {
         thread_id: None,
         outbox_id: None,
         quote: Some("原话".into()),
+        source_path: Some("/tmp/archive/note.md".into()),
+        source_url: Some("https://example.test/note".into()),
     };
     let briefing = BriefingView {
         date_label: "2026-12-13".into(),
@@ -254,9 +256,21 @@ fn every_folio_query_result_roundtrips_through_internal_tags() {
         whisper: Some("留意卡点".into()),
     };
     let results = [
-        QueryResult::ProjectEvents(ProjectEventsReply { events: vec![] }),
+        QueryResult::ProjectEvents(ProjectEventsReply {
+            events: vec![],
+            status_snapshots: vec![],
+        }),
         QueryResult::ProjectEvents(ProjectEventsReply {
             events: vec![event],
+            status_snapshots: vec![ut_protocol::api::views::ProjectStatusSnapshot {
+                id: "snap_1".into(),
+                label: "工程现状".into(),
+                summary: "现场联调阶段，近两周无高危阻断".into(),
+                source: "sdlc_item".into(),
+                updated_at: 1_700_000_000_000,
+                source_path: Some("/tmp/archive/sdlc.md".into()),
+                source_url: None,
+            }],
         }),
         QueryResult::TodayBriefing(TodayBriefingReply { briefing: None }),
         QueryResult::TodayBriefing(TodayBriefingReply {

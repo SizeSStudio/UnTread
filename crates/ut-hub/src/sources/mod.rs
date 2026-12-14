@@ -8,6 +8,7 @@
 //! that fails, hangs or is missing its CLI records that in its status and never blocks the others.
 
 pub mod config;
+pub mod digest;
 mod exec;
 pub mod git;
 pub mod hubdb;

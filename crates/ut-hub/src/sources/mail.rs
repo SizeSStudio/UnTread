@@ -17,6 +17,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::config::MailAccountKind;
+use super::digest;
 use super::exec::{CmdError, CmdSpec, run as run_cmd};
 use super::kb_writer::{SourceItem, existing_artifact_ids};
 use super::{MailAccountConfig, SourceStatus, SourcesContext, SyncLine, mail_status_key};
@@ -119,17 +120,6 @@ pub fn excluded(from: &str, exclude: &[String]) -> bool {
         .any(|e| !e.is_empty() && from.contains(&e))
 }
 
-fn clip_chars(s: &str, n: usize) -> String {
-    let s = s.trim();
-    if s.chars().count() <= n {
-        s.to_owned()
-    } else {
-        let mut o: String = s.chars().take(n).collect();
-        o.push('…');
-        o
-    }
-}
-
 /// One fetched message → a KB item (markdown: header lines, then the plain text).
 pub fn message_item(account: &MailAccountConfig, m: &Value) -> Option<SourceItem> {
     let id = str_field(m, "message_id");
@@ -192,19 +182,12 @@ pub fn message_item(account: &MailAccountConfig, m: &Value) -> Option<SourceItem
     };
     body.push('\n');
     body.push_str(text.trim());
-    let summary_src = if preview.trim().is_empty() {
-        &plain
-    } else {
-        &preview
-    };
+    let summary = digest::distill_summary(&title, text, &preview, PREVIEW_CHARS);
     Some(SourceItem {
         id: artifact_id(&id),
         kind: "feishu_mail".into(),
         title,
-        summary: clip_chars(
-            &summary_src.split_whitespace().collect::<Vec<_>>().join(" "),
-            PREVIEW_CHARS,
-        ),
+        summary,
         body,
         url: None,
         ts_ms,
@@ -396,7 +379,7 @@ mod tests {
             item.body
                 .ends_with("Berth allocation draft attached for review.")
         );
-        assert_eq!(item.summary, "Berth allocation draft attached");
+        assert_eq!(item.summary, "Berth allocation draft attached for review.");
     }
 
     /// A fake `lark-cli`: logs every call, answers `+triage` and `+messages` from fixture files.

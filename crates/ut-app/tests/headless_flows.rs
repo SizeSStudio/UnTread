@@ -2236,3 +2236,24 @@ fn markdown_file_links_open_md_and_html_in_artifact_sidebar() -> Result<(), Stri
     app.wait_for("id:files-tab")?;
     Ok(())
 }
+
+#[test]
+fn dossier_shows_status_snapshots_and_event_digest_in_inspector() -> Result<(), String> {
+    let mut app = start_desktop();
+    app.press("id:project-proj-harbor-roster")?;
+    app.wait_for("id:dossier-verdict")?;
+    app.wait_for("id:dossier-status-snapshots")?;
+    app.wait_for("id:status-snapshot-snap_harbor_ops")?;
+    app.wait_for("工程与现场现状 · 数据快照")?;
+    app.wait_for("text:/现场 联调验收/")?;
+    app.wait_for("id:status-snapshot-open-snap_harbor_ops")?;
+
+    // Clicking a timeline event opens the inspector showing both filtered summary and excerpt.
+    app.press("id:tl-event-ev_harbor_blk_vendor")?;
+    app.wait_for("id:inspector-event-summary")?;
+    app.wait_for("id:inspector-event-quote")?;
+    app.wait_for("内容摘要")?;
+    app.wait_for("正文摘录")?;
+    app.wait_for("text:/下周三前给切换时间/")?;
+    Ok(())
+}

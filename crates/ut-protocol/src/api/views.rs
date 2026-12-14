@@ -784,12 +784,35 @@ pub struct ProjectEventView {
     pub outbox_id: Option<OutboxId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quote: Option<String>,
+    /// Local archived lossless source file (`$UT_HOME/sources-archive/.../*.md`) for one-click inspection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    /// Original external URL (PR/Issue/board) when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+}
+
+/// Latest state snapshot for a project (e.g. 8580 SDLC / Jira / Site-Ops status), separated from
+/// chronological timeline events so scorecards act as calm current-state data in `现状判断`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectStatusSnapshot {
+    pub id: String,
+    pub label: String,
+    pub summary: String,
+    pub source: String,
+    pub updated_at: TsMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectEventsReply {
     #[serde(default)]
     pub events: Vec<ProjectEventView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub status_snapshots: Vec<ProjectStatusSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

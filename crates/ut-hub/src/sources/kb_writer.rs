@@ -23,14 +23,16 @@ use ut_protocol::api::views::EntityKind;
 
 use super::SourceError;
 use super::config::SourceDomain;
+use super::digest::{self, ArchiveDocument};
 use super::hubdb::HubDb;
 use crate::config::project::{mentions_alias, project_aliases};
 use crate::store::{ChangeOp, entity_str};
 
-/// Body text kept per item (chunks and FTS stay small; the source keeps the rest).
+/// Body text kept per item in KB chunks/FTS; lossless copies are archived on disk.
 pub const MAX_BODY_BYTES: usize = 32 * 1024;
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_SUMMARY_CHARS: usize = 280;
+const MAX_QUOTE_CHARS: usize = 1600;
 const PROJECT_EVENT_CATEGORIES: [&str; 6] = [
     "decision",
     "blocker",
@@ -292,7 +294,7 @@ pub fn upsert_source_records(
         _ => ProjectIndex::default(),
     };
     let kb = open_or_create_kb(kb_db)?;
-    let (mut report, timeline) = upsert_into_kb(&kb, &projects, items)?;
+    let (mut report, timeline) = upsert_into_kb(kb_db, &kb, &projects, items)?;
     if let Some(h) = hub
         && !timeline.is_empty()
     {
@@ -327,10 +329,14 @@ struct TimelineRow {
     title: String,
     summary: String,
     source: String,
+    quote: Option<String>,
+    source_path: Option<String>,
+    source_url: Option<String>,
     occurred_at: i64,
 }
 
 fn upsert_into_kb(
+    kb_db: &Path,
     kb: &KbStore,
     projects: &ProjectIndex,
     items: &[SourceItem],
@@ -353,13 +359,48 @@ fn upsert_into_kb(
                 report.attributed += 1;
             }
             let ts = item.ts_ms.unwrap_or(now_ms);
+            let mtime_secs = ts.div_euclid(1000);
             let title = clip(&item.title, MAX_TITLE_CHARS);
-            let summary = if item.summary.trim().is_empty() {
+            let raw_body = item.body.trim();
+            let summary = if !raw_body.is_empty()
+                && digest::needs_distillation(&item.summary, &title)
+            {
+                digest::distill_summary(&title, raw_body, &item.summary, MAX_SUMMARY_CHARS)
+            } else if item.summary.trim().is_empty() {
                 title.clone()
             } else {
                 clip(&item.summary, MAX_SUMMARY_CHARS)
             };
-            let body = clip_bytes(item.body.trim(), MAX_BODY_BYTES);
+            let quote = if raw_body.is_empty() {
+                None
+            } else {
+                digest::distill_excerpt(&title, raw_body, MAX_QUOTE_CHARS)
+            };
+            let body = clip_bytes(raw_body, MAX_BODY_BYTES);
+            let source_path = if raw_body.is_empty() {
+                None
+            } else {
+                match digest::write_source_archive(&ArchiveDocument {
+                    kb_db,
+                    domain: &p.domain,
+                    kind: &item.kind,
+                    mtime_secs,
+                    item_id: &item.id,
+                    title: &title,
+                    url: item.url.as_deref(),
+                    raw_body,
+                }) {
+                    Ok(path) => Some(path.to_string_lossy().into_owned()),
+                    Err(err) => {
+                        tracing::warn!(
+                            item_id = %item.id,
+                            error = %err,
+                            "writing lossless source archive failed"
+                        );
+                        None
+                    }
+                }
+            };
             let cat = category(item);
             let event_kind = cat.clone().unwrap_or_else(|| item.kind.clone());
             // A source without a time must not look changed on every run just because `now` moved.
@@ -394,12 +435,20 @@ fn upsert_into_kb(
                         title: &title,
                         summary: &summary,
                         body: &body,
-                        mtime: ts.div_euclid(1000),
+                        mtime: mtime_secs,
                         hash: &hash,
                         sensitivity: p.sensitivity,
                     },
                 )?,
                 None => event_state(tx, &item.id, &hash)?,
+            };
+            let event_summary = if summary.eq_ignore_ascii_case(&title) {
+                title.clone()
+            } else {
+                clip(
+                    &format!("{title} — {summary}"),
+                    MAX_TITLE_CHARS + MAX_SUMMARY_CHARS,
+                )
             };
             match state {
                 RowState::Unchanged => {
@@ -425,7 +474,7 @@ fn upsert_into_kb(
                             entity,
                             iso(ts),
                             format!("{mount}#{hash}"),
-                            title,
+                            event_summary,
                             artifact_id,
                             p.sensitivity.as_str()
                         ],
@@ -436,6 +485,7 @@ fn upsert_into_kb(
             // Re-checked here although `place` never attributes personal items: the timeline is work-only.
             if item.domain == SourceDomain::Work
                 && item.emit_project_event
+                && !item.kind.eq_ignore_ascii_case("sdlc_item")
                 && let Some(proj) = &p.project
             {
                 timeline.push(TimelineRow {
@@ -445,6 +495,9 @@ fn upsert_into_kb(
                     title: title.clone(),
                     summary: summary.clone(),
                     source: item.kind.clone(),
+                    quote,
+                    source_path,
+                    source_url: item.url.clone(),
                     occurred_at: ts,
                 });
             }
@@ -622,14 +675,21 @@ fn write_project_events(c: &Connection, now: i64, rows: &[TimelineRow]) -> rusql
             continue;
         }
         let changed = c.execute(
-            "INSERT INTO project_events(id, project_id, category, title, summary, source, occurred_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO project_events(
+                id, project_id, category, title, summary, source, quote, source_path, source_url, occurred_at, created_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, category = excluded.category,
-               title = excluded.title, summary = excluded.summary, occurred_at = excluded.occurred_at
+               title = excluded.title, summary = excluded.summary, quote = excluded.quote,
+               source_path = excluded.source_path, source_url = excluded.source_url,
+               occurred_at = excluded.occurred_at
              WHERE project_events.project_id IS NOT excluded.project_id
                 OR project_events.category IS NOT excluded.category
                 OR project_events.title IS NOT excluded.title
                 OR project_events.summary IS NOT excluded.summary
+                OR project_events.quote IS NOT excluded.quote
+                OR project_events.source_path IS NOT excluded.source_path
+                OR project_events.source_url IS NOT excluded.source_url
                 OR project_events.occurred_at IS NOT excluded.occurred_at",
             params![
                 r.id,
@@ -638,6 +698,9 @@ fn write_project_events(c: &Connection, now: i64, rows: &[TimelineRow]) -> rusql
                 r.title,
                 r.summary,
                 r.source,
+                r.quote,
+                r.source_path,
+                r.source_url,
                 r.occurred_at,
                 now
             ],
@@ -770,19 +833,37 @@ mod tests {
         assert_eq!(ent, "ent:proj:harbor-roster");
         assert_eq!(kb_count(&kb_db, "claims"), 0);
 
-        // On the timeline, with a project change for live clients.
-        let (title, src): (String, String) = hub
+        // On the timeline, with filtered summary, quote, archive source path and a project change.
+        let (title, summary, src, quote, source_path): (
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+        ) = hub
             .read(|c| {
                 c.query_row(
-                    "SELECT title, source FROM project_events WHERE id = ?1 AND project_id = 'pj_harbor'",
+                    "SELECT title, summary, source, quote, source_path FROM project_events WHERE id = ?1 AND project_id = 'pj_harbor'",
                     [project_event_id("plugin:t:1")],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
             })
             .unwrap();
         assert_eq!(
             (title.as_str(), src.as_str()),
             ("PRJ-9001 acceptance passed", "external_item")
+        );
+        assert!(summary.contains("harbor roster details"), "{summary}");
+        assert!(
+            quote.as_deref().is_some_and(|q| q.contains("harbor roster details")),
+            "{quote:?}"
+        );
+        let archive_path = std::path::PathBuf::from(source_path.expect("source_path"));
+        assert!(archive_path.is_file(), "{}", archive_path.display());
+        assert!(
+            std::fs::read_to_string(&archive_path)
+                .unwrap()
+                .contains("harbor roster details")
         );
         let changes: i64 = hub
             .read(|c| {

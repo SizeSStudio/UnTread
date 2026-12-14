@@ -1118,11 +1118,21 @@ pub fn merge_kb_events(
     let ids: std::collections::HashSet<String> = events.iter().map(|e| e.id.clone()).collect();
     for ev in kb {
         let id = format!("kb:{}", ev.key);
+        if let Some(raw_id) = ev.key.strip_prefix("src:")
+            && ids.contains(&crate::sources::kb_writer::project_event_id(raw_id))
+        {
+            continue;
+        }
         let summary = public_text(&ev.summary);
         if summary.is_empty() || ids.contains(&id) {
             continue;
         }
-        let title = concise_title(&summary);
+        let raw_title = if ev.title.trim().is_empty() {
+            summary.as_str()
+        } else {
+            ev.title.as_str()
+        };
+        let title = concise_title(&public_text(raw_title));
         if !seen.insert((ev.occurred_at, title_key(&title))) {
             continue;
         }
@@ -1134,17 +1144,25 @@ pub fn merge_kb_events(
             "note" => ProjectEventCategory::Note,
             _ => ProjectEventCategory::External,
         };
+        let source = match ev.kind.to_ascii_lowercase().as_str() {
+            "feishu_mail" | "git_pr" | "git_issue" | "git_commit" | "git_activity" => {
+                ev.kind.to_ascii_lowercase()
+            }
+            _ => "kb".into(),
+        };
         events.push(ProjectEventView {
             id,
             project_id: Some(ProjectId(project.to_owned())),
             category,
-            quote: quote_if_distinct(None, &summary, &title),
+            quote: quote_if_distinct(ev.quote.map(|q| public_text(&q)), &summary, &title),
             title,
             summary,
-            source: "kb".into(),
+            source,
             occurred_at: ev.occurred_at,
             thread_id: None,
             outbox_id: None,
+            source_path: ev.source_path,
+            source_url: ev.source_url,
         });
     }
     events.sort_by(|a, b| {
@@ -1162,9 +1180,11 @@ pub fn project_events(
 ) -> rusqlite::Result<Vec<ProjectEventView>> {
     let mut out = Vec::new();
     let mut stmt = c.prepare_cached(
-        "SELECT id, project_id, category, title, summary, source, occurred_at, thread_id, outbox_id, quote
+        "SELECT id, project_id, category, title, summary, source, occurred_at, thread_id, outbox_id,
+                quote, source_path, source_url
          FROM project_events
-         WHERE (?1 IS NULL AND project_id IS NULL AND dismissed_at IS NULL) OR project_id = ?1
+         WHERE ((?1 IS NULL AND project_id IS NULL AND dismissed_at IS NULL) OR project_id = ?1)
+           AND lower(source) <> 'sdlc_item'
          ORDER BY occurred_at DESC, created_at DESC, id DESC LIMIT ?2",
     )?;
     for row in stmt.query_map(params![project, i64::from(limit)], |r| {
@@ -1187,6 +1207,8 @@ pub fn project_events(
             thread_id: r.get::<_, Option<String>>(7)?.map(LaneId),
             outbox_id: r.get::<_, Option<String>>(8)?.map(OutboxId),
             quote,
+            source_path: r.get(10)?,
+            source_url: r.get(11)?,
         })
     })? {
         out.push(row?);
@@ -1224,6 +1246,8 @@ pub fn project_events(
             thread_id: None,
             outbox_id: None,
             quote: quote_if_distinct(quote, &summary, &title),
+            source_path: None,
+            source_url: None,
         })
     })? {
         out.push(row?);
@@ -1253,6 +1277,8 @@ pub fn project_events(
                 thread_id: None,
                 outbox_id: Some(OutboxId(id)),
                 quote: quote_if_distinct(r.get(4)?, "", ""),
+                source_path: None,
+                source_url: None,
             })
         })? {
             out.push(row?);
@@ -1289,6 +1315,8 @@ pub fn project_events(
             thread_id: None,
             outbox_id: None,
             quote: quote_if_distinct(raw_quote, &summary, &title),
+            source_path: None,
+            source_url: None,
         })
     })? {
         out.push(row?);
@@ -2163,14 +2191,14 @@ mod folio_label_tests {
     fn project_events_separate_headline_digest_and_raw_quote() {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(
-            "CREATE TABLE project_events(id TEXT, project_id TEXT, category TEXT, title TEXT, summary TEXT, source TEXT, occurred_at INTEGER, created_at INTEGER, thread_id TEXT, outbox_id TEXT, quote TEXT, dismissed_at INTEGER);
+            "CREATE TABLE project_events(id TEXT, project_id TEXT, category TEXT, title TEXT, summary TEXT, source TEXT, occurred_at INTEGER, created_at INTEGER, thread_id TEXT, outbox_id TEXT, quote TEXT, dismissed_at INTEGER, source_path TEXT, source_url TEXT);
              CREATE TABLE events(id INTEGER, project_id TEXT, kind TEXT, summary TEXT, source TEXT, msg_ids_json TEXT, state TEXT DEFAULT 'open', created_at INTEGER);
              CREATE TABLE messages(id INTEGER, ts INTEGER, text TEXT);
              CREATE TABLE outbox(id TEXT, project_id TEXT, target_display TEXT, status TEXT, body TEXT, updated_at INTEGER);
              CREATE TABLE patrols(id INTEGER, project_id TEXT, status TEXT, summary TEXT, page_md TEXT, error TEXT, started_at INTEGER, ended_at INTEGER);",
         )
         .unwrap();
-        c.execute("INSERT INTO project_events VALUES ('pe_1', 'pj_1', 'progress', '接口超时。后续详情不应进入标题', '接口超时，正在切换备用链路并观察恢复情况', 'owner', 30, 30, NULL, NULL, NULL, NULL)", [])
+        c.execute("INSERT INTO project_events VALUES ('pe_1', 'pj_1', 'progress', '接口超时。后续详情不应进入标题', '接口超时，正在切换备用链路并观察恢复情况', 'owner', 30, 30, NULL, NULL, NULL, NULL, NULL, NULL)", [])
             .unwrap();
         c.execute(
             "INSERT INTO messages VALUES (1, 10, '群里原话：今晚先切备用链路，明早复盘。')",

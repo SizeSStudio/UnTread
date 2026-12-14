@@ -847,3 +847,8 @@ CREATE TRIGGER cl_lanes_u AFTER UPDATE OF kind, domain, title, project_id, role,
 -- @migration 9：未归项事件支持「不归项 / 忽略」收起（保留审计记录，从待归项队列隐去）。
 PRAGMA user_version = 9;
 ALTER TABLE project_events ADD COLUMN dismissed_at INTEGER;
+
+-- @migration 10：项目时间线事件记录本地无损归档源文件路径与原始链接，支持在右侧活页一键查阅原文。
+PRAGMA user_version = 10;
+ALTER TABLE project_events ADD COLUMN source_path TEXT;
+ALTER TABLE project_events ADD COLUMN source_url TEXT;
