@@ -1000,10 +1000,32 @@ fn public_text(text: &str) -> String {
 
 fn concise_title(text: &str) -> String {
     let text = public_text(text);
-    let first = text
-        .char_indices()
-        .find(|(_, ch)| matches!(ch, '。' | '！' | '？' | '.' | '!' | '?' | '\n'))
-        .map_or(text.as_str(), |(i, _)| &text[..i]);
+    let mut prev: Option<char> = None;
+    let mut iter = text.char_indices().peekable();
+    let mut cut = text.len();
+    while let Some((i, ch)) = iter.next() {
+        let next = iter.peek().map(|&(_, c)| c);
+        let is_break = match ch {
+            '。' | '！' | '？' | '\n' => true,
+            // ASCII `.` / `!` / `?` only end a sentence when followed by whitespace or EOF, so
+            // version strings (`App2.0`, `v1.0.8`), decimals (`75.5`), filenames (`app.db`) and
+            // MR refs (`!42`) are never chopped mid-token.
+            '.' => {
+                prev.is_some_and(|p| !p.is_whitespace() && p != '.')
+                    && next.is_none_or(char::is_whitespace)
+            }
+            '!' | '?' => {
+                prev.is_some_and(|p| !p.is_whitespace()) && next.is_none_or(char::is_whitespace)
+            }
+            _ => false,
+        };
+        if is_break {
+            cut = i;
+            break;
+        }
+        prev = Some(ch);
+    }
+    let first = &text[..cut];
     let mut chars: Vec<char> = first.trim().chars().take(48).collect();
     if chars.len() == 48
         && chars.last().is_some_and(|ch| ch.is_ascii_alphanumeric())
@@ -2257,5 +2279,31 @@ mod folio_label_tests {
             days[5], 1,
             "patrol just before owner midnight is yesterday: {days:?}"
         );
+    }
+
+    #[test]
+    fn concise_title_preserves_versions_decimals_filenames_and_mr_refs() {
+        assert_eq!(concise_title("[飞书群聊] App2.0"), "[飞书群聊] App2.0");
+        assert_eq!(
+            concise_title("【发版通知】系统 V1.0.108 升级通知"),
+            "【发版通知】系统 V1.0.108 升级通知"
+        );
+        assert_eq!(concise_title("Score B (75.5)"), "Score B (75.5)");
+        assert_eq!(
+            concise_title("检查 app.db 同步状态"),
+            "检查 app.db 同步状态"
+        );
+        assert_eq!(concise_title("!42 架构评审意见"), "!42 架构评审意见");
+        assert_eq!(
+            concise_title("Fixed timeout. Follow-up next week."),
+            "Fixed timeout"
+        );
+        assert_eq!(
+            concise_title("Release v0.30 deployed."),
+            "Release v0.30 deployed"
+        );
+        assert_eq!(concise_title("Done! Next step"), "Done");
+        assert_eq!(concise_title("Ready? Ship it"), "Ready");
+        assert_eq!(concise_title("接口超时。后续详情"), "接口超时");
     }
 }
