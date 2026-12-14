@@ -14,7 +14,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -346,21 +346,38 @@ pub struct AutomationRunner {
     store: Store,
     home: PathBuf,
     in_flight: Mutex<HashSet<(String, String)>>,
+    runtime: OnceLock<tokio::runtime::Handle>,
 }
 
 impl AutomationRunner {
     pub fn new(store: Store, home: PathBuf) -> Self {
+        let runtime = OnceLock::new();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let _ = runtime.set(handle);
+        }
         Self {
             store,
             home,
             in_flight: Mutex::new(HashSet::new()),
+            runtime,
         }
     }
 
-    /// Spawns one execution on the current Tokio runtime; duplicate overlapping triggers for the
+    /// Binds a Tokio runtime handle so timer callbacks running on the SQLite writer OS thread can
+    /// still spawn async automation executions.
+    pub fn attach_runtime(&self, handle: tokio::runtime::Handle) {
+        let _ = self.runtime.set(handle);
+    }
+
+    /// Spawns one execution on the hub's Tokio runtime; duplicate overlapping triggers for the
     /// same `(project, automation)` are coalesced (dropped while in flight).
     pub fn trigger_now(self: &Arc<Self>, project_id: ProjectId, automation_id: String) {
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        let Some(handle) = self
+            .runtime
+            .get()
+            .cloned()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
             tracing::warn!(project = %project_id, automation = %automation_id, "no tokio runtime to run automation");
             return;
         };
@@ -983,5 +1000,76 @@ mod tests {
             ev_count, 1,
             "notable merge line should surface as one project event"
         );
+    }
+
+    #[tokio::test]
+    async fn trigger_now_works_from_non_tokio_blocking_thread() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap();
+        let cfg = ProjectFile {
+            version: 1,
+            name: "Ops".into(),
+            slug: Some("ops".into()),
+            group: None,
+            aliases: vec![],
+            dirs: vec![],
+            sources: vec![],
+            patrol: None,
+            actions: vec![],
+            automations: vec![AutomationSpec {
+                id: "bg-ping".into(),
+                title: "后台巡检".into(),
+                description: None,
+                every: Some("5m".into()),
+                cron: None,
+                command: Some("echo 'blocking-thread-ok'".into()),
+                cwd: None,
+                timeout_secs: Some(30),
+                enabled: true,
+            }],
+            roles: None,
+            outbound: vec![],
+        };
+        let cfg_json = serde_json::to_string(&cfg).unwrap();
+        let root_str = dir.path().to_string_lossy().into_owned();
+        store
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO projects(id, slug, name, root_path, config_json, created_at, updated_at)
+                     VALUES ('pj_bg', 'ops', 'Ops', ?1, ?2, ?3, ?3)",
+                    params![root_str, cfg_json, tx.now()],
+                )?;
+                sync_automations_in_tx(tx, &TimerClock::default())?;
+                Ok::<_, StoreError>(())
+            })
+            .await
+            .unwrap();
+
+        let runner = Arc::new(AutomationRunner::new(
+            store.clone(),
+            dir.path().to_path_buf(),
+        ));
+        let runner_bg = Arc::clone(&runner);
+        // Simulate Store::write's dedicated OS thread (outside any Tokio runtime context).
+        std::thread::spawn(move || {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            runner_bg.trigger_now(ProjectId("pj_bg".into()), "bg-ping".into());
+        })
+        .join()
+        .unwrap();
+
+        let mut done = false;
+        for _ in 0..50 {
+            let rt = store
+                .read(|c| Ok::<_, StoreError>(load_runtime_state(c, "pj_bg", "bg-ping")?))
+                .await
+                .unwrap();
+            if rt.last_summary.as_deref() == Some("blocking-thread-ok") && !rt.running {
+                done = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(done, "automation triggered from blocking thread must finish");
     }
 }
