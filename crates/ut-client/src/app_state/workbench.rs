@@ -885,6 +885,9 @@ impl DesktopAppState {
     /// Opens the `⌘K` global command palette.
     pub fn open_command_palette(&mut self) {
         self.command_palette_open = true;
+        if self.session.connection.state().is_connected() {
+            let _ = self.session.load_archived_threads(None);
+        }
     }
 
     /// Closes the `⌘K` global command palette and clears its search query.
@@ -1466,7 +1469,15 @@ impl DesktopAppState {
     }
 
     pub(crate) fn thread_is_running(&self, thread: &ThreadView) -> bool {
-        thread.current_run.is_some() || thread.status == ThreadStatus::Running
+        thread.status != ThreadStatus::Archived
+            && (thread.current_run.is_some() || thread.status == ThreadStatus::Running)
+    }
+
+    /// Whether `thread` can be archived or unarchived from the UI (excludes `console:main`,
+    /// Feishu mirrors, and actively running turns).
+    pub fn can_toggle_thread_archive(&self, thread: &ThreadView) -> bool {
+        !matches!(thread.kind, ThreadKind::Main | ThreadKind::Feishu)
+            && !self.thread_is_running(thread)
     }
 
     pub(crate) fn thread_has_pending_review(&self, lane: &LaneId) -> bool {
@@ -1673,6 +1684,9 @@ impl DesktopAppState {
                     mode: ProjectMode::Dossier,
                 };
                 let _ = self.session.load_project_status(project_id.clone());
+                if self.session.connection.state().is_connected() {
+                    let _ = self.session.load_archived_threads(Some(project_id.clone()));
+                }
                 self.load_project_events(project_id);
                 self.ensure_dossier_branches();
             }
@@ -2726,6 +2740,46 @@ impl DesktopAppState {
             }
             Err(err) => {
                 self.notice = Some(err.to_string());
+            }
+        }
+    }
+
+    /// Archives or restores `lane` (`Command::ThreadUpdate { archived }`).
+    pub fn set_thread_archived(&mut self, lane: LaneId, archived: bool) -> bool {
+        if self.is_unpaired() {
+            return false;
+        }
+        let Some(thread) = self.session.store.threads.get(&lane).cloned() else {
+            return false;
+        };
+        if archived && !self.can_toggle_thread_archive(&thread) {
+            return false;
+        }
+        match self.session.send_command(Command::ThreadUpdate {
+            lane: lane.clone(),
+            title: None,
+            pinned: None,
+            archived: Some(archived),
+        }) {
+            Ok(op_id) => {
+                self.pending_actions
+                    .insert(op_id, PendingWriteAction::ArchiveThread { lane, archived });
+                self.poll_events();
+                true
+            }
+            Err(err) => {
+                self.push_toast(
+                    format!(
+                        "{}失败：{err}",
+                        if archived {
+                            "归档线程"
+                        } else {
+                            "恢复线程"
+                        }
+                    ),
+                    ToastTone::Danger,
+                );
+                false
             }
         }
     }

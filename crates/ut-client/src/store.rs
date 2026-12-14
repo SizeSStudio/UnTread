@@ -16,8 +16,8 @@ use ut_protocol::api::types::{
 use ut_protocol::api::views::{
     ApprovalStatus, ApprovalView, DeviceView, DiffPayload, EntityKind, EntityView, HubInfo,
     HubStatus, InputStatus, InputView, ItemKind, ItemStatus, NodeView, OutboxView, ProgressView,
-    ProjectStatusPage, ProjectView, ReviewView, RolesView, RunView, SeatPhase, SeatView, TaskView,
-    ThreadKind, ThreadView, TimelineItem, WaitingKind, WaitingView,
+    ProjectStatusPage, ProjectView, ReviewView, RolesView, RunStatus, RunView, SeatPhase, SeatView,
+    TaskView, ThreadKind, ThreadStatus, ThreadView, TimelineItem, WaitingKind, WaitingView,
 };
 use ut_protocol::api::{Bootstrap, QueryResult};
 
@@ -523,7 +523,11 @@ impl ClientStore {
                 self.threads.insert(t.id.clone(), t);
             }
             EntityView::Run(r) => {
+                let lane = r.lane.clone();
+                let run_id = r.id.clone();
+                let run_status = r.status;
                 self.runs.insert(r.id.clone(), r);
+                self.sync_thread_from_run(&lane, &run_id, run_status);
             }
             EntityView::Input(i) => {
                 self.upsert_input_fallback_item(&i);
@@ -850,12 +854,70 @@ impl ClientStore {
         self.threads.values().find(|t| t.kind == ThreadKind::Main)
     }
 
-    /// Threads belonging to `project_id`, pinned first then newest activity first.
+    /// Reconciles `self.threads[lane]` when an `EntityView::Run` update arrives (even if a
+    /// hub build omits a paired `EntityView::Thread` frame or frames arrive out of order).
+    fn sync_thread_from_run(&mut self, lane: &LaneId, run_id: &RunId, run_status: RunStatus) {
+        let other_active = if matches!(run_status, RunStatus::Starting | RunStatus::Running) {
+            None
+        } else {
+            self.runs
+                .values()
+                .find(|other| {
+                    &other.lane == lane
+                        && &other.id != run_id
+                        && matches!(other.status, RunStatus::Starting | RunStatus::Running)
+                })
+                .map(|other| other.id.clone())
+        };
+        let Some(thread) = self.threads.get_mut(lane) else {
+            return;
+        };
+        if matches!(run_status, RunStatus::Starting | RunStatus::Running) {
+            thread.current_run = Some(run_id.clone());
+            if !matches!(
+                thread.status,
+                ThreadStatus::Archived | ThreadStatus::Waiting
+            ) {
+                thread.status = ThreadStatus::Running;
+            }
+            return;
+        }
+        let matches_current = thread.current_run.as_ref() == Some(run_id)
+            || (thread.current_run.is_none()
+                && matches!(thread.status, ThreadStatus::Running | ThreadStatus::Waiting));
+        if !matches_current {
+            return;
+        }
+        if let Some(active_id) = other_active {
+            thread.current_run = Some(active_id);
+            if !matches!(
+                thread.status,
+                ThreadStatus::Archived | ThreadStatus::Waiting
+            ) {
+                thread.status = ThreadStatus::Running;
+            }
+        } else {
+            thread.current_run = None;
+            if thread.status != ThreadStatus::Archived {
+                thread.status = if run_status == RunStatus::Interrupted {
+                    ThreadStatus::Interrupted
+                } else if thread.queued_inputs > 0 {
+                    ThreadStatus::Queued
+                } else {
+                    ThreadStatus::Idle
+                };
+            }
+        }
+    }
+
+    /// Active (non-archived) threads belonging to `project_id`, pinned first then newest activity first.
     pub fn threads_for_project(&self, project_id: &ProjectId) -> Vec<&ThreadView> {
         let mut list: Vec<&ThreadView> = self
             .threads
             .values()
-            .filter(|t| t.project_id.as_ref() == Some(project_id))
+            .filter(|t| {
+                t.project_id.as_ref() == Some(project_id) && t.status != ThreadStatus::Archived
+            })
             .collect();
         list.sort_by(|a, b| {
             b.pinned
@@ -866,6 +928,23 @@ impl ClientStore {
                     tb.cmp(&ta)
                 })
                 .then_with(|| a.id.cmp(&b.id))
+        });
+        list
+    }
+
+    /// Archived threads belonging to `project_id`, newest activity first.
+    pub fn archived_threads_for_project(&self, project_id: &ProjectId) -> Vec<&ThreadView> {
+        let mut list: Vec<&ThreadView> = self
+            .threads
+            .values()
+            .filter(|t| {
+                t.project_id.as_ref() == Some(project_id) && t.status == ThreadStatus::Archived
+            })
+            .collect();
+        list.sort_by(|a, b| {
+            let ta = a.last_item_at.unwrap_or(a.created_at);
+            let tb = b.last_item_at.unwrap_or(b.created_at);
+            tb.cmp(&ta).then_with(|| a.id.cmp(&b.id))
         });
         list
     }
@@ -1334,5 +1413,119 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(file_mode & 0o077, 0, "cache.json must be 0600");
+    }
+
+    #[test]
+    fn run_upsert_syncs_thread_running_and_idle_without_thread_frame() {
+        use ut_protocol::api::types::{AgentId, AgentSpec, Origin, OriginKind, RoleName};
+
+        let mut store = ClientStore::new(HubId::from("hub-sync"));
+        let lane = LaneId::from("th_sync");
+        let run_id = RunId::from("r_sync_1");
+        store.threads.insert(
+            lane.clone(),
+            ThreadView {
+                id: lane.clone(),
+                kind: ThreadKind::General,
+                domain: ut_protocol::api::types::Domain::Work,
+                title: Some("同步状态测试".into()),
+                project_id: Some(ProjectId::from("pj_1")),
+                role: RoleName::Main,
+                agent_override: None,
+                status: ThreadStatus::Idle,
+                pinned: false,
+                created_at: 1,
+                last_item_at: Some(1),
+                task_id: None,
+                workdir: None,
+                current_run: None,
+                queued_inputs: 0,
+                context_used: None,
+                context_size: None,
+                available_commands: Vec::new(),
+            },
+        );
+
+        let mk_run = |status: RunStatus| RunView {
+            id: run_id.clone(),
+            lane: lane.clone(),
+            status,
+            origin: Origin {
+                kind: OriginKind::Owner,
+                label: "owner@desktop".into(),
+            },
+            agent: AgentSpec {
+                agent: AgentId::from("agent"),
+                model: None,
+                thinking: None,
+            },
+            node: None,
+            epoch: None,
+            attempt: 1,
+            started_at: 10,
+            ended_at: (!matches!(status, RunStatus::Starting | RunStatus::Running)).then_some(20),
+            stop_reason: (status == RunStatus::Done).then(|| "end_turn".into()),
+            native_tools_unrestricted: false,
+        };
+
+        store.upsert_entity(EntityView::Run(mk_run(RunStatus::Running)));
+        let t = store.threads.get(&lane).unwrap();
+        assert_eq!(t.status, ThreadStatus::Running);
+        assert_eq!(t.current_run.as_ref(), Some(&run_id));
+
+        store.upsert_entity(EntityView::Run(mk_run(RunStatus::Done)));
+        let t = store.threads.get(&lane).unwrap();
+        assert_eq!(t.status, ThreadStatus::Idle);
+        assert_eq!(t.current_run, None);
+
+        store.upsert_entity(EntityView::Run(mk_run(RunStatus::Running)));
+        store.upsert_entity(EntityView::Run(mk_run(RunStatus::Interrupted)));
+        let t = store.threads.get(&lane).unwrap();
+        assert_eq!(t.status, ThreadStatus::Interrupted);
+        assert_eq!(t.current_run, None);
+    }
+
+    #[test]
+    fn threads_for_project_excludes_archived_and_lists_separately() {
+        use ut_protocol::api::types::RoleName;
+
+        let mut store = ClientStore::new(HubId::from("hub-arch"));
+        let pid = ProjectId::from("pj_a");
+        let mk_thread = |id: &str, status: ThreadStatus| ThreadView {
+            id: LaneId::from(id),
+            kind: ThreadKind::General,
+            domain: ut_protocol::api::types::Domain::Work,
+            title: Some(id.into()),
+            project_id: Some(pid.clone()),
+            role: RoleName::Main,
+            agent_override: None,
+            status,
+            pinned: false,
+            created_at: 1,
+            last_item_at: Some(2),
+            task_id: None,
+            workdir: None,
+            current_run: None,
+            queued_inputs: 0,
+            context_used: None,
+            context_size: None,
+            available_commands: Vec::new(),
+        };
+        store.threads.insert(
+            LaneId::from("th_active"),
+            mk_thread("th_active", ThreadStatus::Idle),
+        );
+        store.threads.insert(
+            LaneId::from("th_archived"),
+            mk_thread("th_archived", ThreadStatus::Archived),
+        );
+
+        let active = store.threads_for_project(&pid);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id.0, "th_active");
+
+        let archived = store.archived_threads_for_project(&pid);
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].id.0, "th_archived");
     }
 }

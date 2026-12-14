@@ -304,6 +304,27 @@ impl DesktopAppState {
                     (Some(PendingWriteAction::ResumeRun), _) => {
                         self.push_toast("已继续当前线程", ToastTone::Positive);
                     }
+                    (Some(PendingWriteAction::ArchiveThread { lane, archived }), _) => {
+                        if archived {
+                            self.open_threads.retain(|id| id != &lane);
+                            if self.active_lane == lane {
+                                let project_id = self
+                                    .session
+                                    .store
+                                    .threads
+                                    .get(&lane)
+                                    .and_then(|t| t.project_id.clone());
+                                if let Some(pid) = project_id {
+                                    self.open_project(pid, ProjectMode::Dossier);
+                                } else {
+                                    self.open_main_chat();
+                                }
+                            }
+                            self.push_toast("已归档线程", ToastTone::Positive);
+                        } else {
+                            self.push_toast("已恢复线程", ToastTone::Positive);
+                        }
+                    }
                     (
                         Some(PendingWriteAction::SaveOutboxEdit {
                             outbox_id,
@@ -662,6 +683,20 @@ impl DesktopAppState {
                 Some(PendingWriteAction::SetProjectGroup { .. }) => {
                     self.push_toast(
                         format!("设置项目分组失败：{}", error.message),
+                        ToastTone::Danger,
+                    );
+                }
+                Some(PendingWriteAction::ArchiveThread { archived, .. }) => {
+                    self.push_toast(
+                        format!(
+                            "{}失败：{}",
+                            if archived {
+                                "归档线程"
+                            } else {
+                                "恢复线程"
+                            },
+                            error.message
+                        ),
                         ToastTone::Danger,
                     );
                 }

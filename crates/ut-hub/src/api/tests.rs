@@ -2197,3 +2197,173 @@ fn norm_dir_folds_dots_and_separators() {
     assert_eq!(norm("C:\\work\\harbor\\"), "C:/work/harbor");
     assert_eq!(norm("rel/./x"), "rel/x");
 }
+
+#[tokio::test]
+async fn thread_archive_unarchive_guards_and_send_auto_unarchive() {
+    let h = hub().await;
+    let (mut c, _, _) = ready(&h).await;
+
+    // Main lane cannot be archived.
+    let e = error(
+        c.write(
+            "arch-main",
+            Command::ThreadUpdate {
+                lane: LaneId("console:main".into()),
+                title: None,
+                pinned: None,
+                archived: Some(true),
+            },
+        )
+        .await,
+    );
+    assert_eq!(e.code, ErrorCode::Forbidden);
+
+    // Create a general thread and archive it.
+    let ack = written(
+        c.write(
+            "arch-create",
+            Command::ThreadCreate {
+                project: None,
+                title: Some("Old Investigation".into()),
+                role: None,
+                agent: None,
+                workdir: None,
+                branch: None,
+                worktree: false,
+            },
+        )
+        .await,
+    );
+    let WriteResult::ThreadCreated { lane } = ack.result else {
+        panic!("{ack:?}")
+    };
+
+    // Active run blocks archiving.
+    exec(
+        &h.api,
+        format!(
+            "INSERT INTO runs(id, lane, attempt, origin_kind, origin_label, role, agent_json, status, started_at)
+             VALUES ('r_arch_busy', '{}', 0, 'owner', 'test', 'main', '{{\"agent\":\"a\"}}', 'running', 1);",
+            lane.0
+        ),
+    )
+    .await;
+    let busy = error(
+        c.write(
+            "arch-busy",
+            Command::ThreadUpdate {
+                lane: lane.clone(),
+                title: None,
+                pinned: None,
+                archived: Some(true),
+            },
+        )
+        .await,
+    );
+    assert_eq!(busy.code, ErrorCode::Conflict);
+
+    // Finish the run, then archive succeeds.
+    exec(
+        &h.api,
+        "UPDATE runs SET status = 'done', ended_at = 2 WHERE id = 'r_arch_busy';".to_string(),
+    )
+    .await;
+    written(
+        c.write(
+            "arch-ok",
+            Command::ThreadUpdate {
+                lane: lane.clone(),
+                title: None,
+                pinned: None,
+                archived: Some(true),
+            },
+        )
+        .await,
+    );
+    let Reply::Ok {
+        result: QueryResult::ThreadList(active_page),
+    } = c
+        .query(Query::ThreadList {
+            project: None,
+            archived: false,
+            before: None,
+            limit: None,
+        })
+        .await
+    else {
+        panic!()
+    };
+    assert!(active_page.threads.iter().all(|t| t.id != lane));
+    let Reply::Ok {
+        result: QueryResult::ThreadList(arch_page),
+    } = c
+        .query(Query::ThreadList {
+            project: None,
+            archived: true,
+            before: None,
+            limit: None,
+        })
+        .await
+    else {
+        panic!()
+    };
+    assert!(
+        arch_page
+            .threads
+            .iter()
+            .any(|t| t.id == lane && t.status == ThreadStatus::Archived)
+    );
+
+    // Unarchive restores Idle.
+    written(
+        c.write(
+            "unarch-ok",
+            Command::ThreadUpdate {
+                lane: lane.clone(),
+                title: None,
+                pinned: None,
+                archived: Some(false),
+            },
+        )
+        .await,
+    );
+    let Reply::Ok {
+        result: QueryResult::ThreadGet(restored),
+    } = c.query(Query::ThreadGet { lane: lane.clone() }).await
+    else {
+        panic!()
+    };
+    assert_eq!(restored.status, ThreadStatus::Idle);
+
+    // Re-archive, then sending a message automatically unarchives it.
+    written(
+        c.write(
+            "arch-again",
+            Command::ThreadUpdate {
+                lane: lane.clone(),
+                title: None,
+                pinned: None,
+                archived: Some(true),
+            },
+        )
+        .await,
+    );
+    written(
+        c.write(
+            "arch-send",
+            Command::ThreadSend {
+                lane: lane.clone(),
+                text: "重新继续这条线".into(),
+                attachments: Vec::new(),
+            },
+        )
+        .await,
+    );
+    let Reply::Ok {
+        result: QueryResult::ThreadGet(reopened),
+    } = c.query(Query::ThreadGet { lane }).await
+    else {
+        panic!()
+    };
+    assert_ne!(reopened.status, ThreadStatus::Archived);
+}
