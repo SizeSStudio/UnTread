@@ -2181,3 +2181,58 @@ fn thread_archive_hides_from_sidebar_and_restores_from_dossier() -> Result<(), S
     assert!(!app.screen().matches("id:dossier-archived-toggle")?);
     Ok(())
 }
+
+#[test]
+fn markdown_file_links_open_md_and_html_in_artifact_sidebar() -> Result<(), String> {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let md_path = dir.path().join("W50-draft.md");
+    let html_path = dir.path().join("summary.html");
+    std::fs::write(&md_path, "# W50 周报初稿\n\n点击 [摘要页](summary.html) 查看。").unwrap();
+    std::fs::write(&html_path, "<!doctype html><html><body><h1>周报视图</h1></body></html>")
+        .unwrap();
+
+    let mut app = start_desktop();
+    app.press("id:nav-main-chat")?;
+    app.type_text(
+        "id:composer-input",
+        &format!(
+            "请审阅 [W50-draft.md](file://{}#L1-L2) 与 [summary.html](file://{})",
+            md_path.display(),
+            html_path.display()
+        ),
+    )?;
+    app.submit("id:composer-input")?;
+
+    // Wait for the assistant echo with rendered Markdown links and file chips.
+    app.wait_for("text:W50-draft.md")?;
+    let chip = find_test_id(&app, "msg-file-").ok_or("a file chip under the reply")?;
+    app.wait_for(&format!("id:{chip} >> text:/^(MD|HTML) · /"))?;
+
+    // Clicking the Markdown link directly opens Markdown preview in `活页 · 产物与文件`.
+    app.press("W50-draft.md")?;
+    app.wait_for("id:file-preview-markdown")?;
+    app.wait_for("id:file-preview-name")?;
+    assert!(app.screen().shows("W50 周报初稿"));
+
+    // Clicking a relative HTML link inside the previewed Markdown opens the WebView preview!
+    app.press("摘要页")?;
+    app.wait_for("id:inspector-html-webview")?;
+    app.wait_for("id:file-preview-name")?;
+    assert!(app.screen().shows("summary.html"));
+    assert!(height_of(&app, "id:inspector-html-webview")? >= 280.0);
+
+    // Composer `产物` toggle closes and re-opens `活页 · 产物与文件`.
+    app.press("id:toggle-files-panel-btn")?;
+    assert!(!app.screen().matches("id:right-inspector")?);
+    app.press("id:toggle-files-panel-btn")?;
+    app.wait_for("id:files-tab")?;
+
+    // When `活页` is displaying an Event / Outbox card, the header shortcut switches back to `产物与文件`.
+    app.press("id:nav-today")?;
+    app.wait_for("供应商来电：询问月底对账口径")?;
+    app.press("供应商来电：询问月底对账口径")?;
+    app.wait_for("id:inspector-switch-files-btn")?;
+    app.press("id:inspector-switch-files-btn")?;
+    app.wait_for("id:files-tab")?;
+    Ok(())
+}

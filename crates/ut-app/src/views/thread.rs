@@ -6,9 +6,9 @@
 use nsh_core::{element::ScrollEvent, prelude::*};
 use ut_client::app_state::format_clock;
 use ut_client::app_state::{
-    AGENT_PRESET_DEFAULT, AgentModelGroup, DesktopAppState, FailedUnsentMessage, InspectorState,
-    SourceFilter, SourceStackItem, THINKING_DEFAULT, ThreadArtifactTab, agent_spec_label,
-    agent_spec_value, thinking_label,
+    AGENT_PRESET_DEFAULT, AgentModelGroup, DesktopAppState, FailedUnsentMessage, FileKind,
+    InspectorState, SourceFilter, SourceStackItem, THINKING_DEFAULT, ThreadArtifactTab,
+    agent_spec_label, agent_spec_value, thinking_label,
 };
 use ut_client::diff_parser::extract_html_paths;
 use ut_client::store::OPTIMISTIC_ITEM_PREFIX;
@@ -305,14 +305,24 @@ fn html_artifacts_bar(store: AppStore, item: ReadSignal<TimelineItem>) -> impl I
                             format!("在活页预览 {path_val}"),
                             false,
                             || false,
-                            move || store.open_html_artifact_inspector(path_preview.clone()),
+                            move || {
+                                let target = store
+                                    .read_untracked(|app| app.resolve_local_file(&path_preview))
+                                    .unwrap_or_else(|| path_preview.clone());
+                                store.open_html_artifact_inspector(target);
+                            },
                         ))
                         .child(quiet_button(
                             &browser_btn_id,
                             "外部浏览器",
                             || false,
                             || false,
-                            move || store.open_html_in_browser(path_browser.clone()),
+                            move || {
+                                let target = store
+                                    .read_untracked(|app| app.resolve_local_file(&path_browser))
+                                    .unwrap_or_else(|| path_browser.clone());
+                                store.open_html_in_browser(target);
+                            },
                         ))
                 },
             ))
@@ -547,9 +557,10 @@ pub(crate) fn timeline_item_card(
                     |(raw, _): &(String, String)| raw.clone(),
                     move |pair, idx| {
                         let (raw, abs) = pair.get_untracked();
+                        let badge = FileKind::of(std::path::Path::new(&abs)).badge();
                         chip_button(
                             &format!("{prefix}-{}", idx.get_untracked()),
-                            tidy_paths(&raw),
+                            format!("{badge} · {}", tidy_paths(&raw)),
                             || false,
                             move || store.open_file_in_inspector(abs.clone()),
                         )
@@ -802,6 +813,14 @@ fn thinking_menu_options(levels: &[String], current: Option<&str>) -> Vec<MenuOp
 /// Bottom bar, left: attach, agent / model picker, `进度`, `Diff`, and `继续本轮` only when a turn
 /// was cut off (v8 `renderFloatingComposer`).
 fn composer_left_bar(store: AppStore) -> impl IntoElement {
+    let files_open = computed(move || {
+        store.read(|app| {
+            matches!(
+                app.inspector,
+                Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Files))
+            )
+        })
+    });
     let progress_open = computed(move || {
         store.read(|app| {
             matches!(
@@ -904,6 +923,16 @@ fn composer_left_bar(store: AppStore) -> impl IntoElement {
             move |v: &str| store.set_active_thread_thinking(v),
         ))
         .child(view().w(px(1.0)).h(px(14.0)).mx_0p5().bg(ui::border_color))
+        .child(icon_label_button(
+            "toggle-files-panel-btn",
+            Icon::Folder,
+            "产物",
+            "在右侧活页查看本线程产物与文件（⌘\\）",
+            ButtonTone::Quiet,
+            move || files_open.get(),
+            || false,
+            move || store.toggle_files_panel(),
+        ))
         .child(icon_label_button(
             "toggle-progress-btn",
             Icon::Pulse,

@@ -831,6 +831,7 @@ const EVENT_PUMP_PERIOD: std::time::Duration = std::time::Duration::from_millis(
 /// Root workbench view mounted inside the desktop window.
 pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
     let store = AppStore::startup(show_demo_controls);
+    provide_context(store);
     // The event pump (#356): inbound frames and write receipts, plus drops and redials on a live link.
     // Each run only drains channels, so it never blocks the UI thread. nsh tasks are detached: this
     // runs until the workbench (its owner) goes away.

@@ -3,12 +3,13 @@
 //! Splits completed top-level Markdown blocks from the active tail so completed blocks stay
 //! untouched while only the trailing block is healed (`ut_client::markdown_stream`) and re-parsed.
 
-use nsh_base::{MarkdownOptions, TextViewPart, TextViewParts, text_view, theme};
+use nsh_base::{MarkdownOptions, TextViewLinkPressEvent, TextViewPart, TextViewParts, text_view, theme};
 use nsh_core::{element::StyleRefinement, prelude::*};
 use ut_client::markdown_stream::{
     MdSegment, heal_streaming_markdown, split_fenced_code, split_stable_and_tail,
 };
 
+use crate::store::AppStore;
 use super::controls::quiet_button;
 
 fn chat_parts() -> TextViewParts {
@@ -42,7 +43,9 @@ fn chat_parts() -> TextViewParts {
 fn single_text_view(
     markdown: impl Fn() -> Option<SharedString> + 'static,
     streaming: impl Fn() -> bool + Copy + 'static,
+    base_file: Option<impl Fn() -> Option<String> + Copy + 'static>,
 ) -> impl IntoElement {
+    let store = use_context::<AppStore>();
     text_view()
         .markdown(markdown)
         .options(move || MarkdownOptions {
@@ -51,6 +54,12 @@ fn single_text_view(
         })
         .selectable(true)
         .code_block_scrollbar(false)
+        .on_link_press(move |event: &TextViewLinkPressEvent| {
+            if let Some(store) = store {
+                let base = base_file.and_then(|f| f());
+                store.open_markdown_link(event.url.to_string(), base);
+            }
+        })
         .gap_2()
         .text_size(px(15.5))
         .line_height(px(24.0))
@@ -65,6 +74,16 @@ fn single_text_view(
 pub fn streaming_markdown_view(
     raw_md: impl Fn() -> String + Copy + 'static,
     streaming: impl Fn() -> bool + Copy + 'static,
+) -> impl IntoElement {
+    streaming_markdown_view_with_base(raw_md, streaming, || None)
+}
+
+/// Like [`streaming_markdown_view`], resolving relative Markdown links against `base_file` (used
+/// when previewing a local `.md` document in `活页 · 产物与文件`).
+pub fn streaming_markdown_view_with_base(
+    raw_md: impl Fn() -> String + Copy + 'static,
+    streaming: impl Fn() -> bool + Copy + 'static,
+    base_file: impl Fn() -> Option<String> + Copy + 'static,
 ) -> impl IntoElement {
     provide_context(chat_parts());
 
@@ -98,11 +117,11 @@ pub fn streaming_markdown_view(
         .gap_2()
         .child(when(
             move || !stable_prefix.with(|s| s.is_empty()),
-            move || single_text_view(move || Some(stable_prefix.get()), || false),
+            move || single_text_view(move || Some(stable_prefix.get()), || false, Some(base_file)),
         ))
         .child(when(
             move || !active_tail.with(|s| s.is_empty()),
-            move || single_text_view(move || Some(active_tail.get()), streaming),
+            move || single_text_view(move || Some(active_tail.get()), streaming, Some(base_file)),
         ))
 }
 
@@ -154,7 +173,11 @@ fn code_block(
                     move || on_copy(code.clone()),
                 )),
         )
-        .child(single_text_view(move || Some(block.clone()), || false))
+        .child(single_text_view(
+            move || Some(block.clone()),
+            || false,
+            None::<fn() -> Option<String>>,
+        ))
 }
 
 /// [`streaming_markdown_view`] whose settled fenced code blocks get a language strip with a
@@ -202,7 +225,12 @@ pub fn markdown_with_code_copy(
                 match seg {
                     MdSegment::Prose(md) => {
                         let md = SharedString::from(md);
-                        single_text_view(move || Some(md.clone()), || false).into_element()
+                        single_text_view(
+                            move || Some(md.clone()),
+                            || false,
+                            None::<fn() -> Option<String>>,
+                        )
+                        .into_element()
                     }
                     MdSegment::Code { lang, code, block } => {
                         code_block(&test_key, i, lang, code, block, on_copy).into_element()
@@ -212,6 +240,12 @@ pub fn markdown_with_code_copy(
         ))
         .child(when(
             move || !active_tail.with(|s| s.is_empty()),
-            move || single_text_view(move || Some(active_tail.get()), streaming),
+            move || {
+                single_text_view(
+                    move || Some(active_tail.get()),
+                    streaming,
+                    None::<fn() -> Option<String>>,
+                )
+            },
         ))
 }

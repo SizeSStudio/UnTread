@@ -15,7 +15,7 @@ use crate::ui::{
         quiet_button_with_tooltip, section_label, text_field,
     },
     icons::{Icon, icon},
-    markdown::streaming_markdown_view,
+    markdown::streaming_markdown_view_with_base,
     webview::html_artifact_webview,
 };
 
@@ -182,7 +182,21 @@ fn files_list(store: AppStore) -> impl IntoElement {
                 },
             ))
             // 2. Directory browser.
-            .child(section_label("工作区文件"))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(section_label("工作区文件"))
+                    .child(quiet_button(
+                        "files-pick-local-btn",
+                        "打开本机文件…",
+                        || false,
+                        || false,
+                        move || store.pick_and_preview_file(),
+                    )),
+            )
             // Quick jumps between this context's (or every project's) local directories.
             .child(when(
                 move || roots.with(|r| r.len() > 1 || (r.len() == 1 && !has_root.get())),
@@ -528,34 +542,59 @@ fn file_preview(store: AppStore) -> impl IntoElement {
         .child(when(
             move || matches!(body.get(), Some(PreviewBody::Html(_))),
             move || {
-                // Keyed by `刷新`'s tick so the page reloads.
+                // Keyed by `(path, reload_tick)` so switching HTML files or pressing `刷新` reloads cleanly.
                 let page = computed(move || {
                     let tick = store.read(|app| app.artifact_browser.reload_tick);
-                    vec![tick]
+                    vec![(path(), tick)]
                 });
-                scroll().horizontal().flex_1().child(
-                    view()
-                        .h_full()
-                        .min_h(px(420.0))
-                        .w(move || -> Length {
-                            match viewport.get().width() {
-                                Some(w) => px(w).into(),
-                                None => relative(1.0).into(),
-                            }
-                        })
-                        .child(each(
-                            page,
-                            |t: &u64| t.to_string(),
-                            move |_, _| {
-                                html_artifact_webview(move || {
-                                    body.with(|b| match b {
-                                        Some(PreviewBody::Html(h)) => h.clone(),
-                                        _ => String::new(),
-                                    })
-                                })
-                            },
-                        )),
-                )
+                let fixed_width = computed(move || viewport.get().width());
+                view()
+                    .flex_1()
+                    .min_h(px(420.0))
+                    .child(when(
+                        move || fixed_width.get().is_none(),
+                        move || {
+                            view()
+                                .flex_1()
+                                .w_full()
+                                .min_h(px(420.0))
+                                .child(each(
+                                    page,
+                                    |(p, t): &(String, u64)| format!("{p}#{t}"),
+                                    move |_, _| {
+                                        html_artifact_webview(move || {
+                                            body.with(|b| match b {
+                                                Some(PreviewBody::Html(h)) => h.clone(),
+                                                _ => String::new(),
+                                            })
+                                        })
+                                    },
+                                ))
+                        },
+                    ))
+                    .child(when(
+                        move || fixed_width.get().is_some(),
+                        move || {
+                            scroll().horizontal().flex_1().child(
+                                view()
+                                    .h_full()
+                                    .min_h(px(420.0))
+                                    .w(move || px(fixed_width.get().unwrap_or(1280.0)))
+                                    .child(each(
+                                        page,
+                                        |(p, t): &(String, u64)| format!("{p}#{t}"),
+                                        move |_, _| {
+                                            html_artifact_webview(move || {
+                                                body.with(|b| match b {
+                                                    Some(PreviewBody::Html(h)) => h.clone(),
+                                                    _ => String::new(),
+                                                })
+                                            })
+                                        },
+                                    )),
+                            )
+                        },
+                    ))
             },
         ))
         .child(when(
@@ -564,7 +603,7 @@ fn file_preview(store: AppStore) -> impl IntoElement {
                 scroll()
                     .test_id("file-preview-markdown")
                     .flex_1()
-                    .child(view().pr_2().child(streaming_markdown_view(
+                    .child(view().pr_2().child(streaming_markdown_view_with_base(
                         move || {
                             body.with(|b| match b {
                                 Some(PreviewBody::Markdown { text, .. }) => text.clone(),
@@ -572,6 +611,7 @@ fn file_preview(store: AppStore) -> impl IntoElement {
                             })
                         },
                         || false,
+                        move || preview.with(|p| p.as_ref().map(|p| p.path.clone())),
                     )))
             },
         ))
