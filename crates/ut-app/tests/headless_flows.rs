@@ -120,16 +120,10 @@ fn main_chat_renders_and_submits_message_via_fake_hub() -> Result<(), String> {
     app.wait_for("text:/5 件事等你定夺/")?;
     assert!(!app.screen().matches("id:composer-input")?);
 
-    // Switch to independent `主对话` route.
+    // Switch to independent `主对话` route (clean stream without unrelated project source-stack clutter).
     app.press("id:nav-main-chat")?;
     app.wait_for("text:/当前共 5 项等你/")?;
-    app.wait_for("id:source-stack")?;
-    app.wait_for("text:/4 个来源 · KB / 消息 / 文件/")?;
-    app.press("id:source-stack-toggle")?;
-    app.wait_for("id:source-filter-all")?;
-    app.press("id:source-filter-messages")?;
-    app.press("id:source-stack-toggle")?;
-    assert!(!app.screen().matches("id:source-filter-all")?);
+    assert!(!app.screen().matches("id:source-stack")?);
     assert!(!app.screen().enabled("id:composer-send")?);
 
     app.type_text("id:composer-input", "帮我复核今天的排班状态")?;
@@ -2434,5 +2428,46 @@ fn create_project_modal_creates_project_in_selected_group_without_preexisting_di
     app.press("id:create-project-submit-btn")?;
     assert!(!app.screen().matches("id:create-project-modal")?);
     app.wait_for("六爻工具线")?;
+    Ok(())
+}
+
+#[test]
+fn thread_hides_code_file_chips_and_opens_pasted_html_site_in_inspector() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let rs_path = dir.path().join("mod.rs");
+    let html_path = dir.path().join("index.html");
+    std::fs::write(&rs_path, "pub fn demo() {}").map_err(|e| e.to_string())?;
+    std::fs::write(dir.path().join("styles.css"), "body { color: #111; }")
+        .map_err(|e| e.to_string())?;
+    std::fs::write(
+        &html_path,
+        "<!doctype html><html><head><link rel=\"stylesheet\" href=\"styles.css\"></head><body><h1>战略页</h1></body></html>",
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut app = start_desktop();
+    app.press("id:nav-main-chat")?;
+    app.type_text(
+        "id:composer-input",
+        &format!(
+            "代码在 {} ，页面在 file://{}",
+            rs_path.display(),
+            html_path.display()
+        ),
+    )?;
+    app.submit("id:composer-input")?;
+
+    // Only the non-code HTML artifact renders as a compact basename chip (`HTML · index.html`);
+    // `.rs` code paths are suppressed from message chips and no unrelated `source-stack` appears.
+    app.wait_for("text:HTML · index.html")?;
+    assert!(!app.screen().shows("代码 · "));
+    assert!(!app.screen().matches("id:source-stack")?);
+
+    // Clicking the user's pasted `file://...index.html` chip opens it inside `活页` WebView.
+    let user_chip = find_test_id(&app, "user-file-").ok_or("a compact file chip on user bubble")?;
+    app.press(&format!("id:{user_chip}"))?;
+    app.wait_for("id:inspector-html-webview")?;
+    app.wait_for("id:file-preview-name")?;
+    assert!(app.screen().shows("index.html"));
     Ok(())
 }

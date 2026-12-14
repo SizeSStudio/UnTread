@@ -985,7 +985,8 @@ pub use folio::{
 mod artifacts;
 pub use artifacts::{
     ArtifactBrowser, FileEntry, FileKind, FilePreview, HtmlViewport, PREVIEW_TEXT_LIMIT,
-    PreviewBody, extract_path_mentions, list_dir, read_preview, resolve_mention,
+    PreviewBody, extract_path_mentions, list_dir, normalize_file_target, read_preview,
+    resolve_mention,
 };
 mod model_catalog;
 pub use model_catalog::{

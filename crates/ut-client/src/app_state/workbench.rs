@@ -773,16 +773,25 @@ impl DesktopAppState {
     /// no symlink target outside `.html`/`.htm`, no JS bridge injection) into the right-hand `活页`
     /// inspector for `nsh_core::element::host::web_view_html` rendering (D26).
     pub fn open_html_artifact_inspector(&mut self, path: String) {
-        let tab = match read_local_html_preview(&path) {
+        let normalized = if path
+            .trim()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+        {
+            normalize_file_target(&path).unwrap_or(path)
+        } else {
+            path
+        };
+        let tab = match read_local_html_preview(&normalized) {
             Ok(html) => ThreadArtifactTab::HtmlPreview {
-                path,
+                path: normalized,
                 html: Some(html),
                 error: None,
             },
             Err(err) => {
                 self.push_toast(err.clone(), ToastTone::Danger);
                 ThreadArtifactTab::HtmlPreview {
-                    path,
+                    path: normalized,
                     html: None,
                     error: Some(err),
                 }
