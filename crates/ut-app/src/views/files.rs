@@ -18,7 +18,7 @@ use crate::ui::{
     },
     icons::{Icon, icon},
     markdown::streaming_markdown_view_with_base,
-    webview::html_artifact_webview,
+    webview::html_artifact_webview_for_path,
 };
 
 fn human_size(bytes: u64) -> String {
@@ -609,13 +609,18 @@ fn file_preview(store: AppStore) -> impl IntoElement {
                             view().flex_1().w_full().min_h(px(420.0)).child(each(
                                 page,
                                 |(p, t): &(String, u64)| format!("{p}#{t}"),
-                                move |_, _| {
-                                    html_artifact_webview(move || {
-                                        body.with(|b| match b {
-                                            Some(PreviewBody::Html(h)) => h.clone(),
-                                            _ => String::new(),
-                                        })
-                                    })
+                                move |entry, _| {
+                                    let (file_path, tick) = entry.get_untracked();
+                                    html_artifact_webview_for_path(
+                                        Some(file_path),
+                                        Some(tick),
+                                        move || {
+                                            body.with(|b| match b {
+                                                Some(PreviewBody::Html(h)) => h.clone(),
+                                                _ => String::new(),
+                                            })
+                                        },
+                                    )
                                 },
                             ))
                         },
@@ -631,13 +636,18 @@ fn file_preview(store: AppStore) -> impl IntoElement {
                                     .child(each(
                                         page,
                                         |(p, t): &(String, u64)| format!("{p}#{t}"),
-                                        move |_, _| {
-                                            html_artifact_webview(move || {
-                                                body.with(|b| match b {
-                                                    Some(PreviewBody::Html(h)) => h.clone(),
-                                                    _ => String::new(),
-                                                })
-                                            })
+                                        move |entry, _| {
+                                            let (file_path, tick) = entry.get_untracked();
+                                            html_artifact_webview_for_path(
+                                                Some(file_path),
+                                                Some(tick),
+                                                move || {
+                                                    body.with(|b| match b {
+                                                        Some(PreviewBody::Html(h)) => h.clone(),
+                                                        _ => String::new(),
+                                                    })
+                                                },
+                                            )
                                         },
                                     )),
                             )

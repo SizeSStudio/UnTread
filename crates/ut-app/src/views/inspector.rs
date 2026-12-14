@@ -37,7 +37,7 @@ use crate::ui::{
     diff::code_diff_view,
     icons::Icon,
     markdown::streaming_markdown_view,
-    webview::html_artifact_webview,
+    webview::html_artifact_webview_for_path,
 };
 use crate::views::files::files_tab_body;
 use crate::views::waiting::approval_detail_card;
@@ -1303,7 +1303,19 @@ fn thread_artifact_inspector_body(store: AppStore) -> impl IntoElement {
                     .child(when(
                         move || html_content.with(Option::is_some),
                         move || {
-                            html_artifact_webview(move || html_content.get().unwrap_or_default())
+                            let pages = computed(move || vec![html_path.get()]);
+                            view().flex_1().min_h(px(280.0)).child(each(
+                                pages,
+                                |p: &String| p.clone(),
+                                move |p_sig, _| {
+                                    let p = p_sig.get_untracked();
+                                    html_artifact_webview_for_path(
+                                        (!p.is_empty()).then_some(p),
+                                        None,
+                                        move || html_content.get().unwrap_or_default(),
+                                    )
+                                },
+                            ))
                         },
                     ))
                     .child(when(

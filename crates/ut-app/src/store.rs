@@ -581,14 +581,6 @@ impl AppStore {
         });
     }
 
-    pub(crate) fn toggle_source_stack(self) {
-        self.mutate(DesktopAppState::toggle_source_stack);
-    }
-
-    pub(crate) fn set_source_filter(self, filter: ut_client::app_state::SourceFilter) {
-        self.mutate(|app| app.set_source_filter(filter));
-    }
-
     // ---------------------------------------------------------------- ⌘K command palette & toast
 
     pub(crate) fn open_command_palette(self) {

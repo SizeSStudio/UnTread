@@ -382,7 +382,7 @@ fn percent_decode(raw: &str) -> String {
 /// Strips a `file://` / `file://localhost` prefix, `#L10-L20` / `#anchor` fragment, `:line[:col]`
 /// suffix, and `%XX` escapes into a local path candidate. Rejects remote hosts, non-file URL
 /// schemes, control characters, UNC shares, and `..` traversal.
-fn normalize_file_target(raw: &str) -> Option<String> {
+pub fn normalize_file_target(raw: &str) -> Option<String> {
     let mut s = raw.trim();
     if s.is_empty() || s.chars().any(char::is_control) {
         return None;

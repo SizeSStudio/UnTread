@@ -7,8 +7,8 @@ use nsh_core::{element::ScrollEvent, platform::Os, prelude::*};
 use ut_client::app_state::format_clock;
 use ut_client::app_state::{
     AGENT_PRESET_DEFAULT, AgentModelGroup, DesktopAppState, FailedUnsentMessage, FileKind,
-    InspectorState, SourceFilter, SourceStackItem, THINKING_DEFAULT, ThreadArtifactTab,
-    agent_spec_label, agent_spec_value, thinking_label,
+    InspectorState, THINKING_DEFAULT, ThreadArtifactTab, agent_spec_label, agent_spec_value,
+    thinking_label,
 };
 use ut_client::diff_parser::extract_html_paths;
 use ut_client::store::OPTIMISTIC_ITEM_PREFIX;
@@ -330,6 +330,56 @@ fn html_artifacts_bar(store: AppStore, item: ReadSignal<TimelineItem>) -> impl I
     )
 }
 
+/// Compact chip label for a local artifact mentioned in a message: basename by default, adding the
+/// parent folder name only when two chips in the same message share a basename.
+fn compact_artifact_label(abs: &str, all_abs: &[String]) -> String {
+    let p = std::path::Path::new(abs);
+    let name = p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(abs);
+    let duplicate = all_abs
+        .iter()
+        .filter(|other| {
+            std::path::Path::new(other.as_str())
+                .file_name()
+                .and_then(|s| s.to_str())
+                == Some(name)
+        })
+        .count()
+        > 1;
+    if duplicate
+        && let Some(parent) = p
+            .parent()
+            .and_then(|d| d.file_name())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+    {
+        return format!("{parent}/{name}");
+    }
+    name.to_owned()
+}
+
+/// Keeps only non-code deliverable artifacts (HTML, Markdown, images, PDF, etc.) as message chips,
+/// consistent with `产物与文件`'s default code filter. Code links inside Markdown remain clickable.
+fn message_artifact_chips(app: &DesktopAppState, body: &str) -> Vec<(String, String)> {
+    let items: Vec<(String, String)> = app
+        .local_file_mentions(body, 6)
+        .into_iter()
+        .filter(|(_, abs)| !FileKind::of(std::path::Path::new(abs)).is_code())
+        .collect();
+    let all_abs: Vec<String> = items.iter().map(|(_, abs)| abs.clone()).collect();
+    items
+        .into_iter()
+        .map(|(_, abs)| {
+            let badge = FileKind::of(std::path::Path::new(&abs)).badge();
+            let short = compact_artifact_label(&abs, &all_abs);
+            (format!("{badge} · {short}"), abs)
+        })
+        .collect()
+}
+
 /// Renders one timeline item in Direction A v8 quiet editorial styling.
 pub(crate) fn timeline_item_card(
     store: AppStore,
@@ -367,6 +417,11 @@ pub(crate) fn timeline_item_card(
         // The owner's own message: right-aligned, warm tint, hairline border, clock under it.
         // Never dropped; an optimistic one (not yet on the hub) says `发送中`.
         let msg_id = format!("user-msg-{}", item.get_untracked().id.0);
+        let user_file_prefix = format!("user-file-{}", item.get_untracked().id.0);
+        let user_files = computed(move || {
+            let body = item.with(|i| i.text.clone().unwrap_or_default());
+            store.read(|app| message_artifact_chips(app, &body))
+        });
         let sending = move || item.with(|i| i.id.0.starts_with(OPTIMISTIC_ITEM_PREFIX));
         let failed = move || item.with(|i| i.status == ItemStatus::Failed);
         let clock = move || {
@@ -405,6 +460,25 @@ pub(crate) fn timeline_item_card(
                             .text_sm()
                             .line_height(px(22.0))
                             .text_color(ui::fg)
+                        },
+                    ))
+                    .child(when(
+                        move || user_files.with(|f| !f.is_empty()),
+                        move || {
+                            let prefix = user_file_prefix.clone();
+                            view().flex_row().flex_wrap().gap_1p5().child(each(
+                                user_files,
+                                |(_, abs): &(String, String)| abs.clone(),
+                                move |pair, idx| {
+                                    let (label, abs) = pair.get_untracked();
+                                    chip_button(
+                                        &format!("{prefix}-{}", idx.get_untracked()),
+                                        label,
+                                        || false,
+                                        move || store.open_file_in_inspector(abs.clone()),
+                                    )
+                                },
+                            ))
                         },
                     ))
                     .child(when(
@@ -494,10 +568,10 @@ pub(crate) fn timeline_item_card(
     let copy_id = format!("msg-copy-{item_key}");
     let file_prefix = format!("msg-file-{item_key}");
     let has_text = move || item.with(|i| i.text.as_ref().is_some_and(|t| !t.is_empty()));
-    // Files the message names that exist here: one click opens them in the `活页`.
+    // Non-code deliverable artifacts named in the reply: compact chips open them in the `活页`.
     let named_files = computed(move || {
         let body = item.with(|i| i.text.clone().unwrap_or_default());
-        store.read(|app| app.local_file_mentions(&body, 6))
+        store.read(|app| message_artifact_chips(app, &body))
     });
     view()
         .py_2()
@@ -554,13 +628,12 @@ pub(crate) fn timeline_item_card(
                 let prefix = file_prefix.clone();
                 view().flex_row().flex_wrap().gap_1p5().child(each(
                     named_files,
-                    |(raw, _): &(String, String)| raw.clone(),
+                    |(_, abs): &(String, String)| abs.clone(),
                     move |pair, idx| {
-                        let (raw, abs) = pair.get_untracked();
-                        let badge = FileKind::of(std::path::Path::new(&abs)).badge();
+                        let (label, abs) = pair.get_untracked();
                         chip_button(
                             &format!("{prefix}-{}", idx.get_untracked()),
-                            format!("{badge} · {}", tidy_paths(&raw)),
+                            label,
                             || false,
                             move || store.open_file_in_inspector(abs.clone()),
                         )
@@ -657,93 +730,6 @@ fn failed_unsent_card(store: AppStore, entry: ReadSignal<FailedUnsentMessage>) -
                     },
                     false,
                 )
-            },
-        ))
-}
-
-pub(crate) fn source_stack_view(
-    store: AppStore,
-    items: Memo<Vec<SourceStackItem>>,
-    expanded: Memo<bool>,
-    filter: Memo<SourceFilter>,
-) -> impl IntoElement {
-    view()
-        .test_id("source-stack")
-        .gap_2()
-        .child(quiet_button(
-            "source-stack-toggle",
-            move || {
-                SharedString::from(format!(
-                    "{} 个来源 · KB / 消息 / 文件",
-                    items.with(Vec::len)
-                ))
-            },
-            move || expanded.get(),
-            || false,
-            move || store.toggle_source_stack(),
-        ))
-        .child(when(
-            move || expanded.get(),
-            move || {
-                view()
-                    .gap_2()
-                    .child(
-                        view()
-                            .flex_row()
-                            .gap_1p5()
-                            .child(chip_button(
-                                "source-filter-all",
-                                SourceFilter::All.label(),
-                                move || filter.get() == SourceFilter::All,
-                                move || store.set_source_filter(SourceFilter::All),
-                            ))
-                            .child(chip_button(
-                                "source-filter-kb",
-                                SourceFilter::KnowledgeBase.label(),
-                                move || filter.get() == SourceFilter::KnowledgeBase,
-                                move || store.set_source_filter(SourceFilter::KnowledgeBase),
-                            ))
-                            .child(chip_button(
-                                "source-filter-messages",
-                                SourceFilter::Messages.label(),
-                                move || filter.get() == SourceFilter::Messages,
-                                move || store.set_source_filter(SourceFilter::Messages),
-                            ))
-                            .child(chip_button(
-                                "source-filter-files",
-                                SourceFilter::Files.label(),
-                                move || filter.get() == SourceFilter::Files,
-                                move || store.set_source_filter(SourceFilter::Files),
-                            )),
-                    )
-                    .child(each(
-                        items,
-                        |i: &SourceStackItem| i.id.clone(),
-                        |i_sig, _| {
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .border_b_1()
-                                .border_color(ui::border_color)
-                                .child(
-                                    text(move || {
-                                        i_sig.with(|i| {
-                                            SharedString::from(format!("{} · {}", i.title, i.kind))
-                                        })
-                                    })
-                                    .text_xs()
-                                    .text_color(ui::fg),
-                                )
-                                .child(
-                                    text(move || {
-                                        i_sig.with(|i| SharedString::from(i.detail.clone()))
-                                    })
-                                    .text_xs()
-                                    .text_color(ui::muted_fg),
-                                )
-                        },
-                    ))
             },
         ))
 }
@@ -1219,10 +1205,6 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
     });
     let unsent_items =
         computed(move || store.read(|app| app.failed_unsent_for_lane(&app.active_lane).to_vec()));
-    let source_items =
-        computed(move || store.read(|app| app.filtered_source_stack_for_active_context()));
-    let source_expanded = computed(move || store.read(|app| app.source_stack_expanded));
-    let source_filter = computed(move || store.read(|app| app.source_filter));
     let is_running = computed(move || {
         store.read(|app| {
             app.active_thread()
@@ -1335,12 +1317,6 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                         unsent_items,
                         |e: &FailedUnsentMessage| e.id.to_string(),
                         move |entry, _| failed_unsent_card(store, entry),
-                    ))
-                    .child(source_stack_view(
-                        store,
-                        source_items,
-                        source_expanded,
-                        source_filter,
                     )),
             ),
         );
