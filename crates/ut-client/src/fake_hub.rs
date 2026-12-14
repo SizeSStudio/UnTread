@@ -2913,6 +2913,57 @@ impl FakeHub {
                 events.extend(self.sync_waiting_events());
                 Ok((WriteResult::Done, None))
             }
+            Command::OutboxDiscard { outbox } => {
+                let Some(ob_snap) = self.outbox.get(&outbox).cloned() else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该发件箱草稿"));
+                };
+                if matches!(ob_snap.status, OutboxStatus::Sent | OutboxStatus::Sending) {
+                    return Err(Box::new(ApiError {
+                        code: ErrorCode::Conflict,
+                        message: "该消息已在发送或已发出，无法删除".to_owned(),
+                        latest: Some(EntityView::Outbox(ob_snap)),
+                    }));
+                }
+                if ob_snap.status == OutboxStatus::Rejected {
+                    return Ok((WriteResult::Done, None));
+                }
+                let ts = self.now_ms + 1;
+                self.now_ms = ts;
+                if let Some(ob) = self.outbox.get_mut(&outbox) {
+                    ob.status = OutboxStatus::Rejected;
+                    ob.error = Some(DeliveryError {
+                        reason: "本人删除待发消息".to_owned(),
+                        action_hint: None,
+                    });
+                    ob.updated_at = ts;
+                    let cloned = ob.clone();
+                    events.push(self.emit_durable(Change::Upsert {
+                        data: Box::new(EntityView::Outbox(cloned)),
+                    }));
+                }
+                let linked_approvals: Vec<ApprovalId> = self
+                    .approvals
+                    .values()
+                    .filter(|a| {
+                        a.status == ApprovalStatus::Pending
+                            && (a.outbox_id.as_ref() == Some(&outbox)
+                                || ob_snap.approval_id.as_ref() == Some(&a.id))
+                    })
+                    .map(|a| a.id.clone())
+                    .collect();
+                for aid in linked_approvals {
+                    if let Some(ap) = self.approvals.get_mut(&aid) {
+                        ap.status = ApprovalStatus::Rejected;
+                        ap.decided_at = Some(ts);
+                        let cloned = ap.clone();
+                        events.push(self.emit_durable(Change::Upsert {
+                            data: Box::new(EntityView::Approval(cloned)),
+                        }));
+                    }
+                }
+                events.extend(self.sync_waiting_events());
+                Ok((WriteResult::Done, None))
+            }
             Command::ProjectAdd { path, node } => {
                 let id = ProjectId(format!("proj_{}", self.alloc_id()));
                 let name = path

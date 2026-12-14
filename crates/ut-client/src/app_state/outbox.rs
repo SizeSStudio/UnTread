@@ -336,4 +336,77 @@ impl DesktopAppState {
             }
         }
     }
+
+    /// True if an `OutboxDiscard` for `outbox_id` is currently queued or in flight.
+    pub fn is_outbox_discard_busy(&self, outbox_id: &OutboxId) -> bool {
+        self.session
+            .write_queue
+            .has_active_outbox_discard(outbox_id)
+    }
+
+    /// True when `outbox_id` is an unsent outbox draft that can be deleted/discarded directly.
+    pub fn can_discard_outbox(&self, outbox_id: &OutboxId) -> bool {
+        if self.is_unpaired()
+            || self.is_outbox_discard_busy(outbox_id)
+            || self.outbox_ai_pending.contains(outbox_id)
+        {
+            return false;
+        }
+        self.session.store.outbox.get(outbox_id).is_some_and(|ob| {
+            !matches!(
+                ob.status,
+                OutboxStatus::Sent | OutboxStatus::Sending | OutboxStatus::Rejected
+            )
+        })
+    }
+
+    /// Discards/deletes any unsent outbox message (`queued_unsent | approved | awaiting_auth |
+    /// failed | expired | unknown | invalidated`), marking it `rejected` and closing any linked
+    /// pending approval card.
+    pub fn discard_outbox(&mut self, outbox_id: OutboxId) -> bool {
+        if self.is_unpaired() {
+            self.push_toast("本机已解除配对，请重新配对后再操作", ToastTone::Danger);
+            return false;
+        }
+        if self.is_outbox_discard_busy(&outbox_id) {
+            self.push_toast("正在删除该待发消息，请勿重复点击", ToastTone::Pending);
+            return false;
+        }
+        let Some(ob) = self.session.store.outbox.get(&outbox_id) else {
+            self.push_toast("找不到该待发消息", ToastTone::Danger);
+            return false;
+        };
+        if matches!(ob.status, OutboxStatus::Sent | OutboxStatus::Sending) {
+            self.push_toast("该消息已在发送或已发出，无法删除", ToastTone::Danger);
+            return false;
+        }
+        if ob.status == OutboxStatus::Rejected {
+            if matches!(&self.inspector, Some(InspectorState::Outbox(id)) if id == &outbox_id) {
+                self.inspector = None;
+            }
+            return true;
+        }
+        self.session
+            .write_queue
+            .clear_failed_or_unknown_for_outbox(&outbox_id);
+        let is_offline = !self.session.connection.state().is_connected();
+        match self.session.send_command(Command::OutboxDiscard {
+            outbox: outbox_id.clone(),
+        }) {
+            Ok(op_id) => {
+                self.pending_actions
+                    .insert(op_id, PendingWriteAction::DiscardOutbox { outbox_id });
+                if is_offline {
+                    self.push_toast("当前离线，已排队删除待发消息", ToastTone::Pending);
+                } else {
+                    self.poll_events();
+                }
+                true
+            }
+            Err(err) => {
+                self.push_toast(err.to_string(), ToastTone::Danger);
+                false
+            }
+        }
+    }
 }

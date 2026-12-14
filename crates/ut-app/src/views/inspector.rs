@@ -20,7 +20,6 @@ use ut_client::app_state::{
 };
 use ut_client::diff_parser::ParsedFileDiff;
 use ut_client::workbench::DiffViewMode;
-use ut_protocol::api::Decision;
 use ut_protocol::api::types::{ApprovalId, OutboxId, ProjectId};
 use ut_protocol::api::views::{
     ChannelKind, FeishuCardAction, FeishuCardField, FeishuCardSpec, Identity, KbHitView,
@@ -341,6 +340,16 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
         ob_memo.with(|opt| {
             opt.as_ref()
                 .is_some_and(|o| ut_protocol::api::policy::outbox_retryable(o.status))
+        })
+    };
+    let can_discard = move || {
+        ob_memo.with(|opt| {
+            opt.as_ref().is_some_and(|o| {
+                !matches!(
+                    o.status,
+                    OutboxStatus::Sent | OutboxStatus::Sending | OutboxStatus::Rejected
+                )
+            })
         })
     };
     let is_unknown = move || {
@@ -983,7 +992,6 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                         let isnd_dis = id_send_dis.clone();
                                         let isv = id_save.clone();
                                         let ipf = id_pf.clone();
-                                        let irej = id_reject.clone();
                                         let isim_outer = id_sim.clone();
 
                                         view()
@@ -1046,31 +1054,6 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                 move || ai_pending.get(),
                                                 move || store.run_outbox_preflight(ipf.clone()),
                                             ))
-                                            .child(danger_button(
-                                                "inspector-outbox-reject-btn",
-                                                "退回",
-                                                move || ai_pending.get(),
-                                                move || {
-                                                    let target = store.read_untracked(|app| {
-                                                        let aid = app
-                                                            .session
-                                                            .store
-                                                            .outbox
-                                                            .get(&irej)
-                                                            .and_then(|o| o.approval_id.clone())?;
-                                                        let ver =
-                                                            app.outbox_rendered_version(&irej);
-                                                        Some((aid, ver))
-                                                    });
-                                                    if let Some((aid, ver)) = target {
-                                                        store.decide_approval_at_version(
-                                                            aid,
-                                                            Decision::Reject { reason: None },
-                                                            ver,
-                                                        );
-                                                    }
-                                                },
-                                            ))
                                             .child(when(
                                                 move || store.read(|app| app.show_demo_controls),
                                                 move || {
@@ -1132,6 +1115,21 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                 },
                                             ))
                                     }))
+                                    .child(when(can_discard, move || {
+                                        let id_del = id_reject.clone();
+                                        let id_del_dis = id_reject.clone();
+                                        danger_button(
+                                            "inspector-outbox-reject-btn",
+                                            "删除待发",
+                                            move || {
+                                                ai_pending.get()
+                                                    || !store.read(|app| {
+                                                        app.can_discard_outbox(&id_del_dis)
+                                                    })
+                                            },
+                                            move || store.discard_outbox(id_del.clone()),
+                                        )
+                                    }))
                                     .child(when(
                                         move || {
                                             ob_memo.with(|opt| {
@@ -1151,7 +1149,7 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                             "已锁定哈希发出，审计记录已回写发起线程",
                                                         )
                                                     }
-                                                    _ => SharedString::from("已退回，不会发出"),
+                                                    _ => SharedString::from("已删除，不会发出"),
                                                 })
                                             })
                                             .text_xs()

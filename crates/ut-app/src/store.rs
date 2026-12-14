@@ -1164,6 +1164,12 @@ impl AppStore {
         });
     }
 
+    pub(crate) fn discard_outbox(self, id: OutboxId) {
+        self.mutate(|app| {
+            let _ = app.discard_outbox(id);
+        });
+    }
+
     pub(crate) fn dismiss_failed_write(self, op_id: ClientOpId) {
         self.mutate(|app| {
             let _ = app.dismiss_failed_write(&op_id);

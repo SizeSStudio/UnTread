@@ -1903,6 +1903,115 @@ async fn api_outbox_retry_goes_through_the_outbox_rules() {
     assert!(other);
 }
 
+#[tokio::test]
+async fn api_outbox_discard_closes_unsent_rows_and_refuses_sent() {
+    use crate::api::{CommandHooks, WriteCtx};
+    use ut_protocol::api::types::{ClientOpId, DeviceId, OutboxId};
+    use ut_protocol::api::views::EntityView;
+    use ut_protocol::api::{Command, ErrorCode, WriteResult};
+
+    let r = rig().await;
+    let discard = |id: String| {
+        let store = r.outbox.store().clone();
+        async move {
+            store
+                .write(move |tx| {
+                    let ctx = WriteCtx {
+                        device: DeviceId("dev_t".into()),
+                        client_op_id: ClientOpId("op_discard".into()),
+                        surface: "desktop".into(),
+                    };
+                    let cmd = Command::OutboxDiscard {
+                        outbox: OutboxId(id),
+                    };
+                    Ok::<_, StoreError>(OutboxHooks::default().write_in_tx(tx, &ctx, &cmd))
+                })
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. QueuedUnsent with linked pending approval (even if drafting run is done) -> rejected + approval closed + waiting delete emitted.
+    let rec = r
+        .outbox
+        .enqueue(request(Identity::Owner, true, "待删草稿"))
+        .await
+        .unwrap();
+    let ap_id = rec.approval_id.clone().unwrap();
+    let res = discard(rec.outbox_id.clone()).await.unwrap();
+    assert!(matches!(res, Ok(WriteResult::Done)));
+    assert_eq!(status(&r.outbox, &rec.outbox_id), "rejected");
+    let ap_status: String = r
+        .outbox
+        .store()
+        .read_blocking({
+            let ap = ap_id.clone();
+            move |c| {
+                c.query_row("SELECT status FROM approvals WHERE id = ?1", [&ap], |row| {
+                    row.get(0)
+                })
+                .map_err(StoreError::from)
+            }
+        })
+        .unwrap();
+    assert_eq!(ap_status, "rejected");
+    let waiting_deletes: i64 = r
+        .outbox
+        .store()
+        .read_blocking({
+            let w_ap = format!("approval:{ap_id}");
+            move |c| {
+                c.query_row(
+                    "SELECT count(*) FROM change_log WHERE entity = 'waiting' AND ref = ?1 AND op = 'delete'",
+                    [&w_ap],
+                    |row| row.get(0),
+                )
+                .map_err(StoreError::from)
+            }
+        })
+        .unwrap();
+    assert!(waiting_deletes >= 1);
+
+    // Idempotent second discard succeeds cleanly.
+    assert!(matches!(
+        discard(rec.outbox_id.clone()).await,
+        Some(Ok(WriteResult::Done))
+    ));
+
+    // 2. Failed, AwaitingAuth, and Unknown rows can all be discarded cleanly.
+    for (state, sql) in [
+        ("failed", "UPDATE outbox SET status = 'failed' WHERE id = ?1"),
+        (
+            "awaiting_auth",
+            "UPDATE outbox SET status = 'awaiting_auth' WHERE id = ?1",
+        ),
+        (
+            "unknown",
+            "UPDATE outbox SET status = 'unknown' WHERE id = ?1",
+        ),
+    ] {
+        let a = enqueue_approved(&r, &format!("待删-{state}")).await;
+        exec(&r.outbox, sql, &a.outbox_id).await.unwrap();
+        assert!(matches!(
+            discard(a.outbox_id.clone()).await,
+            Some(Ok(WriteResult::Done))
+        ));
+        assert_eq!(status(&r.outbox, &a.outbox_id), "rejected");
+    }
+
+    // 3. Already Sent row is refused with Conflict carrying latest OutboxView.
+    let sent = enqueue_approved(&r, "已发消息").await;
+    r.sender.pass().await.unwrap();
+    assert_eq!(status(&r.outbox, &sent.outbox_id), "sent");
+    let err = discard(sent.outbox_id.clone())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert!(matches!(err.latest, Some(EntityView::Outbox(_))));
+    assert_eq!(status(&r.outbox, &sent.outbox_id), "sent");
+}
+
 /// Round 3 #5: the paths migration 3 used to leave open.
 #[tokio::test]
 async fn lock_triggers_close_the_remaining_paths() {

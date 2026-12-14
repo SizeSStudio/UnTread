@@ -30,8 +30,9 @@ use crate::ui::{
     composer::{glass_capsule, multiline_field},
     controls::{
         ButtonTone, MenuOption, accent_row, action_button, autofocus_text_field, chip_button,
-        clickable_row, eyebrow_text, filter_pill, focused_ime_input_field, hinted_row, icon_button,
-        icon_label_button, menu_select, pill_badge, quiet_button, section_heading, status_dot,
+        clickable_row, danger_button, eyebrow_text, filter_pill, focused_ime_input_field,
+        hinted_row, icon_button, icon_label_button, menu_select, pill_badge, quiet_button,
+        section_heading, status_dot,
     },
     icons::{Icon, icon},
     markdown::streaming_markdown_view,
@@ -1050,83 +1051,102 @@ fn pending_outbox_strip(store: AppStore) -> impl IntoElement {
                     move |ob_sig, _| {
                         let id = ob_sig.get_untracked().id;
                         let id_sel = id.clone();
+                        let id_open = id.clone();
+                        let id_del = id.clone();
+                        let id_del_dis = id.clone();
                         let tid = format!("dossier-outbox-{}", id.0);
-                        accent_row(
-                            &tid,
-                            move || {
-                                ob_sig.with(|o| {
-                                    if matches!(o.status, OutboxStatus::Failed | OutboxStatus::Unknown)
-                                    {
-                                        ui::status_danger_color()
-                                    } else {
-                                        ui::status_pending_color()
-                                    }
-                                })
-                            },
-                            move || {
-                                store.read(|app| {
-                                    matches!(&app.inspector, Some(InspectorState::Outbox(x)) if x == &id_sel)
-                                })
-                            },
-                            move || store.open_outbox_inspector(id.clone()),
-                            view()
-                                .flex_1()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap_3()
-                                .px_3()
-                                .py_2p5()
-                                .border_b_1()
-                                .border_color(ui::border_color)
-                                .child(
+                        let del_tid = format!("dossier-discard-outbox-{}", id.0);
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(ui::border_color)
+                            .child(
+                                view().flex_1().min_w(px(0.0)).child(accent_row(
+                                    &tid,
+                                    move || {
+                                        ob_sig.with(|o| {
+                                            if matches!(
+                                                o.status,
+                                                OutboxStatus::Failed | OutboxStatus::Unknown
+                                            ) {
+                                                ui::status_danger_color()
+                                            } else {
+                                                ui::status_pending_color()
+                                            }
+                                        })
+                                    },
+                                    move || {
+                                        store.read(|app| {
+                                            matches!(&app.inspector, Some(InspectorState::Outbox(x)) if x == &id_sel)
+                                        })
+                                    },
+                                    move || store.open_outbox_inspector(id_open.clone()),
                                     view()
                                         .flex_1()
-                                        .min_w(px(0.0))
-                                        .gap_0p5()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .px_3()
+                                        .py_2p5()
                                         .child(
-                                            text(move || {
-                                                ob_sig.with(|o| {
-                                                    SharedString::from(format!(
-                                                        "{} → {}",
-                                                        format_channel(o.channel),
-                                                        o.target.display
-                                                    ))
-                                                })
-                                            })
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .number_of_lines(1)
-                                            .text_color(ui::fg),
+                                            view()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .gap_0p5()
+                                                .child(
+                                                    text(move || {
+                                                        ob_sig.with(|o| {
+                                                            SharedString::from(format!(
+                                                                "{} → {}",
+                                                                format_channel(o.channel),
+                                                                o.target.display
+                                                            ))
+                                                        })
+                                                    })
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .number_of_lines(1)
+                                                    .text_color(ui::fg),
+                                                )
+                                                .child(
+                                                    text(move || {
+                                                        ob_sig.with(|o| {
+                                                            let who = if o.identity == Identity::Owner {
+                                                                "待批草稿 · 以我名义"
+                                                            } else {
+                                                                format_identity(o.identity)
+                                                            };
+                                                            SharedString::from(format!(
+                                                                "{who} · {} · v{}",
+                                                                format_outbox_status(o.status),
+                                                                o.draft_version
+                                                            ))
+                                                        })
+                                                    })
+                                                    .text_xs()
+                                                    .tabular_nums()
+                                                    .number_of_lines(1)
+                                                    .text_color(ui::muted_fg),
+                                                ),
                                         )
                                         .child(
-                                            text(move || {
-                                                ob_sig.with(|o| {
-                                                    let who = if o.identity == Identity::Owner {
-                                                        "待批草稿 · 以我名义"
-                                                    } else {
-                                                        format_identity(o.identity)
-                                                    };
-                                                    SharedString::from(format!(
-                                                        "{who} · {} · v{}",
-                                                        format_outbox_status(o.status),
-                                                        o.draft_version
-                                                    ))
-                                                })
-                                            })
-                                            .text_xs()
-                                            .tabular_nums()
-                                            .number_of_lines(1)
-                                            .text_color(ui::muted_fg),
+                                            text("核对并发出 →")
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(ui::status_pending_color),
                                         ),
-                                )
-                                .child(
-                                    text("核对并发出 →")
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(ui::status_pending_color),
-                                ),
-                        )
+                                )),
+                            )
+                            .child(
+                                view().pr_2().child(danger_button(
+                                    &del_tid,
+                                    "删除",
+                                    move || !store.read(|app| app.can_discard_outbox(&id_del_dis)),
+                                    move || store.discard_outbox(id_del.clone()),
+                                )),
+                            )
                     },
                 ))
         },

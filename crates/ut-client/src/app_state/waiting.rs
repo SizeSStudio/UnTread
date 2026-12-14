@@ -443,6 +443,52 @@ impl DesktopAppState {
                             _ => "已提交重试，等待发送".to_owned(),
                         });
                     }
+                    (Some(PendingWriteAction::DiscardOutbox { outbox_id }), _) => {
+                        let approval_id = self
+                            .session
+                            .store
+                            .outbox
+                            .get(&outbox_id)
+                            .and_then(|o| o.approval_id.clone());
+                        if let Some(aid) = &approval_id {
+                            self.stale_approval_banners.remove(aid);
+                            self.approval_reply_drafts.remove(aid);
+                            self.approval_reject_reasons.remove(aid);
+                            self.session
+                                .store
+                                .waiting
+                                .remove(&format!("approval:{}", aid.0));
+                        }
+                        self.session
+                            .store
+                            .waiting
+                            .remove(&format!("outbox:{}", outbox_id.0));
+                        self.outbox_drafts.remove(&outbox_id);
+                        self.outbox_ai_instructions.remove(&outbox_id);
+                        self.outbox_ai_hunks.remove(&outbox_id);
+                        self.outbox_ai_pending.remove(&outbox_id);
+                        self.pending_save_syncs.remove(&outbox_id);
+                        self.pending_ai_revise_syncs.remove(&outbox_id);
+                        let close_inspector = match &self.inspector {
+                            Some(InspectorState::Outbox(id)) => id == &outbox_id,
+                            Some(InspectorState::Approval(aid)) => {
+                                approval_id.as_ref() == Some(aid)
+                                    || self
+                                        .session
+                                        .store
+                                        .approvals
+                                        .get(aid)
+                                        .and_then(|a| a.outbox_id.as_ref())
+                                        == Some(&outbox_id)
+                            }
+                            _ => false,
+                        };
+                        if close_inspector {
+                            self.inspector = None;
+                        }
+                        self.ensure_waiting_selection();
+                        self.push_toast("已删除待发消息", ToastTone::Positive);
+                    }
                     (
                         Some(PendingWriteAction::DecideApproval {
                             approval_id,
@@ -597,6 +643,23 @@ impl DesktopAppState {
                         ));
                     } else {
                         self.notice = Some(error.message);
+                    }
+                }
+                Some(PendingWriteAction::DiscardOutbox { .. }) => {
+                    if error.code == ErrorCode::Conflict
+                        && let Some(EntityView::Outbox(latest)) = error.latest
+                    {
+                        let ob_id = latest.id.clone();
+                        let existing = self.session.store.outbox.get(&ob_id);
+                        if should_apply_conflict_outbox(existing, &latest) {
+                            self.session.store.outbox.insert(ob_id, latest);
+                        }
+                        self.push_toast("无法删除：该消息已在发送或已发出", ToastTone::Danger);
+                    } else {
+                        self.push_toast(
+                            format!("删除待发消息失败：{}", error.message),
+                            ToastTone::Danger,
+                        );
                     }
                 }
                 Some(PendingWriteAction::DecideApproval { .. }) => {

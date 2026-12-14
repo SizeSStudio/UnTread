@@ -986,6 +986,7 @@ impl<T: HubTransport> ClientSession<T> {
             .iter()
             .filter_map(|e| match &e.command {
                 Command::OutboxRetry { outbox, .. }
+                | Command::OutboxDiscard { outbox }
                 | Command::OutboxEdit { outbox, .. }
                 | Command::OutboxPreflight { outbox, .. }
                 | Command::OutboxAiRevise { outbox, .. }
