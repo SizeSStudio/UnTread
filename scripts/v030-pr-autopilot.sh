@@ -475,9 +475,10 @@ run_sync_local() {
 }
 
 run_install_launchagent() {
-    mkdir -p "$(dirname "$LAUNCH_AGENT_PLIST")" "$(dirname "$LOG_FILE")"
-    local script_path="$REPO_DIR/scripts/v030-pr-autopilot.sh"
-    [ -x "$script_path" ] || chmod 755 "$script_path"
+    mkdir -p "$(dirname "$LAUNCH_AGENT_PLIST")" "$(dirname "$LOG_FILE")" "$BIN_DIR"
+    local installed_script="$BIN_DIR/v030-pr-autopilot.sh"
+    cp "$0" "$installed_script"
+    chmod 755 "$installed_script"
     cat > "$LAUNCH_AGENT_PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -485,7 +486,7 @@ run_install_launchagent() {
   <key>Label</key><string>${LAUNCH_AGENT_LABEL}</string>
   <key>ProgramArguments</key><array>
     <string>/bin/bash</string>
-    <string>${script_path}</string>
+    <string>${installed_script}</string>
     <string>--sweep</string>
     <string>--repo</string>
     <string>${REPO_DIR}</string>
