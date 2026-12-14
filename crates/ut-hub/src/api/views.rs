@@ -1163,7 +1163,8 @@ pub fn project_events(
     let mut out = Vec::new();
     let mut stmt = c.prepare_cached(
         "SELECT id, project_id, category, title, summary, source, occurred_at, thread_id, outbox_id, quote
-         FROM project_events WHERE (?1 IS NULL AND project_id IS NULL) OR project_id = ?1
+         FROM project_events
+         WHERE (?1 IS NULL AND project_id IS NULL AND dismissed_at IS NULL) OR project_id = ?1
          ORDER BY occurred_at DESC, created_at DESC, id DESC LIMIT ?2",
     )?;
     for row in stmt.query_map(params![project, i64::from(limit)], |r| {
@@ -1191,11 +1192,12 @@ pub fn project_events(
         out.push(row?);
     }
 
-    // The legacy event ledger is also part of the project timeline; it is the source for
-    // unassigned events until the owner assigns them.
+    // The legacy event ledger is also part of the project timeline; for the unassigned queue
+    // (`project = None`), surface only still-open/seen events so settled or dismissed items do not
+    // linger asking to be filed into a project.
     let mut stmt = c.prepare_cached(
         "SELECT id, project_id, kind, summary, source, msg_ids_json, created_at FROM events
-         WHERE (?1 IS NULL AND project_id IS NULL) OR project_id = ?1
+         WHERE (?1 IS NULL AND project_id IS NULL AND state IN ('open', 'seen')) OR project_id = ?1
          ORDER BY created_at DESC LIMIT ?2",
     )?;
     for row in stmt.query_map(params![project, i64::from(limit)], |r| {
@@ -1226,30 +1228,35 @@ pub fn project_events(
     })? {
         out.push(row?);
     }
-    let mut stmt = c.prepare_cached(
-        "SELECT id, project_id, target_display, status, body, updated_at FROM outbox
-         WHERE (?1 IS NULL AND project_id IS NULL) OR project_id = ?1
-         ORDER BY updated_at DESC LIMIT ?2",
-    )?;
-    for row in stmt.query_map(params![project, i64::from(limit)], |r| {
-        let id: String = r.get(0)?;
-        let target = public_text(&r.get::<_, String>(2)?);
-        let status: String = r.get(3)?;
-        let summary = format!("外发状态：{}", outbox_status_label(&status));
-        Ok(ProjectEventView {
-            id: format!("outbox:{id}"),
-            project_id: r.get::<_, Option<String>>(1)?.map(ProjectId),
-            category: ProjectEventCategory::Outbox,
-            title: concise_title(&format!("外发 · {target}")),
-            summary,
-            source: "outbox".into(),
-            occurred_at: r.get(5)?,
-            thread_id: None,
-            outbox_id: Some(OutboxId(id)),
-            quote: quote_if_distinct(r.get(4)?, "", ""),
-        })
-    })? {
-        out.push(row?);
+    // Outbound rows belong on a project's timeline only when linked to that project; ad-hoc
+    // non-project sends (e.g. DMs or self-tests) are handled in Outbox/Waiting and must not pile
+    // up in the "未归项事件" inbox.
+    if let Some(pid) = project {
+        let mut stmt = c.prepare_cached(
+            "SELECT id, project_id, target_display, status, body, updated_at FROM outbox
+             WHERE project_id = ?1
+             ORDER BY updated_at DESC LIMIT ?2",
+        )?;
+        for row in stmt.query_map(params![pid, i64::from(limit)], |r| {
+            let id: String = r.get(0)?;
+            let target = public_text(&r.get::<_, String>(2)?);
+            let status: String = r.get(3)?;
+            let summary = format!("外发状态：{}", outbox_status_label(&status));
+            Ok(ProjectEventView {
+                id: format!("outbox:{id}"),
+                project_id: r.get::<_, Option<String>>(1)?.map(ProjectId),
+                category: ProjectEventCategory::Outbox,
+                title: concise_title(&format!("外发 · {target}")),
+                summary,
+                source: "outbox".into(),
+                occurred_at: r.get(5)?,
+                thread_id: None,
+                outbox_id: Some(OutboxId(id)),
+                quote: quote_if_distinct(r.get(4)?, "", ""),
+            })
+        })? {
+            out.push(row?);
+        }
     }
     let mut stmt = c.prepare_cached(
         "SELECT id, project_id, status, COALESCE(summary, ''), page_md, error, COALESCE(ended_at, started_at)
@@ -2156,21 +2163,21 @@ mod folio_label_tests {
     fn project_events_separate_headline_digest_and_raw_quote() {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(
-            "CREATE TABLE project_events(id TEXT, project_id TEXT, category TEXT, title TEXT, summary TEXT, source TEXT, occurred_at INTEGER, created_at INTEGER, thread_id TEXT, outbox_id TEXT, quote TEXT);
-             CREATE TABLE events(id INTEGER, project_id TEXT, kind TEXT, summary TEXT, source TEXT, msg_ids_json TEXT, created_at INTEGER);
+            "CREATE TABLE project_events(id TEXT, project_id TEXT, category TEXT, title TEXT, summary TEXT, source TEXT, occurred_at INTEGER, created_at INTEGER, thread_id TEXT, outbox_id TEXT, quote TEXT, dismissed_at INTEGER);
+             CREATE TABLE events(id INTEGER, project_id TEXT, kind TEXT, summary TEXT, source TEXT, msg_ids_json TEXT, state TEXT DEFAULT 'open', created_at INTEGER);
              CREATE TABLE messages(id INTEGER, ts INTEGER, text TEXT);
              CREATE TABLE outbox(id TEXT, project_id TEXT, target_display TEXT, status TEXT, body TEXT, updated_at INTEGER);
              CREATE TABLE patrols(id INTEGER, project_id TEXT, status TEXT, summary TEXT, page_md TEXT, error TEXT, started_at INTEGER, ended_at INTEGER);",
         )
         .unwrap();
-        c.execute("INSERT INTO project_events VALUES ('pe_1', 'pj_1', 'progress', '接口超时。后续详情不应进入标题', '接口超时，正在切换备用链路并观察恢复情况', 'owner', 30, 30, NULL, NULL, NULL)", [])
+        c.execute("INSERT INTO project_events VALUES ('pe_1', 'pj_1', 'progress', '接口超时。后续详情不应进入标题', '接口超时，正在切换备用链路并观察恢复情况', 'owner', 30, 30, NULL, NULL, NULL, NULL)", [])
             .unwrap();
         c.execute(
             "INSERT INTO messages VALUES (1, 10, '群里原话：今晚先切备用链路，明早复盘。')",
             [],
         )
         .unwrap();
-        c.execute("INSERT INTO events VALUES (1, 'pj_1', 'risk', '接口风险仍在观察', 'feishu', '[1]', 20)", [])
+        c.execute("INSERT INTO events VALUES (1, 'pj_1', 'risk', '接口风险仍在观察', 'feishu', '[1]', 'open', 20)", [])
             .unwrap();
         c.execute("INSERT INTO patrols VALUES (2, 'pj_1', 'ok', '巡检通过', '# 巡检报告\\n\\n备用链路已验证，延迟恢复正常。', NULL, 40, 40)", [])
             .unwrap();

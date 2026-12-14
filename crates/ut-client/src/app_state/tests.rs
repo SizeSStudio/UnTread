@@ -3134,6 +3134,20 @@
         app.assign_misc_event("ev_missing".to_owned(), pid);
         poll_until_idle(&mut app);
         assert!(app.toast.as_ref().is_some_and(|t| t.tone == ToastTone::Danger));
+
+        // Remaining unassigned event can be dismissed as belonging to no project; closes its
+        // inspector card and removes it from `unassigned_events`.
+        let remaining = app.unassigned_events[0].clone();
+        app.open_event_inspector(remaining.clone());
+        assert!(app.dismiss_misc_event(remaining.id.clone()));
+        poll_until_idle(&mut app);
+        assert!(app.unassigned_events.is_empty());
+        assert!(app.inspector.is_none());
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|t| t.tone == ToastTone::Positive && t.text.contains("不归项"))
+        );
     }
 
     fn poll_until_idle(app: &mut DesktopAppState) {

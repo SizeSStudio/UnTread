@@ -326,6 +326,12 @@ impl AppStore {
         });
     }
 
+    pub(crate) fn dismiss_misc_event(self, event_id: String) {
+        self.mutate(|app| {
+            let _ = app.dismiss_misc_event(event_id);
+        });
+    }
+
     pub(crate) fn set_timeline_filter(self, filter: ProjectTimelineFilter) {
         self.mutate(|app| app.set_timeline_filter(filter));
     }

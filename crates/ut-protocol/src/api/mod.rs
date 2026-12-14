@@ -460,6 +460,11 @@ pub enum Command {
         event_id: String,
         project: ProjectId,
     },
+    /// Dismiss an unassigned event as belonging to no project (hides it from the unassigned list
+    /// without deleting the underlying ledger record).
+    MiscEventDismiss {
+        event_id: String,
+    },
     /// Regenerate and persist the current briefing.
     BriefingRefresh,
 }

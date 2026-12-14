@@ -2362,6 +2362,23 @@
           "type": "object"
         },
         {
+          "description": "Dismiss an unassigned event as belonging to no project (hides it from the unassigned list\nwithout deleting the underlying ledger record).",
+          "properties": {
+            "cmd": {
+              "const": "misc_event_dismiss",
+              "type": "string"
+            },
+            "event_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "event_id"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Regenerate and persist the current briefing.",
           "properties": {
             "cmd": {

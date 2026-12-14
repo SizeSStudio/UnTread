@@ -1311,7 +1311,7 @@ fn misc_band(store: AppStore) -> impl IntoElement {
     let head = band_head(
         "未归项事件",
         Some(count),
-        eyebrow_text("巡检没有强行归项，一键归入项目"),
+        eyebrow_text("巡检未强行归项，可归入项目或点不归项收起"),
     );
     let body = view()
         .child(when(
@@ -1392,7 +1392,22 @@ fn misc_band(store: AppStore) -> impl IntoElement {
                                 })),
                         )),
                     )
-                    .child(view().flex_shrink_0().pr_1().child(assign_menu(store, init.id.clone())))
+                    .child(
+                        view()
+                            .flex_shrink_0()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .pr_1()
+                            .child(assign_menu(store, init.id.clone()))
+                            .child(quiet_button(
+                                &format!("misc-dismiss-{clean}"),
+                                "不归项",
+                                || false,
+                                move || store.read(|app| app.is_unpaired()),
+                                move || store.dismiss_misc_event(init.id.clone()),
+                            )),
+                    )
             },
         ));
     band("today-band-misc", head, body)

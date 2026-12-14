@@ -843,3 +843,7 @@ ALTER TABLE lanes ADD COLUMN available_commands_json TEXT;   -- JSON 数组：�
 DROP TRIGGER cl_lanes_u;
 CREATE TRIGGER cl_lanes_u AFTER UPDATE OF kind, domain, title, project_id, role, agent_override_json, workdir_json, task_id, pinned, archived, context_used, context_size, available_commands_json ON lanes BEGIN
   INSERT INTO change_log(ts, entity, ref, op) VALUES (CAST(unixepoch('subsec') * 1000 AS INTEGER), 'thread', NEW.id, 'upsert'); END;
+
+-- @migration 9：未归项事件支持「不归项 / 忽略」收起（保留审计记录，从待归项队列隐去）。
+PRAGMA user_version = 9;
+ALTER TABLE project_events ADD COLUMN dismissed_at INTEGER;

@@ -75,6 +75,7 @@ impl CommandHooks for ProjectHooks {
             Command::MiscEventAssign { event_id, project } => {
                 misc_event_assign_in_tx(tx, event_id, project)
             }
+            Command::MiscEventDismiss { event_id } => misc_event_dismiss_in_tx(tx, event_id),
             Command::BriefingRefresh => briefing_refresh_in_tx(tx),
             Command::ActionRun { project, action } => action_run_in_tx(tx, ctx, project, action),
             _ => return None,
@@ -249,7 +250,8 @@ fn misc_event_assign_in_tx(
     let changed = match ledger_id {
         Some(id) => tx
             .prepare_cached(
-                "UPDATE events SET project_id = ?2 WHERE id = ?1 AND project_id IS NULL",
+                "UPDATE events SET project_id = ?2
+                 WHERE id = ?1 AND project_id IS NULL AND state IN ('open', 'seen')",
             )
             .map_err(internal_err)?
             .execute(params![id, project.0])
@@ -259,7 +261,8 @@ fn misc_event_assign_in_tx(
         }
         None => tx
             .prepare_cached(
-                "UPDATE project_events SET project_id = ?2 WHERE id = ?1 AND project_id IS NULL",
+                "UPDATE project_events SET project_id = ?2
+                 WHERE id = ?1 AND project_id IS NULL AND dismissed_at IS NULL",
             )
             .map_err(internal_err)?
             .execute(params![event_id, project.0])
@@ -270,6 +273,44 @@ fn misc_event_assign_in_tx(
     }
     tx.emit(EntityKind::Project, &project.0, ChangeOp::Upsert)
         .map_err(internal_err)?;
+    Ok(WriteResult::Done)
+}
+
+fn misc_event_dismiss_in_tx(
+    tx: &WriteTx<'_>,
+    event_id: &str,
+) -> Result<WriteResult, Box<ApiError>> {
+    let now = tx.now();
+    let ledger_id = event_id
+        .strip_prefix("event:")
+        .unwrap_or(event_id)
+        .parse::<i64>()
+        .ok();
+    let changed = match ledger_id {
+        Some(id) => tx
+            .prepare_cached(
+                "UPDATE events
+                 SET state = 'dropped', done_at = ?2, done_by = 'owner@dismiss'
+                 WHERE id = ?1 AND project_id IS NULL AND state IN ('open', 'seen')",
+            )
+            .map_err(internal_err)?
+            .execute(params![id, now])
+            .map_err(internal_err)?,
+        None if event_id.starts_with("event:") => {
+            return Err(bad_request("invalid event id"));
+        }
+        None => tx
+            .prepare_cached(
+                "UPDATE project_events SET dismissed_at = ?2
+                 WHERE id = ?1 AND project_id IS NULL AND dismissed_at IS NULL",
+            )
+            .map_err(internal_err)?
+            .execute(params![event_id, now])
+            .map_err(internal_err)?,
+    };
+    if changed == 0 {
+        return Err(not_found("no such unassigned event"));
+    }
     Ok(WriteResult::Done)
 }
 
@@ -1315,6 +1356,78 @@ actions:
                 "{bad}: {err:?}"
             );
         }
+
+        // Ad-hoc non-project outbox rows (e.g. sent self-test messages) never appear in the
+        // unassigned queue, while project-bound outbox rows stay on their project's timeline.
+        // Dismissing unassigned ledger + project_events rows removes them from the queue while
+        // preserving the underlying rows for audit.
+        let pid_str = project.0.clone();
+        store
+            .write(move |tx| {
+                tx.execute_batch(&format!(
+                    "INSERT INTO outbox(id, project_id, origin_lane, origin_kind, origin_label, channel, target_ref, target_display, identity, confirm_required, body, content_hash, status, draft_version, idem_key, created_at, updated_at)
+                     VALUES ('ob_misc_test', NULL, 'console:main', 'owner', 'owner@client', 'feishu_dm', 'ou_fake_owner', 'Demo Owner', 'owner', 1, '测试', 'h1', 'queued_unsent', 1, 'idem_misc_1', 100, 100),
+                            ('ob_misc_bot', NULL, 'console:main', 'owner', 'owner@client', 'feishu_chat', 'oc_fake_room', 'Demo Room', 'bot', 0, '测试发出', 'h3', 'sent', 1, 'idem_misc_2', 100, 100),
+                            ('ob_proj_1', '{pid_str}', 'console:main', 'owner', 'owner@client', 'feishu_chat', 'oc_fake_proj', 'Demo Group', 'bot', 0, '同步进展', 'h2', 'sent', 1, 'idem_proj_1', 101, 101);
+                     INSERT INTO events(source, ref, kind, level, summary, domain, state, created_at)
+                     VALUES ('feishu', 'om_misc_dismiss', 'info', 'fyi', '一次性行政通知', 'work', 'open', 102),
+                            ('feishu', 'om_misc_done', 'info', 'fyi', '已结束杂事', 'work', 'done', 103);
+                     INSERT INTO project_events(id, project_id, category, title, summary, source, occurred_at, created_at)
+                     VALUES ('pe_misc_dismiss', NULL, 'note', '临时零散备注', '不属于任何项目', 'owner', 104, 104);"
+                ))?;
+                Ok::<_, StoreError>(())
+            })
+            .await
+            .unwrap();
+
+        let unassigned2 = store
+            .read(|c| Ok::<_, StoreError>(views::project_events(c, None, 20)?))
+            .await
+            .unwrap();
+        let ids2: Vec<String> = unassigned2.iter().map(|e| e.id.clone()).collect();
+        assert_eq!(ids2.len(), 2, "only open ledger + undismissed pe_ should appear: {ids2:?}");
+        assert!(!ids2.iter().any(|i| i.starts_with("outbox:")), "{ids2:?}");
+        assert!(ids2.contains(&"pe_misc_dismiss".to_owned()), "{ids2:?}");
+
+        let proj_timeline = store
+            .read({
+                let pid = project.0.clone();
+                move |c| Ok::<_, StoreError>(views::project_events(c, Some(&pid), 20)?)
+            })
+            .await
+            .unwrap();
+        assert!(proj_timeline.iter().any(|e| e.id == "outbox:ob_proj_1"));
+
+        for (n, id) in ids2.iter().enumerate() {
+            run_cmd(
+                &store,
+                &hooks,
+                &format!("dismiss{n}"),
+                Command::MiscEventDismiss {
+                    event_id: id.clone(),
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("dismiss {id}: {e:?}"));
+        }
+        let after_dismiss = store
+            .read(|c| Ok::<_, StoreError>(views::project_events(c, None, 20)?))
+            .await
+            .unwrap();
+        assert!(after_dismiss.is_empty(), "{after_dismiss:?}");
+
+        // Repeating dismiss on an already-dismissed event returns NotFound.
+        let dup_err = run_cmd(
+            &store,
+            &hooks,
+            "dismiss_dup",
+            Command::MiscEventDismiss {
+                event_id: "pe_misc_dismiss".to_owned(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(dup_err.code, ErrorCode::NotFound);
     }
 
     #[tokio::test]

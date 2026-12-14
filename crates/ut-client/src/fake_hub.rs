@@ -3132,6 +3132,17 @@ impl FakeHub {
                 ev.project_id = Some(project);
                 Ok((WriteResult::Done, None))
             }
+            Command::MiscEventDismiss { event_id } => {
+                let Some(pos) = self
+                    .project_events
+                    .iter()
+                    .position(|e| e.id == event_id && e.project_id.is_none())
+                else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该未归项事件"));
+                };
+                self.project_events.remove(pos);
+                Ok((WriteResult::Done, None))
+            }
             Command::BriefingRefresh => {
                 let now = self.tick();
                 let open_blockers = self

@@ -510,6 +510,20 @@ impl DesktopAppState {
         )
     }
 
+    /// Dismisses an unassigned event as belonging to no project (`Command::MiscEventDismiss`).
+    pub fn dismiss_misc_event(&mut self, event_id: String) -> bool {
+        if !self.require_paired_for_write() {
+            return false;
+        }
+        self.send_folio_command(
+            Command::MiscEventDismiss {
+                event_id: event_id.clone(),
+            },
+            PendingWriteAction::DismissMiscEvent { event_id },
+            "标记不归项失败",
+        )
+    }
+
     /// Searches `ut-kb` read-only (`Query::KbSearch`) for the live `⌘K` 知识库 section. Queries
     /// shorter than [`KB_SEARCH_MIN_CHARS`] clear the section instead of hitting the hub.
     pub fn search_kb(&mut self, query: &str, domain: Option<String>, limit: Option<u32>) {
@@ -743,6 +757,14 @@ impl DesktopAppState {
                 self.query_project_events(Some(project_id));
                 self.push_toast(format!("已归入「{name}」"), ToastTone::Positive);
             }
+            PendingWriteAction::DismissMiscEvent { event_id } => {
+                if matches!(&self.inspector, Some(InspectorState::Event(ev)) if ev.id == event_id) {
+                    self.inspector = None;
+                }
+                self.unassigned_events.retain(|e| e.id != event_id);
+                self.query_project_events(None);
+                self.push_toast("已标记为不归项", ToastTone::Positive);
+            }
             _ => {}
         }
         self.ingest_view_replies();
@@ -762,6 +784,7 @@ impl DesktopAppState {
             PendingWriteAction::SaveProjectDefinition { .. } => "保存项目定义失败",
             PendingWriteAction::AddProjectNote { .. } => "记入时间线失败",
             PendingWriteAction::AssignMiscEvent { .. } => "归入项目失败",
+            PendingWriteAction::DismissMiscEvent { .. } => "标记不归项失败",
             _ => return false,
         };
         self.push_toast(format!("{prefix}：{message}"), ToastTone::Danger);

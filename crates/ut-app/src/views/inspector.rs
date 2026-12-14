@@ -21,18 +21,19 @@ use ut_client::app_state::{
 use ut_client::diff_parser::ParsedFileDiff;
 use ut_client::workbench::DiffViewMode;
 use ut_protocol::api::Decision;
-use ut_protocol::api::types::{ApprovalId, OutboxId};
+use ut_protocol::api::types::{ApprovalId, OutboxId, ProjectId};
 use ut_protocol::api::views::{
     ChannelKind, FeishuCardAction, FeishuCardField, FeishuCardSpec, Identity, KbHitView,
-    OutboxStatus, PreflightCheck, ProjectEventCategory, ProjectEventView, ProjectView,
+    OutboxStatus, PreflightCheck, ProjectEventCategory, ProjectEventView,
 };
 
 use crate::store::AppStore;
 use crate::ui::{
     self,
     controls::{
-        action_button, chip_button, danger_button, empty_state, icon_button, ime_input_field,
-        pill_badge, quiet_button, section_label, status_dot, tab_button, text_field,
+        MenuOption, action_button, chip_button, danger_button, empty_state, icon_button,
+        ime_input_field, menu_select, pill_badge, quiet_button, section_label, status_dot,
+        tab_button, text_field,
     },
     diff::code_diff_view,
     icons::Icon,
@@ -1486,20 +1487,9 @@ fn quote_callout(test_id: &str, quote: impl IntoReactive<SharedString>) -> impl 
         )
 }
 
-/// `event` follows `app.inspector`: an assignment shows only after the hub committed it, so a
-/// failed write leaves the `归入项目` chips in place.
+/// `event` follows `app.inspector`: an assignment or dismissal shows only after the hub
+/// committed it, so a failed write leaves the controls in place.
 fn event_inspector_body(store: AppStore, event: ReadSignal<ProjectEventView>) -> impl IntoElement {
-    let projects = computed(move || {
-        store.read(|app| {
-            app.session
-                .store
-                .projects_sorted()
-                .into_iter()
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-    });
-
     scroll().flex_1().child(
         view()
             .test_id("inspector-event")
@@ -1606,29 +1596,59 @@ fn event_inspector_body(store: AppStore, event: ReadSignal<ProjectEventView>) ->
                         .text_color(ui::muted_fg),
                     ),
             )
-            // Unassigned events can be filed straight from the evidence card.
+            // Unassigned non-outbox events can be filed via a compact grouped dropdown or
+            // dismissed as belonging to no project (avoids a 20+ chip wall in the inspector).
             .child(when(
-                move || event.with(|e| e.project_id.is_none()),
+                move || event.with(|e| e.project_id.is_none() && e.outbox_id.is_none()),
                 move || {
-                    view().gap_1p5().child(section_label("归入项目")).child(
-                        view().flex_row().flex_wrap().gap_1p5().child(each(
-                            projects,
-                            |p: &ProjectView| p.id.0.clone(),
-                            move |p_sig, _| {
-                                let pid = p_sig.get_untracked().id;
-                                let tid = format!("inspector-event-assign-{}", pid.0);
-                                chip_button(
-                                    &tid,
-                                    move || p_sig.with(|p| SharedString::from(p.name.clone())),
+                    view()
+                        .gap_1p5()
+                        .child(section_label("归属处理"))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(menu_select(
+                                    "inspector-event-assign-menu",
+                                    "归入项目",
+                                    "归入项目…",
+                                    176.0,
+                                    move || {
+                                        store.read(|app| {
+                                            app.grouped_projects()
+                                                .into_iter()
+                                                .flat_map(|(group, list)| {
+                                                    list.into_iter().map(move |p| {
+                                                        MenuOption::new(
+                                                            p.id.0.clone(),
+                                                            p.name.clone(),
+                                                        )
+                                                        .group(group.clone())
+                                                    })
+                                                })
+                                                .collect()
+                                        })
+                                    },
+                                    || None,
+                                    move || store.read(|app| app.is_unpaired()),
+                                    move |pid: &str| {
+                                        let ev_id = event.with_untracked(|e| e.id.clone());
+                                        store.assign_misc_event(ev_id, ProjectId::from(pid));
+                                    },
+                                ))
+                                .child(quiet_button(
+                                    "inspector-event-dismiss",
+                                    "不归项",
+                                    || false,
                                     move || store.read(|app| app.is_unpaired()),
                                     move || {
                                         let ev_id = event.with_untracked(|e| e.id.clone());
-                                        store.assign_misc_event(ev_id, pid.clone());
+                                        store.dismiss_misc_event(ev_id);
                                     },
-                                )
-                            },
-                        )),
-                    )
+                                )),
+                        )
                 },
             ))
             // Footer only when it has an action, so no orphan divider is drawn.
