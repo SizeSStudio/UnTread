@@ -729,6 +729,52 @@ pub struct SourceView {
     pub display: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectAutomationKind {
+    Script,
+    Patrol,
+    Source,
+    Agent,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectAutomationStatus {
+    Active,
+    Running,
+    Paused,
+    Failing,
+    #[serde(other)]
+    Other,
+}
+
+/// 项目内正在持续运行的机制（定时脚本、周期巡检等），用于项目卷宗的「运行机制」区块。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectAutomationView {
+    pub id: String,
+    pub title: String,
+    pub kind: ProjectAutomationKind,
+    pub cadence: String,
+    pub status: ProjectAutomationStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_at: Option<TsMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_due_at: Option<TsMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_path: Option<String>,
+    #[serde(default)]
+    pub failures: u32,
+    #[serde(default)]
+    pub controllable: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectView {
     pub id: ProjectId,
@@ -742,6 +788,8 @@ pub struct ProjectView {
     pub actions: Vec<ActionView>,
     #[serde(default)]
     pub sources: Vec<SourceView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automations: Vec<ProjectAutomationView>,
     pub default_role: RoleName,
     #[serde(default)]
     pub outbox_pending: u32,

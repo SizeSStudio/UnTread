@@ -11,6 +11,7 @@
 //! Layout and key names: `docs/tech/v030/ut-home.md`.
 
 pub mod agent_home;
+pub mod automations;
 pub mod feishu_in;
 pub mod feishu_out;
 pub mod jobs;
@@ -75,16 +76,21 @@ pub struct Core {
     pub outbox: Outbox,
     /// `agent-home` (memory git, `self/`), write-locked for this process. Opened exactly once.
     pub memory: Arc<crate::memory::MemoryRepo>,
+    /// Project-level recurring automation script runner.
+    pub automations: Arc<automations::AutomationRunner>,
 }
 
 impl Core {
     /// `/api/v1` command hooks: outbox (`OutboxRetry`, `ApprovalDecide`, `OutboxEdit`,
     /// `OutboxPreflight`, `OutboxAiRevise` wake-ups) + projects (`ProjectAdd`, `ProjectGroupSet`,
-    /// `ProjectPatrolNow`, `ActionRun`).
+    /// `ProjectPatrolNow`, `ActionRun`, `ProjectAutomationRun`, `ProjectAutomationToggle`).
     pub fn api_hooks(&self) -> Arc<dyn crate::api::CommandHooks> {
         Arc::new(crate::api::CompositeHooks::new(vec![
             Arc::new(crate::outbox::OutboxHooks::new(self.outbox.clone())),
-            Arc::new(crate::config::hooks::ProjectHooks::default()),
+            Arc::new(
+                crate::config::hooks::ProjectHooks::default()
+                    .with_automations(self.automations.clone()),
+            ),
         ]))
     }
 
@@ -99,7 +105,8 @@ impl Core {
         lanes: Lanes,
         capture: Option<Arc<crate::kb::CaptureQueue>>,
     ) -> Arc<dyn crate::api::CommandHooks> {
-        let project_hooks = crate::config::hooks::ProjectHooks::new(lanes);
+        let project_hooks = crate::config::hooks::ProjectHooks::new(lanes)
+            .with_automations(self.automations.clone());
         let project_hooks =
             capture.map_or(project_hooks.clone(), |q| project_hooks.with_capture(q));
         Arc::new(crate::api::CompositeHooks::new(vec![
@@ -242,6 +249,10 @@ impl Boot {
         Ok(Core {
             outbox: Outbox::new(store.clone()).with_owner(self.settings.owner_feishu.clone()),
             memory,
+            automations: Arc::new(automations::AutomationRunner::new(
+                store.clone(),
+                self.home.root().to_path_buf(),
+            )),
         })
     }
 
@@ -340,16 +351,29 @@ impl Boot {
             tracing::warn!("{p}");
         }
         let clock = timers.clock().clone();
+        let clock_auto = clock.clone();
         let active = deps
             .store
             .write(move |tx| jobs::sync_jobs_in_tx(tx, &jobs, &clock))
             .await
             .map_err(|e: StoreError| BootError::Start(format!("jobs.yaml: {e}")))?;
-        tracing::info!(active, "jobs.yaml loaded");
-        let handlers = jobs::handlers(
+        let auto_active = deps
+            .store
+            .write(move |tx| {
+                let _ = automations::clear_stale_running_in_tx(tx)?;
+                automations::sync_automations_in_tx(tx, &clock_auto)
+            })
+            .await
+            .map_err(|e: StoreError| BootError::Start(format!("project automations: {e}")))?;
+        tracing::info!(active, auto_active, "timers synced");
+        let mut handlers = jobs::handlers(
             out.as_ref().map(|o| o.kicker()),
             deps.nodes.clone(),
             deps.lanes.clone(),
+        );
+        handlers.insert(
+            crate::timers::TimerKind::Automation,
+            core.automations.timer_handler(),
         );
         tasks.push(timers.spawn_with_alerts(handlers, jobs::alert_sink(deps.lanes.clone())));
 

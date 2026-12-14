@@ -79,6 +79,9 @@ pub struct ProjectFile {
     pub patrol: Option<PatrolSpec>,
     #[serde(default)]
     pub actions: Vec<ActionSpec>,
+    /// 项目级长运行机制（定时脚本/守护任务），由 hub `timers` 调度并在项目卷宗呈现。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automations: Vec<AutomationSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roles: Option<ProjectRoles>,
     #[serde(default)]
@@ -199,6 +202,34 @@ pub struct ActionSpec {
     /// 点了先问一句再跑。
     #[serde(default)]
     pub confirm: bool,
+}
+
+/// 项目级长运行机制：按间隔或 cron 持续运行（如 PR 巡检、定时同步），状态与日志直呈项目卷宗。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AutomationSpec {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// 间隔，如 `5m`、`30m`、`2h`、`1d`（最低 `1m`）。与 `cron` 二选一。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every: Option<String>,
+    /// 五段 cron，按我的时区。与 `every` 二选一。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron: Option<String>,
+    /// 确定性命令（由 hub 用最小清理环境执行，零 LLM 消耗）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// 相对项目根或绝对工作目录；空 = 项目根。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// 单次执行超时秒数（默认 120，上限 600）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    /// 默认启用；UI 里暂停/恢复会覆写 `timers.status`。
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
 /// 直接跑命令，或交给一个 agent 按说明干。

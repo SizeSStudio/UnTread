@@ -625,6 +625,10 @@ enum PendingWriteAction {
     PatrolProject {
         project_id: ProjectId,
     },
+    RunProjectAutomation,
+    ToggleProjectAutomation {
+        enabled: bool,
+    },
     SendMessage {
         lane: LaneId,
         text: String,

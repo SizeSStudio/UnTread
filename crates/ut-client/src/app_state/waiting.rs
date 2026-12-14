@@ -278,6 +278,19 @@ impl DesktopAppState {
                         let _ = self.session.load_project_status(project_id);
                         self.push_toast("已完成巡检并刷新状态页", ToastTone::Positive);
                     }
+                    (Some(PendingWriteAction::RunProjectAutomation), _) => {
+                        self.push_toast("已触发运行机制", ToastTone::Positive);
+                    }
+                    (Some(PendingWriteAction::ToggleProjectAutomation { enabled }), _) => {
+                        self.push_toast(
+                            if enabled {
+                                "已恢复运行机制"
+                            } else {
+                                "已暂停运行机制"
+                            },
+                            ToastTone::Positive,
+                        );
+                    }
                     (Some(PendingWriteAction::SetThreadAgent { agent_id }), _) => {
                         self.push_toast(
                             match agent_id {
@@ -519,6 +532,18 @@ impl DesktopAppState {
                 }
                 Some(PendingWriteAction::PatrolProject { .. }) => {
                     self.notice = Some(format!("巡检失败：{}", error.message));
+                }
+                Some(PendingWriteAction::RunProjectAutomation) => {
+                    self.push_toast(
+                        format!("触发运行机制失败：{}", error.message),
+                        ToastTone::Danger,
+                    );
+                }
+                Some(PendingWriteAction::ToggleProjectAutomation { .. }) => {
+                    self.push_toast(
+                        format!("切换运行机制状态失败：{}", error.message),
+                        ToastTone::Danger,
+                    );
                 }
                 Some(PendingWriteAction::CompactThread) => {
                     self.on_compact_failed(error.code, &error.message);

@@ -346,6 +346,23 @@ impl AppStore {
         });
     }
 
+    pub(crate) fn run_project_automation(self, project_id: ProjectId, automation_id: String) {
+        self.mutate(|app| {
+            let _ = app.run_project_automation(project_id, automation_id);
+        });
+    }
+
+    pub(crate) fn toggle_project_automation(
+        self,
+        project_id: ProjectId,
+        automation_id: String,
+        enabled: bool,
+    ) {
+        self.mutate(|app| {
+            let _ = app.toggle_project_automation(project_id, automation_id, enabled);
+        });
+    }
+
     pub(crate) fn set_timeline_filter(self, filter: ProjectTimelineFilter) {
         self.mutate(|app| app.set_timeline_filter(filter));
     }

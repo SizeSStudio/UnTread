@@ -108,6 +108,71 @@
       ],
       "type": "object"
     },
+    "AutomationSpec": {
+      "additionalProperties": false,
+      "description": "项目级长运行机制：按间隔或 cron 持续运行（如 PR 巡检、定时同步），状态与日志直呈项目卷宗。",
+      "properties": {
+        "command": {
+          "description": "确定性命令（由 hub 用最小清理环境执行，零 LLM 消耗）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cron": {
+          "description": "五段 cron，按我的时区。与 `every` 二选一。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cwd": {
+          "description": "相对项目根或绝对工作目录；空 = 项目根。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "default": true,
+          "description": "默认启用；UI 里暂停/恢复会覆写 `timers.status`。",
+          "type": "boolean"
+        },
+        "every": {
+          "description": "间隔，如 `5m`、`30m`、`2h`、`1d`（最低 `1m`）。与 `cron` 二选一。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "timeout_secs": {
+          "description": "单次执行超时秒数（默认 120，上限 600）。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title"
+      ],
+      "type": "object"
+    },
     "BotChannelSpec": {
       "description": "机器人名义能用的渠道：[`ChannelSpec`] 去掉 `email`。",
       "oneOf": [
@@ -686,6 +751,13 @@
       "description": "别名：内部项目代号、交付物编号前缀、简称（如 `PRJ-9001`）。分拣按它把没绑群的消息归到项目，\n项目时间线按它从知识库里找历史事件。只写显示用的文字，不写 `oc_` 这类内部 ID。",
       "items": {
         "type": "string"
+      },
+      "type": "array"
+    },
+    "automations": {
+      "description": "项目级长运行机制（定时脚本/守护任务），由 hub `timers` 调度并在项目卷宗呈现。",
+      "items": {
+        "$ref": "#/$defs/AutomationSpec"
       },
       "type": "array"
     },

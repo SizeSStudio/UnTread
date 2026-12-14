@@ -35,6 +35,7 @@ const MAX_GROUP_CHARS: usize = 48;
 pub struct ProjectHooks {
     lanes: Option<Lanes>,
     capture: Option<Arc<crate::kb::CaptureQueue>>,
+    automations: Option<Arc<crate::boot::automations::AutomationRunner>>,
 }
 
 impl ProjectHooks {
@@ -42,11 +43,20 @@ impl ProjectHooks {
         Self {
             lanes: Some(lanes),
             capture: None,
+            automations: None,
         }
     }
 
     pub fn with_capture(mut self, capture: Arc<crate::kb::CaptureQueue>) -> Self {
         self.capture = Some(capture);
+        self
+    }
+
+    pub fn with_automations(
+        mut self,
+        automations: Arc<crate::boot::automations::AutomationRunner>,
+    ) -> Self {
+        self.automations = Some(automations);
         self
     }
 }
@@ -78,12 +88,29 @@ impl CommandHooks for ProjectHooks {
             Command::MiscEventDismiss { event_id } => misc_event_dismiss_in_tx(tx, event_id),
             Command::BriefingRefresh => briefing_refresh_in_tx(tx),
             Command::ActionRun { project, action } => action_run_in_tx(tx, ctx, project, action),
+            Command::ProjectAutomationRun {
+                project,
+                automation_id,
+            } => project_automation_run_in_tx(tx, project, automation_id),
+            Command::ProjectAutomationToggle {
+                project,
+                automation_id,
+                enabled,
+            } => project_automation_toggle_in_tx(tx, project, automation_id, *enabled),
             _ => return None,
         };
         Some(r)
     }
 
     fn after_commit(&self, cmd: &Command) {
+        if let Command::ProjectAutomationRun {
+            project,
+            automation_id,
+        } = cmd
+            && let Some(runner) = &self.automations
+        {
+            runner.trigger_now(project.clone(), automation_id.clone());
+        }
         let Some(lanes) = &self.lanes else {
             return;
         };
@@ -746,6 +773,89 @@ fn action_run_in_tx(
         .execute(params![lane.0, now])
         .map_err(internal_err)?;
     Ok(WriteResult::ActionStarted { lane })
+}
+
+fn find_project_automation(
+    tx: &WriteTx<'_>,
+    project: &ProjectId,
+    automation_id: &str,
+) -> Result<ut_protocol::api::project::AutomationSpec, Box<ApiError>> {
+    let config_json: Option<Option<String>> = tx
+        .prepare_cached("SELECT config_json FROM projects WHERE id = ?1 AND archived_at IS NULL")
+        .map_err(internal_err)?
+        .query_row([&project.0], |r| r.get(0))
+        .optional()
+        .map_err(internal_err)?;
+    let Some(raw_opt) = config_json else {
+        return Err(not_found(format!("no such project {}", project.0)));
+    };
+    let Some(raw) = raw_opt else {
+        return Err(not_found("project has no automations configured"));
+    };
+    let file: ProjectFile =
+        serde_json::from_str(&raw).map_err(|_| bad_request("project config is unreadable"))?;
+    file.automations
+        .into_iter()
+        .find(|a| a.id == automation_id)
+        .ok_or_else(|| not_found(format!("no such automation {automation_id}")))
+}
+
+fn project_automation_run_in_tx(
+    tx: &WriteTx<'_>,
+    project: &ProjectId,
+    automation_id: &str,
+) -> Result<WriteResult, Box<ApiError>> {
+    let spec = find_project_automation(tx, project, automation_id)?;
+    if spec
+        .command
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
+        return Err(bad_request("this automation has no runnable command"));
+    }
+    let mut rt = crate::boot::automations::load_runtime_state(tx, &project.0, automation_id)
+        .map_err(internal_err)?;
+    rt.running = true;
+    crate::boot::automations::save_runtime_state(tx, &project.0, automation_id, &rt)
+        .map_err(internal_err)?;
+    tx.emit(EntityKind::Project, &project.0, ChangeOp::Upsert)
+        .map_err(internal_err)?;
+    Ok(WriteResult::Done)
+}
+
+fn project_automation_toggle_in_tx(
+    tx: &WriteTx<'_>,
+    project: &ProjectId,
+    automation_id: &str,
+    enabled: bool,
+) -> Result<WriteResult, Box<ApiError>> {
+    let _spec = find_project_automation(tx, project, automation_id)?;
+    let clock = crate::timers::TimerClock::from_env();
+    let _ = crate::boot::automations::sync_automations_in_tx(tx, &clock);
+    let tid = crate::boot::automations::timer_id(&project.0, automation_id);
+    let status = if enabled { "active" } else { "paused" };
+    let updated = if enabled {
+        tx.prepare_cached(
+            "UPDATE timers SET status = 'active', failures = 0, retry_at = NULL WHERE id = ?1",
+        )
+        .map_err(internal_err)?
+        .execute([&tid])
+        .map_err(internal_err)?
+    } else {
+        tx.prepare_cached("UPDATE timers SET status = 'paused' WHERE id = ?1")
+            .map_err(internal_err)?
+            .execute([&tid])
+            .map_err(internal_err)?
+    };
+    if updated == 0 {
+        return Err(not_found(format!("no scheduled timer for {automation_id}")));
+    }
+    tracing::info!(project = %project.0, automation = %automation_id, status, "project automation toggled");
+    tx.emit(EntityKind::Project, &project.0, ChangeOp::Upsert)
+        .map_err(internal_err)?;
+    Ok(WriteResult::Done)
 }
 
 #[cfg(test)]
