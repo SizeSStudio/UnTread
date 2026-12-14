@@ -670,20 +670,105 @@ fn emit_change(c: &Connection, now: i64, entity: EntityKind, id: &str, op: Chang
     Ok(())
 }
 
-fn transition_on_owner_reply(c: &Connection, mail: &MailRecord, now: i64) -> rusqlite::Result<bool> {
-    let existing: Option<(i64, String, i64, Option<String>)> = c
+const SUBJECT_MATCH_WINDOW_MS: i64 = 30 * 86_400_000;
+
+struct ExistingMailEvent {
+    id: i64,
+    state: String,
+    level: String,
+    created_at: i64,
+    due_at: Option<i64>,
+    meta_raw: Option<String>,
+}
+
+fn find_existing_mail_event(
+    c: &Connection,
+    mail: &MailRecord,
+) -> rusqlite::Result<Option<ExistingMailEvent>> {
+    let by_thread: Option<ExistingMailEvent> = c
         .query_row(
-            "SELECT id, level, created_at, meta_json FROM events
-             WHERE source = 'email' AND thread_ref = ?1 AND state = 'open'
+            "SELECT id, state, level, created_at, due_at, meta_json FROM events
+             WHERE source = 'email' AND thread_ref = ?1
              ORDER BY id DESC LIMIT 1",
             [&mail.thread_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| {
+                Ok(ExistingMailEvent {
+                    id: r.get(0)?,
+                    state: r.get(1)?,
+                    level: r.get(2)?,
+                    created_at: r.get(3)?,
+                    due_at: r.get(4)?,
+                    meta_raw: r.get(5)?,
+                })
+            },
         )
         .optional()?;
-    let Some((id, level, created_at, meta_raw)) = existing else {
+    if by_thread.is_some() {
+        return Ok(by_thread);
+    }
+
+    // Feishu mail CLI replies frequently omit `thread_id` (falling back to `message_id`), or
+    // arrive after a KB backfill row keyed by `subj:<hash>`. Merge replies sharing the same
+    // prefix-stripped subject within a 30-day window into one thread event.
+    let target_key = canonical_subject_thread_key(&mail.subject, "");
+    if !target_key.starts_with("subj:") {
+        return Ok(None);
+    }
+    let lo = mail.ts_ms.saturating_sub(SUBJECT_MATCH_WINDOW_MS);
+    let hi = mail.ts_ms.saturating_add(SUBJECT_MATCH_WINDOW_MS);
+    let mut stmt = c.prepare_cached(
+        "SELECT id, state, level, created_at, due_at, meta_json FROM events
+         WHERE source = 'email' AND created_at BETWEEN ?1 AND ?2
+         ORDER BY id DESC LIMIT 200",
+    )?;
+    let rows = stmt.query_map(params![lo, hi], |r| {
+        Ok(ExistingMailEvent {
+            id: r.get(0)?,
+            state: r.get(1)?,
+            level: r.get(2)?,
+            created_at: r.get(3)?,
+            due_at: r.get(4)?,
+            meta_raw: r.get(5)?,
+        })
+    })?;
+    for row in rows {
+        let ev = row?;
+        let Some(raw) = ev.meta_raw.as_deref() else {
+            continue;
+        };
+        let Ok(meta) = serde_json::from_str::<MailEventMeta>(raw) else {
+            continue;
+        };
+        if canonical_subject_thread_key(&meta.subject, "") == target_key {
+            return Ok(Some(ev));
+        }
+    }
+    Ok(None)
+}
+
+fn dismiss_unassigned_mail_pe(c: &Connection, message_id: &str, now: i64) {
+    let pe_id = project_event_id(&format!("feishu:mail:{message_id}"));
+    let _ = c.execute(
+        "UPDATE project_events SET dismissed_at = ?2
+         WHERE id = ?1 AND project_id IS NULL AND dismissed_at IS NULL",
+        params![pe_id, now],
+    );
+}
+
+fn transition_on_owner_reply(c: &Connection, mail: &MailRecord, now: i64) -> rusqlite::Result<bool> {
+    let Some(ExistingMailEvent {
+        id,
+        state,
+        level,
+        created_at,
+        meta_raw,
+        ..
+    }) = find_existing_mail_event(c, mail)?
+    else {
         return Ok(false);
     };
-    if mail.ts_ms <= created_at || !matches!(level.as_str(), "reply" | "decide") {
+    if state != "open" || mail.ts_ms <= created_at || !matches!(level.as_str(), "reply" | "decide")
+    {
         return Ok(false);
     }
     let mut meta: MailEventMeta = meta_raw
@@ -699,16 +784,9 @@ fn transition_on_owner_reply(c: &Connection, mail: &MailRecord, now: i64) -> rus
          WHERE id = ?1",
         params![id, meta_json],
     )?;
+    dismiss_unassigned_mail_pe(c, &mail.message_id, now);
     emit_change(c, now, EntityKind::Waiting, &format!("event:{id}"), ChangeOp::Delete)?;
     Ok(true)
-}
-
-struct ExistingMailEvent {
-    id: i64,
-    state: String,
-    level: String,
-    due_at: Option<i64>,
-    meta_raw: Option<String>,
 }
 
 fn upsert_incoming_mail(
@@ -718,23 +796,7 @@ fn upsert_incoming_mail(
     projects: &ProjectIndex,
     now: i64,
 ) -> rusqlite::Result<IncomingOutcome> {
-    let existing: Option<ExistingMailEvent> = c
-        .query_row(
-            "SELECT id, state, level, due_at, meta_json FROM events
-             WHERE source = 'email' AND thread_ref = ?1
-             ORDER BY id DESC LIMIT 1",
-            [&mail.thread_id],
-            |r| {
-                Ok(ExistingMailEvent {
-                    id: r.get(0)?,
-                    state: r.get(1)?,
-                    level: r.get(2)?,
-                    due_at: r.get(3)?,
-                    meta_raw: r.get(4)?,
-                })
-            },
-        )
-        .optional()?;
+    let existing = find_existing_mail_event(c, mail)?;
 
     if let Some(ExistingMailEvent {
         id,
@@ -742,6 +804,7 @@ fn upsert_incoming_mail(
         level,
         due_at: old_due,
         meta_raw,
+        ..
     }) = existing
     {
         let mut meta: MailEventMeta = meta_raw
@@ -782,6 +845,8 @@ fn upsert_incoming_mail(
                 meta.attachments.push(att.clone());
             }
         }
+        // Avoid duplicating merged follow-up replies as separate unassigned cards.
+        dismiss_unassigned_mail_pe(c, &mail.message_id, now);
 
         if has_new_doc_attachment || (has_newer_due && analysis.actionable) {
             meta.lifecycle_phase = "needs_reply_revision".into();
@@ -1069,12 +1134,15 @@ pub fn record_from_kb_artifact(
     })
 }
 
-fn canonical_subject_thread_key(subject: &str, fallback_id: &str) -> String {
+pub(crate) fn canonical_subject_thread_key(subject: &str, fallback_id: &str) -> String {
     let mut s = subject.trim();
     loop {
-        let next = ["Re:", "RE:", "re:", "Fw:", "FW:", "fw:", "Fwd:", "FWD:", "回复：", "回复:", "转发：", "转发:"]
-            .iter()
-            .find_map(|p| s.strip_prefix(p).map(str::trim_start));
+        let next = [
+            "Re:", "RE:", "re:", "Fw:", "FW:", "fw:", "Fwd:", "FWD:", "回复：", "回复:",
+            "答复：", "答复:", "转发：", "转发:",
+        ]
+        .iter()
+        .find_map(|p| s.strip_prefix(p).map(str::trim_start));
         match next {
             Some(n) if n.len() < s.len() => s = n,
             _ => break,
@@ -1501,5 +1569,92 @@ mod tests {
             "id-2",
         );
         assert_eq!(k1, k2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn merges_replies_without_shared_thread_id_by_normalized_subject() {
+        let (_dir, hub) = hub_with_projects().await;
+        let tz = shanghai();
+        let owner = sample_owner();
+        let t0 = zoned_ms(2026, 12, 14, 10, 0, &tz).unwrap();
+
+        let first = MailRecord {
+            message_id: "m-orig".into(),
+            thread_id: "m-orig".into(),
+            folder: "INBOX".into(),
+            from_name: "林商务".into(),
+            from_addr: "lin@localhost".into(),
+            to: vec!["alex.chen@localhost".into()],
+            cc: vec![],
+            subject: "回复：【合同预评审】【请于 [12月16日18点] 前回复】【海湾码头16台车代运营项目】".into(),
+            body: "请于12月16日18点前回复，超期未回视为无异议。".into(),
+            ts_ms: t0,
+            attachments: vec!["海湾合同v1.docx".into()],
+            unread: true,
+            source_path: None,
+        };
+        let second = MailRecord {
+            message_id: "m-re".into(),
+            thread_id: "m-re".into(),
+            folder: "INBOX".into(),
+            from_name: "周法务".into(),
+            from_addr: "zhou@localhost".into(),
+            to: vec!["alex.chen@localhost".into()],
+            cc: vec![],
+            subject: "Re: 【合同预评审】【请于 [12月16日18点] 前回复】【海湾码头16台车代运营项目】".into(),
+            body: "已补充法务条款意见，请知悉。".into(),
+            ts_ms: t0 + 1_800_000,
+            attachments: vec![],
+            unread: true,
+            source_path: None,
+        };
+        let my_reply = MailRecord {
+            message_id: "m-sent".into(),
+            thread_id: "m-sent".into(),
+            folder: "SENT".into(),
+            from_name: "陈星".into(),
+            from_addr: "alex.chen@localhost".into(),
+            to: vec!["lin@localhost".into()],
+            cc: vec![],
+            subject: "Re: 【合同预评审】【请于 [12月16日18点] 前回复】【海湾码头16台车代运营项目】".into(),
+            body: "同意法务修订方案。".into(),
+            ts_ms: t0 + 3_600_000,
+            attachments: vec![],
+            unread: false,
+            source_path: None,
+        };
+
+        let h1 = hub.clone();
+        let o1 = owner.clone();
+        let tz1 = tz.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            ingest_mail_records(&h1, &[first, second], &o1, &tz1)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.created, 1);
+        assert_eq!(r.updated, 1);
+
+        let count: i64 = {
+            let h = hub.clone();
+            tokio::task::spawn_blocking(move || {
+                h.read(|c| c.query_row("SELECT COUNT(*) FROM events WHERE source = 'email'", [], |r| r.get(0)))
+            })
+            .await
+            .unwrap()
+            .unwrap()
+        };
+        assert_eq!(count, 1, "replies with Re:/回复： prefixes must share one mail event");
+
+        // Owner reply without matching thread_id also transitions the single event to watch.
+        let h2 = hub.clone();
+        let o2 = owner.clone();
+        let tz2 = tz.clone();
+        let r2 = tokio::task::spawn_blocking(move || ingest_mail_records(&h2, &[my_reply], &o2, &tz2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r2.transitioned_watch, 1);
     }
 }

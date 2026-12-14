@@ -372,16 +372,35 @@ fn event_resolve_in_tx(
     .map_err(internal_err)?
     .execute(params![event_id, next, now])
     .map_err(internal_err)?;
-    if next == "dropped"
+    if matches!(next, "done" | "dropped")
         && let Some(meta) = meta_raw
             .as_deref()
             .and_then(|s| serde_json::from_str::<crate::sources::mail_lifecycle::MailEventMeta>(s).ok())
-        && let Some(pe_id) = meta.unassigned_event_id
     {
-        let _ = tx.execute(
-            "UPDATE project_events SET dismissed_at = ?2 WHERE id = ?1 AND project_id IS NULL",
-            params![pe_id, now],
-        );
+        let mut pe_ids: Vec<String> = Vec::new();
+        if let Some(pe_id) = meta.unassigned_event_id {
+            pe_ids.push(pe_id);
+        }
+        if !meta.mail_id.is_empty() {
+            pe_ids.push(crate::sources::kb_writer::project_event_id(&format!(
+                "feishu:mail:{}",
+                meta.mail_id
+            )));
+        }
+        for u in &meta.thread_updates {
+            if !u.mail_id.is_empty() {
+                pe_ids.push(crate::sources::kb_writer::project_event_id(&format!(
+                    "feishu:mail:{}",
+                    u.mail_id
+                )));
+            }
+        }
+        for pe_id in pe_ids {
+            let _ = tx.execute(
+                "UPDATE project_events SET dismissed_at = ?2 WHERE id = ?1 AND project_id IS NULL",
+                params![pe_id, now],
+            );
+        }
     }
     tx.emit(EntityKind::Waiting, &format!("event:{event_id}"), ChangeOp::Delete)
         .map_err(internal_err)?;
@@ -1742,7 +1761,8 @@ actions:
             .await
             .unwrap();
 
-        // Waiting view exposes the deadline mail with suggested_project.
+        // Waiting view exposes the deadline mail with suggested_project, while the unassigned
+        // inbox must not duplicate the same mail below on the Today page.
         let waiting_before = store
             .read(|c| views::waiting(c).map_err(StoreError::from))
             .await
@@ -1756,8 +1776,17 @@ actions:
             item.suggested_project.as_deref(),
             Some("星海机场20台无人驾驶牵引车项目")
         );
+        let unassigned_before = store
+            .read(|c| views::project_events(c, None, 50).map_err(StoreError::from))
+            .await
+            .unwrap();
+        assert!(
+            unassigned_before.is_empty(),
+            "active MailDeadline must not appear a second time in unassigned_events: {unassigned_before:?}"
+        );
 
-        // One-click promote into a Project links the event and project_events.
+        // One-click promote into a Project links the event and project_events, and the project
+        // timeline surfaces the email exactly once (not duplicated by events + project_events).
         let WriteResult::ProjectAdded { project } = run_cmd(
             &store,
             &hooks,
@@ -1773,6 +1802,17 @@ actions:
         else {
             panic!("expected ProjectAdded");
         };
+
+        let pid_check = project.0.clone();
+        let project_timeline = store
+            .read(move |c| views::project_events(c, Some(&pid_check), 50).map_err(StoreError::from))
+            .await
+            .unwrap();
+        assert_eq!(
+            project_timeline.len(),
+            1,
+            "promoted mail should appear once on project timeline, not twice: {project_timeline:?}"
+        );
 
         let waiting_after_promote = store
             .read(|c| views::waiting(c).map_err(StoreError::from))
@@ -1805,6 +1845,58 @@ actions:
             !waiting_after_resolve
                 .iter()
                 .any(|w| w.id == format!("event:{event_id}"))
+        );
+
+        // Resolving an unassigned mail as `done` must also dismiss its unassigned project_event
+        // so it does not resurface in the bottom 未归项事件 list.
+        let pe2 = crate::sources::kb_writer::project_event_id("feishu:mail:mail-done-2");
+        let meta2 = serde_json::json!({
+            "mail_id": "mail-done-2",
+            "subject": "【合同预评审】星海单条款审核",
+            "from": "周法务",
+            "is_contract_review": true,
+            "lifecycle_phase": "needs_reply",
+            "unassigned_event_id": pe2,
+        })
+        .to_string();
+        let ev2_id: i64 = store
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO project_events(id, project_id, category, title, summary, source, occurred_at, created_at)
+                     VALUES (?1, NULL, 'external', '【合同预评审】星海单条款审核', '需审核', 'feishu_mail', 1797200000000, 1797200000000)",
+                    [&pe2],
+                )?;
+                tx.execute(
+                    "INSERT INTO events(source, ref, chat_ref, actor_ref, kind, level, summary, domain,
+                                        project_id, state, msg_ids_json, created_at, due_at, silent_consent,
+                                        thread_ref, meta_json)
+                     VALUES ('email', 'feishu:mail:thread:th-done-2', 'mail:th-done-2', '周法务', 'deadline',
+                             'reply', '需审核', 'work', NULL, 'open', '[\"mail-done-2\"]', 1797200000000,
+                             1797415200000, 0, 'th-done-2', ?1)",
+                    [&meta2],
+                )?;
+                Ok::<i64, StoreError>(tx.last_insert_rowid())
+            })
+            .await
+            .unwrap();
+        run_cmd(
+            &store,
+            &hooks,
+            "resolve-done-2",
+            Command::EventResolve {
+                event_id: ev2_id,
+                state: "done".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let unassigned_after_done = store
+            .read(|c| views::project_events(c, None, 50).map_err(StoreError::from))
+            .await
+            .unwrap();
+        assert!(
+            unassigned_after_done.is_empty(),
+            "resolving mail as done must dismiss its unassigned project_event: {unassigned_after_done:?}"
         );
     }
 }

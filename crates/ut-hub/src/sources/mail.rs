@@ -310,18 +310,6 @@ pub(crate) fn mail_record_from_json(
     if id.is_empty() {
         return None;
     }
-    let thread_id = {
-        let t = str_field(m, "thread_id");
-        if t.is_empty() { id.clone() } else { t }
-    };
-    let folder = {
-        let f = str_field(m, "folder_id");
-        if f.is_empty() {
-            default_folder.to_owned()
-        } else {
-            f
-        }
-    };
     let (from_name, from_addr) = sender_parts(m);
     let subject = {
         let s = str_field(m, "subject");
@@ -329,6 +317,22 @@ pub(crate) fn mail_record_from_json(
             "(no subject)".to_owned()
         } else {
             s
+        }
+    };
+    let thread_id = {
+        let t = str_field(m, "thread_id");
+        if t.is_empty() {
+            super::mail_lifecycle::canonical_subject_thread_key(&subject, &id)
+        } else {
+            t
+        }
+    };
+    let folder = {
+        let f = str_field(m, "folder_id");
+        if f.is_empty() {
+            default_folder.to_owned()
+        } else {
+            f
         }
     };
     let date = str_field(m, "date_formatted");

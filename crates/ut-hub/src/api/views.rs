@@ -1202,7 +1202,39 @@ pub fn project_events(
     project: Option<&str>,
     limit: u32,
 ) -> rusqlite::Result<Vec<ProjectEventView>> {
+    use std::collections::HashSet;
+
+    // For the unassigned inbox (`project = None`), hide `project_events` rows that are already
+    // surfaced prominently at the top of Today as active `WaitingKind::MailDeadline` cards, so
+    // one mail never appears twice on the same screen.
+    let mut active_waiting_mail_pe_ids: HashSet<String> = HashSet::new();
+    if project.is_none() {
+        let mut wstmt = c.prepare_cached(
+            "SELECT meta_json FROM events
+             WHERE source = 'email' AND state = 'open' AND level IN ('reply', 'decide')",
+        )?;
+        for row in wstmt.query_map([], |r| r.get::<_, Option<String>>(0))? {
+            if let Some(raw) = row?
+                && let Ok(meta) =
+                    serde_json::from_str::<crate::sources::mail_lifecycle::MailEventMeta>(&raw)
+            {
+                if let Some(pe_id) = meta.unassigned_event_id {
+                    active_waiting_mail_pe_ids.insert(pe_id);
+                }
+                if !meta.mail_id.is_empty() {
+                    active_waiting_mail_pe_ids.insert(
+                        crate::sources::kb_writer::project_event_id(&format!(
+                            "feishu:mail:{}",
+                            meta.mail_id
+                        )),
+                    );
+                }
+            }
+        }
+    }
+
     let mut out = Vec::new();
+    let mut seen_pe_ids: HashSet<String> = HashSet::new();
     let mut stmt = c.prepare_cached(
         "SELECT id, project_id, category, title, summary, source, occurred_at, thread_id, outbox_id,
                 quote, source_path, source_url
@@ -1212,6 +1244,7 @@ pub fn project_events(
          ORDER BY occurred_at DESC, created_at DESC, id DESC LIMIT ?2",
     )?;
     for row in stmt.query_map(params![project, i64::from(limit)], |r| {
+        let id: String = r.get(0)?;
         let raw_title: String = r.get(3)?;
         let summary = public_text(&r.get::<_, String>(4)?);
         let title = concise_title(if raw_title.trim().is_empty() {
@@ -1221,7 +1254,7 @@ pub fn project_events(
         });
         let quote = quote_if_distinct(r.get(9)?, &summary, &title);
         Ok(ProjectEventView {
-            id: r.get(0)?,
+            id,
             project_id: r.get::<_, Option<String>>(1)?.map(ProjectId),
             category: wire_parse(&r.get::<_, String>(2)?).unwrap_or(ProjectEventCategory::Other),
             title,
@@ -1235,19 +1268,70 @@ pub fn project_events(
             source_url: r.get(11)?,
         })
     })? {
-        out.push(row?);
+        let item = row?;
+        if active_waiting_mail_pe_ids.contains(&item.id) {
+            continue;
+        }
+        seen_pe_ids.insert(item.id.clone());
+        out.push(item);
     }
 
     // The legacy event ledger is also part of the project timeline; for the unassigned queue
     // (`project = None`), surface only still-open/seen events so settled or dismissed items do not
-    // linger asking to be filed into a project.
+    // linger asking to be filed into a project. Mail lifecycle rows (`source = 'email'`) are
+    // deduplicated against both `WaitingKind::MailDeadline` (for `project = None`) and their
+    // canonical `project_events` row (`pe_src_*`) so one email never renders twice.
     let mut stmt = c.prepare_cached(
-        "SELECT id, project_id, kind, summary, source, msg_ids_json, created_at FROM events
+        "SELECT id, project_id, kind, summary, source, msg_ids_json, created_at, level, meta_json
+         FROM events
          WHERE (?1 IS NULL AND project_id IS NULL AND state IN ('open', 'seen')) OR project_id = ?1
          ORDER BY created_at DESC LIMIT ?2",
     )?;
     for row in stmt.query_map(params![project, i64::from(limit)], |r| {
+        let id: i64 = r.get(0)?;
+        let project_id: Option<String> = r.get(1)?;
         let kind: String = r.get(2)?;
+        let raw_summary: String = r.get(3)?;
+        let raw_source: String = r.get(4)?;
+        let msg_ids_json: String = r.get(5)?;
+        let created_at: i64 = r.get(6)?;
+        let level: String = r.get(7)?;
+        let meta_raw: Option<String> = r.get(8)?;
+        Ok((
+            id,
+            project_id,
+            kind,
+            raw_summary,
+            raw_source,
+            msg_ids_json,
+            created_at,
+            level,
+            meta_raw,
+        ))
+    })? {
+        let (id, project_id, kind, raw_summary, raw_source, msg_ids_json, created_at, level, meta_raw) =
+            row?;
+        if raw_source == "email" {
+            if project.is_none() && matches!(level.as_str(), "reply" | "decide") {
+                continue;
+            }
+            if let Some(meta) = meta_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<crate::sources::mail_lifecycle::MailEventMeta>(s).ok())
+            {
+                let linked_pe_seen = meta
+                    .unassigned_event_id
+                    .as_deref()
+                    .is_some_and(|pe| seen_pe_ids.contains(pe))
+                    || (!meta.mail_id.is_empty()
+                        && seen_pe_ids.contains(&crate::sources::kb_writer::project_event_id(
+                            &format!("feishu:mail:{}", meta.mail_id),
+                        )));
+                if linked_pe_seen {
+                    continue;
+                }
+            }
+        }
         let category = match kind.as_str() {
             "decision" => ProjectEventCategory::Decision,
             "progress" => ProjectEventCategory::Progress,
@@ -1255,26 +1339,23 @@ pub fn project_events(
             "commitment" => ProjectEventCategory::Decision,
             _ => ProjectEventCategory::External,
         };
-        let id: i64 = r.get(0)?;
-        let summary = public_text(&r.get::<_, String>(3)?);
+        let summary = public_text(&raw_summary);
         let title = concise_title(&summary);
-        let quote = message_quote(c, &r.get::<_, String>(5)?)?;
-        Ok(ProjectEventView {
+        let quote = message_quote(c, &msg_ids_json)?;
+        out.push(ProjectEventView {
             id: format!("event:{id}"),
-            project_id: r.get::<_, Option<String>>(1)?.map(ProjectId),
+            project_id: project_id.map(ProjectId),
             category,
             title: title.clone(),
             summary: summary.clone(),
-            source: public_source(&r.get::<_, String>(4)?, "feishu"),
-            occurred_at: r.get(6)?,
+            source: public_source(&raw_source, "feishu"),
+            occurred_at: created_at,
             thread_id: None,
             outbox_id: None,
             quote: quote_if_distinct(quote, &summary, &title),
             source_path: None,
             source_url: None,
-        })
-    })? {
-        out.push(row?);
+        });
     }
     // Outbound rows belong on a project's timeline only when linked to that project; ad-hoc
     // non-project sends (e.g. DMs or self-tests) are handled in Outbox/Waiting and must not pile
@@ -2315,7 +2396,7 @@ mod folio_label_tests {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(
             "CREATE TABLE project_events(id TEXT, project_id TEXT, category TEXT, title TEXT, summary TEXT, source TEXT, occurred_at INTEGER, created_at INTEGER, thread_id TEXT, outbox_id TEXT, quote TEXT, dismissed_at INTEGER, source_path TEXT, source_url TEXT);
-             CREATE TABLE events(id INTEGER, project_id TEXT, kind TEXT, summary TEXT, source TEXT, msg_ids_json TEXT, state TEXT DEFAULT 'open', created_at INTEGER);
+             CREATE TABLE events(id INTEGER, project_id TEXT, kind TEXT, summary TEXT, source TEXT, msg_ids_json TEXT, state TEXT DEFAULT 'open', level TEXT DEFAULT 'watch', meta_json TEXT, created_at INTEGER);
              CREATE TABLE messages(id INTEGER, ts INTEGER, text TEXT);
              CREATE TABLE outbox(id TEXT, project_id TEXT, target_display TEXT, status TEXT, body TEXT, updated_at INTEGER);
              CREATE TABLE patrols(id INTEGER, project_id TEXT, status TEXT, summary TEXT, page_md TEXT, error TEXT, started_at INTEGER, ended_at INTEGER);",
@@ -2328,7 +2409,7 @@ mod folio_label_tests {
             [],
         )
         .unwrap();
-        c.execute("INSERT INTO events VALUES (1, 'pj_1', 'risk', '接口风险仍在观察', 'feishu', '[1]', 'open', 20)", [])
+        c.execute("INSERT INTO events VALUES (1, 'pj_1', 'risk', '接口风险仍在观察', 'feishu', '[1]', 'open', 'watch', NULL, 20)", [])
             .unwrap();
         c.execute("INSERT INTO patrols VALUES (2, 'pj_1', 'ok', '巡检通过', '# 巡检报告\\n\\n备用链路已验证，延迟恢复正常。', NULL, 40, 40)", [])
             .unwrap();
