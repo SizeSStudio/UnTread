@@ -26,8 +26,11 @@ pub struct ComposerCallbacks<FChange, FCompose, FSubmit, FPaste, FRemove> {
     pub on_remove_attachment: FRemove,
 }
 
-/// Lines the field grows to before it scrolls.
-const MAX_INPUT_HEIGHT: f32 = 168.0;
+/// Minimum single-line text height for the multiline composer field.
+const MIN_INPUT_HEIGHT: f32 = 22.0;
+/// Lines the field grows to before it scrolls (desktop vs mobile).
+const MAX_INPUT_HEIGHT_DESKTOP: f32 = 168.0;
+const MAX_INPUT_HEIGHT_MOBILE: f32 = 104.0;
 
 /// Borderless auto-growing multiline field shared by the thread and dossier composers.
 #[allow(clippy::too_many_arguments)]
@@ -51,9 +54,20 @@ where
     FSubmit: Fn() + 'static,
     FPaste: Fn(&PasteEvent) + 'static,
 {
-    let height = signal(22.0_f32);
+    let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
+    let max_h = if is_mobile {
+        MAX_INPUT_HEIGHT_MOBILE
+    } else {
+        MAX_INPUT_HEIGHT_DESKTOP
+    };
+    let pad_v = if is_mobile { 4.0 } else { 6.0 };
+    let height = signal(MIN_INPUT_HEIGHT);
     // Our own guard too: `on_submit` can land before the IME's `composing=false`.
     let composing = signal(false);
+    let value = std::rc::Rc::new(value);
+    let value_for_input = value.clone();
+    let is_empty = computed(move || value().is_empty());
+
     input()
         .test_id(test_id)
         .element_ref(&input_ref)
@@ -61,11 +75,16 @@ where
         .multiline(true)
         .submit_behavior(SubmitBehavior::Submit)
         .paste_behavior(PasteBehavior::Insert)
-        .value(value)
+        .value(move || value_for_input())
         .placeholder(placeholder)
         .placeholder_color(|| color(theme().muted_foreground))
         .caret_color(|| color(theme().primary))
-        .on_change(move |val: &str| on_change(val))
+        .on_change(move |val: &str| {
+            if val.is_empty() {
+                height.set(MIN_INPUT_HEIGHT);
+            }
+            on_change(val);
+        })
         .on_composition_change(move |comp: &Composition| {
             composing.set(comp.composing);
             on_composition(comp.composing, &comp.text);
@@ -77,15 +96,23 @@ where
         })
         .on_paste(move |event: &PasteEvent| on_paste(event))
         .on_content_size_change(move |size: &Size<Points>| {
-            height.set(size.height.0.clamp(22.0, MAX_INPUT_HEIGHT));
+            height.set(size.height.0.clamp(MIN_INPUT_HEIGHT, max_h));
         })
         .w_full()
         .min_w(px(0.0))
-        .h(move || px(height.get() + 8.0))
+        .h(move || {
+            let h = if is_empty.get() {
+                MIN_INPUT_HEIGHT
+            } else {
+                height.get().clamp(MIN_INPUT_HEIGHT, max_h)
+            };
+            px(h + pad_v)
+        })
         .px_0p5()
-        .py_1()
+        .style_when(is_mobile, |s| s.py_0p5())
+        .style_when(!is_mobile, |s| s.py_1())
         .text_sm()
-        .line_height(px(22.0))
+        .line_height(px(MIN_INPUT_HEIGHT))
         // Borderless inside the capsule: the capsule is the field.
         .bg(move || theme().card)
         .text_color(move || theme().foreground)
@@ -105,9 +132,8 @@ pub fn glass_capsule(
         .w_full()
         .max_w(px(800.0))
         .gap_1()
-        .px_3()
-        .pt_2p5()
-        .pb_2()
+        .style_when(is_mobile, |s| s.px_2p5().pt_1p5().pb_1p5())
+        .style_when(!is_mobile, |s| s.px_3().pt_2().pb_1p5())
         .rounded(px(14.0))
         .border_1()
         .border_color(move || theme().border)
@@ -119,16 +145,14 @@ pub fn glass_capsule(
             view()
                 .test_id(&format!("{test_id}-bar"))
                 .flex_row()
-                .style_when(is_mobile, |s| s.flex_wrap())
                 .items_center()
                 .justify_between()
-                .gap_2()
-                .min_h(px(30.0))
+                .gap_1p5()
+                .min_h(px(28.0))
                 .child(
                     view()
                         .flex_row()
-                        .style_when(is_mobile, |s| s.w_full().flex_wrap())
-                        .style_when(!is_mobile, |s| s.flex_1())
+                        .flex_1()
                         .items_center()
                         .gap_1()
                         .min_w(px(0.0))
@@ -138,7 +162,7 @@ pub fn glass_capsule(
                     view()
                         .flex_row()
                         .items_center()
-                        .gap_1p5()
+                        .gap_1()
                         .flex_shrink_0()
                         .child(right_bar),
                 ),
@@ -265,13 +289,12 @@ where
         move |event: &PasteEvent| forward_paste(event, cb.on_paste_file),
     );
 
+    let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
     view()
         .w_full()
         .items_center()
-        .px_5()
-        .pt_2()
-        .pb_4()
-        .gap_1p5()
+        .style_when(is_mobile, |s| s.px_3().pt_1().pb_2().gap_1())
+        .style_when(!is_mobile, |s| s.px_5().pt_1p5().pb_3().gap_1p5())
         .child(above)
         .child(glass_capsule(
             "composer-capsule",

@@ -810,9 +810,119 @@ fn thinking_menu_options(levels: &[String], current: Option<&str>) -> Vec<MenuOp
     options
 }
 
-/// Bottom bar, left: attach, agent / model picker, `进度`, `Diff`, and `继续本轮` only when a turn
-/// was cut off (v8 `renderFloatingComposer`).
-fn composer_left_bar(store: AppStore) -> impl IntoElement {
+/// Collapsible model / thinking / context strip shown above the capsule on narrow/mobile screens.
+fn composer_compact_options_tray(store: AppStore, options_open: Signal<bool>) -> impl IntoElement {
+    when(
+        move || options_open.get(),
+        move || {
+            view()
+                .test_id("composer-options-tray")
+                .w_full()
+                .max_w(px(800.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5()
+                .px_2p5()
+                .py_1p5()
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(ui::border_color)
+                .bg(ui::card_bg)
+                .child(context_button(store))
+                .child(menu_select(
+                    "composer-agent-select",
+                    "本线程的模型",
+                    move || {
+                        store.read(|app| {
+                            SharedString::from(model_pill_label(
+                                &app.model_catalog(),
+                                app.active_thread_agent_override().as_ref(),
+                            ))
+                        })
+                    },
+                    132.0,
+                    move || {
+                        store.read(|app| {
+                            agent_menu_options(
+                                &app.model_catalog(),
+                                app.active_thread_agent_override().as_ref(),
+                            )
+                        })
+                    },
+                    move || {
+                        store.read(|app| {
+                            Some(agent_spec_value(
+                                app.active_thread_agent_override().as_ref(),
+                            ))
+                        })
+                    },
+                    move || store.read(|app| app.is_unpaired() || app.active_thread().is_none()),
+                    move |v: &str| store.set_active_thread_model_value(v),
+                ))
+                .child(menu_select(
+                    "composer-thinking-select",
+                    "本线程的思考强度",
+                    move || {
+                        store.read(|app| {
+                            SharedString::from(
+                                match app.active_thread_agent_override().and_then(|s| s.thinking) {
+                                    Some(t) => format!("思考 · {}", thinking_label(&t)),
+                                    None => "思考 · 默认".to_owned(),
+                                },
+                            )
+                        })
+                    },
+                    84.0,
+                    move || {
+                        store.read(|app| {
+                            thinking_menu_options(
+                                &app.active_thread_thinking_levels(),
+                                app.active_thread_agent_override()
+                                    .and_then(|s| s.thinking)
+                                    .as_deref(),
+                            )
+                        })
+                    },
+                    move || {
+                        store.read(|app| {
+                            Some(
+                                app.active_thread_agent_override()
+                                    .and_then(|s| s.thinking)
+                                    .unwrap_or_else(|| THINKING_DEFAULT.to_owned()),
+                            )
+                        })
+                    },
+                    move || store.read(|app| app.is_unpaired() || app.active_thread().is_none()),
+                    move |v: &str| store.set_active_thread_thinking(v),
+                ))
+                .child(when(
+                    move || store.read(|app| app.can_resume_active_thread()),
+                    move || {
+                        icon_label_button(
+                            "resume-run-btn",
+                            Icon::Play,
+                            "继续本轮",
+                            "",
+                            ButtonTone::Quiet,
+                            || false,
+                            move || store.read(|app| app.is_unpaired()),
+                            move || store.resume_active_run(),
+                        )
+                    },
+                ))
+        },
+    )
+}
+
+/// Bottom bar, left: adapts cleanly from wide desktop (full single row), narrow/split desktop
+/// (compact icons on one row, never wrapping into a tall tower), to mobile (attach, `/`, `@`, and
+/// a collapsible `模型` toggle).
+fn composer_left_bar(
+    store: AppStore,
+    composer_width: Signal<f32>,
+    options_open: Signal<bool>,
+) -> impl IntoElement {
     let files_open = computed(move || {
         store.read(|app| {
             matches!(
@@ -837,11 +947,13 @@ fn composer_left_bar(store: AppStore) -> impl IntoElement {
             )
         })
     });
+    let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
+    let compact_mode = computed(move || is_mobile || composer_width.get() < 460.0);
+    let tight_desktop = computed(move || !compact_mode.get() && composer_width.get() < 680.0);
     let unpaired = move || store.read(|app| app.is_unpaired());
-    // Wraps onto a second row in a narrow column (`活页` open) instead of sliding under `发送`.
+
     view()
         .flex_row()
-        .flex_wrap()
         .items_center()
         .gap_1()
         .flex_1()
@@ -855,139 +967,210 @@ fn composer_left_bar(store: AppStore) -> impl IntoElement {
             move || store.pick_attachments(),
         ))
         .child(assist_buttons(store))
-        .child(context_button(store))
-        .child(menu_select(
-            "composer-agent-select",
-            "本线程的模型",
-            move || {
-                store.read(|app| {
-                    SharedString::from(model_pill_label(
-                        &app.model_catalog(),
-                        app.active_thread_agent_override().as_ref(),
-                    ))
-                })
-            },
-            156.0,
-            move || {
-                store.read(|app| {
-                    agent_menu_options(
-                        &app.model_catalog(),
-                        app.active_thread_agent_override().as_ref(),
-                    )
-                })
-            },
-            move || {
-                store.read(|app| {
-                    Some(agent_spec_value(
-                        app.active_thread_agent_override().as_ref(),
-                    ))
-                })
-            },
-            move || store.read(|app| app.is_unpaired() || app.active_thread().is_none()),
-            move |v: &str| store.set_active_thread_model_value(v),
-        ))
-        .child(menu_select(
-            "composer-thinking-select",
-            "本线程的思考强度",
-            move || {
-                store.read(|app| {
-                    SharedString::from(
-                        match app.active_thread_agent_override().and_then(|s| s.thinking) {
-                            Some(t) => format!("思考 · {}", thinking_label(&t)),
-                            None => "思考 · 默认".to_owned(),
-                        },
-                    )
-                })
-            },
-            92.0,
-            move || {
-                store.read(|app| {
-                    thinking_menu_options(
-                        &app.active_thread_thinking_levels(),
-                        app.active_thread_agent_override()
-                            .and_then(|s| s.thinking)
-                            .as_deref(),
-                    )
-                })
-            },
-            move || {
-                store.read(|app| {
-                    Some(
-                        app.active_thread_agent_override()
-                            .and_then(|s| s.thinking)
-                            .unwrap_or_else(|| THINKING_DEFAULT.to_owned()),
-                    )
-                })
-            },
-            move || store.read(|app| app.is_unpaired() || app.active_thread().is_none()),
-            move |v: &str| store.set_active_thread_thinking(v),
-        ))
-        .child(view().w(px(1.0)).h(px(14.0)).mx_0p5().bg(ui::border_color))
-        .child(icon_label_button(
-            "toggle-files-panel-btn",
-            Icon::Folder,
-            "产物",
-            "在右侧活页查看本线程产物与文件（⌘\\）",
-            ButtonTone::Quiet,
-            move || files_open.get(),
-            || false,
-            move || store.toggle_files_panel(),
-        ))
-        .child(icon_label_button(
-            "toggle-progress-btn",
-            Icon::Pulse,
-            "进度",
-            "",
-            ButtonTone::Quiet,
-            move || progress_open.get(),
-            || false,
-            move || store.toggle_progress(),
-        ))
-        .child(icon_label_button(
-            "toggle-diff-panel-btn",
-            Icon::Panel,
-            "Diff",
-            "",
-            ButtonTone::Quiet,
-            move || diff_open.get(),
-            || false,
-            move || store.toggle_diff_panel(),
-        ))
         .child(when(
-            move || store.read(|app| app.can_resume_active_thread()),
+            move || compact_mode.get(),
             move || {
-                icon_label_button(
-                    "resume-run-btn",
-                    Icon::Play,
-                    "继续本轮",
-                    "",
-                    ButtonTone::Quiet,
+                quiet_button(
+                    "composer-options-toggle",
+                    move || {
+                        if options_open.get() {
+                            SharedString::from("收起")
+                        } else {
+                            SharedString::from("模型")
+                        }
+                    },
+                    move || options_open.get(),
                     || false,
-                    move || store.read(|app| app.is_unpaired()),
-                    move || store.resume_active_run(),
+                    move || options_open.update(|v| *v = !*v),
                 )
             },
         ))
         .child(when(
-            move || store.read(|app| app.show_demo_controls),
+            move || !compact_mode.get(),
             move || {
                 view()
                     .flex_row()
                     .items_center()
-                    .gap_0p5()
-                    .child(quiet_button(
-                        "stream-sim-btn",
-                        "流式探针",
-                        || false,
-                        || false,
-                        move || store.simulate_live_stream(),
+                    .gap_1()
+                    .min_w(px(0.0))
+                    .child(context_button(store))
+                    .child(menu_select(
+                        "composer-agent-select",
+                        "本线程的模型",
+                        move || {
+                            store.read(|app| {
+                                SharedString::from(model_pill_label(
+                                    &app.model_catalog(),
+                                    app.active_thread_agent_override().as_ref(),
+                                ))
+                            })
+                        },
+                        114.0,
+                        move || {
+                            store.read(|app| {
+                                agent_menu_options(
+                                    &app.model_catalog(),
+                                    app.active_thread_agent_override().as_ref(),
+                                )
+                            })
+                        },
+                        move || {
+                            store.read(|app| {
+                                Some(agent_spec_value(
+                                    app.active_thread_agent_override().as_ref(),
+                                ))
+                            })
+                        },
+                        move || store.read(|app| app.is_unpaired() || app.active_thread().is_none()),
+                        move |v: &str| store.set_active_thread_model_value(v),
                     ))
-                    .child(quiet_button(
-                        "interrupt-sim-btn",
-                        "模拟中断",
-                        || false,
-                        || false,
-                        move || store.simulate_interrupted_turn(),
+                    .child(menu_select(
+                        "composer-thinking-select",
+                        "本线程的思考强度",
+                        move || {
+                            store.read(|app| {
+                                SharedString::from(
+                                    match app.active_thread_agent_override().and_then(|s| s.thinking)
+                                    {
+                                        Some(t) => format!("思考 · {}", thinking_label(&t)),
+                                        None => "思考 · 默认".to_owned(),
+                                    },
+                                )
+                            })
+                        },
+                        74.0,
+                        move || {
+                            store.read(|app| {
+                                thinking_menu_options(
+                                    &app.active_thread_thinking_levels(),
+                                    app.active_thread_agent_override()
+                                        .and_then(|s| s.thinking)
+                                        .as_deref(),
+                                )
+                            })
+                        },
+                        move || {
+                            store.read(|app| {
+                                Some(
+                                    app.active_thread_agent_override()
+                                        .and_then(|s| s.thinking)
+                                        .unwrap_or_else(|| THINKING_DEFAULT.to_owned()),
+                                )
+                            })
+                        },
+                        move || store.read(|app| app.is_unpaired() || app.active_thread().is_none()),
+                        move |v: &str| store.set_active_thread_thinking(v),
+                    ))
+                    .child(view().w(px(1.0)).h(px(14.0)).mx_0p5().bg(ui::border_color))
+                    .child(when(
+                        move || tight_desktop.get(),
+                        move || {
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_0p5()
+                                .child(icon_button(
+                                    "toggle-files-panel-btn",
+                                    Icon::Folder,
+                                    "产物与文件（⌘\\）",
+                                    move || files_open.get(),
+                                    || false,
+                                    move || store.toggle_files_panel(),
+                                ))
+                                .child(icon_button(
+                                    "toggle-progress-btn",
+                                    Icon::Pulse,
+                                    "进度",
+                                    move || progress_open.get(),
+                                    || false,
+                                    move || store.toggle_progress(),
+                                ))
+                                .child(icon_button(
+                                    "toggle-diff-panel-btn",
+                                    Icon::Panel,
+                                    "变更 Diff",
+                                    move || diff_open.get(),
+                                    || false,
+                                    move || store.toggle_diff_panel(),
+                                ))
+                        },
+                    ))
+                    .child(when(
+                        move || !tight_desktop.get(),
+                        move || {
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_0p5()
+                                .child(icon_label_button(
+                                    "toggle-files-panel-btn",
+                                    Icon::Folder,
+                                    "产物",
+                                    "在右侧活页查看本线程产物与文件（⌘\\）",
+                                    ButtonTone::Quiet,
+                                    move || files_open.get(),
+                                    || false,
+                                    move || store.toggle_files_panel(),
+                                ))
+                                .child(icon_label_button(
+                                    "toggle-progress-btn",
+                                    Icon::Pulse,
+                                    "进度",
+                                    "",
+                                    ButtonTone::Quiet,
+                                    move || progress_open.get(),
+                                    || false,
+                                    move || store.toggle_progress(),
+                                ))
+                                .child(icon_label_button(
+                                    "toggle-diff-panel-btn",
+                                    Icon::Panel,
+                                    "Diff",
+                                    "",
+                                    ButtonTone::Quiet,
+                                    move || diff_open.get(),
+                                    || false,
+                                    move || store.toggle_diff_panel(),
+                                ))
+                        },
+                    ))
+                    .child(when(
+                        move || store.read(|app| app.can_resume_active_thread()),
+                        move || {
+                            icon_label_button(
+                                "resume-run-btn",
+                                Icon::Play,
+                                "继续本轮",
+                                "",
+                                ButtonTone::Quiet,
+                                || false,
+                                move || store.read(|app| app.is_unpaired()),
+                                move || store.resume_active_run(),
+                            )
+                        },
+                    ))
+                    .child(when(
+                        move || store.read(|app| app.show_demo_controls),
+                        move || {
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_0p5()
+                                .child(quiet_button(
+                                    "stream-sim-btn",
+                                    "流式探针",
+                                    || false,
+                                    || false,
+                                    move || store.simulate_live_stream(),
+                                ))
+                                .child(quiet_button(
+                                    "interrupt-sim-btn",
+                                    "模拟中断",
+                                    || false,
+                                    || false,
+                                    move || store.simulate_interrupted_turn(),
+                                ))
+                        },
                     ))
             },
         ))
@@ -1197,10 +1380,21 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
         },
     );
 
+    let composer_width = signal(800.0_f32);
+    let options_open = signal(false);
+    let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
+    let compact_mode = computed(move || is_mobile || composer_width.get() < 460.0);
+
     view()
         .flex_1()
         .min_w(px(0.0))
         .bg(ui::surface_bg)
+        .on_layout(move |b: &Bounds<Points>| {
+            let w = b.size.width.0;
+            if (composer_width.get_untracked() - w).abs() >= 2.0 {
+                composer_width.set(w);
+            }
+        })
         .child(when(
             move || store.read(|app| app.notice.is_some()),
             move || {
@@ -1274,7 +1468,15 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
             },
         ))
         .child(chat_composer(
-            assist_popovers(store),
+            view()
+                .w_full()
+                .items_center()
+                .gap_1()
+                .child(assist_popovers(store))
+                .child(when(
+                    move || compact_mode.get(),
+                    move || composer_compact_options_tray(store, options_open),
+                )),
             mention_chips(store),
             move || store.read(|app| app.composer.draft.clone()),
             move || store.read(|app| app.composer.composing),
@@ -1307,7 +1509,7 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                 })
             },
             input_ref,
-            composer_left_bar(store),
+            composer_left_bar(store, composer_width, options_open),
             composer_right_bar(store, is_running),
             callbacks,
         ))

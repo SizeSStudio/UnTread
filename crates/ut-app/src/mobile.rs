@@ -1311,11 +1311,28 @@ mod tests {
         app.press("id:mobile-inspector-back-btn")?;
         assert!(!app.screen().matches("id:mobile-inspector-overlay")?);
 
-        // Pop back to dossier, then projects, then switch to `主对话` and `连接`.
+        // Pop back to dossier, then projects, then switch to `主对话` and verify compact composer.
         app.press("id:mobile-back-to-dossier")?;
         app.wait_for("id:mobile-back-to-projects")?;
         app.press("id:mobile-tab-main-chat")?;
         app.wait_for("主对话")?;
+        app.wait_for("id:composer-capsule")?;
+        let capsule_h = app
+            .screen()
+            .layout("id:composer-capsule")?
+            .expect("composer-capsule layout")
+            .bounds
+            .size
+            .height
+            .0;
+        assert!(
+            capsule_h <= 96.0,
+            "mobile composer capsule should stay compact when empty (<=96pt), got {capsule_h}pt"
+        );
+        app.press("id:composer-options-toggle")?;
+        app.wait_for("id:composer-options-tray")?;
+        app.press("id:composer-options-toggle")?;
+        assert!(!app.screen().matches("id:composer-options-tray")?);
 
         app.press("id:mobile-tab-connect")?;
         app.wait_for("id:mobile-connect-view")?;

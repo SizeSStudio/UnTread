@@ -1750,6 +1750,8 @@ fn dossier_composer(store: AppStore) -> impl IntoElement {
         |_: &PasteEvent| {},
     );
 
+    let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
+    let mobile_branch_open = signal(false);
     let spawn_mode = move || mode.get() == DossierComposerMode::SpawnThread;
     let left = view()
         .w_full()
@@ -1760,16 +1762,18 @@ fn dossier_composer(store: AppStore) -> impl IntoElement {
         .gap_1()
         .child(filter_pill(
             "dossier-intent-thread",
-            "派活开线程",
+            if is_mobile { "派活" } else { "派活开线程" },
             move || mode.get() == DossierComposerMode::SpawnThread,
             move || {
                 store.set_dossier_composer_mode(DossierComposerMode::SpawnThread);
-                input_ref.focus();
+                if !is_mobile {
+                    input_ref.focus();
+                }
             },
         ))
         .child(filter_pill(
             "dossier-intent-note",
-            "记一笔决定",
+            if is_mobile { "记决定" } else { "记一笔决定" },
             move || matches!(mode.get(), DossierComposerMode::RecordNote { .. }),
             move || {
                 if !matches!(mode.get_untracked(), DossierComposerMode::RecordNote { .. }) {
@@ -1777,7 +1781,9 @@ fn dossier_composer(store: AppStore) -> impl IntoElement {
                         category: ProjectEventCategory::Decision,
                     });
                 }
-                input_ref.focus();
+                if !is_mobile {
+                    input_ref.focus();
+                }
             },
         ))
         .child(when(
@@ -1807,78 +1813,110 @@ fn dossier_composer(store: AppStore) -> impl IntoElement {
                     }))
             },
         ))
+        .child(when(
+            move || is_mobile && spawn_mode(),
+            move || {
+                quiet_button(
+                    "dossier-options-toggle",
+                    move || {
+                        if mobile_branch_open.get() {
+                            SharedString::from("收起")
+                        } else {
+                            SharedString::from("⎇ 分支")
+                        }
+                    },
+                    move || mobile_branch_open.get(),
+                    || false,
+                    move || mobile_branch_open.update(|v| *v = !*v),
+                )
+            },
+        ))
         // Where the spawned thread works: its own worktree, and which branch.
-        .child(when(spawn_mode, move || {
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_1()
-                .pl_1p5()
-                .ml_0p5()
-                .border_l_1()
-                .border_color(ui::border_color)
-                .child(filter_pill(
-                    "dossier-worktree-toggle",
-                    "独立 worktree",
-                    move || store.read(|app| app.assist.dossier_worktree),
-                    move || store.toggle_dossier_worktree(),
-                ))
-                .child(menu_select(
-                    "dossier-branch-select",
-                    "新线程的分支",
-                    move || {
-                        store.read(|app| {
-                            SharedString::from(match &app.assist.dossier_branch {
-                                Some(b) => format!("⎇ {b}"),
-                                None => "当前分支".to_owned(),
-                            })
-                        })
-                    },
-                    128.0,
-                    move || {
-                        store.read(|app| {
-                            let (current, branches) = app.dossier_branches();
-                            let mut out = vec![MenuOption::new(
-                                BRANCH_CURRENT,
-                                match current {
-                                    Some(c) => format!("当前分支（{c}）"),
+        .child(when(
+            move || spawn_mode() && (!is_mobile || mobile_branch_open.get()),
+            move || {
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .pl_1p5()
+                    .ml_0p5()
+                    .border_l_1()
+                    .border_color(ui::border_color)
+                    .child(filter_pill(
+                        "dossier-worktree-toggle",
+                        "独立 worktree",
+                        move || store.read(|app| app.assist.dossier_worktree),
+                        move || store.toggle_dossier_worktree(),
+                    ))
+                    .child(menu_select(
+                        "dossier-branch-select",
+                        "新线程的分支",
+                        move || {
+                            store.read(|app| {
+                                SharedString::from(match &app.assist.dossier_branch {
+                                    Some(b) => format!("⎇ {b}"),
                                     None => "当前分支".to_owned(),
-                                },
-                            )];
-                            out.extend(
-                                branches
-                                    .into_iter()
-                                    .map(|b| MenuOption::new(b.clone(), b).group("本地分支")),
-                            );
-                            out
-                        })
-                    },
-                    move || {
-                        store.read(|app| {
-                            Some(
-                                app.assist
-                                    .dossier_branch
-                                    .clone()
-                                    .unwrap_or_else(|| BRANCH_CURRENT.to_owned()),
-                            )
-                        })
-                    },
-                    move || store.read(|app| app.is_unpaired()),
-                    move |v: &str| {
-                        store.set_dossier_branch((v != BRANCH_CURRENT).then(|| v.to_owned()));
-                    },
-                ))
-        }))
-        .child(view().w(px(1.0)).h(px(14.0)).mx_0p5().bg(ui::border_color))
-        .child(assist_buttons(store));
+                                })
+                            })
+                        },
+                        120.0,
+                        move || {
+                            store.read(|app| {
+                                let (current, branches) = app.dossier_branches();
+                                let mut out = vec![MenuOption::new(
+                                    BRANCH_CURRENT,
+                                    match current {
+                                        Some(c) => format!("当前分支（{c}）"),
+                                        None => "当前分支".to_owned(),
+                                    },
+                                )];
+                                out.extend(
+                                    branches
+                                        .into_iter()
+                                        .map(|b| MenuOption::new(b.clone(), b).group("本地分支")),
+                                );
+                                out
+                            })
+                        },
+                        move || {
+                            store.read(|app| {
+                                Some(
+                                    app.assist
+                                        .dossier_branch
+                                        .clone()
+                                        .unwrap_or_else(|| BRANCH_CURRENT.to_owned()),
+                                )
+                            })
+                        },
+                        move || store.read(|app| app.is_unpaired()),
+                        move |v: &str| {
+                            store.set_dossier_branch((v != BRANCH_CURRENT).then(|| v.to_owned()));
+                        },
+                    ))
+            },
+        ))
+        .child(when(
+            move || !is_mobile,
+            move || {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(view().w(px(1.0)).h(px(14.0)).mx_0p5().bg(ui::border_color))
+                    .child(assist_buttons(store))
+            },
+        ));
 
     let right = icon_label_button(
         "dossier-composer-send",
         Icon::Send,
         move || {
             SharedString::from(match mode.get() {
+                DossierComposerMode::SpawnThread if is_mobile => "派活",
                 DossierComposerMode::SpawnThread => "开线程跟进",
+                DossierComposerMode::RecordNote { .. } if is_mobile => "记入",
                 DossierComposerMode::RecordNote { .. } => "记入时间线",
             })
         },
@@ -1896,10 +1934,8 @@ fn dossier_composer(store: AppStore) -> impl IntoElement {
     );
 
     view()
-        .px_6()
-        .pb_4()
-        .pt_2()
-        .gap_1p5()
+        .style_when(is_mobile, |s| s.px_3().pb_2().pt_1().gap_1())
+        .style_when(!is_mobile, |s| s.px_6().pb_3().pt_1p5().gap_1p5())
         .items_center()
         .child(assist_popovers(store))
         .child(glass_capsule(
