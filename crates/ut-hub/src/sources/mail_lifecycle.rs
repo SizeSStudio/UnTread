@@ -922,13 +922,21 @@ pub fn record_from_kb_artifact(
     artifact_id: &str,
     domain: &str,
     title: &str,
-    mtime_secs: i64,
+    mtime_raw: i64,
     full_body: &str,
 ) -> Option<MailRecord> {
-    let message_id = artifact_id.strip_prefix("feishu:mail:")?.trim();
+    let message_id = artifact_id
+        .strip_prefix("feishu:mail:")
+        .or_else(|| artifact_id.strip_prefix("art:online:feishu:mail:"))?
+        .trim();
     if message_id.is_empty() {
         return None;
     }
+    let clean_title = title
+        .trim()
+        .strip_prefix("[飞书邮件]")
+        .map(str::trim)
+        .unwrap_or(title.trim());
     let mut from_raw = String::new();
     let mut to_raw = String::new();
     let mut cc_raw = String::new();
@@ -990,7 +998,20 @@ pub fn record_from_kb_artifact(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect();
-    let archive = digest::archive_file_path(kb_db, domain, "feishu_mail", mtime_secs, artifact_id, title);
+    // Normalize both Unix-seconds (Wave 6 source writer) and Unix-ms (legacy online importer) timestamps.
+    let (ts_ms, mtime_secs) = if mtime_raw > 100_000_000_000 {
+        (mtime_raw, mtime_raw / 1000)
+    } else {
+        (mtime_raw.saturating_mul(1000), mtime_raw)
+    };
+    let archive = digest::archive_file_path(
+        kb_db,
+        domain,
+        "feishu_mail",
+        mtime_secs,
+        artifact_id,
+        clean_title,
+    );
     let source_path = archive.is_file().then(|| archive.display().to_string());
 
     Some(MailRecord {
@@ -1002,9 +1023,9 @@ pub fn record_from_kb_artifact(
         from_addr,
         to,
         cc,
-        subject: title.to_owned(),
+        subject: clean_title.to_owned(),
         body: body_lines.join("\n").trim().to_owned(),
-        ts_ms: mtime_secs.saturating_mul(1000),
+        ts_ms,
         attachments,
         unread: false,
         source_path,
@@ -1028,42 +1049,39 @@ fn split_name_addr(raw: &str) -> (String, String) {
 }
 
 /// Loads recent work-domain `feishu_mail` records from `ut-kb.sqlite` for one-time backfill.
-pub fn load_recent_kb_work_mails(kb_db: &Path) -> Vec<MailRecord> {
+pub fn load_recent_kb_work_mails(kb_db: &Path) -> Result<Vec<MailRecord>, rusqlite::Error> {
     if !kb_db.is_file() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Ok(conn) = Connection::open(kb_db) else {
-        return Vec::new();
-    };
-    let cutoff_secs = (now_ms() - BACKFILL_LOOKBACK_MS) / 1000;
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT a.id, a.domain, a.title, a.mtime,
-                COALESCE((SELECT GROUP_CONCAT(c.content, char(10))
-                          FROM chunks c WHERE c.artifact_id = a.id ORDER BY c.chunk_index), '')
-         FROM artifacts a
-         WHERE a.kind = 'feishu_mail'
-           AND a.domain LIKE 'work:%'
-           AND a.mtime >= ?1
-         ORDER BY a.mtime ASC",
-    ) else {
-        return Vec::new();
-    };
-    let Ok(rows) = stmt.query_map([cutoff_secs], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, i64>(3)?,
-            r.get::<_, String>(4)?,
-        ))
-    }) else {
-        return Vec::new();
-    };
-    rows.filter_map(Result::ok)
-        .filter_map(|(id, domain, title, mtime, body)| {
-            record_from_kb_artifact(kb_db, &id, &domain, &title, mtime, &body)
-        })
-        .collect()
+    let conn = Connection::open(kb_db)?;
+    let cutoff_ms = now_ms() - BACKFILL_LOOKBACK_MS;
+    let mut stmt = conn.prepare(
+        "SELECT id, domain, title, mtime
+         FROM artifacts
+         WHERE kind = 'feishu_mail'
+           AND domain LIKE 'work:%'
+           AND (CASE WHEN mtime > 100000000000 THEN mtime ELSE mtime * 1000 END) >= ?1
+         ORDER BY (CASE WHEN mtime > 100000000000 THEN mtime ELSE mtime * 1000 END) ASC",
+    )?;
+    let artifacts: Vec<(String, String, String, i64)> = stmt
+        .query_map([cutoff_ms], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let mut chunk_stmt =
+        conn.prepare("SELECT raw_text FROM chunks WHERE artifact_id = ?1 ORDER BY ordinal ASC")?;
+    let mut out = Vec::new();
+    for (id, domain, title, mtime) in artifacts {
+        let chunks: Vec<String> = chunk_stmt
+            .query_map([&id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let body = chunks.join("\n");
+        if let Some(rec) = record_from_kb_artifact(kb_db, &id, &domain, &title, mtime, &body) {
+            out.push(rec);
+        }
+    }
+    Ok(out)
 }
 
 /// Loads owner name hints stored in `ut.db` (`names` or `kv`) to supplement email profile identity.
@@ -1366,5 +1384,31 @@ mod tests {
             .unwrap()
         };
         assert_eq!(level_after, "reply");
+    }
+
+    #[test]
+    fn loads_recent_work_mail_from_real_kb_schema() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let kb_path = dir.path().join("ut-kb.sqlite");
+        let item = crate::sources::kb_writer::SourceItem {
+            id: "feishu:mail:kb-m1".into(),
+            kind: "feishu_mail".into(),
+            title: "【合同预评审】【请于 [12月16日18点] 前回复】【星海机场20台无人驾驶牵引车项目】".into(),
+            summary: "正式发起内部预评审".into(),
+            body: "# 合同\n\nFrom: 林商务 <lin@localhost>\nTo: 陈星 <alex.chen@localhost>\nAttachments: 合同.docx\n\n超期未收到视为无异议。".into(),
+            url: None,
+            ts_ms: Some(now_ms() - 3_600_000),
+            domain: crate::sources::SourceDomain::Work,
+            project_hint: None,
+            category: None,
+            emit_project_event: false,
+        };
+        crate::sources::kb_writer::upsert_source_record(&kb_path, None, &item).unwrap();
+        let loaded = load_recent_kb_work_mails(&kb_path).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].message_id, "kb-m1");
+        assert_eq!(loaded[0].from_addr, "lin@localhost");
+        assert_eq!(loaded[0].attachments, vec!["合同.docx".to_owned()]);
+        assert!(loaded[0].body.contains("超期未收到视为无异议"));
     }
 }

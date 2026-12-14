@@ -620,15 +620,22 @@ async fn lark_pass(
         .await
         .unwrap_or_default();
 
-        let backfill_key = format!("source.mail.{}.lifecycle_backfill_v1", a.id);
+        let backfill_key = format!("source.mail.{}.lifecycle_backfill_v2", a.id);
         let needs_backfill = ctx.kv_get(&backfill_key).await.is_none();
+        let mut backfill_ok = true;
         if needs_backfill {
             let kb_path = ctx.kb_db.clone();
-            let backfilled =
-                tokio::task::spawn_blocking(move || load_recent_kb_work_mails(&kb_path))
-                    .await
-                    .unwrap_or_default();
-            lifecycle_records.extend(backfilled);
+            match tokio::task::spawn_blocking(move || load_recent_kb_work_mails(&kb_path)).await {
+                Ok(Ok(backfilled)) => lifecycle_records.extend(backfilled),
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %e, "mail lifecycle KB backfill query failed; will retry next sync");
+                    backfill_ok = false;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "mail lifecycle KB backfill worker failed; will retry next sync");
+                    backfill_ok = false;
+                }
+            }
         }
 
         let sent_records = fetch_sent_lifecycle_records(ctx, a, &home, &mailbox, &owner).await;
@@ -652,14 +659,14 @@ async fn lark_pass(
                             "mail lifecycle synced"
                         );
                     }
-                    if needs_backfill {
+                    if needs_backfill && backfill_ok {
                         ctx.kv_set(&backfill_key, "true".into()).await;
                     }
                 }
                 Ok(Err(e)) => tracing::warn!(error = %e, "mail lifecycle ingest failed"),
                 Err(e) => tracing::warn!(error = %e, "mail lifecycle worker failed"),
             }
-        } else if needs_backfill {
+        } else if needs_backfill && backfill_ok {
             ctx.kv_set(&backfill_key, "true".into()).await;
         }
     }
