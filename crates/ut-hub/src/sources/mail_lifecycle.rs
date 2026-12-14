@@ -647,6 +647,7 @@ pub fn ingest_mail_records(
                 IncomingOutcome::Ignored => {}
             }
         }
+        let _ = heal_replied_mail_blockers(c, now)?;
         Ok(report)
     })
 }
@@ -676,8 +677,10 @@ struct ExistingMailEvent {
     id: i64,
     state: String,
     level: String,
+    project_id: Option<String>,
     created_at: i64,
     due_at: Option<i64>,
+    silent_consent: bool,
     meta_raw: Option<String>,
 }
 
@@ -687,7 +690,7 @@ fn find_existing_mail_event(
 ) -> rusqlite::Result<Option<ExistingMailEvent>> {
     let by_thread: Option<ExistingMailEvent> = c
         .query_row(
-            "SELECT id, state, level, created_at, due_at, meta_json FROM events
+            "SELECT id, state, level, project_id, created_at, due_at, silent_consent, meta_json FROM events
              WHERE source = 'email' AND thread_ref = ?1
              ORDER BY id DESC LIMIT 1",
             [&mail.thread_id],
@@ -696,9 +699,11 @@ fn find_existing_mail_event(
                     id: r.get(0)?,
                     state: r.get(1)?,
                     level: r.get(2)?,
-                    created_at: r.get(3)?,
-                    due_at: r.get(4)?,
-                    meta_raw: r.get(5)?,
+                    project_id: r.get(3)?,
+                    created_at: r.get(4)?,
+                    due_at: r.get(5)?,
+                    silent_consent: r.get::<_, i64>(6)? != 0,
+                    meta_raw: r.get(7)?,
                 })
             },
         )
@@ -717,7 +722,7 @@ fn find_existing_mail_event(
     let lo = mail.ts_ms.saturating_sub(SUBJECT_MATCH_WINDOW_MS);
     let hi = mail.ts_ms.saturating_add(SUBJECT_MATCH_WINDOW_MS);
     let mut stmt = c.prepare_cached(
-        "SELECT id, state, level, created_at, due_at, meta_json FROM events
+        "SELECT id, state, level, project_id, created_at, due_at, silent_consent, meta_json FROM events
          WHERE source = 'email' AND created_at BETWEEN ?1 AND ?2
          ORDER BY id DESC LIMIT 200",
     )?;
@@ -726,9 +731,11 @@ fn find_existing_mail_event(
             id: r.get(0)?,
             state: r.get(1)?,
             level: r.get(2)?,
-            created_at: r.get(3)?,
-            due_at: r.get(4)?,
-            meta_raw: r.get(5)?,
+            project_id: r.get(3)?,
+            created_at: r.get(4)?,
+            due_at: r.get(5)?,
+            silent_consent: r.get::<_, i64>(6)? != 0,
+            meta_raw: r.get(7)?,
         })
     })?;
     for row in rows {
@@ -755,11 +762,149 @@ fn dismiss_unassigned_mail_pe(c: &Connection, message_id: &str, now: i64) {
     );
 }
 
+fn mail_project_event_ids(meta: &MailEventMeta) -> Vec<String> {
+    let mut ids = Vec::with_capacity(2);
+    if let Some(id) = meta
+        .unassigned_event_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        ids.push(id.to_owned());
+    }
+    if !meta.mail_id.trim().is_empty() {
+        let derived = project_event_id(&format!("feishu:mail:{}", meta.mail_id));
+        if !ids.contains(&derived) {
+            ids.push(derived);
+        }
+    }
+    ids
+}
+
+/// Synchronizes a mail thread's `project_events` row(s) between `blocker` and `external` so
+/// project timelines and the Today board `卡点` column reflect owner replies and reopens.
+/// Returns `(updated_rows, resolved_project_id)`.
+fn sync_mail_project_event_blocker(
+    c: &Connection,
+    meta: &MailEventMeta,
+    event_project_id: Option<&str>,
+    is_blocker: bool,
+    now: i64,
+) -> rusqlite::Result<(u64, Option<String>)> {
+    let target_cat = if is_blocker { "blocker" } else { "external" };
+    let mut updated = 0u64;
+    let mut resolved_project: Option<String> = event_project_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut touched_projects = std::collections::BTreeSet::new();
+
+    for pe_id in mail_project_event_ids(meta) {
+        let row: Option<(Option<String>, String)> = c
+            .query_row(
+                "SELECT project_id, category FROM project_events WHERE id = ?1",
+                [&pe_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((row_pid, cur_cat)) = row else {
+            continue;
+        };
+        if resolved_project.is_none()
+            && let Some(pid) = row_pid.as_deref().filter(|s| !s.trim().is_empty())
+        {
+            resolved_project = Some(pid.to_owned());
+        }
+        let needs_flip = if is_blocker {
+            cur_cat != "blocker"
+        } else {
+            cur_cat == "blocker"
+        };
+        if !needs_flip {
+            continue;
+        }
+        let n = c.execute(
+            "UPDATE project_events SET category = ?2 WHERE id = ?1",
+            params![pe_id, target_cat],
+        )?;
+        if n > 0 {
+            updated += n as u64;
+            if let Some(pid) = row_pid
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or(event_project_id)
+            {
+                touched_projects.insert(pid.to_owned());
+            }
+        }
+    }
+
+    for pid in touched_projects {
+        emit_change(c, now, EntityKind::Project, &pid, ChangeOp::Upsert)?;
+    }
+    Ok((updated, resolved_project))
+}
+
+/// Self-heals already-replied or settled email events whose `project_events` row is still stuck
+/// at `category = 'blocker'` (e.g., rows transitioned before this fix shipped).
+pub fn heal_replied_mail_blockers(c: &Connection, now: i64) -> rusqlite::Result<u64> {
+    let mut stmt = c.prepare_cached(
+        "SELECT project_id, meta_json FROM events
+         WHERE source = 'email'
+           AND (done_by = 'replied_watching' OR state IN ('done', 'dropped'))
+           AND meta_json IS NOT NULL",
+    )?;
+    let rows: Vec<(Option<String>, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut healed = 0u64;
+    for (project_id, meta_raw) in rows {
+        let Ok(meta) = serde_json::from_str::<MailEventMeta>(&meta_raw) else {
+            continue;
+        };
+        let (n, _) =
+            sync_mail_project_event_blocker(c, &meta, project_id.as_deref(), false, now)?;
+        healed += n;
+    }
+    Ok(healed)
+}
+
+/// Cheap read-side probe so periodic ticks avoid acquiring a write transaction when nothing is stuck.
+pub fn has_stuck_replied_mail_blockers(c: &Connection) -> rusqlite::Result<bool> {
+    let mut stmt = c.prepare_cached(
+        "SELECT meta_json FROM events
+         WHERE source = 'email'
+           AND (done_by = 'replied_watching' OR state IN ('done', 'dropped'))
+           AND meta_json IS NOT NULL",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    for row in rows {
+        let meta_raw = row?;
+        let Ok(meta) = serde_json::from_str::<MailEventMeta>(&meta_raw) else {
+            continue;
+        };
+        for pe_id in mail_project_event_ids(&meta) {
+            let stuck: bool = c
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM project_events WHERE id = ?1 AND category = 'blocker')",
+                    [&pe_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if stuck {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn transition_on_owner_reply(c: &Connection, mail: &MailRecord, now: i64) -> rusqlite::Result<bool> {
     let Some(ExistingMailEvent {
         id,
         state,
         level,
+        project_id,
         created_at,
         meta_raw,
         ..
@@ -785,6 +930,32 @@ fn transition_on_owner_reply(c: &Connection, mail: &MailRecord, now: i64) -> rus
         params![id, meta_json],
     )?;
     dismiss_unassigned_mail_pe(c, &mail.message_id, now);
+    let (_, resolved_pid) =
+        sync_mail_project_event_blocker(c, &meta, project_id.as_deref(), false, now)?;
+    if let Some(pid) = resolved_pid {
+        let reply_pe_id = project_event_id(&format!("feishu:mail:reply:{}", mail.message_id));
+        let title_subject = if meta.subject.trim().is_empty() {
+            mail.subject.as_str()
+        } else {
+            meta.subject.as_str()
+        };
+        let inserted = c.execute(
+            "INSERT OR IGNORE INTO project_events
+               (id, project_id, category, title, summary, source, occurred_at, created_at)
+             VALUES (?1, ?2, 'progress', ?3, ?4, 'feishu_mail', ?5, ?6)",
+            params![
+                reply_pe_id,
+                pid,
+                format!("已回复：{}", clip_chars(title_subject, 160)),
+                "已回复邮件，转入跟踪收敛",
+                mail.ts_ms,
+                now,
+            ],
+        )?;
+        if inserted > 0 {
+            emit_change(c, now, EntityKind::Project, &pid, ChangeOp::Upsert)?;
+        }
+    }
     emit_change(c, now, EntityKind::Waiting, &format!("event:{id}"), ChangeOp::Delete)?;
     Ok(true)
 }
@@ -802,7 +973,9 @@ fn upsert_incoming_mail(
         id,
         state,
         level,
+        project_id: existing_project_id,
         due_at: old_due,
+        silent_consent: old_silent_consent,
         meta_raw,
         ..
     }) = existing
@@ -852,14 +1025,24 @@ fn upsert_incoming_mail(
             meta.lifecycle_phase = "needs_reply_revision".into();
             meta.escalation_stage = 0;
             let new_due = analysis.due_at.or(old_due);
+            let effective_silent = old_silent_consent || analysis.silent_consent;
             let meta_json = serde_json::to_string(&meta).unwrap_or_else(|_| "{}".into());
             c.execute(
                 "UPDATE events
-                 SET state = 'open', level = 'reply', due_at = ?2,
+                 SET state = 'open', level = 'reply', done_by = NULL, due_at = ?2,
                      silent_consent = MAX(silent_consent, ?3), meta_json = ?4
                  WHERE id = ?1",
                 params![id, new_due, i64::from(analysis.silent_consent), meta_json],
             )?;
+            if effective_silent {
+                let _ = sync_mail_project_event_blocker(
+                    c,
+                    &meta,
+                    existing_project_id.as_deref(),
+                    true,
+                    now,
+                )?;
+            }
             emit_change(c, now, EntityKind::Waiting, &format!("event:{id}"), ChangeOp::Upsert)?;
             return Ok(IncomingOutcome::Reopened);
         }
@@ -1656,5 +1839,232 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(r2.transitioned_watch, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn owner_reply_clears_project_timeline_blocker_and_reopen_restores_it() {
+        let (_dir, hub) = hub_with_projects().await;
+        let tz = shanghai();
+        let owner = sample_owner();
+        let t0 = zoned_ms(2026, 12, 14, 14, 12, &tz).unwrap();
+
+        let incoming = MailRecord {
+            message_id: "m-blk-1".into(),
+            thread_id: "th-blk-1".into(),
+            folder: "INBOX".into(),
+            from_name: "林商务".into(),
+            from_addr: "lin@localhost".into(),
+            to: vec!["alex.chen@localhost".into()],
+            cc: vec![],
+            subject: "【合同预评审】【请于 [12月16日18点] 前回复】【云帆空港12台车项目】".into(),
+            body: "请于12月16日18点前回复，若超期未收到将视为无异议。".into(),
+            ts_ms: t0,
+            attachments: vec!["云帆空港合同.docx".into()],
+            unread: true,
+            source_path: None,
+        };
+        let h1 = hub.clone();
+        let o1 = owner.clone();
+        let tz1 = tz.clone();
+        let r1 = tokio::task::spawn_blocking(move || ingest_mail_records(&h1, &[incoming], &o1, &tz1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r1.created, 1);
+
+        let pe_id = project_event_id("feishu:mail:m-blk-1");
+        {
+            let h = hub.clone();
+            let pe_id_c = pe_id.clone();
+            tokio::task::spawn_blocking(move || {
+                h.write(move |c, _| {
+                    c.execute(
+                        "UPDATE project_events SET project_id = 'pj_alpha' WHERE id = ?1",
+                        [&pe_id_c],
+                    )?;
+                    c.execute(
+                        "UPDATE events SET project_id = 'pj_alpha' WHERE thread_ref = 'th-blk-1'",
+                        [],
+                    )?;
+                    let cat: String = c.query_row(
+                        "SELECT category FROM project_events WHERE id = ?1",
+                        [&pe_id_c],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(cat, "blocker");
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        }
+
+        let reply = MailRecord {
+            message_id: "m-blk-reply".into(),
+            thread_id: "th-blk-1".into(),
+            folder: "SENT".into(),
+            from_name: "陈星".into(),
+            from_addr: "alex.chen@localhost".into(),
+            to: vec!["lin@localhost".into()],
+            cc: vec![],
+            subject: "Re: 【合同预评审】【请于 [12月16日18点] 前回复】【云帆空港12台车项目】".into(),
+            body: "已反馈软件与数据安全修改建议。".into(),
+            ts_ms: t0 + 3_600_000,
+            attachments: vec![],
+            unread: false,
+            source_path: None,
+        };
+        let h2 = hub.clone();
+        let o2 = owner.clone();
+        let tz2 = tz.clone();
+        let r2 = tokio::task::spawn_blocking(move || ingest_mail_records(&h2, &[reply], &o2, &tz2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r2.transitioned_watch, 1);
+
+        {
+            let h = hub.clone();
+            let pe_id_c = pe_id.clone();
+            tokio::task::spawn_blocking(move || {
+                h.read(move |c| {
+                    let cat: String = c.query_row(
+                        "SELECT category FROM project_events WHERE id = ?1",
+                        [&pe_id_c],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(cat, "external");
+
+                    let reply_pe_id = project_event_id("feishu:mail:reply:m-blk-reply");
+                    let reply_cat: String = c.query_row(
+                        "SELECT category FROM project_events WHERE id = ?1",
+                        [&reply_pe_id],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(reply_cat, "progress");
+
+                    let proj_changes: i64 = c.query_row(
+                        "SELECT COUNT(*) FROM change_log WHERE entity = 'project' AND ref = 'pj_alpha'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    assert!(proj_changes >= 1);
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        }
+
+        let v2 = MailRecord {
+            message_id: "m-blk-v2".into(),
+            thread_id: "th-blk-1".into(),
+            folder: "INBOX".into(),
+            from_name: "林商务".into(),
+            from_addr: "lin@localhost".into(),
+            to: vec!["alex.chen@localhost".into()],
+            cc: vec![],
+            subject: "Re: 【合同预评审】【请于 [12月17日18点] 前回复】【云帆空港12台车项目】".into(),
+            body: "已更新第二版，请于12月17日18点前确认。".into(),
+            ts_ms: t0 + 86_400_000,
+            attachments: vec!["云帆空港合同v2.docx".into()],
+            unread: true,
+            source_path: None,
+        };
+        let h3 = hub.clone();
+        let o3 = owner.clone();
+        let tz3 = tz.clone();
+        let r3 = tokio::task::spawn_blocking(move || ingest_mail_records(&h3, &[v2], &o3, &tz3))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r3.reopened, 1);
+
+        {
+            let h = hub.clone();
+            let pe_id_c = pe_id.clone();
+            tokio::task::spawn_blocking(move || {
+                h.read(move |c| {
+                    let cat: String = c.query_row(
+                        "SELECT category FROM project_events WHERE id = ?1",
+                        [&pe_id_c],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(cat, "blocker");
+                    let done_by: Option<String> = c.query_row(
+                        "SELECT done_by FROM events WHERE thread_ref = 'th-blk-1'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(done_by, None);
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn heal_replied_mail_blockers_clears_legacy_stuck_rows() {
+        let (_dir, hub) = hub_with_projects().await;
+        let pe_id = project_event_id("feishu:mail:m-legacy-1");
+        let meta = MailEventMeta {
+            mail_id: "m-legacy-1".into(),
+            subject: "【合同预评审】云帆项目".into(),
+            from: "林商务".into(),
+            is_contract_review: true,
+            lifecycle_phase: "watching_convergence".into(),
+            attachments: vec![],
+            suggested_project: None,
+            suggested_aliases: vec![],
+            source_path: None,
+            prep_lane: None,
+            escalation_stage: 1,
+            replied_at: Some(2_000),
+            unassigned_event_id: Some(pe_id.clone()),
+            thread_updates: vec![],
+        };
+        let meta_json = serde_json::to_string(&meta).unwrap();
+        {
+            let h = hub.clone();
+            let pe_id_c = pe_id.clone();
+            tokio::task::spawn_blocking(move || {
+                h.write(move |c, now| {
+                    c.execute(
+                        "INSERT INTO project_events
+                           (id, project_id, category, title, summary, source, occurred_at, created_at)
+                         VALUES (?1, 'pj_alpha', 'blocker', '合同预评审', '超期未回视为无异议', 'feishu_mail', 1000, ?2)",
+                        params![pe_id_c, now],
+                    )?;
+                    c.execute(
+                        "INSERT INTO events
+                           (source, ref, chat_ref, actor_ref, kind, level, summary, domain, project_id,
+                            state, done_by, msg_ids_json, created_at, silent_consent, thread_ref, meta_json)
+                         VALUES ('email', 'feishu:mail:thread:th-leg', 'mail:th-leg', '林商务', 'deadline', 'watch',
+                                 'summary', 'work', 'pj_alpha', 'open', 'replied_watching', '[\"m-legacy-1\"]',
+                                 1000, 1, 'th-leg', ?1)",
+                        [meta_json],
+                    )?;
+                    assert!(has_stuck_replied_mail_blockers(c)?);
+                    let healed = heal_replied_mail_blockers(c, now)?;
+                    assert_eq!(healed, 1);
+                    assert!(!has_stuck_replied_mail_blockers(c)?);
+                    let cat: String = c.query_row(
+                        "SELECT category FROM project_events WHERE id = ?1",
+                        [&pe_id_c],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(cat, "external");
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        }
     }
 }
