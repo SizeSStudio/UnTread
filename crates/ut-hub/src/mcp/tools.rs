@@ -14,12 +14,21 @@ use std::collections::HashMap;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::{Value, json};
-use ut_protocol::api::types::{LaneId, OriginKind, ProjectId, RunId};
-use ut_protocol::api::views::{EntityKind, EntityRef, ProgressView, WaitingKind, WaitingView};
+use sha2::{Digest, Sha256};
+use ut_protocol::api::types::{
+    DeviceId, Domain, LaneId, Origin, OriginKind, ProjectId, RoleName, RunId,
+};
+use ut_protocol::api::views::{
+    EntityKind, EntityRef, ProgressView, ThreadKind, WaitingKind, WaitingView, WorkdirView,
+};
 
 use super::policy::ToolAccess;
 use super::token::{VerifiedRun, ensure_run_live};
-use crate::store::{Store, StoreError, fts, now_ms};
+use crate::config::roles::{RoleMode, hub_only, role_mode};
+use crate::lane::{
+    InputKind, InputPayload, LaneEvent, LaneSpec, ensure_lane, post_in_tx, wire_parse,
+};
+use crate::store::{ChangeOp, Store, StoreError, fts, now_ms};
 
 const DAY_MS: i64 = 86_400_000;
 
@@ -858,4 +867,562 @@ pub(crate) async fn exec_project_event_add(
         .await
         .map_err(|e| e.to_string())?;
     Ok(json!({ "id": id, "project_id": args.project_id, "category": category }))
+}
+
+// ---------------------------------------------------------------- projects & threads (t3-code style ACP orchestration)
+
+const THREAD_TITLE_MAX: usize = 200;
+const THREAD_MESSAGE_MAX: usize = 120_000;
+const THREAD_BRANCH_MAX: usize = 200;
+const THREAD_LIST_DEFAULT_LIMIT: u32 = 20;
+const THREAD_LIST_MAX_LIMIT: u32 = 100;
+
+struct ResolvedProject {
+    id: String,
+    slug: String,
+    name: String,
+    node_id: Option<String>,
+    root_path: String,
+    default_role: String,
+    config_json: Option<String>,
+}
+
+fn resolve_project_row(
+    c: &Connection,
+    raw: &str,
+) -> Result<ResolvedProject, ProjectEventError> {
+    let query = raw.trim();
+    if query.is_empty() {
+        return Err(ProjectEventError::Refused(
+            "project identifier cannot be empty".into(),
+        ));
+    }
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ResolvedProject> {
+        Ok(ResolvedProject {
+            id: r.get(0)?,
+            slug: r.get(1)?,
+            name: r.get(2)?,
+            node_id: r.get(3)?,
+            root_path: r.get(4)?,
+            default_role: r.get(5)?,
+            config_json: r.get(6)?,
+        })
+    };
+    // Exact id first.
+    if let Some(p) = c
+        .prepare_cached(
+            "SELECT id, slug, name, node_id, root_path, default_role, config_json
+             FROM projects WHERE id = ?1 AND archived_at IS NULL",
+        )?
+        .query_row([query], map_row)
+        .optional()?
+    {
+        return Ok(p);
+    }
+    // Case-insensitive exact slug or display name match.
+    let lowered = query.to_lowercase();
+    let mut stmt = c.prepare_cached(
+        "SELECT id, slug, name, node_id, root_path, default_role, config_json
+         FROM projects WHERE archived_at IS NULL
+         ORDER BY updated_at DESC, id ASC",
+    )?;
+    let mut slug_matches = Vec::new();
+    let mut name_matches = Vec::new();
+    for row in stmt.query_map([], map_row)? {
+        let p = row?;
+        if p.slug.to_lowercase() == lowered {
+            slug_matches.push(p);
+        } else if p.name.trim().to_lowercase() == lowered {
+            name_matches.push(p);
+        }
+    }
+    if slug_matches.len() == 1 {
+        return Ok(slug_matches.remove(0));
+    }
+    if name_matches.len() == 1 {
+        return Ok(name_matches.remove(0));
+    }
+    if slug_matches.len() > 1 || name_matches.len() > 1 {
+        return Err(ProjectEventError::Refused(format!(
+            "ambiguous project `{query}`; pass an exact project id from projects_list"
+        )));
+    }
+    Err(ProjectEventError::Refused(format!(
+        "unknown project `{query}` (call projects_list to inspect active projects)"
+    )))
+}
+
+fn deterministic_launch_lane(caller_lane: &str, client_request_id: &str) -> LaneId {
+    let mut h = Sha256::new();
+    h.update(b"ut-thread-launch-v1:");
+    h.update(caller_lane.as_bytes());
+    h.update(b":");
+    h.update(client_request_id.as_bytes());
+    let digest = h.finalize();
+    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    LaneId(format!("th_req_{hex}"))
+}
+
+/// `projects_list`: active work projects (no owner-private self/ content).
+pub(crate) async fn exec_projects_list(store: &Store) -> Result<Value, String> {
+    let projects = store
+        .read(|c| {
+            let mut stmt = c.prepare_cached(
+                "SELECT id, slug, name, group_name, node_id, root_path, default_role, summary
+                 FROM projects WHERE archived_at IS NULL
+                 ORDER BY updated_at DESC, id ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "slug": r.get::<_, String>(1)?,
+                    "name": r.get::<_, String>(2)?,
+                    "group": r.get::<_, Option<String>>(3)?,
+                    "node_id": r.get::<_, Option<String>>(4)?,
+                    "root_path": r.get::<_, String>(5)?,
+                    "default_role": r.get::<_, String>(6)?,
+                    "summary": r.get::<_, Option<String>>(7)?,
+                }))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(StoreError::from)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(json!({
+        "count": projects.len(),
+        "projects": projects,
+    }))
+}
+
+/// `thread_launch`: create a top-level ACP thread under a project (or inherit the caller's project)
+/// and optionally queue its initial prompt via `post_in_tx` so the hub dispatcher wakes the node's
+/// ACP session immediately. Mirrors `t3_thread_launch` while preserving UnTread's capability ceiling.
+pub(crate) async fn exec_thread_launch(
+    store: &Store,
+    run: &VerifiedRun,
+    access: &ToolAccess,
+    args: ut_protocol::mcp::ThreadLaunchArgs,
+    call_id: Option<&str>,
+) -> Result<Value, String> {
+    let title = clean_text(&args.title, THREAD_TITLE_MAX);
+    if title.is_empty() {
+        return Err("thread_launch requires a non-empty title".to_owned());
+    }
+    let message = args
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(THREAD_MESSAGE_MAX).collect::<String>());
+    let req_id = args
+        .client_request_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let call_key = call_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let scoped = *access != ToolAccess::Full;
+    let run_live = run.clone();
+    let caller_lane = run.lane.0.clone();
+
+    let out = store
+        .write(move |tx| {
+            ensure_run_live(tx, &run_live)
+                .map_err(|e| ProjectEventError::Refused(format!("run no longer live: {e}")))?;
+
+            let proj: Option<ResolvedProject> = match args.project.as_deref().map(str::trim) {
+                Some(raw) if !raw.is_empty() => Some(resolve_project_row(tx, raw)?),
+                _ => {
+                    let inherited: Option<String> = tx
+                        .prepare_cached("SELECT project_id FROM lanes WHERE id = ?1")?
+                        .query_row([&caller_lane], |r| r.get(0))
+                        .optional()?
+                        .flatten();
+                    match inherited {
+                        Some(pid) => Some(resolve_project_row(tx, &pid)?),
+                        None => None,
+                    }
+                }
+            };
+
+            if scoped && proj.is_none() {
+                return Err(ProjectEventError::Refused(
+                    "denied: outside owner DM/client, thread_launch requires an active work project (pass `project` or call `projects_list`)".into(),
+                ));
+            }
+
+            let role = args
+                .role
+                .or_else(|| proj.as_ref().and_then(|p| wire_parse(&p.default_role)))
+                .unwrap_or(RoleName::Main);
+            if hub_only(role) || role_mode(role) == RoleMode::OneShot {
+                return Err(ProjectEventError::Refused(
+                    "this role cannot hold a thread".into(),
+                ));
+            }
+
+            let workdir_path = args
+                .workdir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| proj.as_ref().map(|p| p.root_path.clone()));
+            let branch = args
+                .branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    let p = proj.as_ref()?;
+                    crate::api::write::dir_default_branch(
+                        &p.root_path,
+                        p.config_json.as_deref()?,
+                        workdir_path.as_deref()?,
+                    )
+                });
+            if workdir_path.is_none() && (args.worktree || branch.is_some()) {
+                return Err(ProjectEventError::Refused(
+                    "a branch or worktree needs a working directory (project or workdir)".into(),
+                ));
+            }
+
+            let lane_id = match &req_id {
+                Some(cid) => deterministic_launch_lane(&caller_lane, cid),
+                None => LaneId(crate::store::ids::new_thread_lane()),
+            };
+            let workdir = workdir_path.map(|path| WorkdirView {
+                node: proj
+                    .as_ref()
+                    .and_then(|p| p.node_id.clone())
+                    .map(DeviceId),
+                path,
+                branch: branch
+                    .as_deref()
+                    .map(|b| b.chars().take(THREAD_BRANCH_MAX).collect()),
+                worktree: args.worktree,
+            });
+            let domain = if proj.is_some() {
+                Domain::Work
+            } else {
+                Domain::Personal
+            };
+            let mut spec = LaneSpec::new(lane_id.0.clone(), ThreadKind::General, domain, role);
+            spec.title = Some(title.clone());
+            spec.project_id = proj.as_ref().map(|p| ProjectId(p.id.clone()));
+            spec.workdir = workdir.clone();
+
+            let created = ensure_lane(tx, &spec)
+                .map_err(|e| ProjectEventError::Refused(e.to_string()))?;
+            if created {
+                if let Some(a) = &args.agent {
+                    tx.prepare_cached("UPDATE lanes SET agent_override_json = ?2 WHERE id = ?1")?
+                        .execute(params![
+                            lane_id.0,
+                            serde_json::to_string(a)
+                                .map_err(|e| ProjectEventError::Refused(e.to_string()))?
+                        ])?;
+                }
+                tx.emit(EntityKind::Thread, &lane_id.0, ChangeOp::Upsert)?;
+                if let Some(p) = &proj {
+                    tx.execute(
+                        "UPDATE projects SET updated_at = ?2 WHERE id = ?1",
+                        params![p.id, tx.now()],
+                    )?;
+                    tx.emit(EntityKind::Project, &p.id, ChangeOp::Upsert)?;
+                }
+            }
+
+            let mut input_id: Option<String> = None;
+            let mut started = false;
+            if let Some(msg) = message {
+                let dedup_token = req_id
+                    .as_deref()
+                    .or(call_key.as_deref())
+                    .unwrap_or(&lane_id.0);
+                let posted = post_in_tx(
+                    tx,
+                    &LaneEvent {
+                        lane: lane_id.clone(),
+                        kind: InputKind::User,
+                        source: "mcp_thread_launch".into(),
+                        source_msg_id: format!("{caller_lane}:{dedup_token}"),
+                        origin: Origin {
+                            kind: OriginKind::Owner,
+                            label: format!("thread_launch:{caller_lane}"),
+                        },
+                        device: None,
+                        payload: InputPayload {
+                            text: msg,
+                            ..InputPayload::default()
+                        },
+                        not_before: None,
+                    },
+                )
+                .map_err(|e| ProjectEventError::Refused(e.to_string()))?;
+                if !posted.duplicate {
+                    tx.prepare_cached("UPDATE lanes SET last_item_at = ?2 WHERE id = ?1")?
+                        .execute(params![lane_id.0, tx.now()])?;
+                    tx.emit(EntityKind::Thread, &lane_id.0, ChangeOp::Upsert)?;
+                }
+                input_id = Some(posted.input.0);
+                started = true;
+            }
+
+            Ok::<_, ProjectEventError>(json!({
+                "lane": lane_id,
+                "project_id": proj.as_ref().map(|p| &p.id),
+                "project_name": proj.as_ref().map(|p| &p.name),
+                "title": title,
+                "role": role,
+                "domain": domain,
+                "workdir": workdir,
+                "input_id": input_id,
+                "started": started,
+                "deduplicated": !created,
+            }))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// `thread_list`: list threads newest first, optionally scoped to one project.
+pub(crate) async fn exec_thread_list(
+    store: &Store,
+    access: &ToolAccess,
+    args: ut_protocol::mcp::ThreadListArgs,
+) -> Result<Value, String> {
+    let scoped = *access != ToolAccess::Full;
+    let limit = args
+        .limit
+        .unwrap_or(THREAD_LIST_DEFAULT_LIMIT)
+        .clamp(1, THREAD_LIST_MAX_LIMIT);
+    let archived_filter = if args.include_archived {
+        None
+    } else {
+        Some(false)
+    };
+    let project_arg = args.project.clone();
+    let res = store
+        .read(move |c| {
+            let pid = match project_arg.as_deref().map(str::trim) {
+                Some(raw) if !raw.is_empty() => Some(resolve_project_row(c, raw)?.id),
+                _ => None,
+            };
+            // Over-fetch slightly when filtering out personal threads so the requested limit stays full.
+            let fetch_limit = if scoped {
+                limit.saturating_mul(2).min(200)
+            } else {
+                limit
+            };
+            let (rows, _) =
+                crate::api::views::threads(c, pid.as_deref(), archived_filter, None, fetch_limit)?;
+            let mut threads = Vec::new();
+            for t in rows {
+                if scoped && t.domain != Domain::Work {
+                    continue;
+                }
+                threads.push(json!({
+                    "lane": t.id,
+                    "project_id": t.project_id,
+                    "title": t.title,
+                    "kind": t.kind,
+                    "domain": t.domain,
+                    "role": t.role,
+                    "status": t.status,
+                    "current_run": t.current_run,
+                    "queued_inputs": t.queued_inputs,
+                    "last_item_at": t.last_item_at,
+                    "workdir": t.workdir,
+                }));
+                if threads.len() >= limit as usize {
+                    break;
+                }
+            }
+            Ok::<_, ProjectEventError>(json!({
+                "count": threads.len(),
+                "work_only": scoped,
+                "threads": threads,
+            }))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(res)
+}
+
+/// `thread_read`: inspect a thread's status and recent timeline items (work-domain only when scoped).
+pub(crate) async fn exec_thread_read(
+    store: &Store,
+    run: &VerifiedRun,
+    access: &ToolAccess,
+    args: ut_protocol::mcp::ThreadReadArgs,
+) -> Result<Value, String> {
+    let scoped = *access != ToolAccess::Full;
+    let lane = args.lane.trim().to_owned();
+    if lane.is_empty() {
+        return Err("thread_read requires a non-empty lane".to_owned());
+    }
+    let limit = args
+        .limit
+        .unwrap_or(THREAD_LIST_DEFAULT_LIMIT)
+        .clamp(1, THREAD_LIST_MAX_LIMIT);
+    let before = args.before.clone();
+    let caller_lane = run.lane.0.clone();
+    let caller_is_job_like = job_like(run);
+
+    let res = store
+        .read(move |c| {
+            let Some(thread) = crate::api::views::thread(c, &lane)? else {
+                return Err(ProjectEventError::Refused(format!("unknown thread `{lane}`")));
+            };
+            if scoped && thread.domain != Domain::Work {
+                let own_work = lane == caller_lane && !caller_is_job_like && lane_is_work(c, &lane)?;
+                if !own_work {
+                    return Err(ProjectEventError::Refused(
+                        "denied: reading personal/main threads requires owner DM or client".into(),
+                    ));
+                }
+            }
+            let (items, more) =
+                crate::api::views::thread_items(c, &lane, before.as_deref(), limit)?;
+            let serialized_items: Vec<Value> = items
+                .into_iter()
+                .map(|item| serde_json::to_value(item).unwrap_or(Value::Null))
+                .collect();
+            Ok::<_, ProjectEventError>(json!({
+                "thread": {
+                    "lane": thread.id,
+                    "project_id": thread.project_id,
+                    "title": thread.title,
+                    "kind": thread.kind,
+                    "domain": thread.domain,
+                    "role": thread.role,
+                    "status": thread.status,
+                    "current_run": thread.current_run,
+                    "queued_inputs": thread.queued_inputs,
+                    "last_item_at": thread.last_item_at,
+                    "workdir": thread.workdir,
+                },
+                "more": more,
+                "count": serialized_items.len(),
+                "items": serialized_items,
+            }))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(res)
+}
+
+/// `thread_send`: enqueue a prompt on an existing thread and wake its ACP run.
+pub(crate) async fn exec_thread_send(
+    store: &Store,
+    run: &VerifiedRun,
+    access: &ToolAccess,
+    args: ut_protocol::mcp::ThreadSendArgs,
+    call_id: Option<&str>,
+) -> Result<Value, String> {
+    let lane_raw = args.lane.trim().to_owned();
+    if lane_raw.is_empty() {
+        return Err("thread_send requires a non-empty lane".to_owned());
+    }
+    let msg: String = args.message.trim().chars().take(THREAD_MESSAGE_MAX).collect();
+    if msg.is_empty() {
+        return Err("thread_send requires a non-empty message".to_owned());
+    }
+    let scoped = *access != ToolAccess::Full;
+    let run_live = run.clone();
+    let caller_lane = run.lane.0.clone();
+    let req_id = args
+        .client_request_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let call_key = call_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let out = store
+        .write(move |tx| {
+            ensure_run_live(tx, &run_live)
+                .map_err(|e| ProjectEventError::Refused(format!("run no longer live: {e}")))?;
+            let row: Option<(String, String, bool)> = tx
+                .prepare_cached("SELECT kind, domain, archived FROM lanes WHERE id = ?1")?
+                .query_row([&lane_raw], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .optional()?;
+            let Some((kind_str, domain_str, archived)) = row else {
+                return Err(ProjectEventError::Refused(format!(
+                    "unknown thread `{lane_raw}`"
+                )));
+            };
+            let kind = wire_parse::<ThreadKind>(&kind_str).unwrap_or(ThreadKind::General);
+            if kind == ThreadKind::Feishu {
+                return Err(ProjectEventError::Refused(
+                    "Feishu mirrors are read-only".into(),
+                ));
+            }
+            if kind == ThreadKind::Main || lane_raw == crate::lane::MAIN_LANE {
+                return Err(ProjectEventError::Refused(
+                    "denied: thread_send cannot target console:main".into(),
+                ));
+            }
+            if scoped && domain_str != "work" {
+                return Err(ProjectEventError::Refused(
+                    "denied: outside owner DM/client, thread_send can only target work-domain threads".into(),
+                ));
+            }
+
+            let dedup_token = req_id
+                .as_deref()
+                .or(call_key.as_deref())
+                .map(str::to_owned)
+                .unwrap_or_else(|| crate::store::ids::new_id("ts"));
+            let lane_id = LaneId(lane_raw.clone());
+            let posted = post_in_tx(
+                tx,
+                &LaneEvent {
+                    lane: lane_id.clone(),
+                    kind: InputKind::User,
+                    source: "mcp_thread_send".into(),
+                    source_msg_id: format!("{caller_lane}:{lane_raw}:{dedup_token}"),
+                    origin: Origin {
+                        kind: OriginKind::Owner,
+                        label: format!("thread_send:{caller_lane}"),
+                    },
+                    device: None,
+                    payload: InputPayload {
+                        text: msg,
+                        ..InputPayload::default()
+                    },
+                    not_before: None,
+                },
+            )
+            .map_err(|e| ProjectEventError::Refused(e.to_string()))?;
+
+            if !posted.duplicate {
+                tx.prepare_cached("UPDATE lanes SET last_item_at = ?2 WHERE id = ?1")?
+                    .execute(params![lane_raw, tx.now()])?;
+                if archived {
+                    tx.prepare_cached("UPDATE lanes SET archived = 0 WHERE id = ?1")?
+                        .execute([&lane_raw])?;
+                }
+                tx.emit(EntityKind::Thread, &lane_raw, ChangeOp::Upsert)?;
+            }
+
+            Ok::<_, ProjectEventError>(json!({
+                "lane": lane_id,
+                "input_id": posted.input,
+                "deduplicated": posted.duplicate,
+            }))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(out)
 }

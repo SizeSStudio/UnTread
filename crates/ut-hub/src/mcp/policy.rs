@@ -196,6 +196,35 @@ pub fn evaluate_tool(origin: OriginKind, scope: SelfScope, tool: ToolId) -> Tool
                 ToolAccess::Deny("events_query is not available in other users' sessions")
             }
         },
+
+        // Active work projects list carries no owner-private self/ data.
+        ToolId::ProjectsList => match origin {
+            Owner | Job | System => ToolAccess::Full,
+            Other => ToolAccess::Deny("projects_list is not available in other users' sessions"),
+        },
+
+        // Thread creation & cross-thread send: owner-driven sessions only (never background Job/System,
+        // preventing runaway recursive process spawning). `Full` may create personal or work project
+        // threads; `Scoped` is confined to active work-domain projects/threads.
+        ToolId::ThreadLaunch | ToolId::ThreadSend => match (origin, scope) {
+            (Owner, Full) => ToolAccess::Full,
+            (Owner, Item) => ToolAccess::Scoped,
+            (Job | System, _) => ToolAccess::Deny(
+                "thread_launch / thread_send is denied for background job/system runs; only owner-driven sessions may spawn or message threads",
+            ),
+            (Other, _) | (_, NoSelf) => {
+                ToolAccess::Deny("thread control is not available in other users' sessions")
+            }
+        },
+
+        // Thread inspection: Owner+Full sees all domains; Owner+Item / Job / System see work-domain only.
+        ToolId::ThreadList | ToolId::ThreadRead => match (origin, scope) {
+            (Owner, Full) => ToolAccess::Full,
+            (Owner, Item) | (Job | System, Full | Item) => ToolAccess::Scoped,
+            (Other, _) | (_, NoSelf) => {
+                ToolAccess::Deny("thread inspection is not available in other users' sessions")
+            }
+        },
     }
 }
 

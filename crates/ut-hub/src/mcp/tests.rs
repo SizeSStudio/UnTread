@@ -585,24 +585,25 @@ async fn timer_run_with_owner_interjection_still_denies_self_profile() {
 /// Hand-written expectation table (review #17): NOT derived from `evaluate_tool`.
 /// Columns follow `ToolId::ALL`: whoami send self_profile self_read self_write self_list
 /// memory_read memory_write memory_search rules_read rules_write progress_update progress_get
-/// events_query messages_search waiting_list roles_list project_event_add. F = full, S = scoped, D = denied.
+/// events_query messages_search waiting_list roles_list project_event_add
+/// projects_list thread_launch thread_list thread_read thread_send. F = full, S = scoped, D = denied.
 const MATRIX: [(OriginKind, Venue, &str); 16] = [
-    (OriginKind::Owner, Venue::Client, "FFFFFFFFFFFFFFFFFF"),
-    (OriginKind::Owner, Venue::Dm, "FFFFFFFFFFFFFFFFFF"),
-    (OriginKind::Owner, Venue::Group, "FFDSDSSSSFDFSSSSFS"),
-    (OriginKind::Owner, Venue::Workbench, "FFDSDSSSSFDFSSSSFS"),
-    (OriginKind::Job, Venue::Client, "FFDDDSSSSFDFSSSSFS"),
-    (OriginKind::Job, Venue::Dm, "FFDDDSSSSFDFSSSSFS"),
-    (OriginKind::Job, Venue::Group, "FFDDDSSSSFDFSSSSFS"),
-    (OriginKind::Job, Venue::Workbench, "FFDDDSSSSFDFSSSSFS"),
-    (OriginKind::System, Venue::Client, "FFDDDSSSSFDFSSSSFS"),
-    (OriginKind::System, Venue::Dm, "FFDDDSSSSFDFSSSSFS"),
-    (OriginKind::System, Venue::Group, "FFDDDSSSSFDFSSSSFS"),
-    (OriginKind::System, Venue::Workbench, "FFDDDSSSSFDFSSSSFS"),
-    (OriginKind::Other, Venue::Client, "FDDDDDDDDDDDDDDDDD"),
-    (OriginKind::Other, Venue::Dm, "FDDDDDDDDDDDDDDDDD"),
-    (OriginKind::Other, Venue::Group, "FDDDDDDDDDDDDDDDDD"),
-    (OriginKind::Other, Venue::Workbench, "FDDDDDDDDDDDDDDDDD"),
+    (OriginKind::Owner, Venue::Client, "FFFFFFFFFFFFFFFFFFFFFFF"),
+    (OriginKind::Owner, Venue::Dm, "FFFFFFFFFFFFFFFFFFFFFFF"),
+    (OriginKind::Owner, Venue::Group, "FFDSDSSSSFDFSSSSFSFSSSS"),
+    (OriginKind::Owner, Venue::Workbench, "FFDSDSSSSFDFSSSSFSFSSSS"),
+    (OriginKind::Job, Venue::Client, "FFDDDSSSSFDFSSSSFSFDSSD"),
+    (OriginKind::Job, Venue::Dm, "FFDDDSSSSFDFSSSSFSFDSSD"),
+    (OriginKind::Job, Venue::Group, "FFDDDSSSSFDFSSSSFSFDSSD"),
+    (OriginKind::Job, Venue::Workbench, "FFDDDSSSSFDFSSSSFSFDSSD"),
+    (OriginKind::System, Venue::Client, "FFDDDSSSSFDFSSSSFSFDSSD"),
+    (OriginKind::System, Venue::Dm, "FFDDDSSSSFDFSSSSFSFDSSD"),
+    (OriginKind::System, Venue::Group, "FFDDDSSSSFDFSSSSFSFDSSD"),
+    (OriginKind::System, Venue::Workbench, "FFDDDSSSSFDFSSSSFSFDSSD"),
+    (OriginKind::Other, Venue::Client, "FDDDDDDDDDDDDDDDDDDDDDD"),
+    (OriginKind::Other, Venue::Dm, "FDDDDDDDDDDDDDDDDDDDDDD"),
+    (OriginKind::Other, Venue::Group, "FDDDDDDDDDDDDDDDDDDDDDD"),
+    (OriginKind::Other, Venue::Workbench, "FDDDDDDDDDDDDDDDDDDDDDD"),
 ];
 
 #[tokio::test]
@@ -3468,5 +3469,251 @@ async fn project_event_add_persists_and_shows_on_the_timeline() {
         fx.count("SELECT COUNT(*) FROM project_events WHERE source = 'agent'")
             .await,
         2
+    );
+}
+
+#[tokio::test]
+async fn projects_list_and_thread_launch_list_read_send_enforce_scope_and_idempotency() {
+    let fx = TestFixture::new();
+    fx.store
+        .write(|tx| {
+            let now = tx.now();
+            tx.execute(
+                "INSERT INTO projects(id, slug, name, group_name, node_id, root_path, default_role, config_json, created_at, updated_at)
+                 VALUES
+                   ('pj_star', 'star-runtime', 'Star Runtime v2', 'Core', 'dev_a', '/tmp/star', 'main', '{\"version\":1,\"name\":\"Star Runtime v2\",\"dirs\":[{\"path\":\".\",\"branch\":\"dev/v2\"}]}', ?1, ?1),
+                   ('pj_harbor', 'harbor-ops', 'Harbor Ops', 'Ops', 'dev_a', '/tmp/harbor', 'review', NULL, ?1, ?1),
+                   ('pj_old', 'old-proj', 'Archived Proj', 'Ops', 'dev_a', '/tmp/old', 'main', NULL, ?1, ?1)",
+                [now],
+            )?;
+            tx.execute(
+                "UPDATE projects SET archived_at = ?1 WHERE id = 'pj_old'",
+                [now],
+            )?;
+            tx.execute(
+                "INSERT INTO lanes(id, kind, domain, title, project_id, role, created_at)
+                 VALUES
+                   ('th_wb_caller', 'general', 'work', 'Caller work thread', 'pj_harbor', 'main', ?1),
+                   ('th_personal_secret', 'general', 'personal', 'Private journal', NULL, 'main', ?1),
+                   ('feishu:chat:oc_mirror', 'feishu', 'work', 'Group mirror', 'pj_harbor', 'main', ?1)",
+                [now],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+
+    // Owner on a workbench lane (`SelfScope::Item`) can list active projects and launch a cross-project
+    // ACP thread under another active work project by display name.
+    let wb_owner = fx
+        .issue("r_tl_wb", OriginKind::Owner, Venue::Workbench, None)
+        .await;
+
+    let listed = fx.call(&wb_owner, "projects_list", json!({})).await;
+    assert!(listed.ok, "{listed:?}");
+    assert_eq!(listed.result["count"], 2);
+
+    let launch = fx
+        .call(
+            &wb_owner,
+            "thread_launch",
+            json!({
+                "project": "Star Runtime v2",
+                "title": "Fix mail timeline blocker",
+                "message": "Please inspect mail_lifecycle.rs and add a regression test.",
+                "worktree": true,
+                "agent": { "agent": "claude", "model": "claude-sonnet-4-6" },
+                "client_request_id": "req-fix-1"
+            }),
+        )
+        .await;
+    assert!(launch.ok, "{launch:?}");
+    let new_lane = launch.result["lane"].as_str().unwrap().to_owned();
+    assert!(new_lane.starts_with("th_req_"), "{new_lane}");
+    assert_eq!(launch.result["project_id"], "pj_star");
+    assert_eq!(launch.result["domain"], "work");
+    assert_eq!(launch.result["started"], true);
+    assert_eq!(launch.result["deduplicated"], false);
+    assert_eq!(launch.result["workdir"]["branch"], "dev/v2");
+    assert_eq!(launch.result["workdir"]["worktree"], true);
+    assert!(launch.result["input_id"].as_str().is_some());
+
+    // Retrying with the same `client_request_id` returns the exact same lane and does not duplicate input.
+    let retry = fx
+        .call(
+            &wb_owner,
+            "thread_launch",
+            json!({
+                "project": "Star Runtime v2",
+                "title": "Fix mail timeline blocker",
+                "message": "Please inspect mail_lifecycle.rs and add a regression test.",
+                "worktree": true,
+                "client_request_id": "req-fix-1"
+            }),
+        )
+        .await;
+    assert!(retry.ok, "{retry:?}");
+    assert_eq!(retry.result["lane"], new_lane);
+    assert_eq!(retry.result["deduplicated"], true);
+    assert_eq!(retry.result["input_id"], launch.result["input_id"]);
+    let lane_c = new_lane.clone();
+    let count1: i64 = fx
+        .store
+        .read(move |c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM inputs WHERE lane = ?1",
+                [&lane_c],
+                |r| r.get(0),
+            )
+            .map_err(StoreError::from)
+        })
+        .await
+        .unwrap();
+    assert_eq!(count1, 1);
+
+    // One-shot roles cannot hold an interactive thread.
+    let bad_role = fx
+        .call(
+            &wb_owner,
+            "thread_launch",
+            json!({
+                "project": "pj_star",
+                "title": "Bad role",
+                "role": "triage"
+            }),
+        )
+        .await;
+    assert!(!bad_role.ok);
+    assert!(
+        bad_role.result.to_string().contains("cannot hold a thread"),
+        "{bad_role:?}"
+    );
+
+    // Scoped `thread_list` hides personal threads; `thread_read` reads the launched work thread
+    // and refuses personal threads.
+    let list_res = fx.call(&wb_owner, "thread_list", json!({})).await;
+    assert!(list_res.ok, "{list_res:?}");
+    assert_eq!(list_res.result["work_only"], true);
+    let lanes: Vec<&str> = list_res.result["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["lane"].as_str())
+        .collect();
+    assert!(lanes.contains(&new_lane.as_str()), "{lanes:?}");
+    assert!(!lanes.contains(&"th_personal_secret"), "{lanes:?}");
+
+    let read_ok = fx
+        .call(&wb_owner, "thread_read", json!({ "lane": new_lane }))
+        .await;
+    assert!(read_ok.ok, "{read_ok:?}");
+    assert_eq!(read_ok.result["count"], 1);
+    assert_eq!(read_ok.result["thread"]["project_id"], "pj_star");
+    let persisted_thread = {
+        let lane_c = new_lane.clone();
+        fx.store
+            .read(move |c| crate::api::views::thread(c, &lane_c).map_err(StoreError::from))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(
+        persisted_thread
+            .agent_override
+            .as_ref()
+            .map(|a| a.agent.0.as_str()),
+        Some("claude")
+    );
+
+    let read_priv = fx
+        .call(
+            &wb_owner,
+            "thread_read",
+            json!({ "lane": "th_personal_secret" }),
+        )
+        .await;
+    assert!(!read_priv.ok);
+    assert!(
+        read_priv.result.to_string().contains("denied"),
+        "{read_priv:?}"
+    );
+
+    // `thread_send` posts a follow-up to the work thread, refuses personal/main/feishu mirrors.
+    let send_ok = fx
+        .call(
+            &wb_owner,
+            "thread_send",
+            json!({
+                "lane": new_lane,
+                "message": "Also run clippy before opening PR.",
+                "client_request_id": "send-1"
+            }),
+        )
+        .await;
+    assert!(send_ok.ok, "{send_ok:?}");
+    assert_eq!(send_ok.result["deduplicated"], false);
+
+    let send_dup = fx
+        .call(
+            &wb_owner,
+            "thread_send",
+            json!({
+                "lane": new_lane,
+                "message": "Also run clippy before opening PR.",
+                "client_request_id": "send-1"
+            }),
+        )
+        .await;
+    assert!(send_dup.ok, "{send_dup:?}");
+    assert_eq!(send_dup.result["deduplicated"], true);
+    let lane_c2 = new_lane.clone();
+    let count2: i64 = fx
+        .store
+        .read(move |c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM inputs WHERE lane = ?1",
+                [&lane_c2],
+                |r| r.get(0),
+            )
+            .map_err(StoreError::from)
+        })
+        .await
+        .unwrap();
+    assert_eq!(count2, 2);
+
+    for (target, needle) in [
+        ("th_personal_secret", "work-domain"),
+        ("console:main", "console:main"),
+        ("feishu:chat:oc_mirror", "read-only"),
+    ] {
+        let denied = fx
+            .call(
+                &wb_owner,
+                "thread_send",
+                json!({ "lane": target, "message": "hi" }),
+            )
+            .await;
+        assert!(!denied.ok, "expected refusal for {target}: {denied:?}");
+        assert!(
+            denied.result.to_string().contains(needle),
+            "target={target}, res={denied:?}"
+        );
+    }
+
+    // Background job / system runs cannot call `thread_launch` or `thread_send`.
+    let job_tok = fx
+        .issue("r_tl_job", OriginKind::Job, Venue::Workbench, None)
+        .await;
+    let job_launch = fx
+        .call(
+            &job_tok,
+            "thread_launch",
+            json!({ "project": "pj_star", "title": "Nope" }),
+        )
+        .await;
+    assert!(!job_launch.ok);
+    assert!(
+        job_launch.result.to_string().contains("denied"),
+        "{job_launch:?}"
     );
 }
