@@ -1,26 +1,32 @@
-//! Historical project events from the native KB (`ut-kb.sqlite`) for a project's timeline.
+//! Historical project events and calm status snapshots from the native KB (`ut-kb.sqlite`).
 //!
-//! Read-only (OS-level read-only open) and work-only: an event is considered only when its domain is
-//! `work:*` and its sensitivity is not `private_self`, the same rule as `KbScope::WorkOnly`. Personal,
-//! study, self and birth/chart material can never reach a project timeline through here. Events the
-//! hub itself synced into the KB (`hub:project_events:*`) are skipped: the hub already has them.
+//! Read-only (OS-level read-only open) and work-only: an event or status snapshot is considered only
+//! when its domain is `work:*` and its sensitivity is not `private_self`, the same rule as
+//! `KbScope::WorkOnly`. Personal, study, self and birth/chart material can never reach a project
+//! dossier through here. Events the hub itself synced into the KB (`hub:project_events:*` or
+//! `ingest:hub:project_events:*`) are skipped: the hub already has them.
 //!
-//! An event belongs to the project when its entity or domain matches the project's keys (id, name,
-//! slug, folder, and the file's `aliases`), or — for history filed under a generic entity or none — when
-//! its summary mentions one of the project's distinctive aliases (long enough to mean something, ASCII
-//! word edges respected), still inside the same work-only scope.
+//! SDLC scorecards (`kind = 'sdlc_item'`) are excluded from the chronological timeline so they do
+//! not flood it, and are instead surfaced calmly through [`project_status_snapshots`].
 
 use std::collections::HashSet;
 use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags, params_from_iter};
+use ut_protocol::api::views::ProjectStatusSnapshot;
+
+use crate::sources::digest;
 
 /// Rows scanned per call, before parsing and dedup (a project with years of history stays cheap).
 const SCAN_FACTOR: u32 = 4;
 /// Prefix of events `sync_project_events_into_kb` copied from `ut.db`.
 const HUB_SYNCED_PREFIX: &str = "hub:project_events:";
+/// Artifact id prefix for hub project events mirrored into the KB.
+const HUB_INGESTED_ARTIFACT_PREFIX: &str = "ingest:hub:project_events:";
+const MAX_SUMMARY_CHARS: usize = 280;
+const MAX_QUOTE_CHARS: usize = 1600;
 
-/// One KB event, already filtered to the work scope.
+/// One KB event, already filtered to the work scope and enriched with artifact digest/source info.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KbEvent {
     /// `event_key`, or `id:<rowid>` when the row has none.
@@ -28,7 +34,11 @@ pub struct KbEvent {
     pub kind: String,
     /// Unix ms.
     pub occurred_at: i64,
+    pub title: String,
     pub summary: String,
+    pub quote: Option<String>,
+    pub source_path: Option<String>,
+    pub source_url: Option<String>,
 }
 
 /// What a project is called, lowercased: its id, name, slug, folder name and `aliases`. A KB entity or
@@ -158,12 +168,54 @@ pub fn project_events(kb_db: &Path, keys: &ProjectKeys, limit: u32) -> Vec<KbEve
     }
 }
 
-fn read(kb_db: &Path, keys: &ProjectKeys, limit: u32) -> rusqlite::Result<Vec<KbEvent>> {
+/// Calm status snapshots (such as SDLC / ops board snapshots) for a project, read-only from the KB.
+pub fn project_status_snapshots(
+    kb_db: &Path,
+    keys: &ProjectKeys,
+    limit: u32,
+) -> Vec<ProjectStatusSnapshot> {
+    if keys.names.is_empty() || !kb_db.is_file() {
+        return Vec::new();
+    }
+    match read_status_snapshots(kb_db, keys, limit) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(error = %e, "reading project status snapshots from the KB failed");
+            Vec::new()
+        }
+    }
+}
+
+fn open_ro(kb_db: &Path) -> rusqlite::Result<Connection> {
     let c = Connection::open_with_flags(
         kb_db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     c.busy_timeout(std::time::Duration::from_millis(500))?;
+    Ok(c)
+}
+
+fn table_exists(c: &Connection, name: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [name],
+        |r| r.get(0),
+    )
+}
+
+fn column_exists(c: &Connection, table: &str, col: &str) -> rusqlite::Result<bool> {
+    let mut stmt = c.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name.eq_ignore_ascii_case(col) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn matching_entities(c: &Connection, keys: &ProjectKeys) -> rusqlite::Result<Vec<String>> {
     let mut entities: Vec<String> = Vec::new();
     let mut stmt =
         c.prepare("SELECT id, name, aliases_json FROM entities WHERE domain LIKE 'work:%'")?;
@@ -180,25 +232,270 @@ fn read(kb_db: &Path, keys: &ProjectKeys, limit: u32) -> rusqlite::Result<Vec<Kb
             entities.push(id);
         }
     }
+    Ok(entities)
+}
+
+fn read_artifact_excerpt(c: &Connection, artifact_id: &str) -> String {
+    let Ok(mut stmt) = c.prepare_cached(
+        "SELECT raw_text FROM chunks WHERE artifact_id = ?1 ORDER BY ordinal ASC LIMIT 3",
+    ) else {
+        return String::new();
+    };
+    let Ok(rows) = stmt.query_map([artifact_id], |r| r.get::<_, String>(0)) else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for text in rows.flatten() {
+        let t = text.trim();
+        if !t.is_empty() {
+            parts.push(t.to_owned());
+        }
+    }
+    parts.join("\n\n")
+}
+
+fn resolve_source_links(
+    kb_db: &Path,
+    artifact_id: &str,
+    domain: &str,
+    kind: &str,
+    mtime_secs: i64,
+    title: &str,
+    uri: &str,
+) -> (Option<String>, Option<String>) {
+    let uri = uri.trim();
+    let source_url = if uri.starts_with("http://") || uri.starts_with("https://") {
+        Some(uri.to_owned())
+    } else {
+        None
+    };
+    let local_uri = if !uri.is_empty()
+        && source_url.is_none()
+        && !uri.starts_with("source://")
+        && Path::new(uri).is_file()
+    {
+        Some(uri.to_owned())
+    } else {
+        None
+    };
+    let source_path = local_uri.or_else(|| {
+        let archived = digest::archive_file_path(kb_db, domain, kind, mtime_secs, artifact_id, title);
+        archived
+            .is_file()
+            .then(|| archived.to_string_lossy().into_owned())
+    });
+    (source_path, source_url)
+}
+
+#[derive(Debug)]
+struct ArtifactJoin {
+    id: String,
+    kind: String,
+    domain: String,
+    title: String,
+    summary: String,
+    uri: String,
+    mtime: i64,
+}
+
+fn read(kb_db: &Path, keys: &ProjectKeys, limit: u32) -> rusqlite::Result<Vec<KbEvent>> {
+    let c = open_ro(kb_db)?;
+    let entities = matching_entities(&c, keys)?;
     let domains = keys.domains();
     if entities.is_empty() && domains.is_empty() && keys.summary_aliases.is_empty() {
         return Ok(Vec::new());
     }
+    let has_artifacts = table_exists(&c, "artifacts")? && column_exists(&c, "events", "artifact_id")?;
+    let has_chunks = has_artifacts && table_exists(&c, "chunks")?;
+
     let ent_marks = vec!["?"; entities.len().max(1)].join(",");
     let dom_marks = vec!["?"; domains.len().max(1)].join(",");
     // Summary hits are a cheap prefilter here; word edges are checked below in Rust.
     let alias_clause: String = keys
         .summary_aliases
         .iter()
-        .map(|_| " OR instr(lower(summary), ?) > 0")
+        .map(|_| " OR instr(lower(e.summary), ?) > 0")
+        .collect();
+    let sql = if has_artifacts {
+        format!(
+            "SELECT e.id, e.event_key, e.kind, e.ts, e.summary, e.entity_id, lower(e.domain),
+                    a.id, a.kind, a.domain, a.title, a.summary, a.uri, a.mtime
+             FROM events e
+             LEFT JOIN artifacts a ON a.id = e.artifact_id
+             WHERE e.domain LIKE 'work:%' AND e.sensitivity <> 'private_self'
+               AND COALESCE(e.event_key, '') NOT LIKE '{HUB_SYNCED_PREFIX}%'
+               AND COALESCE(e.artifact_id, '') NOT LIKE '{HUB_INGESTED_ARTIFACT_PREFIX}%'
+               AND lower(e.kind) <> 'sdlc_item'
+               AND lower(COALESCE(a.kind, '')) <> 'sdlc_item'
+               AND (e.entity_id IN ({ent_marks}) OR lower(e.domain) IN ({dom_marks}){alias_clause})
+             ORDER BY e.ts DESC, e.id DESC LIMIT {}",
+            i64::from(limit.max(1)) * i64::from(SCAN_FACTOR)
+        )
+    } else {
+        format!(
+            "SELECT e.id, e.event_key, e.kind, e.ts, e.summary, e.entity_id, lower(e.domain),
+                    NULL, NULL, NULL, NULL, NULL, NULL, NULL
+             FROM events e
+             WHERE e.domain LIKE 'work:%' AND e.sensitivity <> 'private_self'
+               AND COALESCE(e.event_key, '') NOT LIKE '{HUB_SYNCED_PREFIX}%'
+               AND lower(e.kind) <> 'sdlc_item'
+               AND (e.entity_id IN ({ent_marks}) OR lower(e.domain) IN ({dom_marks}){alias_clause})
+             ORDER BY e.ts DESC, e.id DESC LIMIT {}",
+            i64::from(limit.max(1)) * i64::from(SCAN_FACTOR)
+        )
+    };
+    let ent_set: HashSet<String> = entities.iter().cloned().collect();
+    let dom_set: HashSet<String> = domains.iter().cloned().collect();
+    let mut args: Vec<String> = entities;
+    if args.is_empty() {
+        args.push(String::new());
+    }
+    let mut doms = domains;
+    if doms.is_empty() {
+        doms.push(String::new());
+    }
+    args.extend(doms);
+    args.extend(keys.summary_aliases.iter().cloned());
+
+    let mut stmt = c.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(args.iter()), |r| {
+        let art = r.get::<_, Option<String>>(7)?.map(|id| ArtifactJoin {
+            id,
+            kind: r.get::<_, Option<String>>(8).ok().flatten().unwrap_or_default(),
+            domain: r.get::<_, Option<String>>(9).ok().flatten().unwrap_or_default(),
+            title: r.get::<_, Option<String>>(10).ok().flatten().unwrap_or_default(),
+            summary: r.get::<_, Option<String>>(11).ok().flatten().unwrap_or_default(),
+            uri: r.get::<_, Option<String>>(12).ok().flatten().unwrap_or_default(),
+            mtime: r.get::<_, Option<i64>>(13).ok().flatten().unwrap_or(0),
+        });
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, String>(6)?,
+            art,
+        ))
+    })?;
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for row in rows {
+        let (id, key, kind, ts, raw_summary, entity, domain, artifact) = row?;
+        let by_key = entity.is_some_and(|e| ent_set.contains(&e)) || dom_set.contains(&domain);
+        if !by_key && !keys.summary_mentions(&raw_summary) {
+            continue;
+        }
+        let Some(occurred_at) = parse_ts(&ts) else {
+            continue;
+        };
+        if raw_summary.trim().is_empty() && artifact.as_ref().is_none_or(|a| a.title.trim().is_empty()) {
+            continue;
+        }
+        let key = key
+            .filter(|k| !k.trim().is_empty())
+            .unwrap_or_else(|| format!("id:{id}"));
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+
+        let (title, summary, quote, source_path, source_url) = if let Some(art) = artifact {
+            let title = if art.title.trim().is_empty() {
+                raw_summary.trim().to_owned()
+            } else {
+                art.title.trim().to_owned()
+            };
+            let chunk_body = if has_chunks {
+                read_artifact_excerpt(&c, &art.id)
+            } else {
+                String::new()
+            };
+            let candidate_summary = if !art.summary.trim().is_empty() {
+                art.summary.as_str()
+            } else {
+                raw_summary.as_str()
+            };
+            let summary = if !chunk_body.is_empty()
+                && digest::needs_distillation(candidate_summary, &title)
+            {
+                digest::distill_summary(&title, &chunk_body, candidate_summary, MAX_SUMMARY_CHARS)
+            } else if !candidate_summary.trim().is_empty() {
+                candidate_summary.trim().to_owned()
+            } else {
+                title.clone()
+            };
+            let quote = if !chunk_body.is_empty() {
+                digest::distill_excerpt(&title, &chunk_body, MAX_QUOTE_CHARS)
+            } else {
+                None
+            };
+            let (source_path, source_url) = resolve_source_links(
+                kb_db,
+                &art.id,
+                &art.domain,
+                &art.kind,
+                art.mtime,
+                &title,
+                &art.uri,
+            );
+            (title, summary, quote, source_path, source_url)
+        } else {
+            (
+                raw_summary.trim().to_owned(),
+                raw_summary.trim().to_owned(),
+                None,
+                None,
+                None,
+            )
+        };
+
+        out.push(KbEvent {
+            key,
+            kind,
+            occurred_at,
+            title,
+            summary,
+            quote,
+            source_path,
+            source_url,
+        });
+    }
+    out.sort_by_key(|e| std::cmp::Reverse(e.occurred_at));
+    out.truncate(limit as usize);
+    Ok(out)
+}
+
+fn read_status_snapshots(
+    kb_db: &Path,
+    keys: &ProjectKeys,
+    limit: u32,
+) -> rusqlite::Result<Vec<ProjectStatusSnapshot>> {
+    let c = open_ro(kb_db)?;
+    if !table_exists(&c, "artifacts")? {
+        return Ok(Vec::new());
+    }
+    let entities = matching_entities(&c, keys)?;
+    let domains = keys.domains();
+    if entities.is_empty() && domains.is_empty() && keys.summary_aliases.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ent_marks = vec!["?"; entities.len().max(1)].join(",");
+    let dom_marks = vec!["?"; domains.len().max(1)].join(",");
+    let alias_clause: String = keys
+        .summary_aliases
+        .iter()
+        .map(|_| " OR instr(lower(title), ?) > 0")
         .collect();
     let sql = format!(
-        "SELECT id, event_key, kind, ts, summary, entity_id, lower(domain) FROM events
+        "SELECT id, kind, domain, entity_id, title, summary, uri, mtime
+         FROM artifacts
          WHERE domain LIKE 'work:%' AND sensitivity <> 'private_self'
-           AND COALESCE(event_key, '') NOT LIKE '{HUB_SYNCED_PREFIX}%'
+           AND lower(kind) = 'sdlc_item'
            AND (entity_id IN ({ent_marks}) OR lower(domain) IN ({dom_marks}){alias_clause})
-         ORDER BY ts DESC, id DESC LIMIT {}",
-        i64::from(limit.max(1)) * i64::from(SCAN_FACTOR)
+         ORDER BY mtime DESC, id DESC LIMIT {}",
+        i64::from(limit.max(1)) * 4
     );
     let ent_set: HashSet<String> = entities.iter().cloned().collect();
     let dom_set: HashSet<String> = domains.iter().cloned().collect();
@@ -212,47 +509,94 @@ fn read(kb_db: &Path, keys: &ProjectKeys, limit: u32) -> rusqlite::Result<Vec<Kb
     }
     args.extend(doms);
     args.extend(keys.summary_aliases.iter().cloned());
+
     let mut stmt = c.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(args.iter()), |r| {
         Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, Option<String>>(1)?,
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
+            r.get::<_, Option<String>>(3)?,
             r.get::<_, String>(4)?,
-            r.get::<_, Option<String>>(5)?,
-            r.get::<_, String>(6)?,
+            r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+            r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+            r.get::<_, i64>(7)?,
         ))
     })?;
+
     let mut out = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen_labels = HashSet::new();
     for row in rows {
-        let (id, key, kind, ts, summary, entity, domain) = row?;
-        let by_key = entity.is_some_and(|e| ent_set.contains(&e)) || dom_set.contains(&domain);
-        if !by_key && !keys.summary_mentions(&summary) {
+        let (id, kind, domain, entity, title, raw_summary, uri, mtime) = row?;
+        let by_key =
+            entity.is_some_and(|e| ent_set.contains(&e)) || dom_set.contains(&domain.to_lowercase());
+        if !by_key && !keys.summary_mentions(&title) {
             continue;
         }
-        let Some(occurred_at) = parse_ts(&ts) else {
-            continue;
-        };
-        if summary.trim().is_empty() {
+        let label = calm_snapshot_label(&title);
+        if !seen_labels.insert(label.to_lowercase()) {
             continue;
         }
-        let key = key
-            .filter(|k| !k.trim().is_empty())
-            .unwrap_or_else(|| format!("id:{id}"));
-        if seen.insert(key.clone()) {
-            out.push(KbEvent {
-                key,
-                kind,
-                occurred_at,
-                summary,
-            });
+        let summary = calm_snapshot_summary(&raw_summary, &title);
+        let (source_path, source_url) =
+            resolve_source_links(kb_db, &id, &domain, &kind, mtime, &title, &uri);
+        out.push(ProjectStatusSnapshot {
+            id,
+            label,
+            summary,
+            source: kind,
+            updated_at: mtime.saturating_mul(1000),
+            source_path,
+            source_url,
+        });
+        if out.len() >= limit as usize {
+            break;
         }
     }
-    out.sort_by_key(|e| std::cmp::Reverse(e.occurred_at));
-    out.truncate(limit as usize);
     Ok(out)
+}
+
+/// Strips bracketed prefixes like `[8580]` and score suffixes like `· B (76.2)` or `：C (58.0)`
+/// from snapshot labels.
+fn calm_snapshot_label(title: &str) -> String {
+    let mut s = title.trim();
+    if let Some(rest) = s.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        s = rest[end + 1..].trim();
+    }
+    let head = s.split(['·', '：']).next().unwrap_or(s).trim();
+    if head.is_empty() {
+        title.trim().to_owned()
+    } else {
+        head.to_owned()
+    }
+}
+
+/// Reorders SDLC snapshot segments so operational facts (site stage, Jira, commits, branches) come
+/// first and letter grades sit quietly at the end.
+fn calm_snapshot_summary(raw_summary: &str, fallback_title: &str) -> String {
+    let src = if raw_summary.trim().is_empty() {
+        fallback_title.trim()
+    } else {
+        raw_summary.trim()
+    };
+    let mut facts = Vec::new();
+    let mut score_tail = Vec::new();
+    for seg in src.split('·').map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = seg.to_ascii_lowercase();
+        if lower.starts_with("sdlc ") || seg.starts_with("健康度") || seg.starts_with("评分") {
+            score_tail.push(seg.to_owned());
+        } else {
+            facts.push(seg.to_owned());
+        }
+    }
+    facts.extend(score_tail);
+    if facts.is_empty() {
+        src.to_owned()
+    } else {
+        facts.join(" · ")
+    }
 }
 
 #[cfg(test)]
@@ -339,5 +683,72 @@ mod tests {
         // k1 via the aliased entity, k2 (generic entity) and k3 (no entity) via the summary; never the
         // private_self row, the study row, a longer code, the hub's own copy, or `port` inside `report`.
         assert_eq!(keys, vec!["k3", "k2", "k1"]);
+    }
+
+    #[test]
+    fn sdlc_items_leave_timeline_and_surface_as_calm_status_snapshots() {
+        let d = tempfile::TempDir::new().unwrap();
+        let p = d.path().join("ut-kb.sqlite");
+        let c = Connection::open(&p).unwrap();
+        c.execute_batch(
+            "CREATE TABLE entities(id TEXT, kind TEXT, domain TEXT, name TEXT, aliases_json TEXT);
+             CREATE TABLE artifacts(id TEXT PRIMARY KEY, kind TEXT, domain TEXT, entity_id TEXT,
+                                    title TEXT, summary TEXT, uri TEXT, mtime INTEGER, sensitivity TEXT);
+             CREATE TABLE chunks(id INTEGER PRIMARY KEY, artifact_id TEXT, ordinal INTEGER, raw_text TEXT);
+             CREATE TABLE events(id INTEGER PRIMARY KEY, event_key TEXT, kind TEXT, ts TEXT, summary TEXT,
+                                 entity_id TEXT, domain TEXT, artifact_id TEXT, sensitivity TEXT);
+             INSERT INTO entities VALUES ('ent:proj:harbor','project','work:project:harbor','Harbor','[]');
+             INSERT INTO artifacts VALUES (
+               'plugin:board:harbor','sdlc_item','work:project:harbor','ent:proj:harbor',
+               '[board] Harbor Roster · B (74.5)',
+               'SDLC B (74.5) · 提交 38 · Jira 稳定 (6未关) · 现场 联调 (2026-12-10)',
+               'https://board.example.test/harbor',1765353600,'standard'
+             );
+             INSERT INTO artifacts VALUES (
+               'feishu:mail:m-1','feishu_mail','work:project:harbor','ent:proj:harbor',
+               '泊位排班确认','各位同事好：以下为最新排班，详情见下',
+               'source://feishu:mail:m-1',1765357200,'standard'
+             );
+             INSERT INTO chunks VALUES (
+               1,'feishu:mail:m-1',0,
+               'From: Alice <alice@localhost>\n\n各位同事好：\n本周三完成 2 号泊位压力测试，吞吐达标。'
+             );
+             INSERT INTO events VALUES (
+               1,'src:plugin:board:harbor','sdlc_item','2026-12-10T08:00:00Z',
+               '[board] Harbor Roster','ent:proj:harbor','work:project:harbor','plugin:board:harbor','standard'
+             );
+             INSERT INTO events VALUES (
+               2,'src:feishu:mail:m-1','feishu_mail','2026-12-10T09:00:00Z',
+               '泊位排班确认','ent:proj:harbor','work:project:harbor','feishu:mail:m-1','standard'
+             );
+             INSERT INTO events VALUES (
+               3,'hub_copy','note','2026-12-10T10:00:00Z',
+               'duplicated hub event','ent:proj:harbor','work:project:harbor','ingest:hub:project_events:pe_1','standard'
+             );",
+        )
+        .unwrap();
+
+        let keys = ProjectKeys::new(["pj_harbor", "harbor", "Harbor"]);
+        let timeline = project_events(&p, &keys, 20);
+        assert_eq!(timeline.len(), 1);
+        assert_eq!(timeline[0].key, "src:feishu:mail:m-1");
+        assert_eq!(timeline[0].title, "泊位排班确认");
+        assert!(timeline[0].summary.contains("2 号泊位压力测试"), "{}", timeline[0].summary);
+        assert!(!timeline[0].summary.contains("各位同事好"), "{}", timeline[0].summary);
+        assert!(timeline[0].quote.as_deref().is_some_and(|q| q.contains("2 号泊位压力测试")));
+
+        let snaps = project_status_snapshots(&p, &keys, 8);
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].label, "Harbor Roster");
+        assert!(
+            snaps[0].summary.starts_with("提交 38 · Jira 稳定"),
+            "{}",
+            snaps[0].summary
+        );
+        assert!(snaps[0].summary.ends_with("SDLC B (74.5)"));
+        assert_eq!(
+            snaps[0].source_url.as_deref(),
+            Some("https://board.example.test/harbor")
+        );
     }
 }

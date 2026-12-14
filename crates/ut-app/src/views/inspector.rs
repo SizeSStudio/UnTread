@@ -1551,39 +1551,55 @@ fn event_inspector_body(store: AppStore, event: ReadSignal<ProjectEventView>) ->
                     .text_color(ui::fg),
             )
             .child(when(
-                move || event.with(|e| e.quote.as_deref().is_some_and(|q| !q.trim().is_empty())),
+                move || event.with(|e| event_distinct_summary(e).is_some()),
                 move || {
-                    quote_callout("inspector-event-quote", move || {
-                        event.with(|e| {
-                            SharedString::from(format!(
-                                "「{}」",
-                                e.quote.clone().unwrap_or_default()
-                            ))
-                        })
-                    })
+                    view()
+                        .gap_1()
+                        .child(section_label("内容摘要"))
+                        .child(
+                            text(move || {
+                                event.with(|e| {
+                                    SharedString::from(
+                                        event_distinct_summary(e).unwrap_or_default().to_owned(),
+                                    )
+                                })
+                            })
+                            .test_id("inspector-event-summary")
+                            .text_sm()
+                            .line_height(px(22.0))
+                            .text_color(ui::fg),
+                        )
                 },
             ))
             .child(when(
-                move || event.with(|e| event_distinct_summary(e).is_some()),
+                move || event.with(|e| e.quote.as_deref().is_some_and(|q| !q.trim().is_empty())),
                 move || {
-                    text(move || {
-                        event.with(|e| {
-                            SharedString::from(
-                                event_distinct_summary(e).unwrap_or_default().to_owned(),
-                            )
-                        })
-                    })
-                    .test_id("inspector-event-summary")
-                    .text_sm()
-                    .line_height(px(22.0))
-                    .text_color(ui::fg)
+                    view()
+                        .test_id("inspector-event-quote")
+                        .gap_1p5()
+                        .child(section_label("正文摘录"))
+                        .child(
+                            view()
+                                .p_3()
+                                .rounded(ui::radius)
+                                .border_1()
+                                .border_color(ui::border_color)
+                                .bg(ui::card_bg)
+                                .child(streaming_markdown_view(
+                                    move || {
+                                        event.with(|e| e.quote.clone().unwrap_or_default())
+                                    },
+                                    || false,
+                                )),
+                        )
                 },
             ))
             .child(
                 view()
                     .flex_row()
                     .items_center()
-                    .gap_1p5()
+                    .flex_wrap()
+                    .gap_2()
                     .child(section_label("出处"))
                     .child(
                         text(move || {
@@ -1594,7 +1610,43 @@ fn event_inspector_body(store: AppStore, event: ReadSignal<ProjectEventView>) ->
                         .test_id("inspector-event-source")
                         .text_xs()
                         .text_color(ui::muted_fg),
-                    ),
+                    )
+                    .child(when(
+                        move || event.with(|e| e.source_path.is_some()),
+                        move || {
+                            quiet_button(
+                                "inspector-event-open-source",
+                                "查看源文件",
+                                || false,
+                                || false,
+                                move || {
+                                    if let Some(path) =
+                                        event.with_untracked(|e| e.source_path.clone())
+                                    {
+                                        store.open_file_preview(path);
+                                    }
+                                },
+                            )
+                        },
+                    ))
+                    .child(when(
+                        move || event.with(|e| e.source_url.is_some()),
+                        move || {
+                            quiet_button(
+                                "inspector-event-open-url",
+                                "打开原链接",
+                                || false,
+                                || false,
+                                move || {
+                                    if let Some(url) =
+                                        event.with_untracked(|e| e.source_url.clone())
+                                    {
+                                        store.open_markdown_link(url, None);
+                                    }
+                                },
+                            )
+                        },
+                    )),
             )
             // Unassigned non-outbox events can be filed via a compact grouped dropdown or
             // dismissed as belonging to no project (avoids a 20+ chip wall in the inspector).

@@ -114,6 +114,7 @@ impl DesktopAppState {
             today_briefing: None,
             briefing_refreshing: false,
             project_events: BTreeMap::new(),
+            project_status_snapshots: BTreeMap::new(),
             unassigned_events: Vec::new(),
             kb_overview: None,
             kb_search_query: String::new(),
@@ -2160,6 +2161,7 @@ impl DesktopAppState {
         self.today_briefing = None;
         self.briefing_refreshing = false;
         self.project_events.clear();
+        self.project_status_snapshots.clear();
         self.unassigned_events.clear();
         self.kb_overview = None;
         self.timeline_filter = ProjectTimelineFilter::All;

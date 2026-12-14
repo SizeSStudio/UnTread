@@ -130,6 +130,7 @@ pub fn format_clock(ts: TsMs, offset_minutes: i32) -> String {
 pub fn format_event_source(source: &str) -> &str {
     match source.trim() {
         "feishu" | "feishu_chat" | "lark" => "飞书",
+        "feishu_mail" => "飞书邮件",
         "patrol" => "巡检",
         "outbox" => "外发",
         "owner" | "owner@desktop" | "desktop" => "我记录",
@@ -137,6 +138,11 @@ pub fn format_event_source(source: &str) -> &str {
         "thread" | "lane" => "线程",
         "github" => "GitHub",
         "gitlab" => "GitLab",
+        "git_pr" => "Git PR",
+        "git_issue" => "Git Issue",
+        "git_commit" | "git_activity" => "Git 提交",
+        "sdlc_item" => "工程现状",
+        "external_item" => "外部动态",
         "kb" | "ut_kb" => "知识库",
         other => other,
     }
@@ -349,7 +355,9 @@ impl DesktopAppState {
                 },
                 QueryResult::ProjectEvents(reply),
             ) => {
-                self.project_events.insert(pid, reply.events);
+                self.project_events.insert(pid.clone(), reply.events);
+                self.project_status_snapshots
+                    .insert(pid, reply.status_snapshots);
             }
             (Query::KbOverview, QueryResult::KbOverview(overview)) => {
                 self.kb_overview = Some(overview);
@@ -595,6 +603,17 @@ impl DesktopAppState {
     /// Loaded timeline of `project_id`, newest first.
     pub fn events_for_project(&self, project_id: &ProjectId) -> &[ProjectEventView] {
         self.project_events
+            .get(project_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Calm operational/engineering status snapshots of `project_id`.
+    pub fn status_snapshots_for_project(
+        &self,
+        project_id: &ProjectId,
+    ) -> &[ut_protocol::api::views::ProjectStatusSnapshot] {
+        self.project_status_snapshots
             .get(project_id)
             .map(Vec::as_slice)
             .unwrap_or(&[])

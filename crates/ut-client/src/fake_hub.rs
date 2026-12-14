@@ -28,7 +28,8 @@ use ut_protocol::api::views::{
     FileLocation, HubInfo, HubStatus, Identity, ItemKind, ItemStatus, KbHitView, McpServerSummary,
     NodeView, OutboxMeta, OutboxPage, OutboxStatus, OutboxView, PatrolStatus, PatrolView,
     Preflight, PreflightCheck, ProgressView, ProjectConfigState, ProjectDirView,
-    ProjectEventCategory, ProjectEventView, ProjectEventsReply, ProjectStatusPage, ProjectView,
+    ProjectEventCategory, ProjectEventView, ProjectEventsReply, ProjectStatusPage,
+    ProjectStatusSnapshot, ProjectView,
     ReviewStatus, ReviewVerdict, ReviewView, ReviewsPage, RolesView, RunView, SeatPhase,
     SeatTarget, SeatView, SeatWait, SkillEntry, SkillsListReply, SourceRead, SourceView,
     TargetView, TaskStatus, TaskView, TasksPage, ThreadKind, ThreadStatus, ThreadView, ThreadsPage,
@@ -103,6 +104,8 @@ pub struct FakeHub {
     pub components: Vec<ComponentStatus>,
     /// Project timelines and unassigned events (`project_id == None`), Direction A v8 folio.
     pub project_events: Vec<ProjectEventView>,
+    /// Calm engineering/site-ops status snapshots per project.
+    pub project_status_snapshots: BTreeMap<ProjectId, Vec<ProjectStatusSnapshot>>,
     /// Latest `今日` briefing (`None` = not generated yet).
     pub briefing: Option<BriefingView>,
     /// Read-only knowledge-base corpus answering `Query::KbSearch`.
@@ -1339,6 +1342,8 @@ impl FakeHub {
 
         let project_events =
             crate::fake_hub_folio::demo_project_events(base_ts, &proj_harbor, &proj_handbook);
+        let project_status_snapshots =
+            crate::fake_hub_folio::demo_project_status_snapshots(base_ts, &proj_harbor);
         let briefing = Some(crate::fake_hub_folio::demo_briefing(base_ts));
         let kb_docs = crate::fake_hub_folio::demo_kb_docs();
 
@@ -1365,6 +1370,7 @@ impl FakeHub {
             roles,
             components,
             project_events,
+            project_status_snapshots,
             briefing,
             kb_docs,
             active_invites,
@@ -2009,8 +2015,16 @@ impl FakeHub {
                         .then_with(|| b.id.cmp(&a.id))
                 });
                 events.truncate(limit.map_or(100, |l| l as usize));
+                let status_snapshots = project
+                    .as_ref()
+                    .and_then(|pid| self.project_status_snapshots.get(pid))
+                    .cloned()
+                    .unwrap_or_default();
                 Reply::Ok {
-                    result: QueryResult::ProjectEvents(ProjectEventsReply { events }),
+                    result: QueryResult::ProjectEvents(ProjectEventsReply {
+                        events,
+                        status_snapshots,
+                    }),
                 }
             }
             Query::TodayBriefing => Reply::Ok {
@@ -3126,6 +3140,8 @@ impl FakeHub {
                     thread_id: None,
                     outbox_id: None,
                     quote: None,
+                    source_path: None,
+                    source_url: None,
                 });
                 if let Some(proj) = self.projects.get_mut(&project) {
                     if proj.activity_7d.is_empty() {

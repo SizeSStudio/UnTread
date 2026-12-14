@@ -18,7 +18,8 @@ use ut_protocol::api::types::{
 use ut_protocol::api::views::{
     ApprovalKind, ApprovalStatus, ApprovalView, BriefingView, ChannelKind, ComponentState,
     EntityView, Identity, KbHitView, KbOverviewView, KbSearchReply, OutboxStatus, OutboxView,
-    PatrolStatus, ProjectEventCategory, ProjectEventView, ProjectView, ReviewStatus, ReviewVerdict,
+    PatrolStatus, ProjectEventCategory, ProjectEventView, ProjectStatusSnapshot, ProjectView,
+    ReviewStatus, ReviewVerdict,
     SeatPhase, SeatView, SeatWait, SkillEntry, SourceRead, SourceView, ThreadKind, ThreadStatus,
     ThreadView, WaitingKind, WaitingView,
 };
@@ -845,6 +846,8 @@ pub struct DesktopAppState {
     pub briefing_refreshing: bool,
     /// Dossier timelines (`Query::ProjectEvents { project: Some(..) }`), newest first.
     pub project_events: BTreeMap<ProjectId, Vec<ProjectEventView>>,
+    /// Calm operational/engineering status snapshots per project (e.g. SDLC / site-ops snapshots).
+    pub project_status_snapshots: BTreeMap<ProjectId, Vec<ProjectStatusSnapshot>>,
     /// Events the patrol did not assign to a project (`Query::ProjectEvents { project: None }`).
     pub unassigned_events: Vec<ProjectEventView>,
     /// Read-only knowledge-base overview (`Query::KbOverview`).

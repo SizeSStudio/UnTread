@@ -236,7 +236,7 @@ impl AppStore {
             Close,
             Artifacts,
             Outbox(OutboxId),
-            Event(ProjectEventView),
+            Event(Box<ProjectEventView>),
             Waiting,
             Nothing,
         }
@@ -254,7 +254,7 @@ impl AppStore {
                     if let Some(ob) = app.pending_outbox_for_project(project_id).first() {
                         Open::Outbox(ob.id.clone())
                     } else if let Some(ev) = app.latest_blocker_for_project(project_id) {
-                        Open::Event(ev.clone())
+                        Open::Event(Box::new(ev.clone()))
                     } else {
                         Open::Artifacts
                     }
@@ -274,7 +274,7 @@ impl AppStore {
             // `产物与文件` is the `活页`'s default; it points at the Diff when files changed.
             Open::Artifacts => self.open_files_inspector(),
             Open::Outbox(id) => self.open_outbox_inspector(id),
-            Open::Event(ev) => self.open_event_inspector(ev),
+            Open::Event(ev) => self.open_event_inspector(*ev),
             Open::Waiting => {
                 if let Some(w) = self.read_untracked(|app| {
                     app.session

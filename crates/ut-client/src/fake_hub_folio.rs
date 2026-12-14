@@ -5,6 +5,7 @@
 use ut_protocol::api::types::{LaneId, OutboxId, ProjectId, TsMs};
 use ut_protocol::api::views::{
     BriefingView, KbHitView, KbOverviewView, KbSearchReply, ProjectEventCategory, ProjectEventView,
+    ProjectStatusSnapshot,
 };
 
 const HOUR_MS: TsMs = 3_600_000;
@@ -38,7 +39,29 @@ fn event(
         thread_id: thread.map(LaneId::from),
         outbox_id: outbox.map(OutboxId::from),
         quote: quote.map(str::to_owned),
+        source_path: None,
+        source_url: None,
     }
+}
+
+pub(crate) fn demo_project_status_snapshots(
+    base_ts: TsMs,
+    harbor: &ProjectId,
+) -> std::collections::BTreeMap<ProjectId, Vec<ProjectStatusSnapshot>> {
+    let mut map = std::collections::BTreeMap::new();
+    map.insert(
+        harbor.clone(),
+        vec![ProjectStatusSnapshot {
+            id: "snap_harbor_ops".to_owned(),
+            label: "Harbor Roster · 工程与现场".to_owned(),
+            summary: "现场 联调验收 · Jira 稳定 (4未关) · 提交 38 · 分支 未并2/僵尸0".to_owned(),
+            source: "sdlc_item".to_owned(),
+            updated_at: base_ts - 2 * HOUR_MS,
+            source_path: None,
+            source_url: Some("https://board.example.test/harbor".to_owned()),
+        }],
+    );
+    map
 }
 
 /// Day-spread timelines for both demo projects plus two unassigned events. With the demo clock at

@@ -12,15 +12,15 @@
 use nsh_core::{element::PasteEvent, keymap::When, prelude::*};
 use ut_client::app_state::{
     DesktopAppState, DesktopRoute, DossierComposerMode, InspectorState, NOTE_CATEGORIES,
-    ProjectMode, ProjectTimelineFilter, TimelineDayGroup, UNGROUPED_PROJECT_LABEL,
+    ProjectMode, ProjectTimelineFilter, TimelineDayGroup, UNGROUPED_PROJECT_LABEL, civil_from_days,
     event_category_slug, event_distinct_summary, event_headline, format_channel, format_clock,
     format_event_category, format_event_source, format_identity, format_outbox_status,
-    format_patrol_status, format_role_name, progress_sync_prompt,
+    format_patrol_status, format_role_name, local_day, progress_sync_prompt,
 };
 use ut_protocol::api::types::RoleName;
 use ut_protocol::api::views::{
     ActionView, Identity, OutboxStatus, OutboxView, PatrolStatus, ProjectEventCategory,
-    ProjectEventView, ProjectView, ThreadStatus, ThreadView,
+    ProjectEventView, ProjectStatusSnapshot, ProjectView, ThreadStatus, ThreadView,
 };
 
 use crate::store::AppStore;
@@ -1042,6 +1042,7 @@ fn verdict_section(store: AppStore) -> impl IntoElement {
                 ))
             },
         ))
+        .child(status_snapshots_strip(store))
         .child(pending_outbox_strip(store))
         .child(quick_sync_strip(store))
         .child(when(
@@ -1090,6 +1091,129 @@ fn verdict_section(store: AppStore) -> impl IntoElement {
                     ))
             },
         ))
+}
+
+fn status_snapshots_strip(store: AppStore) -> impl IntoElement {
+    let snapshots = computed(move || {
+        store.read(|app| {
+            app.active_project_id()
+                .map(|pid| app.status_snapshots_for_project(&pid).to_vec())
+                .unwrap_or_default()
+        })
+    });
+    when(
+        move || snapshots.with(|s| !s.is_empty()),
+        move || {
+            view()
+                .test_id("dossier-status-snapshots")
+                .p_3()
+                .gap_2()
+                .rounded(ui::radius)
+                .border_1()
+                .border_color(ui::border_color)
+                .bg(ui::card_bg)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(eyebrow_text("工程与现场现状 · 数据快照"))
+                        .child(eyebrow_text("不刷时间线 · 点击可查完整源文")),
+                )
+                .child(view().gap_1p5().child(each(
+                    snapshots,
+                    |s: &ProjectStatusSnapshot| s.id.clone(),
+                    move |snap, _| {
+                        let init = snap.get_untracked();
+                        let tid = format!("status-snapshot-{}", init.id);
+                        let open_tid = format!("status-snapshot-open-{}", init.id);
+                        view()
+                            .test_id(&tid)
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .py_1()
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                text(move || {
+                                                    snap.with(|s| SharedString::from(s.label.clone()))
+                                                })
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(ui::fg),
+                                            )
+                                            .child(eyebrow_text(move || {
+                                                let offset = store
+                                                    .read(|app| app.timeline_utc_offset_minutes);
+                                                snap.with(|s| {
+                                                    if s.updated_at <= 0 {
+                                                        return SharedString::default();
+                                                    }
+                                                    let (y, m, d) = civil_from_days(local_day(
+                                                        s.updated_at,
+                                                        offset,
+                                                    ));
+                                                    SharedString::from(format!(
+                                                        "{y:04}-{m:02}-{d:02}"
+                                                    ))
+                                                })
+                                            })),
+                                    )
+                                    .child(
+                                        text(move || {
+                                            snap.with(|s| SharedString::from(s.summary.clone()))
+                                        })
+                                        .text_xs()
+                                        .line_height(px(18.0))
+                                        .text_color(ui::muted_fg),
+                                    ),
+                            )
+                            .child(when(
+                                move || {
+                                    snap.with(|s| {
+                                        s.source_path.is_some() || s.source_url.is_some()
+                                    })
+                                },
+                                move || {
+                                    let open_tid = open_tid.clone();
+                                    quiet_button(
+                                        &open_tid,
+                                        move || {
+                                            snap.with(|s| {
+                                                if s.source_path.is_some() {
+                                                    SharedString::from("查看源文件")
+                                                } else {
+                                                    SharedString::from("打开原看板")
+                                                }
+                                            })
+                                        },
+                                        || false,
+                                        || false,
+                                        move || {
+                                            let s = snap.get_untracked();
+                                            if let Some(path) = s.source_path {
+                                                store.open_file_preview(path);
+                                            } else if let Some(url) = s.source_url {
+                                                store.open_markdown_link(url, None);
+                                            }
+                                        },
+                                    )
+                                },
+                            ))
+                    },
+                )))
+        },
+    )
 }
 
 // ---------------------------------------------------------------- Section 3 · 事件时间线
@@ -1165,12 +1289,23 @@ fn timeline_event_row(store: AppStore, ev: ReadSignal<ProjectEventView>) -> impl
                             // The badge already names the category; add the source only when
                             // it says something else (`巡检 · patrol` reads `巡检`).
                             let source = format_event_source(&e.source);
+                            let archive_tag = if e.source_path.is_some() {
+                                " · 源文件"
+                            } else {
+                                ""
+                            };
                             SharedString::from(
                                 if source.is_empty() || source == format_event_category(e.category)
                                 {
-                                    format!("· {}", format_clock(e.occurred_at, offset))
+                                    format!(
+                                        "· {}{archive_tag}",
+                                        format_clock(e.occurred_at, offset)
+                                    )
                                 } else {
-                                    format!("· {source} · {}", format_clock(e.occurred_at, offset))
+                                    format!(
+                                        "· {source} · {}{archive_tag}",
+                                        format_clock(e.occurred_at, offset)
+                                    )
                                 },
                             )
                         })

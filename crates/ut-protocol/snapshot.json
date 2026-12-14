@@ -6008,6 +6008,20 @@
         "source": {
           "type": "string"
         },
+        "source_path": {
+          "description": "Local archived lossless source file (`$UT_HOME/sources-archive/.../*.md`) for one-click inspection.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_url": {
+          "description": "Original external URL (PR/Issue/board) when available.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "summary": {
           "type": "string"
         },
@@ -6041,6 +6055,12 @@
           "default": [],
           "items": {
             "$ref": "#/$defs/ProjectEventView"
+          },
+          "type": "array"
+        },
+        "status_snapshots": {
+          "items": {
+            "$ref": "#/$defs/ProjectStatusSnapshot"
           },
           "type": "array"
         }
@@ -6239,6 +6259,47 @@
         "markdown",
         "sources_read",
         "agent"
+      ],
+      "type": "object"
+    },
+    "ProjectStatusSnapshot": {
+      "description": "Latest state snapshot for a project (e.g. 8580 SDLC / Jira / Site-Ops status), separated from\nchronological timeline events so scorecards act as calm current-state data in `现状判断`.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "source_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summary": {
+          "type": "string"
+        },
+        "updated_at": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "summary",
+        "source",
+        "updated_at"
       ],
       "type": "object"
     },

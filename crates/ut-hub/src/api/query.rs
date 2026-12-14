@@ -199,15 +199,21 @@ fn run(
             let limit = limit(l);
             let mut events =
                 views::project_events(c, project.as_ref().map(|p| p.0.as_str()), limit)?;
-            // A project's older history lives in the KB (work scope only); unassigned events don't.
+            let mut status_snapshots = Vec::new();
+            // A project's older history and calm status snapshots live in the KB (work scope only);
+            // unassigned events don't.
             if let Some(p) = &project
                 && let Some(kb_db) = api.kb().and_then(|k| k.native_path())
                 && let Some(keys) = views::project_kb_keys(c, &p.0)?
             {
                 let kb = crate::kb::timeline::project_events(kb_db, &keys, limit);
                 views::merge_kb_events(&mut events, &p.0, kb, limit);
+                status_snapshots = crate::kb::timeline::project_status_snapshots(kb_db, &keys, 6);
             }
-            QueryResult::ProjectEvents(ProjectEventsReply { events })
+            QueryResult::ProjectEvents(ProjectEventsReply {
+                events,
+                status_snapshots,
+            })
         }
         Query::TodayBriefing => QueryResult::TodayBriefing(TodayBriefingReply {
             briefing: views::today_briefing(c)?,

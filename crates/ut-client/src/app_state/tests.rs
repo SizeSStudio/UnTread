@@ -3333,6 +3333,8 @@
             thread_id: None,
             outbox_id: None,
             quote: None,
+            source_path: None,
+            source_url: None,
         };
         assert_eq!(event_kind_label(&ev), "巡检", "no `巡检 · patrol`");
         ev.source = "feishu".into();
