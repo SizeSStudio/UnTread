@@ -155,6 +155,7 @@ fn sidebar_column(store: AppStore) -> impl IntoElement {
                     .h_full()
                     .w(px(40.0))
                     .items_center()
+                    .gap_2()
                     .pt_3()
                     .bg(ui::sidebar_bg)
                     .border_r_1()
@@ -166,6 +167,31 @@ fn sidebar_column(store: AppStore) -> impl IntoElement {
                         || false,
                         || false,
                         move || store.toggle_sidebar(),
+                    ))
+                    .child(when(
+                        move || store.read(|app| app.unread_thread_count() > 0),
+                        move || {
+                            view()
+                                .test_id("sidebar-rail-unread")
+                                .role(AccessibilityRole::Button)
+                                .label("有未读新回复，点击展开侧边栏")
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(ui::status_unread_soft)
+                                .on_press(move || store.toggle_sidebar())
+                                .child(
+                                    text(move || {
+                                        SharedString::from(format!(
+                                            "{}",
+                                            store.read(|app| app.unread_thread_count())
+                                        ))
+                                    })
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ui::status_unread_color),
+                                )
+                        },
                     ))
             },
         ))
@@ -936,4 +962,123 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
             move || store.read(|app| app.toast.is_some()),
             move || toast_overlay(store),
         ))
+}
+
+#[cfg(test)]
+mod unread_ui_tests {
+    use nsh_core::element::desktop::window as app_window;
+    use nsh_engine::{EngineConfig, Points, Root, Size};
+    use nsh_testing::Headless;
+    use ut_protocol::api::types::LaneId;
+
+    use super::*;
+
+    #[component]
+    fn UnreadDemoApp() -> impl IntoElement {
+        app_window().id("main").title("UnTread").content(|| {
+            let store =
+                AppStore::from_state(ut_client::app_state::DesktopAppState::new_connected_demo());
+            store.mutate(|app| {
+                let sched = LaneId::from("th_harbor_sched");
+                let main_lane = app
+                    .session
+                    .store
+                    .main_thread()
+                    .expect("main thread")
+                    .id
+                    .clone();
+                app.open_today();
+                let frames_proj = app
+                    .session
+                    .transport
+                    .fake_mut()
+                    .unwrap()
+                    .hub
+                    .emit_simulated_stream(&sched, &["项目线程新回复已就绪。"]);
+                let frames_main = app
+                    .session
+                    .transport
+                    .fake_mut()
+                    .unwrap()
+                    .hub
+                    .emit_simulated_stream(&main_lane, &["主对话新回复已就绪。"]);
+                app.session
+                    .transport
+                    .fake_mut()
+                    .unwrap()
+                    .push_server_frames(frames_proj);
+                app.session
+                    .transport
+                    .fake_mut()
+                    .unwrap()
+                    .push_server_frames(frames_main);
+                app.poll_events();
+            });
+            provide_context(store);
+            view()
+                .relative()
+                .flex_1()
+                .bg(ui::surface_bg)
+                .text_color(ui::fg)
+                .child(
+                    view()
+                        .flex_1()
+                        .flex_row()
+                        .min_h(px(0.0))
+                        .child(sidebar_column(store))
+                        .child(main_panel(store)),
+                )
+        })
+    }
+
+    #[test]
+    fn sidebar_highlights_unread_replies_across_main_project_group_rail_and_clears_on_open()
+    -> Result<(), String> {
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(Points(1360.0), Points(840.0)),
+            ..EngineConfig::new(Root::of::<UnreadDemoApp>())
+        })
+        .expect("headless start");
+
+        // Unread badges show on `主对话`, top quick-jump button, and project row (even while collapsed).
+        app.wait_for("id:nav-main-chat-unread")?;
+        app.wait_for("● 未读 2")?;
+        app.wait_for("id:project-unread-proj-harbor-roster")?;
+        app.wait_for("id:today-unread-proj-harbor-roster")?;
+
+        // Collapsing the group surfaces the group-level unread badge.
+        app.press("id:group-toggle-未分组")?;
+        app.wait_for("id:group-unread-未分组")?;
+        app.press("id:group-toggle-未分组")?;
+        app.wait_for("id:project-unread-proj-harbor-roster")?;
+
+        // Collapsing the whole sidebar surfaces the unread count on the narrow rail.
+        app.press("id:sidebar-collapse-btn")?;
+        app.wait_for("id:sidebar-rail-unread")?;
+        app.press("id:sidebar-rail-unread")?;
+        app.wait_for("id:sidebar-pane")?;
+
+        // Quick-jump popover lists unread threads first with `新回复` and jumps directly to read them.
+        app.press("id:running-popover-btn")?;
+        app.wait_for("id:running-popover")?;
+        app.wait_for("新回复 / 运行中")?;
+        app.wait_for("id:running-jump-th_harbor_sched")?;
+
+        // Expanding the project shows the thread-level `新` badge before reading it.
+        app.press("id:project-expand-proj-harbor-roster")?;
+        app.wait_for("id:sidebar-thread-unread-th_harbor_sched")?;
+
+        // Clicking the unread thread opens it and immediately clears project/thread unread badges.
+        app.press("id:sidebar-thread-th_harbor_sched")?;
+        app.wait_for("id:thread-workbench")?;
+        assert!(!app.screen().matches("id:sidebar-thread-unread-th_harbor_sched")?);
+        assert!(!app.screen().matches("id:project-unread-proj-harbor-roster")?);
+        app.wait_for("● 未读 1")?;
+
+        // Opening `主对话` clears the remaining unread badge.
+        app.press("id:nav-main-chat")?;
+        assert!(!app.screen().matches("id:nav-main-chat-unread")?);
+        app.wait_for("● 待复核 1")?;
+        Ok(())
+    }
 }

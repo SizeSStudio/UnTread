@@ -1,7 +1,7 @@
 //! UI-independent client data store, waiting aggregation, and G5 `hub_id`-isolated cache
 //! (`docs/tech/12-rust-migration.md` §5.1, §7.2 G5, `v030/README.md` Q7).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -63,6 +63,12 @@ pub struct HubCacheSnapshot {
     /// restart can explain or safely resume a one-click flow instead of silently losing intent.
     #[serde(default)]
     pub pending_actions: Vec<PendingActionSnapshot>,
+    /// Per-lane last-read activity timestamp (Unix ms), isolated per hub (G5).
+    #[serde(default)]
+    pub thread_read_at: BTreeMap<LaneId, TsMs>,
+    /// Lanes that received a new reply or finished running while not being viewed.
+    #[serde(default)]
+    pub unread_threads: BTreeSet<LaneId>,
 }
 
 /// Persisted intent attached to a queued write. The server remains authoritative: the client
@@ -217,6 +223,15 @@ pub struct ClientStore {
     pub hub_status: Option<HubStatus>,
     /// Per-lane composer draft text isolated by `hub_id` (G5).
     pub drafts: BTreeMap<LaneId, String>,
+    /// Per-lane last-read timestamp (Unix ms), persisted per hub so unread replies survive restarts.
+    pub thread_read_at: BTreeMap<LaneId, TsMs>,
+    /// Lanes currently marked as having unread replies / completed turns.
+    pub unread_threads: BTreeSet<LaneId>,
+    /// Lanes that received an assistant/notice item or finished a run since the last UI reconciliation.
+    pending_reply_lanes: BTreeSet<LaneId>,
+    /// Lanes explicitly stopped by the user (`RunStatus::Stopped`), so a trailing `Thread(Idle)`
+    /// update does not falsely mark a user-cancelled turn as an unread reply.
+    stopped_lanes: HashSet<LaneId>,
     stream_chunk_seq: HashMap<ItemId, u32>,
     /// `in:<id>` items built locally from an `input` preview or a resolved optimistic bubble;
     /// the hub's own item for the same id replaces them.
@@ -252,6 +267,10 @@ impl ClientStore {
             roles: None,
             hub_status: None,
             drafts: BTreeMap::new(),
+            thread_read_at: BTreeMap::new(),
+            unread_threads: BTreeSet::new(),
+            pending_reply_lanes: BTreeSet::new(),
+            stopped_lanes: HashSet::new(),
             stream_chunk_seq: HashMap::new(),
             input_fallbacks: HashSet::new(),
         }
@@ -288,6 +307,8 @@ impl ClientStore {
             active_thread_id,
             write_queue,
             pending_actions,
+            thread_read_at: self.thread_read_at.clone(),
+            unread_threads: self.unread_threads.clone(),
         }
     }
 
@@ -301,6 +322,10 @@ impl ClientStore {
         }
         self.last_seq = cache.last_seq;
         self.drafts = cache.drafts.clone();
+        self.thread_read_at = cache.thread_read_at.clone();
+        self.unread_threads = cache.unread_threads.clone();
+        self.pending_reply_lanes.clear();
+        self.stopped_lanes.clear();
         Ok(())
     }
 
@@ -520,16 +545,58 @@ impl ClientStore {
     fn upsert_entity(&mut self, view: EntityView) {
         match view {
             EntityView::Thread(t) => {
+                let was_running = self.threads.get(&t.id).is_some_and(|old| {
+                    old.status != ThreadStatus::Archived
+                        && (old.current_run.is_some() || old.status == ThreadStatus::Running)
+                });
+                let now_running = t.current_run.is_some() || t.status == ThreadStatus::Running;
+                if now_running {
+                    self.stopped_lanes.remove(&t.id);
+                } else if was_running
+                    && t.status != ThreadStatus::Archived
+                    && !self.stopped_lanes.remove(&t.id)
+                {
+                    self.pending_reply_lanes.insert(t.id.clone());
+                }
+                if t.status == ThreadStatus::Archived {
+                    self.unread_threads.remove(&t.id);
+                    self.pending_reply_lanes.remove(&t.id);
+                }
                 self.threads.insert(t.id.clone(), t);
             }
             EntityView::Run(r) => {
                 let lane = r.lane.clone();
                 let run_id = r.id.clone();
                 let run_status = r.status;
+                let was_active = self.runs.get(&run_id).is_some_and(|prev| {
+                    matches!(prev.status, RunStatus::Starting | RunStatus::Running)
+                }) || self.threads.get(&lane).is_some_and(|t| {
+                    t.current_run.as_ref() == Some(&run_id) || t.status == ThreadStatus::Running
+                });
                 self.runs.insert(r.id.clone(), r);
                 self.sync_thread_from_run(&lane, &run_id, run_status);
+                if matches!(run_status, RunStatus::Starting | RunStatus::Running) {
+                    self.stopped_lanes.remove(&lane);
+                } else if run_status == RunStatus::Stopped {
+                    self.stopped_lanes.insert(lane);
+                } else if matches!(
+                    run_status,
+                    RunStatus::Done | RunStatus::Failed | RunStatus::Interrupted
+                ) && was_active
+                {
+                    self.stopped_lanes.remove(&lane);
+                    self.pending_reply_lanes.insert(lane);
+                }
             }
             EntityView::Input(i) => {
+                if i.origin.kind == ut_protocol::api::types::OriginKind::Owner
+                    && !self.unread_threads.contains(&i.lane)
+                {
+                    let entry = self.thread_read_at.entry(i.lane.clone()).or_insert(i.ts);
+                    if i.ts > *entry {
+                        *entry = i.ts;
+                    }
+                }
                 self.upsert_input_fallback_item(&i);
                 let list = self.inputs_by_lane.entry(i.lane.clone()).or_default();
                 if let Some(existing) = list.iter_mut().find(|x| x.id == i.id) {
@@ -539,7 +606,26 @@ impl ClientStore {
                     list.sort_by_key(|x| x.ts);
                 }
             }
-            EntityView::Item(item) => self.upsert_timeline_item(item),
+            EntityView::Item(item) => {
+                if matches!(item.kind, ItemKind::Assistant | ItemKind::Notice) {
+                    self.pending_reply_lanes.insert(item.lane.clone());
+                } else if item.kind == ItemKind::User
+                    && item
+                        .origin
+                        .as_ref()
+                        .is_none_or(|o| o.kind == ut_protocol::api::types::OriginKind::Owner)
+                    && !self.unread_threads.contains(&item.lane)
+                {
+                    let entry = self
+                        .thread_read_at
+                        .entry(item.lane.clone())
+                        .or_insert(item.ts);
+                    if item.ts > *entry {
+                        *entry = item.ts;
+                    }
+                }
+                self.upsert_timeline_item(item);
+            }
             EntityView::Approval(a) => {
                 self.approvals.insert(a.id.clone(), a);
             }
@@ -579,6 +665,9 @@ impl ClientStore {
                 let key = LaneId(id.to_owned());
                 self.threads.remove(&key);
                 self.items_by_lane.remove(&key);
+                self.unread_threads.remove(&key);
+                self.thread_read_at.remove(&key);
+                self.pending_reply_lanes.remove(&key);
             }
             EntityKind::Run => {
                 self.runs.remove(&RunId(id.to_owned()));
@@ -998,6 +1087,43 @@ impl ClientStore {
             .unwrap_or(&[])
     }
 
+    /// Drains lanes that received a reply item or finished a run since the last check.
+    pub fn take_pending_reply_lanes(&mut self) -> BTreeSet<LaneId> {
+        std::mem::take(&mut self.pending_reply_lanes)
+    }
+
+    /// Marks `lane` as read up to its latest known activity timestamp. Returns `true` if either
+    /// `unread_threads` or `thread_read_at` changed.
+    pub fn mark_lane_read(&mut self, lane: &LaneId) -> bool {
+        let mut changed = self.unread_threads.remove(lane);
+        let thread_ts = self
+            .threads
+            .get(lane)
+            .map(|t| t.last_item_at.unwrap_or(t.created_at))
+            .unwrap_or(0);
+        let item_ts = self
+            .items_by_lane
+            .get(lane)
+            .and_then(|items| items.iter().map(|i| i.ended_at.unwrap_or(i.ts)).max())
+            .unwrap_or(0);
+        let latest = thread_ts.max(item_ts);
+        let entry = self.thread_read_at.entry(lane.clone()).or_insert(0);
+        if latest > *entry {
+            *entry = latest;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Returns `true` when `lane` exists, is not archived, and is flagged as having unread replies.
+    pub fn is_lane_unread(&self, lane: &LaneId) -> bool {
+        self.unread_threads.contains(lane)
+            && self
+                .threads
+                .get(lane)
+                .is_some_and(|t| t.status != ThreadStatus::Archived)
+    }
+
     /// Per-lane draft text (empty string when none saved).
     pub fn draft_for_lane(&self, lane: &LaneId) -> &str {
         self.drafts.get(lane).map(String::as_str).unwrap_or("")
@@ -1399,6 +1525,8 @@ mod tests {
             active_project_id: None,
             active_thread_id: None,
             pending_actions: Vec::new(),
+            thread_read_at: BTreeMap::new(),
+            unread_threads: BTreeSet::new(),
         };
         cache.save(&snap).expect("save cache");
         let root_mode = fs::metadata(cache.root()).unwrap().permissions().mode();

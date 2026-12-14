@@ -89,25 +89,51 @@ fn seat_dot_color(app: &ut_client::app_state::DesktopAppState) -> AdaptiveColor 
     ui::status_online_color()
 }
 
-fn active_thread_counts(app: &ut_client::app_state::DesktopAppState) -> (usize, usize) {
-    let active = app.running_and_review_threads();
-    let running = active
-        .iter()
-        .filter(|t| t.current_run.is_some() || t.status == ThreadStatus::Running)
-        .count();
-    let review = active.len().saturating_sub(running);
-    (running, review)
+fn unread_count_badge<T: IntoReactive<SharedString>>(
+    test_id: &str,
+    label: T,
+) -> impl IntoElement + use<T> {
+    view()
+        .test_id(test_id)
+        .px_1p5()
+        .py_0p5()
+        .rounded_full()
+        .bg(ui::status_unread_soft)
+        .child(
+            text(label)
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ui::status_unread_color),
+        )
+}
+
+fn active_thread_counts(app: &ut_client::app_state::DesktopAppState) -> (usize, usize, usize) {
+    let list = app.sidebar_attention_threads();
+    let mut unread = 0;
+    let mut running = 0;
+    let mut review = 0;
+    for t in list {
+        if app.is_thread_unread(&t.id) {
+            unread += 1;
+        } else if t.current_run.is_some() || t.status == ThreadStatus::Running {
+            running += 1;
+        } else {
+            review += 1;
+        }
+    }
+    (unread, running, review)
 }
 
 fn running_popover(store: AppStore) -> impl IntoElement {
     let threads = computed(move || {
         store.read(|app| {
-            app.running_and_review_threads()
+            app.sidebar_attention_threads()
                 .into_iter()
                 .cloned()
                 .collect::<Vec<_>>()
         })
     });
+    let counts = computed(move || store.read(active_thread_counts));
 
     when(
         move || store.read(|app| app.running_popover_open),
@@ -127,24 +153,26 @@ fn running_popover(store: AppStore) -> impl IntoElement {
                         .justify_between()
                         .px_1()
                         .child(
-                            text("运行中 / 待复核")
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(ui::muted_fg),
+                            text(move || {
+                                let (unread, _, _) = counts.get();
+                                SharedString::from(if unread > 0 {
+                                    "新回复 / 运行中"
+                                } else {
+                                    "运行中 / 待复核"
+                                })
+                            })
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ui::muted_fg),
                         )
                         .child(
                             text(move || {
-                                let (running, review) = threads.with(|list| {
-                                    let running = list
-                                        .iter()
-                                        .filter(|t| {
-                                            t.current_run.is_some()
-                                                || t.status == ThreadStatus::Running
-                                        })
-                                        .count();
-                                    (running, list.len().saturating_sub(running))
-                                });
-                                SharedString::from(format!("运行中 {running} · 待复核 {review}"))
+                                let (unread, running, review) = counts.get();
+                                SharedString::from(if unread > 0 {
+                                    format!("未读 {unread} · 运行中 {running} · 待复核 {review}")
+                                } else {
+                                    format!("运行中 {running} · 待复核 {review}")
+                                })
                             })
                             .text_xs()
                             .text_color(ui::muted_fg),
@@ -153,7 +181,7 @@ fn running_popover(store: AppStore) -> impl IntoElement {
                 .child(when(
                     move || threads.with(Vec::is_empty),
                     || {
-                        text("暂无运行中或待复核线程")
+                        text("暂无未读、运行中或待复核线程")
                             .px_1()
                             .py_1()
                             .text_xs()
@@ -165,6 +193,8 @@ fn running_popover(store: AppStore) -> impl IntoElement {
                     |t: &ThreadView| t.id.0.clone(),
                     move |th, _| {
                         let lane = th.get_untracked().id;
+                        let lane_dot = lane.clone();
+                        let lane_tag = lane.clone();
                         let lane_press = lane.clone();
                         let lane_proj = th.get_untracked().project_id;
                         let jump_id = format!("running-jump-{}", lane.0);
@@ -187,15 +217,19 @@ fn running_popover(store: AppStore) -> impl IntoElement {
                                         .flex_1()
                                         .min_w(px(0.0))
                                         .child(status_dot(move || {
-                                            th.with(|t| {
-                                                if t.current_run.is_some()
-                                                    || t.status == ThreadStatus::Running
-                                                {
-                                                    ui::status_online_color()
-                                                } else {
-                                                    ui::status_pending_color()
-                                                }
-                                            })
+                                            if store.read(|app| app.is_thread_unread(&lane_dot)) {
+                                                ui::status_unread_color()
+                                            } else {
+                                                th.with(|t| {
+                                                    if t.current_run.is_some()
+                                                        || t.status == ThreadStatus::Running
+                                                    {
+                                                        ui::status_online_color()
+                                                    } else {
+                                                        ui::status_pending_color()
+                                                    }
+                                                })
+                                            }
                                         }))
                                         .child(
                                             view()
@@ -228,17 +262,23 @@ fn running_popover(store: AppStore) -> impl IntoElement {
                                                                         .get(pid)
                                                                 })
                                                                 .map(|p| p.name.as_str())
-                                                                .unwrap_or("全局");
-                                                            let state_tag = th.with(|t| {
-                                                                if t.current_run.is_some()
-                                                                    || t.status
-                                                                        == ThreadStatus::Running
-                                                                {
-                                                                    "运行中"
-                                                                } else {
-                                                                    "待复核"
-                                                                }
-                                                            });
+                                                                .unwrap_or("主对话");
+                                                            let state_tag = if app
+                                                                .is_thread_unread(&lane_tag)
+                                                            {
+                                                                "新回复"
+                                                            } else {
+                                                                th.with(|t| {
+                                                                    if t.current_run.is_some()
+                                                                        || t.status
+                                                                            == ThreadStatus::Running
+                                                                    {
+                                                                        "运行中"
+                                                                    } else {
+                                                                        "待复核"
+                                                                    }
+                                                                })
+                                                            };
                                                             SharedString::from(format!(
                                                                 "{pname} · {state_tag}"
                                                             ))
@@ -276,6 +316,10 @@ fn project_tree_item(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
     let more_btn_id = format!("show-all-threads-{}", pid.0);
     let new_thread_btn_id = format!("project-new-thread-{}", pid.0);
     let pid_new = pid.clone();
+
+    let pid_unread = pid.clone();
+    let unread_badge_id = format!("project-unread-{}", pid.0);
+    let project_unread = computed(move || store.read(|app| app.project_unread_count(&pid_unread)));
 
     let total_thread_count = computed(move || {
         store.read(|app| {
@@ -327,7 +371,8 @@ fn project_tree_item(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
             }
             let mut chosen: Vec<&ThreadView> = Vec::with_capacity(THREAD_FOLD_LIMIT);
             for t in &source {
-                let important = t.pinned
+                let important = app.is_thread_unread(&t.id)
+                    || t.pinned
                     || t.current_run.is_some()
                     || t.status == ThreadStatus::Running
                     || t.id == app.active_lane;
@@ -410,19 +455,33 @@ fn project_tree_item(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                                     .min_w(px(0.0))
                                     .text_sm()
                                     .font_weight(FontWeight::MEDIUM)
+                                    .style_when(
+                                        move || project_unread.get() > 0,
+                                        |s| s.font_weight(FontWeight::SEMIBOLD),
+                                    )
                                     .number_of_lines(1)
                                     .text_color(ui::fg),
                             )
                             .child(when(
+                                move || project_unread.get() > 0,
                                 move || {
-                                    store.read(|app| {
-                                        app.session
-                                            .store
-                                            .projects
-                                            .get(&pid_dot)
-                                            .and_then(|p| project_status_dot_color(app, p))
-                                            .is_some()
+                                    let bid = unread_badge_id.clone();
+                                    unread_count_badge(&bid, move || {
+                                        SharedString::from(format!("{}", project_unread.get()))
                                     })
+                                },
+                            ))
+                            .child(when(
+                                move || {
+                                    project_unread.get() == 0
+                                        && store.read(|app| {
+                                            app.session
+                                                .store
+                                                .projects
+                                                .get(&pid_dot)
+                                                .and_then(|p| project_status_dot_color(app, p))
+                                                .is_some()
+                                        })
                                 },
                                 move || {
                                     let pd = pid.clone();
@@ -465,8 +524,13 @@ fn project_tree_item(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                         move |th, _| {
                             let lane = th.get_untracked().id;
                             let lane_sel = lane.clone();
+                            let lane_unread = lane.clone();
                             let lane_press = lane.clone();
                             let tid = format!("sidebar-thread-{}", lane.0);
+                            let unread_tid = format!("sidebar-thread-unread-{}", lane.0);
+                            let is_unread = computed(move || {
+                                store.read(|app| app.is_thread_unread(&lane_unread))
+                            });
                             clickable_row(
                                 &tid,
                                 move || {
@@ -502,19 +566,36 @@ fn project_tree_item(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                                         .flex_1()
                                         .min_w(px(0.0))
                                         .text_xs()
+                                        .style_when(is_unread, |s| {
+                                            s.font_weight(FontWeight::SEMIBOLD)
+                                        })
                                         .number_of_lines(1)
-                                        .text_color(ui::muted_fg),
+                                        .text_color(move || {
+                                            if is_unread.get() {
+                                                ui::fg()
+                                            } else {
+                                                ui::muted_fg()
+                                            }
+                                        }),
                                     )
                                     .child(when(
+                                        move || is_unread.get(),
                                         move || {
-                                            th.with(|t| {
-                                                t.current_run.is_some()
-                                                    || matches!(
-                                                        t.status,
-                                                        ThreadStatus::Running
-                                                            | ThreadStatus::Waiting
-                                                    )
-                                            })
+                                            let utid = unread_tid.clone();
+                                            unread_count_badge(&utid, "新")
+                                        },
+                                    ))
+                                    .child(when(
+                                        move || {
+                                            !is_unread.get()
+                                                && th.with(|t| {
+                                                    t.current_run.is_some()
+                                                        || matches!(
+                                                            t.status,
+                                                            ThreadStatus::Running
+                                                                | ThreadStatus::Waiting
+                                                        )
+                                                })
                                         },
                                         move || {
                                             status_dot(move || {
@@ -760,16 +841,27 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                                             text("主对话")
                                                 .text_sm()
                                                 .font_weight(FontWeight::MEDIUM)
+                                                .style_when(
+                                                    move || store.read(|app| app.main_chat_unread()),
+                                                    |s| s.font_weight(FontWeight::SEMIBOLD),
+                                                )
                                                 .text_color(ui::fg),
                                         ),
                                 )
                                 .child(when(
+                                    move || store.read(|app| app.main_chat_unread()),
+                                    || unread_count_badge("nav-main-chat-unread", "新回复"),
+                                ))
+                                .child(when(
                                     move || {
                                         store.read(|app| {
-                                            app.session.store.main_thread().is_some_and(|t| {
-                                                t.current_run.is_some()
-                                                    || t.status == ThreadStatus::Running
-                                            })
+                                            !app.main_chat_unread()
+                                                && app.session.store.main_thread().is_some_and(
+                                                    |t| {
+                                                        t.current_run.is_some()
+                                                            || t.status == ThreadStatus::Running
+                                                    },
+                                                )
                                         })
                                     },
                                     || status_dot(ui::status_online_color),
@@ -803,21 +895,32 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                                 .child(quiet_button_with_tooltip(
                                     "running-popover-btn",
                                     move || {
-                                        let (running, review) = active_counts.get();
+                                        let (unread, running, review) = active_counts.get();
                                         let total = running + review;
-                                        if running == 0 && review > 0 {
+                                        if unread > 0 {
+                                            SharedString::from(format!("● 未读 {unread}"))
+                                        } else if running == 0 && review > 0 {
                                             SharedString::from(format!("● 待复核 {review}"))
                                         } else {
                                             SharedString::from(format!("● 运行中 {total}"))
                                         }
                                     },
                                     move || {
-                                        let (running, review) = active_counts.get();
-                                        SharedString::from(format!(
-                                            "运行中 {running} 条 · 待复核 {review} 条"
-                                        ))
+                                        let (unread, running, review) = active_counts.get();
+                                        if unread > 0 {
+                                            SharedString::from(format!(
+                                                "未读 {unread} 条 · 运行中 {running} 条 · 待复核 {review} 条"
+                                            ))
+                                        } else {
+                                            SharedString::from(format!(
+                                                "运行中 {running} 条 · 待复核 {review} 条"
+                                            ))
+                                        }
                                     },
-                                    move || store.read(|app| app.running_popover_open),
+                                    move || {
+                                        store.read(|app| app.running_popover_open)
+                                            || active_counts.get().0 > 0
+                                    },
                                     || false,
                                     move || store.toggle_running_popover(),
                                 ))
@@ -887,6 +990,16 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                                     });
                                     let proj_list =
                                         computed(move || group_sig.with(|(_, list)| list.clone()));
+                                    let group_unread_id = format!("group-unread-{group_name}");
+                                    let group_unread = computed(move || {
+                                        let ids: Vec<ut_protocol::api::types::ProjectId> = proj_list
+                                            .with(|list| list.iter().map(|p| p.id.clone()).collect());
+                                        store.read(|app| {
+                                            ids.iter()
+                                                .map(|pid| app.project_unread_count(pid))
+                                                .sum::<usize>()
+                                        })
+                                    });
 
                                     view()
                                         .gap_0p5()
@@ -933,14 +1046,35 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                                                         ),
                                                 )
                                                 .child(
-                                                    text(move || {
-                                                        SharedString::from(format!(
-                                                            "{}",
-                                                            proj_list.with(Vec::len)
+                                                    view()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(when(
+                                                            move || {
+                                                                is_collapsed.get()
+                                                                    && group_unread.get() > 0
+                                                            },
+                                                            move || {
+                                                                let guid = group_unread_id.clone();
+                                                                unread_count_badge(&guid, move || {
+                                                                    SharedString::from(format!(
+                                                                        "{}",
+                                                                        group_unread.get()
+                                                                    ))
+                                                                })
+                                                            },
                                                         ))
-                                                    })
-                                                    .text_xs()
-                                                    .text_color(ui::muted_fg),
+                                                        .child(
+                                                            text(move || {
+                                                                SharedString::from(format!(
+                                                                    "{}",
+                                                                    proj_list.with(Vec::len)
+                                                                ))
+                                                            })
+                                                            .text_xs()
+                                                            .text_color(ui::muted_fg),
+                                                        ),
                                                 ),
                                         ))
                                         .child(when(

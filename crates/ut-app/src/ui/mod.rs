@@ -89,6 +89,11 @@ pub fn status_danger_color() -> AdaptiveColor {
     AdaptiveColor::rgb(0xCC4B3C, 0xE8705F)
 }
 
+/// Cobalt blue semantic color for unread replies and newly completed turns waiting to be read.
+pub fn status_unread_color() -> AdaptiveColor {
+    AdaptiveColor::rgb(0x2563EB, 0x60A5FA)
+}
+
 /// Soft background tint matching `status_online_color`.
 pub fn status_online_soft() -> AdaptiveColor {
     status_online_color().opacity(0.11)
@@ -102,6 +107,11 @@ pub fn status_pending_soft() -> AdaptiveColor {
 /// Soft background tint matching `status_danger_color`.
 pub fn status_danger_soft() -> AdaptiveColor {
     status_danger_color().opacity(0.10)
+}
+
+/// Soft background tint matching `status_unread_color`.
+pub fn status_unread_soft() -> AdaptiveColor {
+    status_unread_color().opacity(0.13)
 }
 
 /// Dot / accent color of a timeline event category (amber blockers, sage progress, ink decisions).

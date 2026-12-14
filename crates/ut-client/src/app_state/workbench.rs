@@ -445,6 +445,7 @@ impl DesktopAppState {
         self.composer.set_draft(restored_draft);
         self.restore_pending_action_intents();
         self.refresh_folio_views();
+        self.sync_unread_state();
         if self.session.connection.state().is_connected() {
             self.ensure_skills_loaded();
         }
@@ -509,6 +510,7 @@ impl DesktopAppState {
         self.assist.skills.clear();
         self.assist.skills_loading = false;
         self.ensure_skills_loaded();
+        self.sync_unread_state();
     }
 
     /// Returns standalone failed unsent messages preserved for `lane` (Round 4 #3).
@@ -681,6 +683,9 @@ impl DesktopAppState {
         }
         if progressed || had_outcomes {
             self.ensure_waiting_selection();
+        }
+        if self.sync_unread_state() {
+            progressed = true;
         }
         let toast_expired = self.expire_toast_at(now_ms());
         progressed || had_outcomes || toast_expired
@@ -1306,6 +1311,207 @@ impl DesktopAppState {
         self.today_tab_projects(self.today_board_tab)
     }
 
+    /// Returns the lane currently visible to the owner, or `None` when on `今日` / `等你` / a
+    /// project dossier (so background replies in any thread are flagged unread).
+    pub fn currently_viewed_lane(&self) -> Option<LaneId> {
+        match &self.route {
+            DesktopRoute::MainChat => self
+                .session
+                .store
+                .main_thread()
+                .map(|t| t.id.clone())
+                .or_else(|| Some(self.active_lane.clone())),
+            DesktopRoute::Project {
+                mode: ProjectMode::Thread,
+                ..
+            } => Some(self.active_lane.clone()),
+            DesktopRoute::Today
+            | DesktopRoute::Waiting
+            | DesktopRoute::Seat
+            | DesktopRoute::Pairing
+            | DesktopRoute::Project {
+                mode: ProjectMode::Dossier,
+                ..
+            } => None,
+        }
+    }
+
+    /// Reconciles live replies, completed runs, and offline `last_item_at` advances into
+    /// `store.unread_threads` and `store.thread_read_at`, clearing the lane currently being viewed.
+    pub(crate) fn sync_unread_state(&mut self) -> bool {
+        let viewing = self.currently_viewed_lane();
+        let mut changed = false;
+
+        // 1. Live reply items or finished runs that arrived while the owner was elsewhere.
+        let pending = self.session.store.take_pending_reply_lanes();
+        for lane in pending {
+            let live_non_archived = self
+                .session
+                .store
+                .threads
+                .get(&lane)
+                .is_some_and(|t| t.status != ThreadStatus::Archived);
+            if live_non_archived && viewing.as_ref() != Some(&lane) {
+                changed |= self.session.store.unread_threads.insert(lane);
+            }
+        }
+
+        // 2. Baseline initialization & offline/reconnect catch-up for every live thread.
+        let snapshot: Vec<(LaneId, TsMs, Option<TsMs>, bool)> = self
+            .session
+            .store
+            .threads
+            .values()
+            .filter(|t| t.status != ThreadStatus::Archived)
+            .map(|t| {
+                (
+                    t.id.clone(),
+                    t.last_item_at.unwrap_or(t.created_at),
+                    t.last_item_at,
+                    self.thread_is_running(t),
+                )
+            })
+            .collect();
+        for (lane, activity_ts, last_item_at, is_running) in snapshot {
+            if let Some(&read_ts) = self.session.store.thread_read_at.get(&lane) {
+                if !is_running
+                    && viewing.as_ref() != Some(&lane)
+                    && last_item_at.is_some_and(|ts| ts > read_ts)
+                {
+                    changed |= self.session.store.unread_threads.insert(lane);
+                }
+            } else {
+                // First time seeing this thread (initial upgrade or fresh bootstrap): seed the
+                // baseline so historical threads do not all light up as unread at once.
+                self.session.store.thread_read_at.insert(lane, activity_ts);
+                changed = true;
+            }
+        }
+
+        // 3. Prune archived/deleted threads from unread state.
+        let before = self.session.store.unread_threads.len();
+        self.session.store.unread_threads.retain(|lane| {
+            self.session
+                .store
+                .threads
+                .get(lane)
+                .is_some_and(|t| t.status != ThreadStatus::Archived)
+        });
+        if self.session.store.unread_threads.len() != before {
+            changed = true;
+        }
+
+        // 4. The lane currently on screen is always read.
+        if let Some(lane) = viewing
+            && self.session.store.mark_lane_read(&lane)
+        {
+            changed = true;
+        }
+
+        if changed {
+            self.session.persist_cache();
+        }
+        changed
+    }
+
+    /// Returns `true` when `lane` has an unread new reply or finished turn waiting for review.
+    /// While a thread is still actively running, it shows the running state rather than unread.
+    pub fn is_thread_unread(&self, lane: &LaneId) -> bool {
+        self.session.store.threads.get(lane).is_some_and(|t| {
+            t.status != ThreadStatus::Archived
+                && !self.thread_is_running(t)
+                && self.session.store.unread_threads.contains(lane)
+        })
+    }
+
+    /// All non-archived threads with unread replies, newest activity first.
+    pub fn unread_threads(&self) -> Vec<&ThreadView> {
+        let mut threads: Vec<&ThreadView> = self
+            .session
+            .store
+            .threads
+            .values()
+            .filter(|t| self.is_thread_unread(&t.id))
+            .collect();
+        threads.sort_by(|a, b| {
+            let ta = a.last_item_at.unwrap_or(a.created_at);
+            let tb = b.last_item_at.unwrap_or(b.created_at);
+            tb.cmp(&ta).then_with(|| a.id.cmp(&b.id))
+        });
+        threads
+    }
+
+    /// Total number of threads with unread replies across `主对话` and all projects.
+    pub fn unread_thread_count(&self) -> usize {
+        self.session
+            .store
+            .threads
+            .values()
+            .filter(|t| self.is_thread_unread(&t.id))
+            .count()
+    }
+
+    /// Number of unread threads belonging to `project_id`.
+    pub fn project_unread_count(&self, project_id: &ProjectId) -> usize {
+        self.session
+            .store
+            .threads_for_project(project_id)
+            .into_iter()
+            .filter(|t| self.is_thread_unread(&t.id))
+            .count()
+    }
+
+    /// Returns `true` when the global `主对话` lane has an unread reply.
+    pub fn main_chat_unread(&self) -> bool {
+        self.session
+            .store
+            .main_thread()
+            .is_some_and(|t| self.is_thread_unread(&t.id))
+    }
+
+    /// Explicitly marks `lane` read and persists the updated cache.
+    pub fn mark_thread_read(&mut self, lane: &LaneId) {
+        if self.session.store.mark_lane_read(lane) {
+            self.session.persist_cache();
+        }
+    }
+
+    /// Threads surfaced in the sidebar quick-jump popover: unread replies first, then running
+    /// turns, then pending reviews.
+    pub fn sidebar_attention_threads(&self) -> Vec<&ThreadView> {
+        let mut threads: Vec<&ThreadView> = self
+            .session
+            .store
+            .threads
+            .values()
+            .filter(|t| {
+                self.is_thread_unread(&t.id)
+                    || self.thread_is_running(t)
+                    || self.thread_has_pending_review(&t.id)
+            })
+            .collect();
+        let rank = |t: &ThreadView| -> u8 {
+            if self.is_thread_unread(&t.id) {
+                0
+            } else if self.thread_is_running(t) {
+                1
+            } else {
+                2
+            }
+        };
+        threads.sort_by(|a, b| {
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| {
+                    let ta = a.last_item_at.unwrap_or(a.created_at);
+                    let tb = b.last_item_at.unwrap_or(b.created_at);
+                    tb.cmp(&ta)
+                })
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        threads
+    }
+
     /// All threads across the workspace that currently have an active run (`current_run.is_some()`
     /// or `status == ThreadStatus::Running`) or a pending review (`ReviewView`), ordered with
     /// running threads first then most recently active.
@@ -1546,7 +1752,8 @@ impl DesktopAppState {
     }
 
     pub(crate) fn project_is_active(&self, project: &ProjectView) -> bool {
-        self.project_running_or_review_count(&project.id) > 0
+        self.project_unread_count(&project.id) > 0
+            || self.project_running_or_review_count(&project.id) > 0
             || self.project_has_pending_outbox(project)
             || !self
                 .session
