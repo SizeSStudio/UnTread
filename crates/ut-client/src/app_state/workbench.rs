@@ -990,6 +990,7 @@ impl DesktopAppState {
                         | WaitingKind::Glance
                         | WaitingKind::NeedsYou
                         | WaitingKind::SeatAlert
+                        | WaitingKind::MailDeadline
                 )
             })
             .cloned()
@@ -1012,6 +1013,11 @@ impl DesktopAppState {
                 project_id: o.project_id.clone(),
                 since: o.updated_at,
                 rank: 120,
+                due_at: None,
+                silent_consent: false,
+                suggested_project: None,
+                detail: None,
+                source_path: None,
             });
         let mut needs_you = needs_you;
         needs_you.extend(failed_outbox);

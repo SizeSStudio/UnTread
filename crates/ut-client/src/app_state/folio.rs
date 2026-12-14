@@ -532,6 +532,51 @@ impl DesktopAppState {
         )
     }
 
+    /// Resolves or dismisses a tracked mail/deadline event (`Command::EventResolve`).
+    pub fn resolve_mail_event(&mut self, event_id: i64, state: impl Into<String>) -> bool {
+        if !self.require_paired_for_write() {
+            return false;
+        }
+        let state = state.into();
+        self.send_folio_command(
+            Command::EventResolve {
+                event_id,
+                state: state.clone(),
+            },
+            PendingWriteAction::ResolveMailEvent { event_id, state },
+            "更新待办状态失败",
+        )
+    }
+
+    /// Promotes a tracked mail event into a first-class Project (`Command::EventPromoteProject`).
+    pub fn promote_event_project(
+        &mut self,
+        event_id: i64,
+        name: String,
+        group: Option<String>,
+    ) -> bool {
+        if !self.require_paired_for_write() {
+            return false;
+        }
+        let clean = name.trim().to_owned();
+        if clean.is_empty() {
+            self.push_toast("项目名称不能为空", ToastTone::Danger);
+            return false;
+        }
+        self.send_folio_command(
+            Command::EventPromoteProject {
+                event_id,
+                name: clean.clone(),
+                group,
+            },
+            PendingWriteAction::PromoteEventProject {
+                event_id,
+                name: clean,
+            },
+            "创建项目失败",
+        )
+    }
+
     /// Searches `ut-kb` read-only (`Query::KbSearch`) for the live `⌘K` 知识库 section. Queries
     /// shorter than [`KB_SEARCH_MIN_CHARS`] clear the section instead of hitting the hub.
     pub fn search_kb(&mut self, query: &str, domain: Option<String>, limit: Option<u32>) {
@@ -784,6 +829,26 @@ impl DesktopAppState {
                 self.query_project_events(None);
                 self.push_toast("已标记为不归项", ToastTone::Positive);
             }
+            PendingWriteAction::ResolveMailEvent { event_id, state } => {
+                let wid = format!("event:{event_id}");
+                self.session.store.waiting.remove(&wid);
+                self.query_project_events(None);
+                self.query_briefing();
+                let label = if state == "dropped" {
+                    "已忽略该邮件待办"
+                } else {
+                    "已标记为已处理"
+                };
+                self.push_toast(label, ToastTone::Positive);
+            }
+            PendingWriteAction::PromoteEventProject { event_id, name } => {
+                if let Some(w) = self.session.store.waiting.get_mut(&format!("event:{event_id}")) {
+                    w.suggested_project = None;
+                }
+                self.query_project_events(None);
+                self.query_briefing();
+                self.push_toast(format!("已创建项目「{name}」并归拢关联邮件"), ToastTone::Positive);
+            }
             _ => {}
         }
         self.ingest_view_replies();
@@ -804,6 +869,8 @@ impl DesktopAppState {
             PendingWriteAction::AddProjectNote { .. } => "记入时间线失败",
             PendingWriteAction::AssignMiscEvent { .. } => "归入项目失败",
             PendingWriteAction::DismissMiscEvent { .. } => "标记不归项失败",
+            PendingWriteAction::ResolveMailEvent { .. } => "更新待办状态失败",
+            PendingWriteAction::PromoteEventProject { .. } => "创建项目失败",
             _ => return false,
         };
         self.push_toast(format!("{prefix}：{message}"), ToastTone::Danger);

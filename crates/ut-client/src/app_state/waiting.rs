@@ -508,7 +508,9 @@ impl DesktopAppState {
                             | PendingWriteAction::SaveProjectDefinition { .. }
                             | PendingWriteAction::AddProjectNote { .. }
                             | PendingWriteAction::AssignMiscEvent { .. }
-                            | PendingWriteAction::DismissMiscEvent { .. }),
+                            | PendingWriteAction::DismissMiscEvent { .. }
+                            | PendingWriteAction::ResolveMailEvent { .. }
+                            | PendingWriteAction::PromoteEventProject { .. }),
                         ),
                         _,
                     ) => self.on_folio_write_committed(action),

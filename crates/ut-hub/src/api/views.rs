@@ -1417,7 +1417,9 @@ fn briefing_facts(c: &Connection, now: i64) -> rusqlite::Result<BriefingFacts> {
               WHERE status IN ('queued_unsent', 'awaiting_auth', 'failed', 'unknown')
                 AND (status <> 'queued_unsent' OR approval_id IS NULL))
          + (SELECT COUNT(*) FROM tasks WHERE status = 'needs_you')
-         + (SELECT COUNT(*) FROM deliveries WHERE status = 'pending')",
+         + (SELECT COUNT(*) FROM deliveries WHERE status = 'pending')
+         + (SELECT COUNT(*) FROM events
+              WHERE source = 'email' AND state = 'open' AND level IN ('reply', 'decide'))",
         [],
         |r| r.get(0),
     )?;
@@ -1441,10 +1443,10 @@ fn briefing_facts(c: &Connection, now: i64) -> rusqlite::Result<BriefingFacts> {
 
     let mut blockers = Vec::new();
     let mut stmt = c.prepare_cached(
-        "SELECT p.name, e.summary FROM events e
-         JOIN projects p ON p.id = e.project_id
-         WHERE e.state = 'open' AND e.kind IN ('risk', 'deadline')
-         ORDER BY e.created_at DESC LIMIT 4",
+        "SELECT COALESCE(p.name, '强时效邮件'), e.summary FROM events e
+         LEFT JOIN projects p ON p.id = e.project_id
+         WHERE e.state = 'open' AND (e.kind IN ('risk', 'deadline') OR (e.source = 'email' AND e.silent_consent = 1))
+         ORDER BY e.silent_consent DESC, COALESCE(e.due_at, e.created_at) ASC LIMIT 4",
     )?;
     for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
         let (name, summary) = row?;
@@ -1942,6 +1944,11 @@ pub fn waiting(c: &Connection) -> rusqlite::Result<Vec<WaitingView>> {
             project_id: project.map(ProjectId),
             since,
             rank,
+            due_at: None,
+            silent_consent: false,
+            suggested_project: None,
+            detail: None,
+            source_path: None,
         });
     }
     let mut stmt = c.prepare_cached(
@@ -1970,6 +1977,11 @@ pub fn waiting(c: &Connection) -> rusqlite::Result<Vec<WaitingView>> {
             project_id: project.map(ProjectId),
             since,
             rank: 15,
+            due_at: None,
+            silent_consent: false,
+            suggested_project: None,
+            detail: None,
+            source_path: None,
         });
     }
     let mut stmt = c.prepare_cached(
@@ -1998,6 +2010,11 @@ pub fn waiting(c: &Connection) -> rusqlite::Result<Vec<WaitingView>> {
             project_id: project.map(ProjectId),
             since,
             rank: 25,
+            due_at: None,
+            silent_consent: false,
+            suggested_project: None,
+            detail: None,
+            source_path: None,
         });
     }
     let mut stmt = c.prepare_cached(
@@ -2026,8 +2043,85 @@ pub fn waiting(c: &Connection) -> rusqlite::Result<Vec<WaitingView>> {
             project_id: None,
             since,
             rank: 35,
+            due_at: None,
+            silent_consent: false,
+            suggested_project: None,
+            detail: None,
+            source_path: None,
         });
         let _ = task;
+    }
+    let now = crate::store::now_ms();
+    let mut stmt = c.prepare_cached(
+        "SELECT id, summary, project_id, created_at, due_at, silent_consent, meta_json
+         FROM events
+         WHERE source = 'email' AND state = 'open' AND level IN ('reply', 'decide')
+         ORDER BY COALESCE(due_at, created_at) ASC",
+    )?;
+    for row in stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, Option<i64>>(4)?,
+            r.get::<_, i64>(5)? != 0,
+            r.get::<_, Option<String>>(6)?,
+        ))
+    })? {
+        let (id, summary, project_id, since, due_at, silent_consent, meta_raw) = row?;
+        let meta: crate::sources::mail_lifecycle::MailEventMeta = meta_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        let title = if meta.subject.trim().is_empty() {
+            concise_title(&summary)
+        } else {
+            meta.subject.clone()
+        };
+        let rank = match due_at {
+            Some(due) if due - now <= 6 * 3_600_000 && (silent_consent || due > now - 86_400_000) => 3,
+            Some(due) if due - now <= 24 * 3_600_000 => 8,
+            _ if silent_consent => 9,
+            _ => 12,
+        };
+        let mut detail_parts = Vec::new();
+        if !meta.from.is_empty() {
+            detail_parts.push(meta.from.clone());
+        }
+        if !meta.attachments.is_empty() {
+            detail_parts.push(format!("附件 {}", meta.attachments.len()));
+        }
+        if !meta.thread_updates.is_empty() {
+            detail_parts.push(format!("{} 条同事回复", meta.thread_updates.len()));
+        }
+        let detail = if detail_parts.is_empty() {
+            Some(summary)
+        } else {
+            Some(detail_parts.join(" · "))
+        };
+        out.push(WaitingView {
+            id: format!("event:{id}"),
+            kind: WaitingKind::MailDeadline,
+            title,
+            target: EntityRef {
+                entity: EntityKind::Waiting,
+                id: format!("event:{id}"),
+            },
+            lane: meta.prep_lane.map(LaneId),
+            project_id: project_id.clone().map(ProjectId),
+            since,
+            rank,
+            due_at,
+            silent_consent,
+            suggested_project: if project_id.is_none() {
+                meta.suggested_project
+            } else {
+                None
+            },
+            detail,
+            source_path: meta.source_path,
+        });
     }
     let blocked: Option<i64> = c
         .prepare_cached("SELECT since FROM seat WHERE role = 'main' AND phase = 'blocked'")?
@@ -2046,6 +2140,11 @@ pub fn waiting(c: &Connection) -> rusqlite::Result<Vec<WaitingView>> {
             project_id: None,
             since,
             rank: 5,
+            due_at: None,
+            silent_consent: false,
+            suggested_project: None,
+            detail: None,
+            source_path: None,
         });
     }
     out.sort_by(|a, b| a.rank.cmp(&b.rank).then(a.since.cmp(&b.since)));
@@ -2162,7 +2261,7 @@ mod folio_label_tests {
              CREATE TABLE outbox(status TEXT, project_id TEXT, approval_id TEXT, created_at INTEGER);
              CREATE TABLE tasks(status TEXT);
              CREATE TABLE deliveries(status TEXT);
-             CREATE TABLE events(project_id TEXT, state TEXT, kind TEXT, summary TEXT, created_at INTEGER);
+             CREATE TABLE events(project_id TEXT, source TEXT DEFAULT 'feishu', level TEXT DEFAULT 'watch', state TEXT, kind TEXT, summary TEXT, created_at INTEGER, due_at INTEGER, silent_consent INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE project_events(project_id TEXT, occurred_at INTEGER);
              CREATE TABLE patrols(id INTEGER, project_id TEXT, status TEXT, summary TEXT, error TEXT, started_at INTEGER, ended_at INTEGER);
              CREATE TABLE runs(lane TEXT, started_at INTEGER);",
@@ -2184,12 +2283,12 @@ mod folio_label_tests {
         )
         .unwrap();
         c.execute(
-            "INSERT INTO events VALUES ('pj_live', 'open', 'risk', '等待回滚窗口确认', ?1)",
+            "INSERT INTO events(project_id, state, kind, summary, created_at) VALUES ('pj_live', 'open', 'risk', '等待回滚窗口确认', ?1)",
             [now],
         )
         .unwrap();
         c.execute(
-            "INSERT INTO events VALUES (NULL, 'open', 'progress', '群里有一条待归项动态', ?1)",
+            "INSERT INTO events(project_id, state, kind, summary, created_at) VALUES (NULL, 'open', 'progress', '群里有一条待归项动态', ?1)",
             [now],
         )
         .unwrap();

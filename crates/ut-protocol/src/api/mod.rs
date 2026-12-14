@@ -478,6 +478,20 @@ pub enum Command {
     },
     /// Regenerate and persist the current briefing.
     BriefingRefresh,
+    /// Resolve or dismiss a tracked event (e.g. mark a deadline mail as done/dropped).
+    EventResolve {
+        event_id: i64,
+        /// `done` | `dropped` | `seen`
+        state: String,
+    },
+    /// Promote a tracked event (such as a contract review email) into a new Project and link its
+    /// thread/timeline records.
+    EventPromoteProject {
+        event_id: i64,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<String>,
+    },
 }
 
 /// 对一张卡的回答。卡上给了哪些选项，就只能答哪些。

@@ -1076,6 +1076,8 @@ pub enum WaitingKind {
     NotInstalled,
     NeedsYou,
     SeatAlert,
+    /// 强时效邮件 / 合同预评审待回复或待定夺。
+    MailDeadline,
 }
 
 /// 「等你 N」的一条。主算，桌面、安卓、飞书、托盘看到同一个 N（README Q7）。
@@ -1096,6 +1098,21 @@ pub struct WaitingView {
     pub since: TsMs,
     /// 排序键，大的先：按该谁动、多急由主算。
     pub rank: i32,
+    /// 硬截止时间（如合同预评审回复截止时间）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_at: Option<TsMs>,
+    /// 超期未回复是否视为无异议 / 自动同意。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub silent_consent: bool,
+    /// 未匹配到现有项目时，建议一键新建的项目名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_project: Option<String>,
+    /// 简短补充摘要（发件人、附件、当前阶段、同事回复动态等）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// 本地无损归档原文路径（用于一键查看原件）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

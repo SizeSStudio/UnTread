@@ -852,3 +852,12 @@ ALTER TABLE project_events ADD COLUMN dismissed_at INTEGER;
 PRAGMA user_version = 10;
 ALTER TABLE project_events ADD COLUMN source_path TEXT;
 ALTER TABLE project_events ADD COLUMN source_url TEXT;
+
+-- @migration 11：强时效邮件/合同预评审生命周期（截止时间、超时默认同意、线程归并、倒计时升级与建项提议）。
+PRAGMA user_version = 11;
+ALTER TABLE events ADD COLUMN due_at INTEGER;
+ALTER TABLE events ADD COLUMN silent_consent INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE events ADD COLUMN thread_ref TEXT;
+ALTER TABLE events ADD COLUMN meta_json TEXT;
+CREATE INDEX events_due_open ON events(state, due_at) WHERE due_at IS NOT NULL;
+CREATE INDEX events_thread ON events(source, thread_ref) WHERE thread_ref IS NOT NULL;

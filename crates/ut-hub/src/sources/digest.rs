@@ -577,7 +577,9 @@ fn strip_one_greeting_prefix(s: &str) -> &str {
             && let Some(idx) = s[lead.len()..].find([',', '，', ':', '：', '!', '！'])
             && idx <= 32
         {
-            return &s[lead.len() + idx + 1..];
+            let tail = &s[lead.len() + idx..];
+            let sep_len = tail.chars().next().map_or(0, char::len_utf8);
+            return &tail[sep_len..];
         }
     }
     s
@@ -722,5 +724,16 @@ example.test>, Dave <dave@localhost>, Eve <eve@localhost>
 
         let p2 = write_source_archive(&doc).unwrap();
         assert_eq!(p1, p2);
+    }
+
+    #[test]
+    fn greeting_strip_handles_multibyte_chinese_punctuation() {
+        let out = distill_summary(
+            "合同预评审",
+            "Hi all，【星海机场项目】目前进入签约阶段，请于12月16日18点前回复。",
+            "",
+            120,
+        );
+        assert!(out.contains("星海机场项目"), "{out}");
     }
 }

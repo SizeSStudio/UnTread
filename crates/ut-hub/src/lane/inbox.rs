@@ -195,6 +195,11 @@ pub fn interrupted_waiting(conn: &Connection) -> Result<Vec<WaitingView>, LaneEr
             project_id: project.map(ut_protocol::api::types::ProjectId),
             since,
             rank: 0,
+            due_at: None,
+            silent_consent: false,
+            suggested_project: None,
+            detail: None,
+            source_path: None,
         });
     }
     Ok(out)
