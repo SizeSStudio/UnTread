@@ -4141,3 +4141,16 @@
         let proj = app.session.store.projects.get(&pid).unwrap();
         assert_eq!(proj.automations[0].status, ProjectAutomationStatus::Active);
     }
+
+    #[test]
+    fn decide_approval_error_surfaces_danger_toast_in_addition_to_notice() {
+        let mut app = DesktopAppState::new_connected_demo();
+        let aid = ApprovalId::from("ap_missing_for_toast_test");
+        app.decide_approval(aid, Decision::Reject { reason: None }, Some(1));
+        let toast = app
+            .toast
+            .as_ref()
+            .expect("failed ApprovalDecide must surface a visible toast for outbox inspector");
+        assert_eq!(toast.tone, ToastTone::Danger);
+        assert!(toast.text.contains("审批操作失败"), "{:?}", toast.text);
+    }

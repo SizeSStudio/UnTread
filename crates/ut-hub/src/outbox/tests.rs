@@ -4647,3 +4647,258 @@ async fn outbox_preflight_passes_clean_draft_and_flags_internal_id_and_bad_card_
             .any(|c| c.name == "channel_card_compat" && !c.ok)
     );
 }
+
+#[tokio::test]
+async fn send_approval_survives_run_end_and_can_be_approved_edited_or_rejected() {
+    let r = rig().await;
+    r.outbox
+        .store()
+        .write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO runs(id, lane, attempt, origin_kind, origin_label, role, agent_json, status, started_at)
+                 VALUES ('r_live_1', 'th_fake_lane', 1, 'owner', 'desktop', 'main', '{}', 'running', 0);
+                 INSERT INTO approvals(id, kind, status, origin_lane, run_id, request_id, attempt, title, detail, options_json, created_at)
+                 VALUES ('ap_inrun_ask', 'ask', 'pending', 'th_fake_lane', 'r_live_1', 'req_1', 1, '问一句', '要继续吗', '[]', 0);",
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+
+    let mut q_approve = request(Identity::Bot, true, "草稿一：批准发送");
+    q_approve.origin_run = Some("r_live_1".into());
+    let rec_approve = r.outbox.enqueue(q_approve).await.unwrap();
+    let ap_approve = rec_approve.approval_id.clone().unwrap();
+
+    let mut q_reject = request(Identity::Bot, true, "草稿二：退回废弃");
+    q_reject.origin_run = Some("r_live_1".into());
+    let rec_reject = r.outbox.enqueue(q_reject).await.unwrap();
+    let ap_reject = rec_reject.approval_id.clone().unwrap();
+
+    let mut q_edit = request(Identity::Bot, true, "草稿三：编辑后再批");
+    q_edit.origin_run = Some("r_live_1".into());
+    let rec_edit = r.outbox.enqueue(q_edit).await.unwrap();
+
+    // End the drafting run normally (`done`) via the real `end_run` lifecycle path.
+    r.outbox
+        .store()
+        .write(|tx| {
+            let ended = crate::lane::end_run(
+                tx,
+                &ut_protocol::api::types::RunId("r_live_1".into()),
+                &crate::lane::RunEnd::new(ut_protocol::api::views::RunStatus::Done),
+            )
+            .unwrap();
+            assert!(ended);
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+
+    // In-run `ask` card MUST be voided on run end, whereas all three async `send` cards stay pending.
+    let ask_status: String = one(
+        &r.outbox,
+        "SELECT status FROM approvals WHERE id = ?1",
+        "ap_inrun_ask",
+    );
+    assert_eq!(ask_status, "voided");
+    for ap in [&ap_approve, &ap_reject, rec_edit.approval_id.as_ref().unwrap()] {
+        let s: String = one(&r.outbox, "SELECT status FROM approvals WHERE id = ?1", ap);
+        assert_eq!(s, "pending", "send approval {ap} must survive run completion");
+    }
+
+    // 1. Approving a send card after the drafting run ended succeeds.
+    assert!(matches!(
+        r.outbox
+            .decide(click(&ap_approve, "k_done_approve", 1, approve()))
+            .await
+            .unwrap(),
+        DecideOutcome::Applied {
+            status: ApprovalStatus::Approved,
+            ..
+        }
+    ));
+    let ob1_status: String = one(
+        &r.outbox,
+        "SELECT status FROM outbox WHERE id = ?1",
+        &rec_approve.outbox_id,
+    );
+    assert_eq!(ob1_status, "approved");
+
+    // 2. Rejecting a send card after the drafting run ended succeeds.
+    assert!(matches!(
+        r.outbox
+            .decide(click(
+                &ap_reject,
+                "k_done_reject",
+                1,
+                Decision::Reject { reason: None }
+            ))
+            .await
+            .unwrap(),
+        DecideOutcome::Applied {
+            status: ApprovalStatus::Rejected,
+            ..
+        }
+    ));
+    let ob2_status: String = one(
+        &r.outbox,
+        "SELECT status FROM outbox WHERE id = ?1",
+        &rec_reject.outbox_id,
+    );
+    assert_eq!(ob2_status, "rejected");
+
+    // 3. Editing a draft created by a finished run mints v2 and its new card can be approved.
+    let ed = r
+        .outbox
+        .edit(
+            &rec_edit.outbox_id,
+            "草稿三：已修改后的正文".into(),
+            EditBy::Owner,
+            Some("dev_owner".into()),
+        )
+        .await
+        .unwrap();
+    let ap_v2 = ed.approval_id.expect("edit must mint v2 approval");
+    assert!(matches!(
+        r.outbox
+            .decide(click(&ap_v2, "k_done_edit_approve", 2, approve()))
+            .await
+            .unwrap(),
+        DecideOutcome::Applied {
+            status: ApprovalStatus::Approved,
+            ..
+        }
+    ));
+    let ob3_status: String = one(
+        &r.outbox,
+        "SELECT status FROM outbox WHERE id = ?1",
+        &rec_edit.outbox_id,
+    );
+    assert_eq!(ob3_status, "approved");
+}
+
+#[tokio::test]
+async fn recover_after_restart_heals_wrongly_voided_send_approvals() {
+    let r = rig().await;
+    r.outbox
+        .store()
+        .write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO runs(id, lane, attempt, origin_kind, origin_label, role, agent_json, status, started_at)
+                 VALUES ('r_done_heal', 'th_fake_lane', 1, 'owner', 'desktop', 'main', '{}', 'done', 0);",
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+    let rec = r
+        .outbox
+        .enqueue(request(Identity::Bot, true, "曾被误作废的草稿"))
+        .await
+        .unwrap();
+    let ap = rec.approval_id.clone().unwrap();
+
+    // Simulate pre-fix bug: approval linked to a queued_unsent outbox was wrongly marked `voided`
+    // with a finished `run_id` and no applied `approval_actions`.
+    r.outbox
+        .store()
+        .write({
+            let ap = ap.clone();
+            move |tx| {
+                tx.execute(
+                    "UPDATE approvals SET status = 'voided', run_id = 'r_done_heal', decided_at = 123
+                     WHERE id = ?1",
+                    [&ap],
+                )?;
+                Ok::<_, StoreError>(())
+            }
+        })
+        .await
+        .unwrap();
+
+    r.sender.recover_after_restart().await.unwrap();
+
+    let (status, decided_at): (String, Option<i64>) = r
+        .outbox
+        .store()
+        .read({
+            let ap = ap.clone();
+            move |c| {
+                Ok::<_, StoreError>(c.query_row(
+                    "SELECT status, decided_at FROM approvals WHERE id = ?1",
+                    [&ap],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(status, "pending");
+    assert_eq!(decided_at, None);
+
+    // Healed card can now be rejected cleanly.
+    assert!(matches!(
+        r.outbox
+            .decide(click(
+                &ap,
+                "k_healed_reject",
+                1,
+                Decision::Reject { reason: None }
+            ))
+            .await
+            .unwrap(),
+        DecideOutcome::Applied {
+            status: ApprovalStatus::Rejected,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn approval_decide_conflict_includes_latest_approval_view() {
+    use crate::api::{CommandHooks, WriteCtx};
+    use ut_protocol::api::{
+        Command, ErrorCode,
+        types::{ApprovalId, ClientOpId, DeviceId},
+        views::EntityView,
+    };
+
+    let r = rig().await;
+    let rec = r
+        .outbox
+        .enqueue(request(Identity::Bot, true, "冲突返回最新审批视图"))
+        .await
+        .unwrap();
+    let ap = rec.approval_id.clone().unwrap();
+    let hooks = super::hooks::OutboxHooks::new(r.outbox.clone());
+    let err = r
+        .outbox
+        .store()
+        .write({
+            let ap = ap.clone();
+            move |tx| {
+                let ctx = WriteCtx {
+                    device: DeviceId("dev_owner".into()),
+                    surface: "desktop".into(),
+                    client_op_id: ClientOpId("op_stale_ap".into()),
+                };
+                let res = hooks
+                    .write_in_tx(
+                        tx,
+                        &ctx,
+                        &Command::ApprovalDecide {
+                            approval: ApprovalId(ap),
+                            draft_version: 99,
+                            decision: Decision::Reject { reason: None },
+                        },
+                    )
+                    .expect("hooks must handle ApprovalDecide");
+                Ok::<_, StoreError>(res.unwrap_err())
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert!(matches!(err.latest, Some(EntityView::Approval(_))));
+}

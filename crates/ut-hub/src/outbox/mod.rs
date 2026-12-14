@@ -275,7 +275,9 @@ pub struct WaitingCounts {
     pub awaiting_auth: u32,
 }
 
-/// Invalidates approvals that can no longer be answered by the session that created them.
+/// Invalidates in-run session approvals (`glance` / `ask`) that can no longer be answered by the
+/// session that created them. Durable async approvals (`send` outbox confirmations, `plan`, `review`)
+/// outlive the run that drafted them and must NOT be voided when the run ends.
 /// `attempt = None` is a terminal run lifecycle change. With an attempt it is a session replacement.
 pub(crate) fn invalidate_run_approvals(
     tx: &WriteTx<'_>,
@@ -286,12 +288,14 @@ pub(crate) fn invalidate_run_approvals(
     let n = match attempt {
         Some(attempt) => tx.execute(
             "UPDATE approvals SET status = 'voided', decided_at = ?3
-             WHERE run_id = ?1 AND status = 'pending' AND forwarded = 0 AND attempt = ?2",
+             WHERE run_id = ?1 AND status = 'pending' AND forwarded = 0
+               AND kind IN ('glance', 'ask') AND attempt = ?2",
             params![run_id, attempt, tx.now()],
         )?,
         None => tx.execute(
             "UPDATE approvals SET status = 'voided', decided_at = ?2
-             WHERE run_id = ?1 AND status = 'pending' AND forwarded = 0",
+             WHERE run_id = ?1 AND status = 'pending' AND forwarded = 0
+               AND kind IN ('glance', 'ask')",
             params![run_id, tx.now()],
         )?,
     };
@@ -300,10 +304,42 @@ pub(crate) fn invalidate_run_approvals(
             run = run_id,
             reason,
             count = n,
-            "invalidated pending approvals"
+            "invalidated pending session approvals"
         );
     }
     Ok(n)
+}
+
+/// Startup self-heal: restores `kind = 'send'` approvals that were wrongly marked `voided` by an
+/// earlier version of `invalidate_run_approvals` when their drafting run ended, provided the linked
+/// outbox row is still `queued_unsent` and no decision was ever applied.
+pub(crate) fn heal_voided_send_approvals_in_tx(tx: &WriteTx<'_>) -> rusqlite::Result<usize> {
+    let ids: Vec<String> = tx
+        .prepare_cached(
+            "SELECT a.id FROM approvals a
+             JOIN outbox o ON o.id = a.outbox_id AND o.approval_id = a.id
+             WHERE a.kind = 'send'
+               AND a.status = 'voided'
+               AND o.status = 'queued_unsent'
+               AND NOT EXISTS (
+                   SELECT 1 FROM approval_actions x
+                   WHERE x.approval_id = a.id AND x.applied = 1
+               )",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in &ids {
+        tx.prepare_cached(
+            "UPDATE approvals SET status = 'pending', decided_at = NULL WHERE id = ?1",
+        )?
+        .execute([id])?;
+        tx.emit(
+            ut_protocol::api::views::EntityKind::Waiting,
+            &format!("approval:{id}"),
+            crate::store::ChangeOp::Upsert,
+        )?;
+    }
+    Ok(ids.len())
 }
 
 pub fn waiting_counts(conn: &rusqlite::Connection) -> rusqlite::Result<WaitingCounts> {
@@ -1531,7 +1567,12 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<(DecideOutcome, bool)
     if status != ApprovalStatus::Pending {
         return refuse(NotApplied::AlreadyDecided(status));
     }
-    if let Some(run_id) = &run_id {
+    // Only in-run session prompts (`glance` / `ask` tied to a live session `run_id`) require the
+    // originating run to still be active. Async `send` outbox confirmations carry `run_id` purely
+    // as provenance and are normally decided AFTER the drafting run finishes.
+    if matches!(kind.as_str(), "glance" | "ask")
+        && let Some(run_id) = &run_id
+    {
         let valid: Option<(String, i64, i64, String)> = tx
             .query_row(
                 "SELECT lane, attempt, COALESCE(epoch, -1), status FROM runs WHERE id = ?1",

@@ -197,8 +197,10 @@ impl Sender {
     }
 
     /// Rows left in `sending` by a crash → `unknown` (never resent automatically), with an event each.
+    /// Also heals any `kind = 'send'` approvals wrongly voided when their drafting run ended while
+    /// their linked outbox row is still `queued_unsent`.
     pub async fn recover_after_restart(&self) -> Result<usize, OutboxError> {
-        let n = self
+        let (n, healed) = self
             .outbox
             .store()
             .write(|tx| {
@@ -231,10 +233,14 @@ impl Sender {
                         wakes_agent(OutboxStatus::Unknown, None),
                     )?;
                 }
-                Ok::<_, OutboxError>(rows.len())
+                let healed = super::heal_voided_send_approvals_in_tx(tx)?;
+                if healed > 0 {
+                    tracing::info!(healed, "restored wrongly voided send approvals on startup");
+                }
+                Ok::<_, OutboxError>((rows.len(), healed))
             })
             .await?;
-        if n > 0 {
+        if n > 0 || healed > 0 {
             self.outbox.cards_changed();
         }
         Ok(n)
