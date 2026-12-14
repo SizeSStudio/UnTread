@@ -442,6 +442,20 @@ impl ConnHandle {
         self.request(method, v, timeout).await
     }
 
+    /// Sends a typed JSON-RPC request without an internal wall-clock timeout; the caller enforces
+    /// an activity/idle deadline in its own `select!` loop (used by `session/prompt`).
+    pub(crate) async fn request_typed_unbounded<P: Serialize>(
+        &self,
+        method: &str,
+        params: &P,
+    ) -> Result<Value, AcpError> {
+        let v =
+            serde_json::to_value(params).map_err(|e| AcpError::new(None, e.to_string(), None))?;
+        let msg = UntypedMessage::new(method, v).map_err(AcpError::from)?;
+        let sent = self.conn.send_request(msg);
+        sent.block_task().await.map_err(AcpError::from)
+    }
+
     pub fn notify(&self, method: &str, params: Value) -> Result<(), AcpError> {
         let msg = UntypedMessage::new(method, params).map_err(AcpError::from)?;
         self.conn.send_notification(msg).map_err(AcpError::from)

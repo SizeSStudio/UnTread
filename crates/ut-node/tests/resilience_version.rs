@@ -782,3 +782,30 @@ async fn probe_turn_has_its_own_budget() {
     let p = probe_acp_agent("agy", &slow, dir.path(), false, roomy).await;
     assert!(p.ready, "a slow turn within the turn budget passes: {p:?}");
 }
+
+#[tokio::test]
+async fn prompt_idle_timeout_resets_on_streaming_updates() {
+    let dir = TempDir::new().unwrap();
+    // Total runtime ~750ms across 5 chunks (150ms apart), well above the 400ms idle timeout.
+    let active = fake(
+        AgentKind::Agy,
+        json!({
+            "turns": [[
+                {"sleep_ms": 150}, {"chunk": "step 1 "},
+                {"sleep_ms": 150}, {"chunk": "step 2 "},
+                {"sleep_ms": 150}, {"chunk": "step 3 "},
+                {"sleep_ms": 150}, {"chunk": "step 4 "},
+                {"sleep_ms": 150}, {"chunk": "done"}
+            ]]
+        }),
+    );
+    let tight = ProbeBudget {
+        start: Duration::from_secs(10),
+        turn: Duration::from_millis(400),
+    };
+    let p = probe_acp_agent("agy", &active, dir.path(), false, tight).await;
+    assert!(
+        p.ready,
+        "an actively streaming turn must reset the idle timeout instead of failing: {p:?}"
+    );
+}
