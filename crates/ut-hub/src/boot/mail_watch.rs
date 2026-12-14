@@ -28,7 +28,9 @@ use crate::lane::{
     InputKind, InputPayload, LaneEvent, LaneSpec, Lanes, MAIN_LANE, ensure_lane, ensure_main_lane,
     post_in_tx,
 };
-use crate::sources::mail_lifecycle::MailEventMeta;
+use crate::sources::mail_lifecycle::{
+    MailEventMeta, has_stuck_replied_mail_blockers, heal_replied_mail_blockers,
+};
 use crate::store::{ChangeOp, Store, StoreError, ids, now_ms};
 
 const INITIAL_DELAY: Duration = Duration::from_secs(25);
@@ -244,6 +246,18 @@ pub async fn run_tick(
     now: i64,
     enable_auto_prep: bool,
 ) -> Result<WatchTickReport, StoreError> {
+    // Self-heal any legacy replied/settled email events whose `project_events` row is still
+    // stuck at `category = 'blocker'`; read-probe first to avoid write locks on clean ticks.
+    if store
+        .read(|c| has_stuck_replied_mail_blockers(c).map_err(StoreError::from))
+        .await
+        .unwrap_or(false)
+    {
+        let _ = store
+            .write(move |tx| heal_replied_mail_blockers(tx, now).map_err(StoreError::from))
+            .await;
+    }
+
     let open_events: Vec<OpenMailEvent> = store.read(|c| {
         let mut stmt = c.prepare(
             "SELECT id, summary, project_id, created_at, due_at, silent_consent, meta_json
