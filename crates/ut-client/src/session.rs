@@ -596,8 +596,24 @@ impl<T: HubTransport> ClientSession<T> {
             .write_queue
             .enqueue_with_expiry(command, now_ms(), expires_at);
         if self.connection.state().is_connected() {
-            self.flush_writes()?;
-            let _ = self.drive_to_idle()?;
+            // A transport drop racing right before or during a write is recoverable: the command
+            // is already durably enqueued in `write_queue`, and the next `reconnector.pump()` will
+            // observe the closed transport, revert `InFlight` to `Pending`, redial, and replay it.
+            match self.flush_writes() {
+                Ok(()) => {
+                    if let Err(err) = self.drive_to_idle()
+                        && !matches!(err, SessionError::Transport(_))
+                    {
+                        self.persist_cache();
+                        return Err(err);
+                    }
+                }
+                Err(SessionError::Transport(_)) => {}
+                Err(err) => {
+                    self.persist_cache();
+                    return Err(err);
+                }
+            }
         }
         self.persist_cache();
         Ok(op_id)
