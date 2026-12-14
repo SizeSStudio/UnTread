@@ -843,6 +843,9 @@ async fn folio_queries_roundtrip_over_live_noise() {
             .send_command(ApiCommand::ProjectAdd {
                 path: project_dir.to_string_lossy().into_owned(),
                 node: None,
+                name: None,
+                group: None,
+                summary: None,
             })
             .expect("project add");
         d.wait_write(&add_op, "ProjectAdd").await;
@@ -1098,6 +1101,9 @@ async fn skills_list_branch_worktree_thread_and_handoff_roundtrip_on_real_hub() 
             .send_command(ApiCommand::ProjectAdd {
                 path: proj_dir.to_string_lossy().into_owned(),
                 node: None,
+                name: None,
+                group: None,
+                summary: None,
             })
             .expect("project add");
         d.wait_write(&add_op, "ProjectAdd").await;
@@ -1234,6 +1240,9 @@ async fn unassigned_event_assign_and_diff_roundtrip_on_real_hub() {
             .send_command(ApiCommand::ProjectAdd {
                 path: project_dir.to_string_lossy().into_owned(),
                 node: None,
+                name: None,
+                group: None,
+                summary: None,
             })
             .expect("project add");
         d.wait_write(&add_op, "ProjectAdd").await;
@@ -1589,6 +1598,9 @@ async fn self_profile_only_reaches_full_origins_through_the_node_bridge() {
             .send_command(ApiCommand::ProjectAdd {
                 path: proj_dir.to_string_lossy().into_owned(),
                 node: Some(node.clone()),
+                name: None,
+                group: None,
+                summary: None,
             })
             .expect("project add");
         let mut project_id = None;
@@ -2123,6 +2135,9 @@ async fn project_add_group_set_and_outbox_preflight_over_live_noise() {
             .send_command(ApiCommand::ProjectAdd {
                 path: proj_dir.to_string_lossy().into_owned(),
                 node: Some(node.clone()),
+                name: None,
+                group: None,
+                summary: None,
             })
             .expect("project add");
         let mut project_id = None;

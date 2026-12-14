@@ -2964,17 +2964,39 @@ impl FakeHub {
                 events.extend(self.sync_waiting_events());
                 Ok((WriteResult::Done, None))
             }
-            Command::ProjectAdd { path, node } => {
+            Command::ProjectAdd {
+                path,
+                node,
+                name,
+                group,
+                summary,
+            } => {
                 let id = ProjectId(format!("proj_{}", self.alloc_id()));
-                let name = path
+                let fallback_name = path
                     .rsplit(['/', '\\'])
                     .find(|s| !s.is_empty())
                     .unwrap_or("新项目")
                     .to_owned();
+                let name = name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or(fallback_name);
+                let group = group
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let summary = summary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 let project = ProjectView {
                     id: id.clone(),
                     name,
-                    group: None,
+                    group,
                     dirs: vec![ProjectDirView { path, node }],
                     config: ProjectConfigState {
                         path: None,
@@ -2991,7 +3013,7 @@ impl FakeHub {
                     sources: Vec::new(),
                     default_role: RoleName::Main,
                     outbox_pending: 0,
-                    summary: None,
+                    summary,
                     activity_7d: Vec::new(),
                     automations: Vec::new(),
                 };

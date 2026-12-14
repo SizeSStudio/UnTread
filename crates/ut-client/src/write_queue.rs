@@ -743,6 +743,9 @@ mod tests {
             Command::ProjectAdd {
                 path: "/tmp/demo".to_owned(),
                 node: None,
+                name: None,
+                group: None,
+                summary: None,
             },
             Command::PairInvite {
                 role: DeviceRole::Client,

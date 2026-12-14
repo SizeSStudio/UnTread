@@ -759,13 +759,49 @@ impl AppStore {
         self.mutate(DesktopAppState::cancel_pending_action);
     }
 
-    pub(crate) fn pick_and_add_project(self) {
+    pub(crate) fn open_create_project_modal(self, initial_group: Option<String>) {
+        self.mutate(|app| app.open_create_project_modal(initial_group));
+    }
+
+    pub(crate) fn close_create_project_modal(self) {
+        self.mutate(DesktopAppState::close_create_project_modal);
+    }
+
+    pub(crate) fn set_create_project_name(self, name: String) {
+        self.mutate(|app| app.set_create_project_name(name));
+    }
+
+    pub(crate) fn set_create_project_group(self, group: Option<String>) {
+        self.mutate(|app| app.set_create_project_group(group));
+    }
+
+    pub(crate) fn begin_create_project_new_group(self) {
+        self.mutate(DesktopAppState::begin_create_project_new_group);
+    }
+
+    pub(crate) fn set_create_project_new_group_name(self, name: String) {
+        self.mutate(|app| app.set_create_project_new_group_name(name));
+    }
+
+    pub(crate) fn set_create_project_path(self, path: String) {
+        self.mutate(|app| app.set_create_project_path(path));
+    }
+
+    pub(crate) fn set_create_project_summary(self, summary: String) {
+        self.mutate(|app| app.set_create_project_summary(summary));
+    }
+
+    pub(crate) fn pick_create_project_directory(self) {
         self.owner.run(|| {
-            pick_directory_async("添加项目目录", move |dir| {
-                self.mutate(|app| {
-                    let _ = app.add_project_directory(dir);
-                });
+            pick_directory_async("选择项目目录", move |dir| {
+                self.mutate(|app| app.set_create_project_path(dir));
             });
+        });
+    }
+
+    pub(crate) fn submit_create_project(self) {
+        self.mutate(|app| {
+            let _ = app.submit_create_project();
         });
     }
 

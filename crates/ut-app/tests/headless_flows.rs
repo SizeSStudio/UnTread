@@ -2399,3 +2399,40 @@ fn android_os_launches_mobile_shell_and_opens_outbox_in_fullscreen_sheet() -> Re
     app.wait_for("id:pairing-keystore-info")?;
     Ok(())
 }
+
+#[test]
+fn create_project_modal_creates_project_in_selected_group_without_preexisting_dir()
+-> Result<(), String> {
+    let mut app = start_desktop();
+
+    // 1. Open `新建项目` from the top `+` button, fill name + new group + summary (leaving dir empty).
+    app.press("id:add-project-btn")?;
+    app.wait_for("id:create-project-modal")?;
+    app.type_text("id:create-project-name-input", "星象研习条线")?;
+    app.press("id:create-project-group-select")?;
+    app.wait_for("role:option[新建分组…]")?;
+    app.press("role:option[新建分组…]")?;
+    app.wait_for("id:create-project-new-group-input")?;
+    app.type_text("id:create-project-new-group-input", "自研条线")?;
+    app.type_text(
+        "id:create-project-summary-input",
+        "专注传统术数工具与产品探索",
+    )?;
+    app.press("id:create-project-submit-btn")?;
+
+    // Modal closes, new group and project appear in sidebar, and the new dossier opens with summary.
+    app.wait_for("id:group-toggle-自研条线")?;
+    assert!(!app.screen().matches("id:create-project-modal")?);
+    app.wait_for("id:project-dossier")?;
+    app.wait_for("星象研习条线")?;
+    app.wait_for("专注传统术数工具与产品探索")?;
+
+    // 2. Group header `+` button pre-fills that exact group in the modal.
+    app.press("id:group-add-project-自研条线")?;
+    app.wait_for("id:create-project-modal")?;
+    app.type_text("id:create-project-name-input", "六爻工具线")?;
+    app.press("id:create-project-submit-btn")?;
+    assert!(!app.screen().matches("id:create-project-modal")?);
+    app.wait_for("六爻工具线")?;
+    Ok(())
+}

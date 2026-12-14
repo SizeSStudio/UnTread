@@ -95,6 +95,19 @@ pub enum ProjectMode {
     Thread,
 }
 
+/// In-memory form state for the centered `新建项目` modal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CreateProjectModalState {
+    pub open: bool,
+    pub name: String,
+    pub group: Option<String>,
+    pub creating_new_group: bool,
+    pub new_group_name: String,
+    pub path: String,
+    pub summary: String,
+    pub error: Option<String>,
+}
+
 /// Top-level route active in the desktop main pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DesktopRoute {
@@ -853,6 +866,8 @@ pub struct DesktopAppState {
     /// The centered `席位 · 配对 · 规则` modal floats over the current route (which stays put).
     pub seat_modal_open: bool,
     pub seat_modal_tab: SeatModalTab,
+    /// Centered `新建项目` modal (allows creating a new business line or importing an existing dir).
+    pub create_project_modal: CreateProjectModalState,
     /// Active tab on the `今日` cross-project overview board.
     pub today_board_tab: TodayProjectTab,
     /// Latest `今日` briefing (`Query::TodayBriefing`); `None` until the hub has generated one.

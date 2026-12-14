@@ -69,7 +69,20 @@ impl CommandHooks for ProjectHooks {
         cmd: &Command,
     ) -> Option<Result<WriteResult, Box<ApiError>>> {
         let r = match cmd {
-            Command::ProjectAdd { path, node } => project_add_in_tx(tx, path, node.as_ref()),
+            Command::ProjectAdd {
+                path,
+                node,
+                name,
+                group,
+                summary,
+            } => project_add_in_tx(
+                tx,
+                path,
+                node.as_ref(),
+                name.as_deref(),
+                group.as_deref(),
+                summary.as_deref(),
+            ),
             Command::ProjectGroupSet { project, group } => {
                 project_group_set_in_tx(tx, project, group.as_deref())
             }
@@ -564,6 +577,9 @@ fn project_add_in_tx(
     tx: &WriteTx<'_>,
     path: &str,
     node: Option<&DeviceId>,
+    explicit_name: Option<&str>,
+    explicit_group: Option<&str>,
+    explicit_summary: Option<&str>,
 ) -> Result<WriteResult, Box<ApiError>> {
     let root_path = path.trim();
     if root_path.is_empty() {
@@ -580,7 +596,16 @@ fn project_add_in_tx(
     let fallback_name = basename_from_path(root_path);
     let yaml_path = Path::new(root_path).join("ut-project.yaml");
 
-    let (name, base_slug, group_name, config_path, config_hash, config_json, config_error, role) =
+    let (
+        mut name,
+        mut base_slug,
+        mut group_name,
+        config_path,
+        config_hash,
+        config_json,
+        config_error,
+        role,
+    ) =
         match std::fs::read_to_string(&yaml_path) {
             Ok(yaml) => match parse_project(&yaml) {
                 Ok(parsed) => {
@@ -628,13 +653,27 @@ fn project_add_in_tx(
             ),
         };
 
+    if let Some(custom_name) = explicit_name.map(str::trim).filter(|s| !s.is_empty()) {
+        name = custom_name.chars().take(120).collect();
+        if config_path.is_none() {
+            base_slug = slug_from_name(&name);
+        }
+    }
+    if let Some(custom_group) = normalize_group(explicit_group) {
+        group_name = Some(custom_group);
+    }
+    let summary_text = explicit_summary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(20_000).collect::<String>());
+
     let slug = unique_slug(tx, &base_slug).map_err(internal_err)?;
     let id = ids::new_id("pj");
     let now = tx.now();
     tx.prepare_cached(
         "INSERT INTO projects(id, slug, name, node_id, root_path, config_path, config_hash,
-                              config_json, config_error, default_role, group_name, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+                              config_json, config_error, default_role, group_name, summary, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
     )
     .map_err(internal_err)?
     .execute(params![
@@ -649,6 +688,7 @@ fn project_add_in_tx(
         config_error,
         role,
         group_name,
+        summary_text,
         now,
     ])
     .map_err(internal_err)?;
@@ -1102,6 +1142,9 @@ actions:
             Command::ProjectAdd {
                 path: p1_dir.to_string_lossy().into_owned(),
                 node: None,
+                name: None,
+                group: None,
+                summary: None,
             },
         )
         .await
@@ -1150,6 +1193,9 @@ actions:
             Command::ProjectAdd {
                 path: dup_a.to_string_lossy().into_owned(),
                 node: Some(DeviceId("node_mac".into())),
+                name: None,
+                group: None,
+                summary: None,
             },
         )
         .await
@@ -1163,6 +1209,9 @@ actions:
             Command::ProjectAdd {
                 path: dup_b.to_string_lossy().into_owned(),
                 node: None,
+                name: None,
+                group: None,
+                summary: None,
             },
         )
         .await
@@ -1197,11 +1246,44 @@ actions:
             Command::ProjectAdd {
                 path: "   ".into(),
                 node: None,
+                name: None,
+                group: None,
+                summary: None,
             },
         )
         .await
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::BadRequest);
+
+        // 4. Explicit name, group, and summary override directory defaults without requiring YAML.
+        let line_dir = dir.path().join("line-x");
+        std::fs::create_dir_all(&line_dir).unwrap();
+        let WriteResult::ProjectAdded { project: p4 } = run_cmd(
+            &store,
+            &hooks,
+            "add_custom",
+            Command::ProjectAdd {
+                path: line_dir.to_string_lossy().into_owned(),
+                node: Some(DeviceId("node_mac".into())),
+                name: Some("星象研习线".into()),
+                group: Some("自研实验".into()),
+                summary: Some("独立研究与产品验证条线".into()),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected ProjectAdded");
+        };
+        let view4 = store
+            .read({
+                let id = p4.0.clone();
+                move |c| Ok::<_, StoreError>(views::project(c, &id)?.unwrap())
+            })
+            .await
+            .unwrap();
+        assert_eq!(view4.name, "星象研习线");
+        assert_eq!(view4.group.as_deref(), Some("自研实验"));
+        assert_eq!(view4.summary.as_deref(), Some("独立研究与产品验证条线"));
     }
 
     #[tokio::test]
@@ -1219,6 +1301,9 @@ actions:
             Command::ProjectAdd {
                 path: pdir.to_string_lossy().into_owned(),
                 node: None,
+                name: None,
+                group: None,
+                summary: None,
             },
         )
         .await
@@ -1323,6 +1408,9 @@ actions:
             Command::ProjectAdd {
                 path: pdir.to_string_lossy().into_owned(),
                 node: None,
+                name: None,
+                group: None,
+                summary: None,
             },
         )
         .await
@@ -1476,6 +1564,9 @@ actions:
             Command::ProjectAdd {
                 path: pdir.to_string_lossy().into_owned(),
                 node: None,
+                name: None,
+                group: None,
+                summary: None,
             },
         )
         .await
@@ -1547,6 +1638,9 @@ actions:
             Command::ProjectAdd {
                 path: project_dir.to_string_lossy().into_owned(),
                 node: None,
+                name: None,
+                group: None,
+                summary: None,
             },
         )
         .await

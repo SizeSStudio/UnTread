@@ -400,11 +400,17 @@ pub enum Command {
     OutboxDiscard {
         outbox: OutboxId,
     },
-    /// 把一个目录加成项目；目录在哪台节点上由 `node` 指。
+    /// 把一个目录加成项目；目录在哪台节点上由 `node` 指。`name`/`group`/`summary` 可选覆盖默认推导。
     ProjectAdd {
         path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         node: Option<DeviceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
     },
     /// 设置或清除项目分组（`group` 为 `None` 或空白串时清除分组）。
     ProjectGroupSet {
