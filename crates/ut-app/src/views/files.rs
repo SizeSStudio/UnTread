@@ -5,7 +5,9 @@
 
 use nsh_base::button;
 use nsh_core::{ResizeMode, element::ImageSrc, prelude::*};
-use ut_client::app_state::{FileEntry, FileKind, FilePreview, HtmlViewport, PreviewBody};
+use ut_client::app_state::{
+    DesktopAppState, FileEntry, FileKind, FilePreview, HtmlViewport, PreviewBody,
+};
 
 use crate::store::AppStore;
 use crate::ui::{
@@ -105,6 +107,10 @@ fn files_list(store: AppStore) -> impl IntoElement {
     let changed = computed(move || store.read(|app| app.active_lane_changed_files()));
     let at_root =
         computed(move || store.read(|app| app.artifact_browser.root == app.artifact_browser.dir));
+    let show_code = computed(move || store.read(|app| app.artifact_browser.show_code_files));
+    let hidden_lane_code = computed(move || store.read(DesktopAppState::hidden_lane_code_count));
+    let hidden_dir_code = computed(move || store.read(DesktopAppState::hidden_dir_code_count));
+    let hidden_code_total = computed(move || hidden_lane_code.get() + hidden_dir_code.get());
 
     scroll().flex_1().child(
         view()
@@ -136,6 +142,46 @@ fn files_list(store: AppStore) -> impl IntoElement {
                             || false,
                             || false,
                             move || store.open_diff_inspector(None),
+                        ))
+                },
+            ))
+            // Code-file filter indicator & toggle (only shown when code files exist or toggle is on).
+            .child(when(
+                move || hidden_code_total.get() > 0 || show_code.get(),
+                move || {
+                    view()
+                        .test_id("files-code-filter-bar")
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(ui::radius)
+                        .bg(ui::muted_bg)
+                        .child(
+                            text(move || {
+                                SharedString::from(if show_code.get() {
+                                    "已显示代码类文件".to_owned()
+                                } else {
+                                    format!("已过滤 {} 个代码类文件", hidden_code_total.get())
+                                })
+                            })
+                            .text_xs()
+                            .text_color(ui::muted_fg),
+                        )
+                        .child(quiet_button(
+                            "files-toggle-code-btn",
+                            move || {
+                                SharedString::from(if show_code.get() {
+                                    "隐藏代码"
+                                } else {
+                                    "显示代码"
+                                })
+                            },
+                            move || show_code.get(),
+                            || false,
+                            move || store.toggle_show_code_files(),
                         ))
                 },
             ))
@@ -316,7 +362,13 @@ fn files_list(store: AppStore) -> impl IntoElement {
                         ))
                         .child(when(
                             move || entries.with(Vec::is_empty),
-                            || empty_state("这个目录是空的（或没有匹配的文件）"),
+                            move || {
+                                empty_state(if hidden_dir_code.get() > 0 {
+                                    "这个目录只有代码类文件（当前已过滤）"
+                                } else {
+                                    "这个目录是空的（或没有匹配的文件）"
+                                })
+                            },
                         ))
                         .child(view().gap_0p5().child(each(
                             entries,
@@ -554,22 +606,18 @@ fn file_preview(store: AppStore) -> impl IntoElement {
                     .child(when(
                         move || fixed_width.get().is_none(),
                         move || {
-                            view()
-                                .flex_1()
-                                .w_full()
-                                .min_h(px(420.0))
-                                .child(each(
-                                    page,
-                                    |(p, t): &(String, u64)| format!("{p}#{t}"),
-                                    move |_, _| {
-                                        html_artifact_webview(move || {
-                                            body.with(|b| match b {
-                                                Some(PreviewBody::Html(h)) => h.clone(),
-                                                _ => String::new(),
-                                            })
+                            view().flex_1().w_full().min_h(px(420.0)).child(each(
+                                page,
+                                |(p, t): &(String, u64)| format!("{p}#{t}"),
+                                move |_, _| {
+                                    html_artifact_webview(move || {
+                                        body.with(|b| match b {
+                                            Some(PreviewBody::Html(h)) => h.clone(),
+                                            _ => String::new(),
                                         })
-                                    },
-                                ))
+                                    })
+                                },
+                            ))
                         },
                     ))
                     .child(when(

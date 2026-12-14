@@ -1058,6 +1058,10 @@ impl AppStore {
         self.mutate(|app| app.set_file_filter(filter));
     }
 
+    pub(crate) fn toggle_show_code_files(self) {
+        self.mutate(DesktopAppState::toggle_show_code_files);
+    }
+
     pub(crate) fn set_html_viewport(self, viewport: HtmlViewport) {
         self.mutate(|app| app.set_html_viewport(viewport));
     }

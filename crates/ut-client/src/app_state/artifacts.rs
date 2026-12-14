@@ -20,13 +20,58 @@ pub const PREVIEW_TEXT_LIMIT: u64 = 256 * 1024;
 const SVG_LIMIT: u64 = 1024 * 1024;
 /// Rows a single directory listing shows.
 const LIST_LIMIT: usize = 2_000;
-/// Build output and VCS internals: big, noisy, never what the owner is looking for.
-const NOISY_DIRS: [&str; 5] = [".git", "target", "node_modules", ".next", "dist"];
-/// Extensions the thread scan treats as artifacts.
-const ARTIFACT_EXTS: [&str; 24] = [
-    "html", "htm", "md", "markdown", "png", "jpg", "jpeg", "webp", "gif", "svg", "json", "yaml",
-    "yml", "toml", "rs", "ts", "tsx", "js", "css", "txt", "sh", "sql", "py", "csv",
+/// Build output, VCS, and agent harness internals: big, noisy, never what the owner is looking for.
+const NOISY_DIRS: [&str; 6] = [
+    ".git",
+    "target",
+    "node_modules",
+    ".next",
+    "dist",
+    ".system_generated",
 ];
+/// Extensions the thread scan treats as file path mentions (used both for clickable links in chat
+/// and for scanning thread artifacts).
+const ARTIFACT_EXTS: [&str; 28] = [
+    "html", "htm", "md", "markdown", "png", "jpg", "jpeg", "webp", "gif", "svg", "pdf", "docx",
+    "xlsx", "pptx", "json", "yaml", "yml", "toml", "rs", "ts", "tsx", "js", "css", "txt", "sh",
+    "sql", "py", "csv",
+];
+
+fn is_noisy_path(path: &Path) -> bool {
+    path.components().any(|c| match c {
+        PathComponent::Normal(s) => s.to_str().is_some_and(|name| NOISY_DIRS.contains(&name)),
+        _ => false,
+    })
+}
+
+fn is_code_filename(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "makefile"
+            | "gnumakefile"
+            | "dockerfile"
+            | "justfile"
+            | "procfile"
+            | "rakefile"
+            | "gemfile"
+            | "podfile"
+            | "vagrantfile"
+            | "cmakelists.txt"
+            | ".gitignore"
+            | ".gitattributes"
+            | ".gitmodules"
+            | ".dockerignore"
+            | ".editorconfig"
+            | ".npmrc"
+            | ".nvmrc"
+            | ".yarnrc"
+            | ".prettierrc"
+            | ".eslintrc"
+            | ".env"
+    ) || name_lower.starts_with(".env.")
+        || name_lower.starts_with(".eslintrc.")
+        || name_lower.starts_with(".prettierrc.")
+}
 
 /// How a file previews.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +87,14 @@ pub enum FileKind {
 
 impl FileKind {
     pub fn of(path: &Path) -> Self {
+        let name_lower = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if is_code_filename(&name_lower) {
+            return Self::Code;
+        }
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -52,11 +105,22 @@ impl FileKind {
             "md" | "markdown" => Self::Markdown,
             "png" | "jpg" | "jpeg" | "webp" | "gif" => Self::Image,
             "svg" => Self::Svg,
-            "rs" | "ts" | "tsx" | "js" | "jsx" | "css" | "sh" | "sql" | "py" | "go" | "swift"
-            | "kt" | "java" | "c" | "h" | "cpp" | "json" | "yaml" | "yml" | "toml" => Self::Code,
-            "txt" | "log" | "csv" | "ini" | "env" | "lock" | "xml" | "" => Self::Text,
+            "rs" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "css" | "scss"
+            | "sass" | "less" | "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat" | "cmd" | "sql"
+            | "py" | "pyi" | "go" | "swift" | "kt" | "kts" | "java" | "c" | "h" | "cc" | "cpp"
+            | "cxx" | "hpp" | "hh" | "cs" | "rb" | "php" | "lua" | "zig" | "vue" | "svelte"
+            | "astro" | "dart" | "r" | "m" | "mm" | "pl" | "ex" | "exs" | "erl" | "hs" | "ml"
+            | "scala" | "clj" | "groovy" | "gradle" | "cmake" | "mk" | "nix" | "tf" | "tfvars"
+            | "proto" | "graphql" | "gql" | "wasm" | "wat" | "json" | "jsonc" | "jsonl"
+            | "yaml" | "yml" | "toml" | "xml" | "plist" | "lock" | "ini" | "cfg" | "conf"
+            | "env" | "properties" => Self::Code,
+            "txt" | "log" | "csv" | "tsv" | "" => Self::Text,
             _ => Self::Other,
         }
+    }
+
+    pub const fn is_code(self) -> bool {
+        matches!(self, Self::Code)
     }
 
     /// Short badge for a row.
@@ -164,6 +228,8 @@ pub struct ArtifactBrowser {
     pub list_error: Option<String>,
     pub preview: Option<FilePreview>,
     pub html_viewport: HtmlViewport,
+    /// Code and config files are hidden by default in `活页 · 产物与文件` so deliverables stay prominent.
+    pub show_code_files: bool,
     /// Bumped by `刷新` so the HTML view reloads.
     pub reload_tick: u64,
 }
@@ -562,9 +628,8 @@ impl DesktopAppState {
             .unwrap_or_default()
     }
 
-    /// Files the active thread produced or mentioned (tool locations and diffs, tool summaries,
-    /// message text) that exist on this machine, newest mention first.
-    pub fn lane_artifacts(&self) -> Vec<FileEntry> {
+    /// All non-noisy local files the active thread produced or mentioned, newest mention first.
+    fn lane_artifacts_all(&self) -> Vec<FileEntry> {
         if !matches!(
             self.route,
             DesktopRoute::MainChat
@@ -603,10 +668,33 @@ impl DesktopAppState {
         let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
         raw.iter()
             .filter_map(|r| resolve_mention(r, &bases))
+            .filter(|p| !is_noisy_path(p))
             .filter(|p| seen.insert(p.clone()))
             .filter_map(|p| FileEntry::of(&p))
             .filter(|e| !e.is_dir)
             .collect()
+    }
+
+    /// Files the active thread produced or mentioned (tool locations and diffs, tool summaries,
+    /// message text) that exist on this machine, newest mention first. Code files are hidden by
+    /// default unless `artifact_browser.show_code_files` is enabled.
+    pub fn lane_artifacts(&self) -> Vec<FileEntry> {
+        let show_code = self.artifact_browser.show_code_files;
+        self.lane_artifacts_all()
+            .into_iter()
+            .filter(|e| show_code || !e.kind.is_code())
+            .collect()
+    }
+
+    /// Count of code files currently filtered out of `lane_artifacts()`.
+    pub fn hidden_lane_code_count(&self) -> usize {
+        if self.artifact_browser.show_code_files {
+            return 0;
+        }
+        self.lane_artifacts_all()
+            .into_iter()
+            .filter(|e| e.kind.is_code())
+            .count()
     }
 
     /// Opens `产物与文件` in the `活页`, at the context's first directory unless one is already open.
@@ -621,6 +709,7 @@ impl DesktopAppState {
         if !still_valid {
             self.artifact_browser = super::ArtifactBrowser {
                 html_viewport: self.artifact_browser.html_viewport,
+                show_code_files: self.artifact_browser.show_code_files,
                 ..Default::default()
             };
             if let Some((_, first)) = roots.first() {
@@ -700,15 +789,42 @@ impl DesktopAppState {
         self.artifact_browser.filter = filter;
     }
 
-    /// The current directory's entries matching the name filter.
+    pub fn set_show_code_files(&mut self, show: bool) {
+        self.artifact_browser.show_code_files = show;
+    }
+
+    pub fn toggle_show_code_files(&mut self) {
+        self.artifact_browser.show_code_files = !self.artifact_browser.show_code_files;
+    }
+
+    /// The current directory's entries matching the name filter. Code files are hidden by default
+    /// when no search query is typed unless `show_code_files` is enabled; typing a filter query
+    /// searches across all files so specific source files remain reachable.
     pub fn visible_file_entries(&self) -> Vec<FileEntry> {
         let f = self.artifact_browser.filter.trim().to_lowercase();
+        let show_code = self.artifact_browser.show_code_files || !f.is_empty();
         self.artifact_browser
             .entries
             .iter()
-            .filter(|e| f.is_empty() || e.name.to_lowercase().contains(&f))
+            .filter(|e| {
+                (show_code || e.is_dir || !e.kind.is_code())
+                    && (f.is_empty() || e.name.to_lowercase().contains(&f))
+            })
             .cloned()
             .collect()
+    }
+
+    /// Count of code files currently filtered out of `visible_file_entries()`.
+    pub fn hidden_dir_code_count(&self) -> usize {
+        if self.artifact_browser.show_code_files || !self.artifact_browser.filter.trim().is_empty()
+        {
+            return 0;
+        }
+        self.artifact_browser
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir && e.kind.is_code())
+            .count()
     }
 
     /// Breadcrumbs from the root to the current directory: `(label, path)`.
@@ -767,7 +883,10 @@ impl DesktopAppState {
             || lower.starts_with("mailto:")
         {
             if !platform::can_open_in_os_browser(trimmed) {
-                self.push_toast(format!("不允许打开不安全的链接：{trimmed}"), ToastTone::Danger);
+                self.push_toast(
+                    format!("不允许打开不安全的链接：{trimmed}"),
+                    ToastTone::Danger,
+                );
                 return false;
             }
             if spawn_os_process && let Err(err) = platform::open_in_os_browser(trimmed) {
@@ -1050,11 +1169,7 @@ mod tests {
         ));
 
         // Clicking a relative link inside the previewed Markdown resolves against base_file.
-        assert!(app.open_markdown_link(
-            "sub/detail.md#L1-L2",
-            Some(&md.to_string_lossy()),
-            false,
-        ));
+        assert!(app.open_markdown_link("sub/detail.md#L1-L2", Some(&md.to_string_lossy()), false,));
         assert!(matches!(
             app.artifact_browser.preview.as_ref().map(|p| &p.body),
             Some(PreviewBody::Markdown { text, .. }) if text.contains("## 细项")
@@ -1077,5 +1192,119 @@ mod tests {
         assert!(!app.open_markdown_link("../secret.env", Some(&md.to_string_lossy()), false));
         // In-doc anchor is ignored quietly.
         assert!(!app.open_markdown_link("#section-1", None, false));
+    }
+
+    #[test]
+    fn code_files_and_internal_paths_are_filtered_by_default_with_opt_in_toggle() {
+        let dir = TempDir::new().unwrap();
+        let sub = dir.path().join("docs");
+        let sys_gen = dir.path().join(".system_generated/steps/1");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&sys_gen).unwrap();
+
+        let report = dir.path().join("report.html");
+        let notes = dir.path().join("notes.md");
+        let deck = dir.path().join("brief.pdf");
+        let main_rs = dir.path().join("main.rs");
+        let cargo_toml = dir.path().join("Cargo.toml");
+        let cargo_lock = dir.path().join("Cargo.lock");
+        let makefile = dir.path().join("Makefile");
+        let gitignore = dir.path().join(".gitignore");
+        let sys_out = sys_gen.join("output.txt");
+
+        for f in [
+            &report,
+            &notes,
+            &deck,
+            &main_rs,
+            &cargo_toml,
+            &cargo_lock,
+            &makefile,
+            &gitignore,
+            &sys_out,
+        ] {
+            std::fs::write(f, "x").unwrap();
+        }
+
+        // FileKind classifies code/config/build files as Code, deliverables as non-Code.
+        assert!(FileKind::of(&main_rs).is_code());
+        assert!(FileKind::of(&cargo_toml).is_code());
+        assert!(FileKind::of(&cargo_lock).is_code());
+        assert!(FileKind::of(&makefile).is_code());
+        assert!(FileKind::of(&gitignore).is_code());
+        assert!(!FileKind::of(&report).is_code());
+        assert!(!FileKind::of(&notes).is_code());
+        assert!(!FileKind::of(&deck).is_code());
+
+        let mut app = DesktopAppState::new_connected_demo();
+        let root = dir.path().to_string_lossy().into_owned();
+        app.browse_root(root);
+
+        // Directory browser hides code files by default while keeping dirs and non-code files.
+        let default_names: Vec<_> = app
+            .visible_file_entries()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(
+            default_names,
+            ["docs", "brief.pdf", "notes.md", "report.html"]
+        );
+        assert_eq!(app.hidden_dir_code_count(), 5);
+
+        // Typing a search query still finds matching code files.
+        app.set_file_filter("main".into());
+        let search_names: Vec<_> = app
+            .visible_file_entries()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(search_names, ["main.rs"]);
+        assert_eq!(app.hidden_dir_code_count(), 0);
+        app.set_file_filter(String::new());
+
+        // Toggling show_code_files reveals code files in the directory listing.
+        app.toggle_show_code_files();
+        assert!(app.artifact_browser.show_code_files);
+        assert_eq!(app.hidden_dir_code_count(), 0);
+        assert!(
+            app.visible_file_entries()
+                .iter()
+                .any(|e| e.name == "main.rs")
+        );
+        app.toggle_show_code_files();
+        assert!(!app.artifact_browser.show_code_files);
+
+        // Mentioned thread artifacts hide code files and `.system_generated` dumps by default,
+        // while keeping HTML/MD/PDF deliverables.
+        app.open_main_chat();
+        app.set_composer_draft(format!(
+            "产物：{}、{}、{}；源码：{}、{}；内部：{}",
+            report.display(),
+            notes.display(),
+            deck.display(),
+            main_rs.display(),
+            cargo_toml.display(),
+            sys_out.display(),
+        ));
+        assert!(app.submit_composer());
+        let lane_default: Vec<_> = app.lane_artifacts().into_iter().map(|e| e.name).collect();
+        assert_eq!(lane_default, ["report.html", "notes.md", "brief.pdf"]);
+        assert_eq!(app.hidden_lane_code_count(), 2);
+
+        // Toggling show_code_files reveals code mentions in lane_artifacts, still skipping `.system_generated`.
+        app.toggle_show_code_files();
+        let lane_all: Vec<_> = app.lane_artifacts().into_iter().map(|e| e.name).collect();
+        assert_eq!(
+            lane_all,
+            [
+                "report.html",
+                "notes.md",
+                "brief.pdf",
+                "main.rs",
+                "Cargo.toml"
+            ]
+        );
+        assert_eq!(app.hidden_lane_code_count(), 0);
     }
 }

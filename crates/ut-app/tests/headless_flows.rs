@@ -1770,17 +1770,33 @@ fn files_tab_lists_thread_artifacts_browses_and_previews_by_kind() -> Result<(),
     app.wait_for("id:files-tab")?;
     assert!(app.screen().selected("id:inspector-tab-files")?);
 
-    // A message naming files: the thread's artifacts list them (newest mention first).
+    // A message naming files: code files are hidden by default while deliverables show up.
     let report = root.join("report.html");
     let notes = root.join("notes.md");
+    let main_rs = root.join("main.rs");
     app.type_text(
         "id:composer-input",
-        &format!("报告在 `{}`，说明见 {}", report.display(), notes.display()),
+        &format!(
+            "报告在 `{}`，说明见 {}，源码 {}",
+            report.display(),
+            notes.display(),
+            main_rs.display()
+        ),
     )?;
     app.submit("id:composer-input")?;
     app.wait_for("id:files-lane-artifacts")?;
     app.wait_for("id:files-artifact-0 >> text:report.html")?;
     app.wait_for("id:files-artifact-1 >> text:notes.md")?;
+    assert!(!app.screen().matches("id:files-artifact-2")?);
+    app.wait_for("id:files-code-filter-bar")?;
+    app.wait_for("id:files-toggle-code-btn >> text:显示代码")?;
+
+    // Toggling `显示代码` reveals code files in thread artifacts, then hides them again.
+    app.press("id:files-toggle-code-btn")?;
+    app.wait_for("id:files-artifact-2 >> text:main.rs")?;
+    app.wait_for("id:files-toggle-code-btn >> text:隐藏代码")?;
+    app.press("id:files-toggle-code-btn")?;
+    assert!(!app.screen().matches("id:files-artifact-2")?);
 
     // HTML: live WebView with viewport presets.
     app.press("id:files-artifact-0")?;
@@ -1802,10 +1818,14 @@ fn files_tab_lists_thread_artifacts_browses_and_previews_by_kind() -> Result<(),
     app.wait_for("text:/夜班口径已确认/")?;
     app.press("id:file-preview-back")?;
 
-    // Browse the folder holding the artifact: dirs first, noisy dirs skipped.
+    // Browse the folder holding the artifact: dirs first, noisy dirs and code files skipped by default.
     app.press("id:files-artifact-dir-0")?;
     app.wait_for("id:files-entry-0 >> text:sub")?;
     assert!(!app.screen().shows("node_modules"));
+    assert!(
+        !app.screen().shows("main.rs"),
+        "code file hidden in directory listing by default"
+    );
     assert!(!app.screen().enabled("id:files-up-btn")?, "at the root");
 
     // Into a sub-directory and back up, never above the root.
@@ -2187,9 +2207,16 @@ fn markdown_file_links_open_md_and_html_in_artifact_sidebar() -> Result<(), Stri
     let dir = tempfile::TempDir::new().expect("temp dir");
     let md_path = dir.path().join("W50-draft.md");
     let html_path = dir.path().join("summary.html");
-    std::fs::write(&md_path, "# W50 周报初稿\n\n点击 [摘要页](summary.html) 查看。").unwrap();
-    std::fs::write(&html_path, "<!doctype html><html><body><h1>周报视图</h1></body></html>")
-        .unwrap();
+    std::fs::write(
+        &md_path,
+        "# W50 周报初稿\n\n点击 [摘要页](summary.html) 查看。",
+    )
+    .unwrap();
+    std::fs::write(
+        &html_path,
+        "<!doctype html><html><body><h1>周报视图</h1></body></html>",
+    )
+    .unwrap();
 
     let mut app = start_desktop();
     app.press("id:nav-main-chat")?;
