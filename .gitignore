@@ -7,4 +7,5 @@ deploy/lens/out/
 CLAUDE.local.md
 .ut-work/
 /target/
+crates/ut-app/target/
 .nsh/

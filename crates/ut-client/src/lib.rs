@@ -8,7 +8,7 @@ pub mod connection;
 pub mod diff_parser;
 pub mod fake_hub;
 mod fake_hub_folio;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "android"))]
 mod ffi;
 pub mod git_local;
 pub mod hub_link;

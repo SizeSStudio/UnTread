@@ -3,7 +3,7 @@
 //! `活页`, D26 native `<WebView>` HTML preview with OS-browser fallback, and the floating composer
 //! whose bar carries attach, the agent / model picker, `进度` / `Diff`, and stop / send.
 
-use nsh_core::{element::ScrollEvent, prelude::*};
+use nsh_core::{element::ScrollEvent, platform::Os, prelude::*};
 use ut_client::app_state::format_clock;
 use ut_client::app_state::{
     AGENT_PRESET_DEFAULT, AgentModelGroup, DesktopAppState, FailedUnsentMessage, FileKind,
@@ -1087,7 +1087,8 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
             // includes the new rows.
             nsh_core::element::after_render(move || {
                 scroll_ref.scroll_to_end(false);
-                if lane_changed || submitted {
+                let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
+                if (lane_changed || submitted) && !is_mobile {
                     input_ref.focus();
                 }
             });
@@ -1289,9 +1290,19 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                     }
                     match app.active_thread().and_then(|t| t.agent_override.as_ref()) {
                         Some(spec) => {
-                            format!("给 {} 发消息，⌘V 粘贴截图…", agent_spec_label(Some(spec)))
+                            if cfg!(target_os = "android") || os() == Os::Android {
+                                format!("给 {} 发消息…", agent_spec_label(Some(spec)))
+                            } else {
+                                format!("给 {} 发消息，⌘V 粘贴截图…", agent_spec_label(Some(spec)))
+                            }
                         }
-                        None => "输入消息，⌘V 粘贴截图…".to_owned(),
+                        None => {
+                            if cfg!(target_os = "android") || os() == Os::Android {
+                                "输入消息…".to_owned()
+                            } else {
+                                "输入消息，⌘V 粘贴截图…".to_owned()
+                            }
+                        }
                     }
                 })
             },

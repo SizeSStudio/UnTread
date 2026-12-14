@@ -4,6 +4,11 @@
 
 ## 断点
 
+- **S2 安卓客户端首版真机跑通（12-14，`feat/v030-android-client`，`12 §5.2`，`longbridge/nsh v0.8.1` / `98b97b1`）**：
+  - 纯 Rust 打包 `UnTread.apk`（`arm64-v8a`，`21 MB`，`targetSdk=35`，`allowBackup=false`，APK v2+v3 验签通过，脚本 `scripts/build-android-v030.sh`，无需 Gradle）；`ut-client` 补齐 JNI `AndroidKeyStore`（AES-256-GCM 硬件主钥封装 Ed25519 设备私钥，磁盘零明文）、`Context.getFilesDir()` 应用私域存储与 `ACTION_VIEW` 外链拉起；`ut-app` 新增单列触控壳 `mobile.rs`（底部四页签 `今日 / 项目 / 主对话 / 连接`、`safe_area()` 边到边避让、Android Back 返回栈、全屏 `活页` 核对/改稿/一键发出、窄屏 `今日` 看板与输入栏折行适配）。
+  - 真机实测（`arm64-v8a`，Android 17 / API 37，`1272×2768`，经回环转发连本机活跃 `ut-hub`）：首启、全屏 `活页`、四页签切换、项目档案与线程页、配对写入 `AndroidKeyStore`、`am force-stop` 冷重启自动解封私钥并 Noise NK + Ed25519 重连同步全部通过，logcat 0 崩溃 0 JNI 异常。实机截图当场查出并修掉 7 处窄屏体验问题（`主对话`/线程自动弹软键盘遮挡、`今日` 副标题与「分类队列」右侧裁切、全屏 `活页` 底栏与席位徽章溢出、项目档案与线程页输入胶囊/子顶栏/待处理条挤压、以及档案页直点 `连接` 页签未退出项目路由）。
+  - 自动化门禁：`ut-client --lib` 171/171、`ut-protocol --lib` 54/54、`ut-app --lib` 7/7（含 `mobile::tests` 390×844）、`ut-app --test headless_flows` 55/55（含 `Os::Android` 手机壳流）、`cargo clippy --workspace --all-targets -- -D warnings` 0 警告、`leak-guard.sh` clean。
+  - **S2b 仍待补**：FCM 推送唤醒、系统分享 `ACTION_SEND` 接收器，以及脱离 ADB 转发后的公网/局域网 `ut-relay` 地址配置。
 - **分拣一直跑不起来（12-10，Mac 线上库只读 + 真 claude-agent-acp 0.115.1 单独跑）**：线上 `probes_json` 两个 agent 都不通（claude `session/new` 60 s 超时、agy 探针轮 30 s 超时），主只在连上时收探针，之后再没更新。真适配器按轻活起（`settingSources: []`）不带供应商环境：0.4 s 回 `Authentication required`；带上 Claude 设置 `env` 段里的 `ANTHROPIC_*`：6.9 s 回 OK（~3.5k 缓存写入、4 输出 token）；完整模式探针 8–10 s 通过。改为节点只给 claude-agent-acp 传供应商键、探针按轻活模式测、轮时限 30→90 s、没通的按 30 s→5 min 退避重测并上报，主按 agent 合并 `Probes`（`v030/node.md`）。
 - **飞书真机全链路第一轮（12-10，`ef226276`，Mac 空 UT_HOME + 真 agy 节点，TS 主停约 22 分钟）**：
   - 私聊进 `console:main`、agy 回答、CardKit 流式卡（14 次更新、10 次合并、0 限流）都通了。

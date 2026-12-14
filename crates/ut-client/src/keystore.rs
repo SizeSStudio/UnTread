@@ -205,7 +205,23 @@ impl DeviceKeyStore {
                 store,
             })
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        #[cfg(target_os = "android")]
+        {
+            let store = crate::ffi::open_android_keystore_store()
+                .map_err(KeystoreError::Keyring)?;
+            Ok(Self {
+                backend: KeystoreBackend::AndroidHardwareKeystore,
+                is_mock: false,
+                fail_writes: false,
+                store,
+            })
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux",
+            target_os = "android"
+        )))]
         {
             Err(KeystoreError::UnavailableBackend)
         }

@@ -1,6 +1,6 @@
 //! Pairing, OS keychain identity, connected devices, and G5 connection status view (12 §5.1, G5).
 
-use nsh_core::prelude::*;
+use nsh_core::{platform::Os, prelude::*};
 use ut_client::platform::GlobalHotkeySpec;
 use ut_protocol::api::types::DeviceRole;
 use ut_protocol::api::views::DeviceView;
@@ -168,11 +168,19 @@ pub(crate) fn pairing_panel(store: AppStore, embedded: bool) -> impl IntoElement
                     )
                     .child(
                         text(move || {
+                            let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
                             store.read(|app| {
-                                SharedString::from(format!(
-                                    "私钥存储：{}（私钥不离开设备） · 全局快捷键：{hotkey_label}",
-                                    app.keystore_label()
-                                ))
+                                if is_mobile {
+                                    SharedString::from(format!(
+                                        "私钥存储：{}（私钥不离开设备）",
+                                        app.keystore_label()
+                                    ))
+                                } else {
+                                    SharedString::from(format!(
+                                        "私钥存储：{}（私钥不离开设备） · 全局快捷键：{hotkey_label}",
+                                        app.keystore_label()
+                                    ))
+                                }
                             })
                         })
                         .test_id("pairing-keystore-info")

@@ -1,6 +1,6 @@
 //! Global `等你 N` queue and interactive approval / glance / ask / review / auth-retry cards (12 §5.1).
 
-use nsh_core::prelude::*;
+use nsh_core::{platform::Os, prelude::*};
 use ut_client::app_state::{
     WaitingFilter, format_approval_status, format_deadline_countdown, format_identity,
     format_review_verdict, format_waiting_kind,
@@ -1015,31 +1015,39 @@ pub(crate) fn thread_inline_waiting_strip(store: AppStore) -> impl IntoElement {
                         let aid = appr.get_untracked().id;
                         let outbox_id = appr.get_untracked().outbox_id;
                         let btn_id = format!("inline-appr-{}", aid.0);
+                        let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
                         view()
                             .flex_row()
                             .items_center()
                             .gap_2()
-                            .child(pill_badge(
-                                move || {
-                                    appr.with(|a| {
-                                        SharedString::from(format!("待处理：{}", a.title))
-                                    })
-                                },
-                                true,
-                            ))
-                            .child(action_button(
-                                &btn_id,
-                                "处理",
-                                false,
-                                || false,
-                                move || {
-                                    if let Some(ob_id) = outbox_id.clone() {
-                                        store.open_outbox_inspector(ob_id);
-                                    } else {
-                                        store.open_approval_inspector(aid.clone());
-                                    }
-                                },
-                            ))
+                            .style_when(is_mobile, |s| s.w_full().min_w(px(0.0)).justify_between())
+                            .child(
+                                view()
+                                    .style_when(is_mobile, |s| s.flex_1().min_w(px(0.0)))
+                                    .child(pill_badge(
+                                        move || {
+                                            appr.with(|a| {
+                                                SharedString::from(format!("待处理：{}", a.title))
+                                            })
+                                        },
+                                        true,
+                                    )),
+                            )
+                            .child(
+                                view().flex_shrink_0().child(action_button(
+                                    &btn_id,
+                                    "处理",
+                                    false,
+                                    || false,
+                                    move || {
+                                        if let Some(ob_id) = outbox_id.clone() {
+                                            store.open_outbox_inspector(ob_id);
+                                        } else {
+                                            store.open_approval_inspector(aid.clone());
+                                        }
+                                    },
+                                )),
+                            )
                     },
                 ))
         },

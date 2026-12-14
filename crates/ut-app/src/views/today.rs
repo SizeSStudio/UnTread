@@ -3,7 +3,7 @@
 //! `早报`, the `项目` board (`需关注 | 今日有动静 | 全部项目 | 按分组`, 7-day activity), and
 //! `未归项事件` with inline `归入项目`. Intentionally no chat composer; items open in the `活页`.
 
-use nsh_core::prelude::*;
+use nsh_core::{platform::Os, prelude::*};
 use ut_client::app_state::{
     ApprovalQueueGroup, DesktopAppState, InspectorState, ProjectMode, ProjectSignal, SeatModalTab,
     TodayProjectTab, UNGROUPED_PROJECT_LABEL, civil_from_days, event_distinct_summary,
@@ -673,16 +673,21 @@ fn decision_band(store: AppStore) -> impl IntoElement {
     });
     let total = computed(move || waiting_items.with(Vec::len) + failed.with(Vec::len));
 
+    let is_android = cfg!(target_os = "android") || os() == Os::Android;
     let head = band_head(
         "待你定夺",
         Some(total),
         view()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .gap_2()
-            .child(eyebrow_text(
-                "点开在右侧活页核对，可让 AI 改稿，确认后亲手发出",
-            ))
+            .style_when(is_android, |s| s.w_full().min_w(px(0.0)))
+            .child(eyebrow_text(if is_android {
+                "点开在活页核对，可让 AI 改稿，确认后亲手发出"
+            } else {
+                "点开在右侧活页核对，可让 AI 改稿，确认后亲手发出"
+            }))
             .child(quiet_button(
                 "nav-waiting",
                 "分类队列",
@@ -1022,7 +1027,12 @@ const BOARD_SPARK_W: f32 = 64.0;
 /// Quiet column header above the board (`项目 · 分组 | 现状 | 卡点 | 近 7 天`); `现状` and `卡点`
 /// drop out while the `活页` narrows the board, as their cells do.
 fn board_head(store: AppStore) -> impl IntoElement {
-    let narrow = computed(move || store.read(|app| app.inspector.is_some()));
+    let narrow = computed(move || {
+        cfg!(target_os = "android")
+            || os() == Os::Android
+            || (store.stage_width.get() > 0.0 && store.stage_width.get() < 640.0)
+            || store.read(|app| app.inspector.is_some())
+    });
     let head = |label: &'static str| {
         text(label)
             .text_xs()
@@ -1097,7 +1107,12 @@ fn project_board_row(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
         computed(move || store.read(|app| app.latest_blocker_for_project(&pid_blk).cloned()));
     let dot_id = format!("today-dot-{}", pid.0);
     // With the `活页` open the board is narrow: drop the status line and blocker, shrink the name.
-    let narrow = computed(move || store.read(|app| app.inspector.is_some()));
+    let narrow = computed(move || {
+        cfg!(target_os = "android")
+            || os() == Os::Android
+            || (store.stage_width.get() > 0.0 && store.stage_width.get() < 640.0)
+            || store.read(|app| app.inspector.is_some())
+    });
 
     clickable_row(
         &row_id,

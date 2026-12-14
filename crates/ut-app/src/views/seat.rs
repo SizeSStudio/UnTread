@@ -121,8 +121,10 @@ pub(crate) fn seat_panel(store: AppStore, embedded: bool) -> impl IntoElement {
                             .child(
                                 view()
                                     .flex_row()
+                                    .flex_wrap()
                                     .items_center()
                                     .justify_between()
+                                    .gap_2()
                                     .child(
                                         text(move || {
                                             store.read(|app| {

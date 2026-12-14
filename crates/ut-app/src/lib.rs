@@ -3,6 +3,7 @@
 //! All nsh components go through `ui` (thin wrappers, stable ids); state lives in `ut_client`.
 
 mod ffi;
+mod mobile;
 mod store;
 pub mod ui;
 mod views;
@@ -14,7 +15,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
 
-use nsh_core::{element::desktop::window as app_window, prelude::*};
+use nsh_core::{element::desktop::window as app_window, platform::Os, prelude::*};
 
 static DISABLE_OS_BROWSER_SPAWN: AtomicBool = AtomicBool::new(false);
 static HOTKEY_FOCUS_GEN: AtomicU64 = AtomicU64::new(0);
@@ -114,16 +115,21 @@ fn native(registry: &mut Registry) {
     registry.register::<App>();
 }
 
-/// Root desktop component declared in `nsh.json` (`"root": "App"`).
+/// Root component declared in `nsh.json` (`"root": "App"`).
 ///
+/// Renders the mobile-first shell on Android (`12 §5.2`) and the desktop window workbench elsewhere.
 /// Demo simulation buttons remain hidden unless `UT_DEMO_CONTROLS=1` is set in the environment.
 #[component]
 pub fn App() -> impl IntoElement {
     let show_demo = std::env::var_os("UT_DEMO_CONTROLS").is_some();
+    if cfg!(target_os = "android") || os() == Os::Android {
+        return mobile::mobile_shell(show_demo).into_element();
+    }
     app_window()
         .id("main")
         .title("UnTread")
         .content(move || workbench::workbench(show_demo))
+        .into_element()
 }
 
 /// Test/debug root with demo simulation buttons enabled behind the explicit demo switch.

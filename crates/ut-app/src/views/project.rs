@@ -9,7 +9,7 @@
 //! The old `档案 | 线程 | 发件箱 | 动作` tab bar is gone: outbox review lives in the `活页`, actions
 //! in a compact header strip, and threads in the sidebar.
 
-use nsh_core::{element::PasteEvent, keymap::When, prelude::*};
+use nsh_core::{element::PasteEvent, keymap::When, platform::Os, prelude::*};
 use ut_client::app_state::{
     DesktopAppState, DesktopRoute, DossierComposerMode, InspectorState, NOTE_CATEGORIES,
     ProjectMode, ProjectTimelineFilter, TimelineDayGroup, UNGROUPED_PROJECT_LABEL, civil_from_days,
@@ -75,14 +75,14 @@ fn group_label(p: &ProjectView) -> String {
 
 /// Header bar shared by dossier and thread workbench (`dir-a-header`).
 fn header_bar(left: impl IntoElement, right: impl IntoElement) -> impl IntoElement {
+    let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
     view()
         .test_id("route-header")
         .flex_row()
         .items_center()
         .justify_between()
-        .gap_3()
-        .px_5()
-        .h(px(48.0))
+        .style_when(is_mobile, |s| s.flex_wrap().gap_2().px_3().py_1p5().min_h(px(44.0)))
+        .style_when(!is_mobile, |s| s.gap_3().px_5().h(px(48.0)))
         .flex_shrink_0()
         .border_b_1()
         .border_color(ui::border_color)
@@ -174,9 +174,10 @@ fn dossier_header(store: AppStore) -> impl IntoElement {
         );
     let right = view()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .gap_1()
-        .child(view().flex_row().items_center().gap_0p5().child(each(
+        .child(view().flex_row().flex_wrap().items_center().gap_0p5().child(each(
             actions,
             |a: &ActionView| a.id.0.clone(),
             move |act, _| {
@@ -1751,6 +1752,8 @@ fn dossier_composer(store: AppStore) -> impl IntoElement {
 
     let spawn_mode = move || mode.get() == DossierComposerMode::SpawnThread;
     let left = view()
+        .w_full()
+        .min_w(px(0.0))
         .flex_row()
         .flex_wrap()
         .items_center()
@@ -1808,6 +1811,7 @@ fn dossier_composer(store: AppStore) -> impl IntoElement {
         .child(when(spawn_mode, move || {
             view()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap_1()
                 .pl_1p5()
@@ -1962,46 +1966,58 @@ fn thread_workbench_view(store: AppStore) -> impl IntoElement {
                 .is_some_and(|t| app.can_toggle_thread_archive(t))
         })
     });
+    let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
     let left = view()
         .flex_row()
         .items_center()
         .gap_2()
-        .flex_1()
+        .style_when(is_mobile, |s| s.flex_wrap())
+        .style_when(!is_mobile, |s| s.flex_1())
         .min_w(px(0.0))
-        .child(quiet_button(
-            "thread-crumb-project",
+        .child(when(
+            move || !is_mobile,
             move || {
-                store.read(|app| {
-                    SharedString::from(
-                        app.active_project()
-                            .map(|p| p.name.clone())
-                            .unwrap_or_else(|| "项目".to_owned()),
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .min_w(px(0.0))
+                    .child(quiet_button(
+                        "thread-crumb-project",
+                        move || {
+                            store.read(|app| {
+                                SharedString::from(
+                                    app.active_project()
+                                        .map(|p| p.name.clone())
+                                        .unwrap_or_else(|| "项目".to_owned()),
+                                )
+                            })
+                        },
+                        || false,
+                        || false,
+                        move || store.set_project_mode(ProjectMode::Dossier),
+                    ))
+                    .child(crumb_sep())
+                    .child(
+                        text(move || {
+                            store.read(|app| {
+                                SharedString::from(
+                                    app.active_thread()
+                                        .map(|t| t.title.clone().unwrap_or_else(|| t.id.0.clone()))
+                                        .unwrap_or_default(),
+                                )
+                            })
+                        })
+                        .test_id("thread-crumb-title")
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .number_of_lines(1)
+                        .text_color(ui::fg),
                     )
-                })
             },
-            || false,
-            || false,
-            move || store.set_project_mode(ProjectMode::Dossier),
         ))
-        .child(crumb_sep())
-        .child(
-            text(move || {
-                store.read(|app| {
-                    SharedString::from(
-                        app.active_thread()
-                            .map(|t| t.title.clone().unwrap_or_else(|| t.id.0.clone()))
-                            .unwrap_or_default(),
-                    )
-                })
-            })
-            .test_id("thread-crumb-title")
-            .flex_shrink(1.0)
-            .min_w(px(0.0))
-            .text_sm()
-            .font_weight(FontWeight::SEMIBOLD)
-            .number_of_lines(1)
-            .text_color(ui::fg),
-        )
         .child(when(
             move || is_archived.get(),
             || pill_badge("已归档", false),
@@ -2027,6 +2043,7 @@ fn thread_workbench_view(store: AppStore) -> impl IntoElement {
         ));
     let right = view()
         .flex_row()
+        .style_when(is_mobile, |s| s.flex_wrap())
         .items_center()
         .gap_1()
         .flex_shrink_0()

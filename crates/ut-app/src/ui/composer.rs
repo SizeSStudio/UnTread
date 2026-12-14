@@ -8,6 +8,7 @@
 use nsh_base::{input, theme};
 use nsh_core::{
     element::{Composition, PasteBehavior, PasteEvent, SubmitBehavior},
+    platform::Os,
     prelude::*,
 };
 use ut_client::workbench::AttachmentMeta;
@@ -98,6 +99,7 @@ pub fn glass_capsule(
     left_bar: impl IntoElement,
     right_bar: impl IntoElement,
 ) -> impl IntoElement {
+    let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
     view()
         .test_id(test_id)
         .w_full()
@@ -117,6 +119,7 @@ pub fn glass_capsule(
             view()
                 .test_id(&format!("{test_id}-bar"))
                 .flex_row()
+                .style_when(is_mobile, |s| s.flex_wrap())
                 .items_center()
                 .justify_between()
                 .gap_2()
@@ -124,9 +127,10 @@ pub fn glass_capsule(
                 .child(
                     view()
                         .flex_row()
+                        .style_when(is_mobile, |s| s.w_full().flex_wrap())
+                        .style_when(!is_mobile, |s| s.flex_1())
                         .items_center()
                         .gap_1()
-                        .flex_1()
                         .min_w(px(0.0))
                         .child(left_bar),
                 )

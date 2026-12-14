@@ -42,7 +42,11 @@ impl PairedProfileStore {
             std::env::var_os("HOME")
                 .map(|h| PathBuf::from(h).join("Library/Application Support/UnTread/desktop"))
         }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        #[cfg(target_os = "android")]
+        {
+            crate::ffi::android_app_files_dir().map(|d| d.join("untread"))
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "android")))]
         {
             std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/ut/desktop"))
         }

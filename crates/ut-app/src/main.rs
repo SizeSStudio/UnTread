@@ -263,4 +263,6 @@ mod tests {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-compile_error!("Run this binary on macOS, Windows or Linux; Android uses embed-android in S2.");
+compile_error!(
+    "Desktop binary runs on macOS, Windows or Linux; Android builds the `ut-app` lib via `nsh package --target android`."
+);
