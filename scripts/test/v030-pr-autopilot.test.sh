@@ -63,7 +63,7 @@ AUTOPILOT_TEST_FIXTURES="$TMP/fixtures" PATH="$TMP/stub:$PATH" \
     bash "$AUTOPILOT" --watch 101 --repo "$REPO_DIR" --state-file "$TMP/state.json" >/dev/null
 grep -q '^MERGED:101$' "$TMP/fixtures/merged.log"
 
-# 2. Sensitive PR (touches outbox approval gate) -> HOLD_SENSITIVE (exit 20), NOT merged
+# 2. PR touching outbox/CLAUDE.md targeting refactor/rust-v030 -> auto-merged once CI is green (no sensitive-file gate)
 cat > "$TMP/fixtures/pr-102.json" <<'EOF'
 {
   "number": 102,
@@ -75,17 +75,37 @@ cat > "$TMP/fixtures/pr-102.json" <<'EOF'
   "mergeable": "MERGEABLE",
   "title": "fix(ut-hub): outbox policy",
   "labels": [],
-  "files": [{"path": "crates/ut-hub/src/outbox/send.rs"}],
+  "files": [{"path": "crates/ut-hub/src/outbox/send.rs"}, {"path": "CLAUDE.md"}],
+  "statusCheckRollup": [{"name": "rust", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+}
+EOF
+AUTOPILOT_TEST_FIXTURES="$TMP/fixtures" PATH="$TMP/stub:$PATH" \
+    bash "$AUTOPILOT" --watch 102 --repo "$REPO_DIR" --state-file "$TMP/state.json" >/dev/null
+grep -q '^MERGED:102$' "$TMP/fixtures/merged.log"
+
+# 2b. PR explicitly labeled `hold` -> HOLD (exit 20), NOT merged
+cat > "$TMP/fixtures/pr-105.json" <<'EOF'
+{
+  "number": 105,
+  "state": "OPEN",
+  "isDraft": false,
+  "baseRefName": "refactor/rust-v030",
+  "headRefName": "wip/manual",
+  "headRefOid": "eeee5555",
+  "mergeable": "MERGEABLE",
+  "title": "wip: manual merge",
+  "labels": [{"name": "hold"}],
+  "files": [{"path": "crates/ut-app/src/views/project.rs"}],
   "statusCheckRollup": [{"name": "rust", "status": "COMPLETED", "conclusion": "SUCCESS"}]
 }
 EOF
 rc=0
 AUTOPILOT_TEST_FIXTURES="$TMP/fixtures" PATH="$TMP/stub:$PATH" \
-    bash "$AUTOPILOT" --watch 102 --repo "$REPO_DIR" --state-file "$TMP/state.json" >/dev/null || rc=$?
-[ "$rc" -eq 20 ] || { echo "expected exit 20 for sensitive PR, got $rc" >&2; exit 1; }
-! grep -q '^MERGED:102$' "$TMP/fixtures/merged.log"
+    bash "$AUTOPILOT" --watch 105 --repo "$REPO_DIR" --state-file "$TMP/state.json" >/dev/null || rc=$?
+[ "$rc" -eq 20 ] || { echo "expected exit 20 for hold-labeled PR, got $rc" >&2; exit 1; }
+! grep -q '^MERGED:105$' "$TMP/fixtures/merged.log"
 
-# 3. PR targeting main -> HOLD_SENSITIVE (exit 20), NOT merged
+# 3. PR targeting main -> HOLD (exit 20), NOT merged
 cat > "$TMP/fixtures/pr-103.json" <<'EOF'
 {
   "number": 103,
@@ -130,26 +150,29 @@ out=$(AUTOPILOT_TEST_FIXTURES="$TMP/fixtures" PATH="$TMP/stub:$PATH" \
 [ "$rc" -eq 10 ] || { echo "expected exit 10 for failing CI, got $rc" >&2; exit 1; }
 printf '%s' "$out" | grep -q 'large_enum_variant'
 
-# 5. Sweep merges #101, holds #102, reports #104 once, and second sweep is silent on #102/#104
+# 5. Sweep merges #101 and #102, holds #105, reports #104 once, and second sweep is silent on #105/#104
 rm -f "$TMP/fixtures/merged.log" "$TMP/state.json"
 cat > "$TMP/fixtures/list.json" <<'EOF'
 [
   {"number": 101, "isDraft": false, "createdAt": "2026-12-14T01:00:00Z"},
   {"number": 102, "isDraft": false, "createdAt": "2026-12-14T02:00:00Z"},
+  {"number": 105, "isDraft": false, "createdAt": "2026-12-14T02:30:00Z"},
   {"number": 104, "isDraft": false, "createdAt": "2026-12-14T03:00:00Z"}
 ]
 EOF
 out1=$(AUTOPILOT_TEST_FIXTURES="$TMP/fixtures" PATH="$TMP/stub:$PATH" \
     bash "$AUTOPILOT" --sweep --repo "$REPO_DIR" --state-file "$TMP/state.json")
 printf '%s' "$out1" | grep -q 'SWEEP:MERGE.*#101'
-printf '%s' "$out1" | grep -q 'SWEEP:HOLD.*#102'
+printf '%s' "$out1" | grep -q 'SWEEP:MERGE.*#102'
+printf '%s' "$out1" | grep -q 'SWEEP:HOLD.*#105'
 printf '%s' "$out1" | grep -q 'SWEEP:FAIL.*#104'
 grep -q '^MERGED:101$' "$TMP/fixtures/merged.log"
+grep -q '^MERGED:102$' "$TMP/fixtures/merged.log"
 
-# Second sweep with #101 gone -> #102 and #104 deduped (silent)
+# Second sweep with #101/#102 gone -> #105 and #104 deduped (silent)
 cat > "$TMP/fixtures/list.json" <<'EOF'
 [
-  {"number": 102, "isDraft": false, "createdAt": "2026-12-14T02:00:00Z"},
+  {"number": 105, "isDraft": false, "createdAt": "2026-12-14T02:30:00Z"},
   {"number": 104, "isDraft": false, "createdAt": "2026-12-14T03:00:00Z"}
 ]
 EOF

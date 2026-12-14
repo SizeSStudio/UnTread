@@ -2,21 +2,20 @@
 # Agile PR autopilot for UnTread v0.30 (`refactor/rust-v030`).
 #
 # Modes:
-#   --watch <PR>             Watch CI for one PR; auto squash-merge if non-sensitive & green;
-#                            exit 10 with failing log tail on CI failure; exit 20 if sensitive.
+#   --watch <PR>             Watch CI for one PR; auto squash-merge once CI is green & mergeable;
+#                            exit 10 with failing log tail on CI failure; exit 20 if held.
 #   --sweep                  Scan all open non-draft PRs targeting refactor/rust-v030 (oldest first),
-#                            auto squash-merge green non-sensitive PRs, report red/conflicting/sensitive
-#                            PRs (deduped per head_sha).
+#                            auto squash-merge green PRs, report red/conflicting/held PRs
+#                            (deduped per head_sha).
 #   --sync-local             If local ~/.local/share/ut-rs/bin/COMMIT lags origin/refactor/rust-v030,
 #                            build release binaries in a clean detached worktree and install via
 #                            scripts/install-local-v030.sh (stable macOS cert signing + rollback).
 #   --install-launchagent    Install a 5-min macOS LaunchAgent running `--sweep` (zero LLM cost).
 #   --uninstall-launchagent  Unload and remove the LaunchAgent.
 #
-# Hard safety gate (never auto-merged, exits 20 / reports HOLD):
+# Remaining merge guards (exit 20 / HOLD; sensitive-path blocking removed per owner decision 2026-12-14):
 #   - Any PR whose base branch is not `refactor/rust-v030` (never touches `main`).
-#   - Draft PRs or PRs labeled `hold`, `do-not-merge`, or `manual-merge`.
-#   - Any PR touching sensitive security/auth/approval/policy/deploy/workflow/rule paths.
+#   - Draft PRs or PRs explicitly labeled `hold`, `do-not-merge`, or `manual-merge`.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -136,19 +135,6 @@ import json, re, sys
 base_expected = sys.argv[1]
 pr = json.load(sys.stdin)
 
-SENSITIVE_PATTERNS = [
-    (re.compile(r"^deploy/"), "deploy/"),
-    (re.compile(r"^\.github/workflows/"), ".github/workflows/"),
-    (re.compile(r"^(CLAUDE|AGENTS)\.md$"), "repo rules"),
-    (re.compile(r"^crates/ut-hub/src/api/(keys|auth)"), "hub auth/keys"),
-    (re.compile(r"^crates/ut-hub/src/outbox/"), "outbox approval gate"),
-    (re.compile(r"^crates/ut-hub/src/mcp/policy"), "mcp policy"),
-    (re.compile(r"^crates/ut-hub/src/config/roles"), "roles/permissions"),
-    (re.compile(r"^crates/ut-protocol/src/(api/policy|noise|auth)"), "protocol policy/auth"),
-    (re.compile(r"^crates/ut-client/src/(keystore|pairing)"), "client keystore/pairing"),
-    (re.compile(r"^scripts/(leak-guard|check-migrations-frozen|v030-pr-autopilot)\.sh$"), "gate script"),
-]
-
 HOLD_LABELS = {"hold", "do-not-merge", "manual-merge"}
 
 def emit(**kw):
@@ -165,7 +151,6 @@ base = pr.get("baseRefName", "")
 is_draft = bool(pr.get("isDraft", False))
 mergeable = pr.get("mergeable", "UNKNOWN")
 labels = {str(l.get("name", "")).lower() for l in (pr.get("labels") or [])}
-files = [str(f.get("path", "")) for f in (pr.get("files") or [])]
 checks = pr.get("statusCheckRollup") or []
 
 base_out = dict(PR=num, SHA=sha, BRANCH=branch, TITLE=title, FAILED_RUN_ID="", FAILED_JOB_ID="", FAILED_JOB_NAME="")
@@ -185,14 +170,6 @@ if is_draft:
 held = sorted(labels & HOLD_LABELS)
 if held:
     reasons.append("labels=" + ",".join(held))
-sens_hits = []
-for path in files:
-    for pat, tag in SENSITIVE_PATTERNS:
-        if pat.search(path):
-            sens_hits.append(f"{path} ({tag})")
-            break
-if sens_hits:
-    reasons.append("sensitive files: " + ", ".join(sens_hits[:5]))
 
 if reasons:
     emit(VERDICT="HOLD_SENSITIVE", REASON="; ".join(reasons), **base_out)

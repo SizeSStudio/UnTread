@@ -19,8 +19,8 @@
 ## 流程
 
 - 每个改动一个分支、一个 PR，squash 合并；不直接推集成分支或受保护的 `main`。
-- PR 描述写清动了什么、对应 12 的哪一节/哪一波、怎么验证的。动到闸门、审批、鉴权、设备配对和权限、控制台入口、`deploy/`、`.github/workflows/` 或规则文件的，在描述开头单独标出来并等用户合并。
-- **v0.30 敏捷迭代闭环**（2026-12-14 用户拍板）：面向 `refactor/rust-v030` 的非上述敏感类 PR，提完 PR 后立即运行 `bash scripts/v030-pr-autopilot.sh --watch <PR>`——CI 红了自动拉失败日志就地修推（单条 PR 最多自动修 2 轮），门禁全绿且通过敏感路径硬门禁后自动 squash 合入 `refactor/rust-v030`。敏感类 PR、S1 切换和合回 `main` 的 PR 一律拦下等用户合并。
+- PR 描述写清动了什么、对应 12 的哪一节/哪一波、怎么验证的。
+- **v0.30 敏捷迭代闭环**（2026-12-14 用户拍板，取消 `refactor/rust-v030` 敏感文件路径门禁）：面向 `refactor/rust-v030` 的非 Draft、无 `hold`/`do-not-merge`/`manual-merge` 标签的 PR，提完 PR 后立即运行 `bash scripts/v030-pr-autopilot.sh --watch <PR>`——CI 红了自动拉失败日志就地修推（单条 PR 最多自动修 2 轮），门禁全绿且无冲突后直接自动 squash 合入 `refactor/rust-v030`。S1 切换和合回 `main` 的 PR 仍拦下等用户合并。
 - 门禁：
   - Rust：推送前先对改动 crate 跑 `cargo clippy --workspace --all-targets -- -D warnings` 与对应 `cargo test`，避免低级 lint 打红 CI；全量门禁为 `cargo check --workspace --all-targets`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`；
   - `bash scripts/leak-guard.sh`；动到 TS 时同跑 `npm test`、`npm run import-check`、`npm run protocol-check`；
