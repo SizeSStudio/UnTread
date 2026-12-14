@@ -2170,11 +2170,23 @@
           "type": "object"
         },
         {
-          "description": "把一个目录加成项目；目录在哪台节点上由 `node` 指。",
+          "description": "把一个目录加成项目；目录在哪台节点上由 `node` 指。`name`/`group`/`summary` 可选覆盖默认推导。",
           "properties": {
             "cmd": {
               "const": "project_add",
               "type": "string"
+            },
+            "group": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "node": {
               "anyOf": [
@@ -2188,6 +2200,12 @@
             },
             "path": {
               "type": "string"
+            },
+            "summary": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [

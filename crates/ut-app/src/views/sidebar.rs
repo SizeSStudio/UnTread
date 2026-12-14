@@ -927,10 +927,10 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                                 .child(icon_button(
                                     "add-project-btn",
                                     Icon::Plus,
-                                    "添加项目目录",
+                                    "新建项目",
                                     || false,
-                                    || false,
-                                    move || store.pick_and_add_project(),
+                                    move || store.read(|app| app.is_unpaired()),
+                                    move || store.open_create_project_modal(None),
                                 )),
                         ),
                 )
@@ -978,8 +978,10 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                                 move |group_sig, _| {
                                     let group_name = group_sig.get_untracked().0;
                                     let g_toggle_id = format!("group-toggle-{group_name}");
+                                    let g_add_id = format!("group-add-project-{group_name}");
                                     let g_check = group_name.clone();
                                     let g_press = group_name.clone();
+                                    let g_add_target = group_name.clone();
                                     let g_label = group_name.clone();
 
                                     let is_collapsed = computed(move || {
@@ -1003,80 +1005,131 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
 
                                     view()
                                         .gap_0p5()
-                                        .child(clickable_row(
-                                            &g_toggle_id,
-                                            || false,
-                                            move || store.toggle_group_collapsed(g_press.clone()),
+                                        .child(
                                             view()
                                                 .flex_row()
                                                 .items_center()
-                                                .justify_between()
-                                                .px_1p5()
-                                                .py_1()
+                                                .gap_0p5()
                                                 .child(
-                                                    view()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap_1()
-                                                        .child(when(
-                                                            move || is_collapsed.get(),
-                                                            || {
-                                                                icon(
-                                                                    Icon::ChevronRight,
-                                                                    10.0,
-                                                                    ui::muted_fg,
+                                                    view().flex_1().min_w(px(0.0)).child(
+                                                        clickable_row(
+                                                            &g_toggle_id,
+                                                            || false,
+                                                            move || {
+                                                                store.toggle_group_collapsed(
+                                                                    g_press.clone(),
                                                                 )
                                                             },
-                                                        ))
-                                                        .child(when(
-                                                            move || !is_collapsed.get(),
-                                                            || {
-                                                                icon(
-                                                                    Icon::ChevronDown,
-                                                                    10.0,
-                                                                    ui::muted_fg,
+                                                            view()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .px_1p5()
+                                                                .py_1()
+                                                                .child(
+                                                                    view()
+                                                                        .flex_row()
+                                                                        .items_center()
+                                                                        .gap_1()
+                                                                        .child(when(
+                                                                            move || {
+                                                                                is_collapsed.get()
+                                                                            },
+                                                                            || {
+                                                                                icon(
+                                                                                    Icon::ChevronRight,
+                                                                                    10.0,
+                                                                                    ui::muted_fg,
+                                                                                )
+                                                                            },
+                                                                        ))
+                                                                        .child(when(
+                                                                            move || {
+                                                                                !is_collapsed.get()
+                                                                            },
+                                                                            || {
+                                                                                icon(
+                                                                                    Icon::ChevronDown,
+                                                                                    10.0,
+                                                                                    ui::muted_fg,
+                                                                                )
+                                                                            },
+                                                                        ))
+                                                                        .child(
+                                                                            text(g_label)
+                                                                                .text_xs()
+                                                                                .font_weight(
+                                                                                    FontWeight::MEDIUM,
+                                                                                )
+                                                                                .text_color(
+                                                                                    ui::muted_fg,
+                                                                                ),
+                                                                        ),
                                                                 )
-                                                            },
-                                                        ))
-                                                        .child(
-                                                            text(g_label)
-                                                                .text_xs()
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(ui::muted_fg),
+                                                                .child(
+                                                                    view()
+                                                                        .flex_row()
+                                                                        .items_center()
+                                                                        .gap_1p5()
+                                                                        .child(when(
+                                                                            move || {
+                                                                                is_collapsed.get()
+                                                                                    && group_unread
+                                                                                        .get()
+                                                                                        > 0
+                                                                            },
+                                                                            move || {
+                                                                                let guid =
+                                                                                    group_unread_id
+                                                                                        .clone();
+                                                                                unread_count_badge(
+                                                                                    &guid,
+                                                                                    move || {
+                                                                                        SharedString::from(
+                                                                                            format!(
+                                                                                                "{}",
+                                                                                                group_unread
+                                                                                                    .get()
+                                                                                            ),
+                                                                                        )
+                                                                                    },
+                                                                                )
+                                                                            },
+                                                                        ))
+                                                                        .child(
+                                                                            text(move || {
+                                                                                SharedString::from(
+                                                                                    format!(
+                                                                                        "{}",
+                                                                                        proj_list
+                                                                                            .with(
+                                                                                                Vec::len
+                                                                                            )
+                                                                                    ),
+                                                                                )
+                                                                            })
+                                                                            .text_xs()
+                                                                            .text_color(
+                                                                                ui::muted_fg,
+                                                                            ),
+                                                                        ),
+                                                                ),
                                                         ),
+                                                    ),
                                                 )
-                                                .child(
-                                                    view()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap_1p5()
-                                                        .child(when(
-                                                            move || {
-                                                                is_collapsed.get()
-                                                                    && group_unread.get() > 0
-                                                            },
-                                                            move || {
-                                                                let guid = group_unread_id.clone();
-                                                                unread_count_badge(&guid, move || {
-                                                                    SharedString::from(format!(
-                                                                        "{}",
-                                                                        group_unread.get()
-                                                                    ))
-                                                                })
-                                                            },
+                                                .child(icon_button(
+                                                    &g_add_id,
+                                                    Icon::Plus,
+                                                    "在此分组下新建项目",
+                                                    || false,
+                                                    move || store.read(|app| app.is_unpaired()),
+                                                    move || {
+                                                        store.open_create_project_modal(Some(
+                                                            g_add_target.clone(),
                                                         ))
-                                                        .child(
-                                                            text(move || {
-                                                                SharedString::from(format!(
-                                                                    "{}",
-                                                                    proj_list.with(Vec::len)
-                                                                ))
-                                                            })
-                                                            .text_xs()
-                                                            .text_color(ui::muted_fg),
-                                                        ),
-                                                ),
-                                        ))
+                                                    },
+                                                )),
+                                        )
                                         .child(when(
                                             move || !is_collapsed.get(),
                                             move || {

@@ -114,6 +114,7 @@ impl DesktopAppState {
             running_popover_open: false,
             seat_modal_open: false,
             seat_modal_tab: SeatModalTab::default(),
+            create_project_modal: CreateProjectModalState::default(),
             today_board_tab: TodayProjectTab::Attention,
             today_briefing: None,
             briefing_refreshing: false,
@@ -904,6 +905,7 @@ impl DesktopAppState {
     pub fn close_command_palette(&mut self) {
         self.command_palette_open = false;
         self.command_palette_query.clear();
+        self.create_project_modal = CreateProjectModalState::default();
         self.command_palette_selected = 0;
         self.clear_kb_search();
     }
@@ -2375,6 +2377,7 @@ impl DesktopAppState {
         self.running_popover_open = false;
         self.command_palette_open = false;
         self.command_palette_query.clear();
+        self.create_project_modal = CreateProjectModalState::default();
         self.clear_kb_search();
         self.today_briefing = None;
         self.briefing_refreshing = false;
@@ -2722,15 +2725,193 @@ impl DesktopAppState {
         self.confirming_action = None;
     }
 
+    /// Opens the centered `新建项目` modal, optionally pre-filled with a sidebar group.
+    pub fn open_create_project_modal(&mut self, initial_group: Option<String>) {
+        self.running_popover_open = false;
+        self.command_palette_open = false;
+        self.seat_modal_open = false;
+        let normalized = initial_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|g| !g.is_empty() && *g != UNGROUPED_PROJECT_LABEL)
+            .map(str::to_owned);
+        self.create_project_modal = CreateProjectModalState {
+            open: true,
+            group: normalized,
+            ..CreateProjectModalState::default()
+        };
+    }
+
+    /// Closes the centered `新建项目` modal.
+    pub fn close_create_project_modal(&mut self) {
+        self.create_project_modal = CreateProjectModalState::default();
+    }
+
+    pub fn set_create_project_name(&mut self, name: String) {
+        self.create_project_modal.name = name;
+        self.create_project_modal.error = None;
+    }
+
+    pub fn set_create_project_group(&mut self, group: Option<String>) {
+        self.create_project_modal.creating_new_group = false;
+        self.create_project_modal.new_group_name.clear();
+        self.create_project_modal.group = group
+            .as_deref()
+            .map(str::trim)
+            .filter(|g| !g.is_empty() && *g != UNGROUPED_PROJECT_LABEL)
+            .map(str::to_owned);
+        self.create_project_modal.error = None;
+    }
+
+    pub fn begin_create_project_new_group(&mut self) {
+        self.create_project_modal.creating_new_group = true;
+        self.create_project_modal.error = None;
+    }
+
+    pub fn set_create_project_new_group_name(&mut self, name: String) {
+        self.create_project_modal.new_group_name = name;
+        self.create_project_modal.error = None;
+    }
+
+    pub fn set_create_project_path(&mut self, path: String) {
+        let trimmed = path.trim();
+        if self.create_project_modal.name.trim().is_empty()
+            && !trimmed.is_empty()
+            && let Some(base) = trimmed.rsplit(['/', '\\']).find(|s| !s.is_empty())
+        {
+            self.create_project_modal.name = base.to_owned();
+        }
+        self.create_project_modal.path = path;
+        self.create_project_modal.error = None;
+    }
+
+    pub fn set_create_project_summary(&mut self, summary: String) {
+        self.create_project_modal.summary = summary;
+    }
+
+    /// Suggests a local directory for a newly created project when the user leaves the path blank.
+    /// Reuses the parent directory of existing projects in the same group when available (e.g.
+    /// `~/personal/<name>`), otherwise falls back to `$HOME/UnTreadProjects/<name>`.
+    pub fn suggested_project_dir(&self, name: &str, group: Option<&str>) -> String {
+        let folder = sanitize_project_folder_name(name);
+        let group_norm = group
+            .map(str::trim)
+            .filter(|g| !g.is_empty() && *g != UNGROUPED_PROJECT_LABEL);
+        if let Some(target_group) = group_norm {
+            for proj in self.session.store.projects.values() {
+                let same_group = proj
+                    .group
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|g| g == target_group);
+                if same_group
+                    && let Some(first_dir) = proj.dirs.first()
+                    && let Some(parent) = Path::new(&first_dir.path).parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    return parent.join(&folder).to_string_lossy().into_owned();
+                }
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            return Path::new(&home)
+                .join("UnTreadProjects")
+                .join(&folder)
+                .to_string_lossy()
+                .into_owned();
+        }
+        format!("/tmp/ut-projects/{folder}")
+    }
+
+    /// Validates and submits the centered `新建项目` modal, creating the local directory if needed
+    /// (in live mode) and issuing `Command::ProjectAdd` with explicit name, group and summary.
+    pub fn submit_create_project(&mut self) -> Option<ProjectId> {
+        if self.is_unpaired() {
+            self.create_project_modal.error = Some("本机尚未配对，无法创建项目".to_owned());
+            return None;
+        }
+        let raw_name = self.create_project_modal.name.trim().to_owned();
+        let raw_path = self.create_project_modal.path.trim().to_owned();
+        if raw_name.is_empty() && raw_path.is_empty() {
+            self.create_project_modal.error = Some("请填写项目名称，或选择一个已有目录".to_owned());
+            return None;
+        }
+        let group = if self.create_project_modal.creating_new_group {
+            let g = self.create_project_modal.new_group_name.trim();
+            if g.is_empty() {
+                self.create_project_modal.error = Some("请输入新分组名称".to_owned());
+                return None;
+            }
+            Some(g.to_owned())
+        } else {
+            self.create_project_modal.group.clone()
+        };
+        let resolved_name = if raw_name.is_empty() {
+            raw_path
+                .rsplit(['/', '\\'])
+                .find(|s| !s.is_empty())
+                .unwrap_or("新项目")
+                .to_owned()
+        } else {
+            raw_name
+        };
+        let resolved_path = if raw_path.is_empty() {
+            self.suggested_project_dir(&resolved_name, group.as_deref())
+        } else {
+            expand_tilde_path(&raw_path)
+        };
+        if !self.is_demo_mode {
+            let dir = Path::new(&resolved_path);
+            if !dir.exists()
+                && let Err(err) = std::fs::create_dir_all(dir)
+            {
+                self.create_project_modal.error =
+                    Some(format!("无法创建工作目录（{resolved_path}）：{err}"));
+                return None;
+            }
+        }
+        let summary = {
+            let s = self.create_project_modal.summary.trim();
+            (!s.is_empty()).then(|| s.to_owned())
+        };
+        if let Some(g) = &group {
+            self.collapsed_groups.remove(g);
+        }
+        let before: HashSet<ProjectId> = self.session.store.projects.keys().cloned().collect();
+        let node = self.local_node_id.clone();
+        match self.session.send_command(Command::ProjectAdd {
+            path: resolved_path,
+            node,
+            name: Some(resolved_name),
+            group,
+            summary,
+        }) {
+            Ok(op_id) => {
+                self.pending_actions
+                    .insert(op_id, PendingWriteAction::OpenAddedProject);
+                self.create_project_modal = CreateProjectModalState::default();
+                self.poll_events();
+                self.active_project_id().filter(|pid| !before.contains(pid))
+            }
+            Err(err) => {
+                self.create_project_modal.error = Some(format!("发送创建命令失败：{err}"));
+                None
+            }
+        }
+    }
+
     /// Adds a local workspace directory as a new project (`Command::ProjectAdd`) bound to the
     /// local machine's node (never the remote seat holder).
     pub fn add_project_directory(&mut self, path: String) -> Option<ProjectId> {
         let before: HashSet<ProjectId> = self.session.store.projects.keys().cloned().collect();
         let node = self.local_node_id.clone();
-        if let Ok(op_id) = self
-            .session
-            .send_command(Command::ProjectAdd { path, node })
-        {
+        if let Ok(op_id) = self.session.send_command(Command::ProjectAdd {
+            path,
+            node,
+            name: None,
+            group: None,
+            summary: None,
+        }) {
             self.pending_actions
                 .insert(op_id, PendingWriteAction::OpenAddedProject);
             self.poll_events();
@@ -3141,4 +3322,38 @@ impl DesktopAppState {
         }
         true
     }
+}
+
+fn sanitize_project_folder_name(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = true;
+    for ch in raw.trim().chars() {
+        if out.chars().count() >= 48 {
+            break;
+        }
+        let is_cjk = matches!(ch as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF);
+        if ch.is_ascii_alphanumeric() || is_cjk {
+            out.push(ch);
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "new-project".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn expand_tilde_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+    {
+        return Path::new(&home).join(rest).to_string_lossy().into_owned();
+    }
+    trimmed.to_owned()
 }

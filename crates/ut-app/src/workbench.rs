@@ -4,8 +4,8 @@
 use nsh_core::{element::desktop::current_window, keymap::When, prelude::*};
 use ut_client::app_state::{
     DesktopRoute, KB_SEARCH_MIN_CHARS, PaletteItem, PaletteTarget, SeatModalTab, ToastTone,
-    format_kb_engine, format_kb_freshness, format_role_binding, format_role_name,
-    format_seat_badge,
+    UNGROUPED_PROJECT_LABEL, format_kb_engine, format_kb_freshness, format_role_binding,
+    format_role_name, format_seat_badge,
 };
 use ut_protocol::api::types::RoleName;
 use ut_protocol::api::views::KbHitView;
@@ -14,8 +14,9 @@ use crate::store::AppStore;
 use crate::ui::{
     self,
     controls::{
-        clickable_row, empty_state, eyebrow_text, filter_pill, focused_ime_input_field,
-        icon_button, pill_badge, quiet_button, section_label, status_dot,
+        MenuOption, action_button, clickable_row, empty_state, eyebrow_text, filter_pill,
+        focused_ime_input_field, icon_button, ime_input_field, menu_select, pill_badge,
+        quiet_button, section_label, status_dot,
     },
     dock::pane_divider,
     icons::Icon,
@@ -791,6 +792,287 @@ fn seat_modal_overlay(store: AppStore) -> impl IntoElement {
         )
 }
 
+/// Centered `新建项目` modal: create a new business line (auto-creating a local folder) or import
+/// an existing workspace directory, with optional group and summary.
+fn create_project_modal_overlay(store: AppStore) -> impl IntoElement {
+    const GROUP_PREFIX: &str = "group:";
+    const GROUP_NONE: &str = "none";
+    const GROUP_NEW: &str = "new";
+
+    let creating_new_group =
+        computed(move || store.read(|app| app.create_project_modal.creating_new_group));
+    let error = computed(move || store.read(|app| app.create_project_modal.error.clone()));
+
+    view()
+        .test_id("create-project-modal")
+        .absolute()
+        .inset(px(0.0))
+        .z_index(42)
+        .items_center()
+        .justify_center()
+        .px_6()
+        .py_8()
+        .child(
+            view()
+                .test_id("create-project-modal-backdrop")
+                .absolute()
+                .inset(px(0.0))
+                .bg(ui::backdrop_color)
+                .role(AccessibilityRole::Button)
+                .label("关闭新建项目弹窗")
+                .on_press(move || store.close_create_project_modal()),
+        )
+        .child(
+            view()
+                .test_id("create-project-modal-card")
+                .w_full()
+                .max_w(px(520.0))
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(ui::border_color)
+                .bg(ui::surface_bg)
+                .shadow_lg()
+                .overflow_hidden()
+                .on_press(|| {})
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .px_4()
+                        .h(px(48.0))
+                        .border_b_1()
+                        .border_color(ui::border_color)
+                        .child(
+                            text("新建项目")
+                                .test_id("create-project-modal-title")
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ui::fg),
+                        )
+                        .child(icon_button(
+                            "create-project-close-btn",
+                            Icon::Close,
+                            "关闭（Esc）",
+                            || false,
+                            || false,
+                            move || store.close_create_project_modal(),
+                        )),
+                )
+                .child(
+                    view()
+                        .p_4()
+                        .gap_3()
+                        .child(eyebrow_text(
+                            "直接填名称即可新建条线（自动建目录），也可以选已有代码目录导入",
+                        ))
+                        // 1. Project name
+                        .child(
+                            view()
+                                .gap_1()
+                                .child(section_label("项目名称"))
+                                .child(ime_input_field(
+                                    "create-project-name-input",
+                                    "例如：占卜玄学条线",
+                                    || false,
+                                    move || store.read(|app| app.create_project_modal.name.clone()),
+                                    move |v| store.set_create_project_name(v.to_owned()),
+                                    move |_| store.submit_create_project(),
+                                )),
+                        )
+                        // 2. Group selector
+                        .child(
+                            view()
+                                .gap_1()
+                                .child(section_label("所属分组"))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(menu_select(
+                                            "create-project-group-select",
+                                            "选择项目分组",
+                                            UNGROUPED_PROJECT_LABEL,
+                                            220.0,
+                                            move || {
+                                                let mut opts = Vec::new();
+                                                store.read(|app| {
+                                                    for (g, _) in app.grouped_projects() {
+                                                        if g != UNGROUPED_PROJECT_LABEL {
+                                                            opts.push(MenuOption::new(
+                                                                format!("{GROUP_PREFIX}{g}"),
+                                                                g,
+                                                            ));
+                                                        }
+                                                    }
+                                                });
+                                                opts.push(MenuOption::new(
+                                                    GROUP_NONE,
+                                                    UNGROUPED_PROJECT_LABEL,
+                                                ));
+                                                opts.push(MenuOption::new(GROUP_NEW, "新建分组…"));
+                                                opts
+                                            },
+                                            move || {
+                                                store.read(|app| {
+                                                    if app.create_project_modal.creating_new_group {
+                                                        Some(GROUP_NEW.to_owned())
+                                                    } else if let Some(g) =
+                                                        &app.create_project_modal.group
+                                                    {
+                                                        Some(format!("{GROUP_PREFIX}{g}"))
+                                                    } else {
+                                                        Some(GROUP_NONE.to_owned())
+                                                    }
+                                                })
+                                            },
+                                            || false,
+                                            move |v: &str| {
+                                                if v == GROUP_NEW {
+                                                    store.begin_create_project_new_group();
+                                                } else if v == GROUP_NONE {
+                                                    store.set_create_project_group(None);
+                                                } else if let Some(g) =
+                                                    v.strip_prefix(GROUP_PREFIX)
+                                                {
+                                                    store.set_create_project_group(Some(
+                                                        g.to_owned(),
+                                                    ));
+                                                }
+                                            },
+                                        ))
+                                        .child(when(
+                                            move || creating_new_group.get(),
+                                            move || {
+                                                view().flex_1().child(ime_input_field(
+                                                    "create-project-new-group-input",
+                                                    "输入新分组名称…",
+                                                    || false,
+                                                    move || {
+                                                        store.read(|app| {
+                                                            app.create_project_modal
+                                                                .new_group_name
+                                                                .clone()
+                                                        })
+                                                    },
+                                                    move |v| {
+                                                        store.set_create_project_new_group_name(
+                                                            v.to_owned(),
+                                                        )
+                                                    },
+                                                    move |_| store.submit_create_project(),
+                                                ))
+                                            },
+                                        )),
+                                ),
+                        )
+                        // 3. Optional workspace directory
+                        .child(
+                            view()
+                                .gap_1()
+                                .child(section_label("工作目录（可选，留空自动创建）"))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(view().flex_1().child(ime_input_field(
+                                            "create-project-path-input",
+                                            "留空自动建目录，或点右侧选择已有文件夹…",
+                                            || false,
+                                            move || {
+                                                store.read(|app| {
+                                                    app.create_project_modal.path.clone()
+                                                })
+                                            },
+                                            move |v| store.set_create_project_path(v.to_owned()),
+                                            move |_| store.submit_create_project(),
+                                        )))
+                                        .child(quiet_button(
+                                            "create-project-pick-dir-btn",
+                                            "选择目录…",
+                                            || false,
+                                            || false,
+                                            move || store.pick_create_project_directory(),
+                                        )),
+                                )
+                                .child(eyebrow_text(move || {
+                                    store.read(|app| {
+                                        if !app.create_project_modal.path.trim().is_empty() {
+                                            return SharedString::default();
+                                        }
+                                        let g = if app.create_project_modal.creating_new_group {
+                                            Some(app.create_project_modal.new_group_name.as_str())
+                                        } else {
+                                            app.create_project_modal.group.as_deref()
+                                        };
+                                        let preview = app.suggested_project_dir(
+                                            &app.create_project_modal.name,
+                                            g,
+                                        );
+                                        SharedString::from(format!("默认将创建目录：{preview}"))
+                                    })
+                                })),
+                        )
+                        // 4. Optional one-line summary / scope
+                        .child(
+                            view()
+                                .gap_1()
+                                .child(section_label("一句话定位 / 背景（可选）"))
+                                .child(ime_input_field(
+                                    "create-project-summary-input",
+                                    "这个条线做什么、边界是什么…",
+                                    || false,
+                                    move || {
+                                        store.read(|app| app.create_project_modal.summary.clone())
+                                    },
+                                    move |v| store.set_create_project_summary(v.to_owned()),
+                                    move |_| store.submit_create_project(),
+                                )),
+                        )
+                        // Error notice
+                        .child(when(
+                            move || error.with(Option::is_some),
+                            move || {
+                                text(move || {
+                                    SharedString::from(error.get().unwrap_or_default())
+                                })
+                                .test_id("create-project-error")
+                                .text_xs()
+                                .text_color(ui::status_danger_color)
+                            },
+                        ))
+                        // Footer actions
+                        .child(
+                            view()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(ui::border_color)
+                                .flex_row()
+                                .items_center()
+                                .justify_end()
+                                .gap_2()
+                                .child(quiet_button(
+                                    "create-project-cancel-btn",
+                                    "取消",
+                                    || false,
+                                    || false,
+                                    move || store.close_create_project_modal(),
+                                ))
+                                .child(action_button(
+                                    "create-project-submit-btn",
+                                    "创建项目",
+                                    true,
+                                    move || store.read(|app| app.is_unpaired()),
+                                    move || store.submit_create_project(),
+                                )),
+                        ),
+                ),
+        )
+}
+
 /// Floating single-slot toast. It sits just under the top bar, clear of every bottom composer and
 /// sticky footer (dossier `开线程跟进`, outbox send), and clears itself (`ToastNotice::expires_at`).
 fn toast_overlay(store: AppStore) -> impl IntoElement {
@@ -897,16 +1179,20 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
             ..Default::default()
         },
         move |_| {
-            let (cmdk_open, modal_open, pop_open, insp_open) = store.read_untracked(|app| {
-                (
-                    app.command_palette_open,
-                    app.seat_modal_open,
-                    app.running_popover_open,
-                    app.inspector.is_some(),
-                )
-            });
+            let (cmdk_open, create_open, modal_open, pop_open, insp_open) =
+                store.read_untracked(|app| {
+                    (
+                        app.command_palette_open,
+                        app.create_project_modal.open,
+                        app.seat_modal_open,
+                        app.running_popover_open,
+                        app.inspector.is_some(),
+                    )
+                });
             if cmdk_open {
                 store.escape_command_palette();
+            } else if create_open {
+                store.close_create_project_modal();
             } else if modal_open {
                 store.close_seat_modal();
             } else if store.dismiss_assist_popovers() {
@@ -953,6 +1239,10 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
         .child(when(
             move || store.read(|app| app.seat_modal_open),
             move || seat_modal_overlay(store),
+        ))
+        .child(when(
+            move || store.read(|app| app.create_project_modal.open),
+            move || create_project_modal_overlay(store),
         ))
         .child(when(
             move || store.read(|app| app.command_palette_open),
