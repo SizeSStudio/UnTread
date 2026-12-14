@@ -540,7 +540,7 @@ pub(crate) async fn exec_waiting_list(
             let mut del_stmt = conn.prepare_cached(
                 "SELECT id, title, lane, created_at
                  FROM deliveries
-                 WHERE status = 'pending'",
+                 WHERE status = 'pending' AND COALESCE(commit_sha, '') <> 'triage'",
             )?;
             let del_rows = del_stmt.query_map([], |r| {
                 Ok((

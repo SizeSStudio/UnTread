@@ -975,23 +975,24 @@ impl DesktopAppState {
 
     /// Returns the three approval queue groups. Empty groups are absent by construction.
     pub fn approval_queue_groups(&self) -> Vec<ApprovalQueueGroup> {
+        // Exhaustive over `WaitingKind` so `待你定夺` never displays a non-zero count whose rows
+        // disappear because `needs-you` omitted a variant.
         let needs_you = self
             .session
             .store
             .waiting_sorted()
             .into_iter()
-            .filter(|w| {
-                matches!(
-                    w.kind,
-                    WaitingKind::Approval
-                        | WaitingKind::OutboxConfirm
-                        | WaitingKind::AwaitingAuth
-                        | WaitingKind::Ask
-                        | WaitingKind::Glance
-                        | WaitingKind::NeedsYou
-                        | WaitingKind::SeatAlert
-                        | WaitingKind::MailDeadline
-                )
+            .filter(|w| match w.kind {
+                WaitingKind::Approval
+                | WaitingKind::OutboxConfirm
+                | WaitingKind::AwaitingAuth
+                | WaitingKind::Ask
+                | WaitingKind::Glance
+                | WaitingKind::ReviewVerdict
+                | WaitingKind::NotInstalled
+                | WaitingKind::NeedsYou
+                | WaitingKind::SeatAlert
+                | WaitingKind::MailDeadline => true,
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -3000,11 +3001,7 @@ impl DesktopAppState {
     }
 
     /// Triggers one immediate run of a project-level long-running automation.
-    pub fn run_project_automation(
-        &mut self,
-        project: ProjectId,
-        automation_id: String,
-    ) -> bool {
+    pub fn run_project_automation(&mut self, project: ProjectId, automation_id: String) -> bool {
         if self.is_unpaired() {
             return false;
         }
@@ -3041,17 +3038,16 @@ impl DesktopAppState {
             enabled,
         }) {
             Ok(op_id) => {
-                self.pending_actions
-                    .insert(op_id, PendingWriteAction::ToggleProjectAutomation { enabled });
+                self.pending_actions.insert(
+                    op_id,
+                    PendingWriteAction::ToggleProjectAutomation { enabled },
+                );
                 self.poll_events();
                 true
             }
             Err(err) => {
                 self.push_toast(
-                    format!(
-                        "{}机制失败：{err}",
-                        if enabled { "恢复" } else { "暂停" }
-                    ),
+                    format!("{}机制失败：{err}", if enabled { "恢复" } else { "暂停" }),
                     ToastTone::Danger,
                 );
                 false

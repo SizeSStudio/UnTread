@@ -1417,7 +1417,7 @@ fn briefing_facts(c: &Connection, now: i64) -> rusqlite::Result<BriefingFacts> {
               WHERE status IN ('queued_unsent', 'awaiting_auth', 'failed', 'unknown')
                 AND (status <> 'queued_unsent' OR approval_id IS NULL))
          + (SELECT COUNT(*) FROM tasks WHERE status = 'needs_you')
-         + (SELECT COUNT(*) FROM deliveries WHERE status = 'pending')
+         + (SELECT COUNT(*) FROM deliveries WHERE status = 'pending' AND COALESCE(commit_sha, '') <> 'triage')
          + (SELECT COUNT(*) FROM events
               WHERE source = 'email' AND state = 'open' AND level IN ('reply', 'decide'))",
         [],
@@ -2019,7 +2019,7 @@ pub fn waiting(c: &Connection) -> rusqlite::Result<Vec<WaitingView>> {
     }
     let mut stmt = c.prepare_cached(
         "SELECT id, title, lane, task_id, created_at FROM deliveries
-         WHERE status = 'pending' ORDER BY created_at",
+         WHERE status = 'pending' AND COALESCE(commit_sha, '') <> 'triage' ORDER BY created_at",
     )?;
     for row in stmt.query_map([], |r| {
         Ok((
@@ -2080,7 +2080,11 @@ pub fn waiting(c: &Connection) -> rusqlite::Result<Vec<WaitingView>> {
             meta.subject.clone()
         };
         let rank = match due_at {
-            Some(due) if due - now <= 6 * 3_600_000 && (silent_consent || due > now - 86_400_000) => 3,
+            Some(due)
+                if due - now <= 6 * 3_600_000 && (silent_consent || due > now - 86_400_000) =>
+            {
+                3
+            }
             Some(due) if due - now <= 24 * 3_600_000 => 8,
             _ if silent_consent => 9,
             _ => 12,
@@ -2260,7 +2264,7 @@ mod folio_label_tests {
              CREATE TABLE lanes(id TEXT, project_id TEXT);
              CREATE TABLE outbox(status TEXT, project_id TEXT, approval_id TEXT, created_at INTEGER);
              CREATE TABLE tasks(status TEXT);
-             CREATE TABLE deliveries(status TEXT);
+             CREATE TABLE deliveries(commit_sha TEXT, status TEXT);
              CREATE TABLE events(project_id TEXT, source TEXT DEFAULT 'feishu', level TEXT DEFAULT 'watch', state TEXT, kind TEXT, summary TEXT, created_at INTEGER, due_at INTEGER, silent_consent INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE project_events(project_id TEXT, occurred_at INTEGER);
              CREATE TABLE patrols(id INTEGER, project_id TEXT, status TEXT, summary TEXT, error TEXT, started_at INTEGER, ended_at INTEGER);
