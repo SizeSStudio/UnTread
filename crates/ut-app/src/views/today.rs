@@ -926,11 +926,13 @@ fn project_board_row(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
     let pid_line = pid.clone();
     let pid_press = pid.clone();
     let pid_run = pid.clone();
+    let pid_unread = pid.clone();
     let pid_blk = pid.clone();
     let row_id = format!("today-project-{}", pid.0);
     let spark_id = format!("today-spark-{}", pid.0);
     let blocker_id = format!("today-blocker-{}", pid.0);
     let running_id = format!("today-running-{}", pid.0);
+    let unread_id = format!("today-unread-{}", pid.0);
 
     let dot = computed(move || {
         store.read(|app| {
@@ -942,6 +944,7 @@ fn project_board_row(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
         })
     });
     let running = computed(move || store.read(|app| app.running_threads_in_project(&pid_run)));
+    let unread = computed(move || store.read(|app| app.project_unread_count(&pid_unread)));
     let blocker =
         computed(move || store.read(|app| app.latest_blocker_for_project(&pid_blk).cloned()));
     let dot_id = format!("today-dot-{}", pid.0);
@@ -1014,6 +1017,31 @@ fn project_board_row(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                                 .text_xs()
                                 .text_color(ui::muted_fg),
                             )
+                            .child(when(
+                                move || unread.get() > 0,
+                                move || {
+                                    view()
+                                        .test_id(&unread_id)
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .flex_shrink_0()
+                                        .child(text("·").text_xs().text_color(ui::muted_fg))
+                                        .child(status_dot(ui::status_unread_color))
+                                        .child(
+                                            text(move || {
+                                                SharedString::from(format!(
+                                                    "新回复 {}",
+                                                    unread.get()
+                                                ))
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .tabular_nums()
+                                            .text_color(ui::status_unread_color),
+                                        )
+                                },
+                            ))
                             .child(when(
                                 move || running.get() > 0,
                                 move || {

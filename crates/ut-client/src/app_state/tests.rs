@@ -3913,3 +3913,198 @@
                 .all(|t| t.id != lane)
         );
     }
+
+    #[test]
+    fn background_replies_and_completed_runs_mark_threads_unread_until_viewed() {
+        let mut app = DesktopAppState::new_connected_demo();
+        let pid = ProjectId::from("proj-harbor-roster");
+        let sched = LaneId::from("th_harbor_sched");
+        let main_lane = app
+            .session
+            .store
+            .main_thread()
+            .expect("main thread")
+            .id
+            .clone();
+
+        // Initial historical threads must not start unread.
+        assert_eq!(app.unread_thread_count(), 0);
+        assert!(!app.is_thread_unread(&sched));
+        assert!(!app.main_chat_unread());
+
+        // User is on `今日` (not viewing any thread).
+        app.open_today();
+
+        // 1. Background project thread receives a streamed assistant reply -> becomes unread.
+        let frames = app
+            .session
+            .transport
+            .fake_mut()
+            .unwrap()
+            .hub
+            .emit_simulated_stream(&sched, &["已完成夜班边界校验。"]);
+        app.session
+            .transport
+            .fake_mut()
+            .unwrap()
+            .push_server_frames(frames);
+        app.poll_events();
+
+        assert!(app.is_thread_unread(&sched));
+        assert_eq!(app.project_unread_count(&pid), 1);
+        assert_eq!(app.unread_thread_count(), 1);
+        assert_eq!(app.sidebar_attention_threads()[0].id, sched);
+        assert!(app.project_is_active(app.session.store.projects.get(&pid).unwrap()));
+
+        // 2. Main chat finishes a background run (Running -> Done) -> becomes unread too.
+        let run_id = ut_protocol::api::types::RunId::from("run_bg_main_1");
+        let now = app.session.store.main_thread().unwrap().last_item_at.unwrap_or(0) + 5_000;
+        let run_running = ut_protocol::api::views::RunView {
+            id: run_id.clone(),
+            lane: main_lane.clone(),
+            status: ut_protocol::api::views::RunStatus::Running,
+            origin: ut_protocol::api::types::Origin {
+                kind: ut_protocol::api::types::OriginKind::Owner,
+                label: "owner@desktop".into(),
+            },
+            agent: app.session.store.seat.as_ref().unwrap().agent.clone(),
+            node: None,
+            epoch: Some(1),
+            attempt: 1,
+            started_at: now,
+            ended_at: None,
+            stop_reason: None,
+            native_tools_unrestricted: false,
+        };
+        let mut run_done = run_running.clone();
+        run_done.status = ut_protocol::api::views::RunStatus::Done;
+        run_done.ended_at = Some(now + 1_000);
+        let s1 = app.session.store.last_seq + 1;
+        app.session
+            .store
+            .apply_durable(ut_protocol::api::stream::Durable {
+                seq: s1,
+                ts: now,
+                change: ut_protocol::api::stream::Change::Upsert {
+                    data: Box::new(ut_protocol::api::views::EntityView::Run(run_running)),
+                },
+            });
+        app.sync_unread_state();
+        // While running, shows running state instead of unread.
+        assert!(!app.main_chat_unread());
+
+        let s2 = app.session.store.last_seq + 1;
+        app.session
+            .store
+            .apply_durable(ut_protocol::api::stream::Durable {
+                seq: s2,
+                ts: now + 1_000,
+                change: ut_protocol::api::stream::Change::Upsert {
+                    data: Box::new(ut_protocol::api::views::EntityView::Run(run_done)),
+                },
+            });
+        app.sync_unread_state();
+        assert!(app.main_chat_unread());
+        assert_eq!(app.unread_thread_count(), 2);
+
+        // 3. Opening `th_harbor_sched` clears its unread mark; `main_chat` stays unread.
+        app.select_thread(sched.clone());
+        assert!(!app.is_thread_unread(&sched));
+        assert_eq!(app.project_unread_count(&pid), 0);
+        assert!(app.main_chat_unread());
+        assert_eq!(app.unread_thread_count(), 1);
+
+        // 4. Replies arriving on the thread currently being viewed do NOT mark it unread.
+        let frames = app
+            .session
+            .transport
+            .fake_mut()
+            .unwrap()
+            .hub
+            .emit_simulated_stream(&sched, &["这是当前正在看的线程里的回复。"]);
+        app.session
+            .transport
+            .fake_mut()
+            .unwrap()
+            .push_server_frames(frames);
+        app.poll_events();
+        assert!(!app.is_thread_unread(&sched));
+
+        // 5. Opening `主对话` clears its unread mark too.
+        app.open_main_chat();
+        assert!(!app.main_chat_unread());
+        assert_eq!(app.unread_thread_count(), 0);
+    }
+
+    #[test]
+    fn user_stopped_run_does_not_mark_thread_unread_and_cache_persists_unread_state() {
+        let mut app = DesktopAppState::new_connected_demo();
+        let sched = LaneId::from("th_harbor_sched");
+        app.open_today();
+
+        // Simulate Running -> Stopped (user cancelled) followed by Thread(Idle): must NOT be unread.
+        let run_id = ut_protocol::api::types::RunId::from("run_stop_1");
+        let run_running = ut_protocol::api::views::RunView {
+            id: run_id.clone(),
+            lane: sched.clone(),
+            status: ut_protocol::api::views::RunStatus::Running,
+            origin: ut_protocol::api::types::Origin {
+                kind: ut_protocol::api::types::OriginKind::Owner,
+                label: "owner@desktop".into(),
+            },
+            agent: app.session.store.seat.as_ref().unwrap().agent.clone(),
+            node: None,
+            epoch: Some(1),
+            attempt: 1,
+            started_at: 1_765_000_000_000,
+            ended_at: None,
+            stop_reason: None,
+            native_tools_unrestricted: false,
+        };
+        let mut run_stopped = run_running.clone();
+        run_stopped.status = ut_protocol::api::views::RunStatus::Stopped;
+        let s1 = app.session.store.last_seq + 1;
+        app.session
+            .store
+            .apply_durable(ut_protocol::api::stream::Durable {
+                seq: s1,
+                ts: 1_765_000_000_000,
+                change: ut_protocol::api::stream::Change::Upsert {
+                    data: Box::new(ut_protocol::api::views::EntityView::Run(run_running)),
+                },
+            });
+        app.sync_unread_state();
+        let s2 = app.session.store.last_seq + 1;
+        app.session
+            .store
+            .apply_durable(ut_protocol::api::stream::Durable {
+                seq: s2,
+                ts: 1_765_000_001_000,
+                change: ut_protocol::api::stream::Change::Upsert {
+                    data: Box::new(ut_protocol::api::views::EntityView::Run(run_stopped)),
+                },
+            });
+        app.sync_unread_state();
+        assert!(!app.is_thread_unread(&sched));
+
+        // Offline / cache restore: advance `last_item_at` past persisted `thread_read_at` -> unread.
+        let prev_read = *app.session.store.thread_read_at.get(&sched).unwrap();
+        let mut updated_thread = app.session.store.threads.get(&sched).unwrap().clone();
+        updated_thread.last_item_at = Some(prev_read + 60_000);
+        app.session
+            .store
+            .threads
+            .insert(sched.clone(), updated_thread);
+        app.sync_unread_state();
+        assert!(app.is_thread_unread(&sched));
+
+        let exported = app
+            .session
+            .store
+            .export_cache(None, None, app.session.write_queue.clone());
+        assert!(exported.unread_threads.contains(&sched));
+        let mut restored = crate::store::ClientStore::new(app.session.store.hub_id.clone());
+        restored.restore_cache(&exported).expect("restore cache");
+        assert!(restored.unread_threads.contains(&sched));
+        assert_eq!(restored.thread_read_at.get(&sched), Some(&prev_read));
+    }

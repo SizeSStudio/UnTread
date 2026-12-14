@@ -403,5 +403,6 @@ impl DesktopAppState {
         let _ = self.session.load_diff(lane.clone());
         let _ = self.session.load_progress(lane);
         self.sync_selected_diff_file();
+        self.sync_unread_state();
     }
 }

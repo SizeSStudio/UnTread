@@ -91,6 +91,20 @@ impl AppStore {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_state(state: DesktopAppState) -> Self {
+        Self {
+            owner: Owner::current(),
+            inner: stored(state),
+            pending_dispatch: stored(None),
+            rev: signal(0),
+            dossier_focus_request: signal(false),
+            composer_focus_tick: signal(0),
+            stage_width: signal(0.0),
+            inspector_width_px: signal(0.0),
+        }
+    }
+
     /// Reads state reactively (tracks `rev` so `computed` / UI closures re-run on mutations).
     pub(crate) fn read<R>(self, f: impl FnOnce(&DesktopAppState) -> R) -> R {
         let _ = self.rev.get();
