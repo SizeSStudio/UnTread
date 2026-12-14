@@ -20,8 +20,15 @@ use super::config::MailAccountKind;
 use super::digest;
 use super::exec::{CmdError, CmdSpec, run as run_cmd};
 use super::kb_writer::{SourceItem, existing_artifact_ids};
-use super::{MailAccountConfig, SourceStatus, SourcesContext, SyncLine, mail_status_key};
+use super::mail_lifecycle::{
+    MailRecord, OwnerIdentity, ingest_mail_records, load_owner_identity_from_hub,
+    load_recent_kb_work_mails,
+};
+use super::{
+    MailAccountConfig, SourceDomain, SourceStatus, SourcesContext, SyncLine, mail_status_key,
+};
 use crate::kb::timeline::parse_ts;
+use crate::timers::TimerClock;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const FETCH_BATCH: usize = 20;
@@ -217,6 +224,287 @@ fn cmd_error(what: &str, e: CmdError) -> String {
     }
 }
 
+fn field_addrs(v: &Value, key: &str) -> Vec<String> {
+    match v.get(key) {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .map(text_of)
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Some(other) => {
+            let s = text_of(other);
+            if s.is_empty() {
+                Vec::new()
+            } else {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            }
+        }
+        None => Vec::new(),
+    }
+}
+
+fn sender_parts(m: &Value) -> (String, String) {
+    let raw = m.get("head_from").or_else(|| m.get("from"));
+    if let Some(Value::Object(o)) = raw {
+        let name = ["name", "display_name", "mail_name"]
+            .iter()
+            .find_map(|k| o.get(*k).and_then(Value::as_str))
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let addr = ["mail_address", "email", "address", "mail"]
+            .iter()
+            .find_map(|k| o.get(*k).and_then(Value::as_str))
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        return (name, addr);
+    }
+    let text = raw.map(text_of).unwrap_or_default();
+    if let (Some(lt), Some(gt)) = (text.find('<'), text.rfind('>'))
+        && lt < gt
+    {
+        return (
+            text[..lt].trim().trim_matches('"').to_owned(),
+            text[lt + 1..gt].trim().to_ascii_lowercase(),
+        );
+    }
+    if text.contains('@') {
+        (String::new(), text.to_ascii_lowercase())
+    } else {
+        (text, String::new())
+    }
+}
+
+fn attachment_names(m: &Value) -> Vec<String> {
+    m.get("attachments")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter(|x| !x.get("is_inline").and_then(Value::as_bool).unwrap_or(false))
+                .map(|x| match x {
+                    Value::Object(o) => ["filename", "file_name", "name"]
+                        .iter()
+                        .find_map(|k| o.get(*k).and_then(Value::as_str))
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned(),
+                    other => text_of(other),
+                })
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn mail_record_from_json(
+    m: &Value,
+    kb_db: &Path,
+    default_folder: &str,
+) -> Option<MailRecord> {
+    let id = str_field(m, "message_id");
+    if id.is_empty() {
+        return None;
+    }
+    let thread_id = {
+        let t = str_field(m, "thread_id");
+        if t.is_empty() { id.clone() } else { t }
+    };
+    let folder = {
+        let f = str_field(m, "folder_id");
+        if f.is_empty() {
+            default_folder.to_owned()
+        } else {
+            f
+        }
+    };
+    let (from_name, from_addr) = sender_parts(m);
+    let subject = {
+        let s = str_field(m, "subject");
+        if s.is_empty() {
+            "(no subject)".to_owned()
+        } else {
+            s
+        }
+    };
+    let date = str_field(m, "date_formatted");
+    let ts_ms = m
+        .get("internal_date")
+        .map(text_of)
+        .and_then(|s| parse_ts(&s))
+        .or_else(|| parse_ts(&date))
+        .unwrap_or_else(crate::store::now_ms);
+    let plain = str_field(m, "body_plain_text");
+    let preview = str_field(m, "body_preview");
+    let body = if plain.trim().is_empty() {
+        preview
+    } else {
+        plain
+    };
+    let unread = m
+        .get("label_ids")
+        .and_then(Value::as_array)
+        .is_some_and(|labels| {
+            labels
+                .iter()
+                .any(|l| l.as_str().is_some_and(|s| s.eq_ignore_ascii_case("UNREAD")))
+        });
+    let aid = artifact_id(&id);
+    let archive = digest::archive_file_path(
+        kb_db,
+        "work:main",
+        "feishu_mail",
+        ts_ms / 1000,
+        &aid,
+        &subject,
+    );
+    let source_path = archive.is_file().then(|| archive.display().to_string());
+    Some(MailRecord {
+        message_id: id,
+        thread_id,
+        folder,
+        from_name,
+        from_addr,
+        to: field_addrs(m, "to"),
+        cc: field_addrs(m, "cc"),
+        subject,
+        body,
+        ts_ms,
+        attachments: attachment_names(m),
+        unread,
+        source_path,
+    })
+}
+
+async fn resolve_owner_email(
+    ctx: &SourcesContext,
+    a: &MailAccountConfig,
+    home: &Path,
+    mailbox: &str,
+) -> Option<String> {
+    let key = format!("source.mail.{}.owner_email", a.id);
+    if let Some(cached) = ctx.kv_get(&key).await
+        && let Ok(email) = serde_json::from_str::<String>(&cached)
+        && email.contains('@')
+    {
+        return Some(email);
+    }
+    let out = run_cmd(&lark_spec(
+        a,
+        home,
+        vec![
+            "mail".into(),
+            "user_mailboxes".into(),
+            "profile".into(),
+            "--as".into(),
+            "user".into(),
+            "--format".into(),
+            "json".into(),
+            "--params".into(),
+            serde_json::json!({"user_mailbox_id": mailbox}).to_string(),
+        ],
+    ))
+    .await
+    .ok()?;
+    let v: Value = serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).ok()?;
+    let email = v
+        .get("data")
+        .and_then(|d| d.get("primary_email_address"))
+        .or_else(|| v.get("primary_email_address"))
+        .and_then(Value::as_str)?
+        .trim()
+        .to_ascii_lowercase();
+    if email.contains('@') {
+        if let Ok(encoded) = serde_json::to_string(&email) {
+            ctx.kv_set(&key, encoded).await;
+        }
+        return Some(email);
+    }
+    None
+}
+
+async fn fetch_sent_lifecycle_records(
+    ctx: &SourcesContext,
+    a: &MailAccountConfig,
+    home: &Path,
+    mailbox: &str,
+    owner: &OwnerIdentity,
+) -> Vec<MailRecord> {
+    let Ok(out) = run_cmd(&lark_spec(
+        a,
+        home,
+        vec![
+            "mail".into(),
+            "+triage".into(),
+            "--as".into(),
+            "user".into(),
+            "--format".into(),
+            "json".into(),
+            "--folder".into(),
+            "SENT".into(),
+            "--mailbox".into(),
+            mailbox.to_owned(),
+            "--max".into(),
+            "20".into(),
+        ],
+    ))
+    .await
+    else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<Value>(String::from_utf8_lossy(&out.stdout).trim()) else {
+        return Vec::new();
+    };
+    let Some(list) = v
+        .get("messages")
+        .or_else(|| v.get("data").and_then(|d| d.get("messages")))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let owner_addr = owner.emails.iter().next().cloned().unwrap_or_default();
+    let mut records = Vec::new();
+    for row in list {
+        let folder = str_field(row, "folder");
+        // Guard against mocks that ignore `--folder SENT` and return INBOX rows.
+        if !folder.is_empty() && !folder.eq_ignore_ascii_case("SENT") {
+            continue;
+        }
+        let message_id = str_field(row, "message_id");
+        let thread_id = str_field(row, "thread_id");
+        if message_id.is_empty() || thread_id.is_empty() {
+            continue;
+        }
+        let ts_ms = row
+            .get("internal_date")
+            .map(text_of)
+            .and_then(|s| parse_ts(&s))
+            .or_else(|| parse_ts(&str_field(row, "date")))
+            .unwrap_or_else(crate::store::now_ms);
+        records.push(MailRecord {
+            message_id,
+            thread_id,
+            folder: "SENT".into(),
+            from_name: String::new(),
+            from_addr: owner_addr.clone(),
+            to: Vec::new(),
+            cc: Vec::new(),
+            subject: str_field(row, "subject"),
+            body: String::new(),
+            ts_ms,
+            attachments: Vec::new(),
+            unread: false,
+            source_path: None,
+        });
+    }
+    let _ = ctx;
+    records
+}
+
 async fn lark_pass(
     ctx: &SourcesContext,
     a: &MailAccountConfig,
@@ -267,6 +555,7 @@ async fn lark_pass(
         .collect();
     status.skipped += (wanted.len() - new.len()) as u64;
     let mut errors = Vec::new();
+    let mut lifecycle_records: Vec<MailRecord> = Vec::new();
     for batch in new.chunks(FETCH_BATCH) {
         let args: Vec<String> = [
             "mail",
@@ -296,16 +585,85 @@ async fn lark_pass(
                 continue;
             }
         };
-        let items: Vec<SourceItem> = msgs
+        let filtered: Vec<&Value> = msgs
             .iter()
             .filter(|m| !excluded(&str_field(m, "head_from"), &a.exclude_senders))
+            .collect();
+        let items: Vec<SourceItem> = filtered
+            .iter()
             .filter_map(|m| message_item(a, m))
             .collect();
         match ctx.apply(items).await {
             Ok(r) => status.written(&r),
             Err(e) => errors.push(format!("write: {e}")),
         }
+        if a.domain == SourceDomain::Work {
+            for m in filtered {
+                if let Some(rec) = mail_record_from_json(m, &ctx.kb_db, "INBOX") {
+                    lifecycle_records.push(rec);
+                }
+            }
+        }
     }
+
+    // Work mail lifecycle: route actionable mail (contract reviews, hard deadlines) into
+    // `ut.db` `events` + `waiting`, check SENT replies for `reply -> watch`, and run a
+    // one-time 14-day KB backfill so recent mails already in KB before upgrade are not missed.
+    if a.domain == SourceDomain::Work
+        && let Some(hub) = ctx.hub.clone()
+    {
+        let owner_email = resolve_owner_email(ctx, a, &home, &mailbox).await;
+        let hub_for_id = hub.clone();
+        let owner = tokio::task::spawn_blocking(move || {
+            load_owner_identity_from_hub(&hub_for_id, owner_email.as_deref())
+        })
+        .await
+        .unwrap_or_default();
+
+        let backfill_key = format!("source.mail.{}.lifecycle_backfill_v1", a.id);
+        let needs_backfill = ctx.kv_get(&backfill_key).await.is_none();
+        if needs_backfill {
+            let kb_path = ctx.kb_db.clone();
+            let backfilled =
+                tokio::task::spawn_blocking(move || load_recent_kb_work_mails(&kb_path))
+                    .await
+                    .unwrap_or_default();
+            lifecycle_records.extend(backfilled);
+        }
+
+        let sent_records = fetch_sent_lifecycle_records(ctx, a, &home, &mailbox, &owner).await;
+        lifecycle_records.extend(sent_records);
+
+        if !lifecycle_records.is_empty() {
+            let tz = TimerClock::from_env().tz;
+            let res = tokio::task::spawn_blocking(move || {
+                ingest_mail_records(&hub, &lifecycle_records, &owner, &tz)
+            })
+            .await;
+            match res {
+                Ok(Ok(rep)) => {
+                    if rep.created + rep.reopened + rep.transitioned_watch > 0 {
+                        tracing::info!(
+                            account = %a.id,
+                            created = rep.created,
+                            updated = rep.updated,
+                            reopened = rep.reopened,
+                            watched = rep.transitioned_watch,
+                            "mail lifecycle synced"
+                        );
+                    }
+                    if needs_backfill {
+                        ctx.kv_set(&backfill_key, "true".into()).await;
+                    }
+                }
+                Ok(Err(e)) => tracing::warn!(error = %e, "mail lifecycle ingest failed"),
+                Err(e) => tracing::warn!(error = %e, "mail lifecycle worker failed"),
+            }
+        } else if needs_backfill {
+            ctx.kv_set(&backfill_key, "true".into()).await;
+        }
+    }
+
     if errors.is_empty() {
         Ok(())
     } else {

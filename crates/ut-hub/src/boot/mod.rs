@@ -15,6 +15,7 @@ pub mod automations;
 pub mod feishu_in;
 pub mod feishu_out;
 pub mod jobs;
+pub mod mail_watch;
 pub(crate) mod private_file;
 pub mod secrets;
 pub mod settings;
@@ -238,10 +239,24 @@ impl Boot {
         // database where no Feishu message has named anyone yet.
         if let Some(open_id) = self.settings.owner_feishu.clone() {
             let name = self.settings.owner_name.clone();
+            let name_for_kv = name.clone();
             store
                 .write(move |tx| {
                     crate::outbox::seed_owner_name(tx, &open_id, name.as_deref())
-                        .map_err(StoreError::from)
+                        .map_err(StoreError::from)?;
+                    if let Some(n) = name_for_kv
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && let Ok(val) = serde_json::to_string(n)
+                    {
+                        tx.execute(
+                            "INSERT INTO kv(key, value_json, updated_at) VALUES ('owner.display_name', ?1, ?2)
+                             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                            rusqlite::params![val, tx.now()],
+                        )?;
+                    }
+                    Ok::<_, StoreError>(())
                 })
                 .await
                 .map_err(|e| BootError::Start(format!("seeding the owner's name: {e}")))?;
@@ -408,6 +423,13 @@ impl Boot {
                     tasks.push(crate::sources::spawn_loop(
                         ctx,
                         cfg,
+                        shutdown_tx.subscribe(),
+                    ));
+                    tasks.push(mail_watch::spawn(
+                        deps.store.clone(),
+                        deps.lanes.clone(),
+                        native_kb_db_path(self.home.root()),
+                        timers.clock().tz.clone(),
                         shutdown_tx.subscribe(),
                     ));
                     tracing::info!("external sources on (sources.yaml)");

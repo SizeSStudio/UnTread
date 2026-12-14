@@ -3256,6 +3256,43 @@ impl FakeHub {
                 self.project_events.remove(pos);
                 Ok((WriteResult::Done, None))
             }
+            Command::EventResolve { event_id, .. } => {
+                let wid = format!("event:{event_id}");
+                self.waiting.remove(&wid);
+                Ok((WriteResult::Done, None))
+            }
+            Command::EventPromoteProject { event_id, name, group } => {
+                let pid = ProjectId(format!("pj_ev_{event_id}"));
+                let view = ProjectView {
+                    id: pid.clone(),
+                    name: name.trim().to_owned(),
+                    group,
+                    dirs: Vec::new(),
+                    config: ProjectConfigState {
+                        path: None,
+                        hash: None,
+                        error: None,
+                    },
+                    patrol: PatrolView {
+                        status: PatrolStatus::Never,
+                        last_at: None,
+                        next_due_at: None,
+                        summary: Some("尚未巡检".to_owned()),
+                    },
+                    actions: Vec::new(),
+                    sources: Vec::new(),
+                    automations: Vec::new(),
+                    default_role: RoleName::Main,
+                    outbox_pending: 0,
+                    summary: None,
+                    activity_7d: Vec::new(),
+                };
+                self.projects.insert(pid.clone(), view.clone());
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Project(view)),
+                }));
+                Ok((WriteResult::ProjectAdded { project: pid }, None))
+            }
             Command::BriefingRefresh => {
                 let now = self.tick();
                 let open_blockers = self
@@ -3468,6 +3505,11 @@ impl FakeHub {
                     project_id,
                     since: appr.created_at,
                     rank,
+                    due_at: None,
+                    silent_consent: false,
+                    suggested_project: None,
+                    detail: None,
+                    source_path: None,
                 },
             );
         }
@@ -3491,6 +3533,11 @@ impl FakeHub {
                     project_id: ob.project_id.clone(),
                     since: ob.updated_at,
                     rank: 95,
+                    due_at: None,
+                    silent_consent: false,
+                    suggested_project: None,
+                    detail: None,
+                    source_path: None,
                 },
             );
         }
@@ -3514,6 +3561,11 @@ impl FakeHub {
                     project_id: None,
                     since: self.seat.since,
                     rank: 110,
+                    due_at: None,
+                    silent_consent: false,
+                    suggested_project: None,
+                    detail: None,
+                    source_path: None,
                 },
             );
         }

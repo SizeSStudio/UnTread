@@ -906,7 +906,10 @@ impl ClientStore {
         let mut groups = WaitingGroups::default();
         for item in self.waiting_sorted() {
             match item.kind {
-                WaitingKind::Approval | WaitingKind::OutboxConfirm | WaitingKind::AwaitingAuth => {
+                WaitingKind::Approval
+                | WaitingKind::OutboxConfirm
+                | WaitingKind::AwaitingAuth
+                | WaitingKind::MailDeadline => {
                     groups.approvals_and_outbox.push(item);
                 }
                 WaitingKind::Ask | WaitingKind::Glance => {
@@ -1308,6 +1311,11 @@ mod tests {
             project_id: None,
             since,
             rank,
+            due_at: None,
+            silent_consent: false,
+            suggested_project: None,
+            detail: None,
+            source_path: None,
         }
     }
 

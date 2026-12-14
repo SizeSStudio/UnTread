@@ -86,6 +86,12 @@ impl CommandHooks for ProjectHooks {
                 misc_event_assign_in_tx(tx, event_id, project)
             }
             Command::MiscEventDismiss { event_id } => misc_event_dismiss_in_tx(tx, event_id),
+            Command::EventResolve { event_id, state } => event_resolve_in_tx(tx, *event_id, state),
+            Command::EventPromoteProject {
+                event_id,
+                name,
+                group,
+            } => event_promote_project_in_tx(tx, *event_id, name, group.as_deref()),
             Command::BriefingRefresh => briefing_refresh_in_tx(tx),
             Command::ActionRun { project, action } => action_run_in_tx(tx, ctx, project, action),
             Command::ProjectAutomationRun {
@@ -339,6 +345,140 @@ fn misc_event_dismiss_in_tx(
         return Err(not_found("no such unassigned event"));
     }
     Ok(WriteResult::Done)
+}
+
+fn event_resolve_in_tx(
+    tx: &WriteTx<'_>,
+    event_id: i64,
+    state: &str,
+) -> Result<WriteResult, Box<ApiError>> {
+    let next = state.trim();
+    if !matches!(next, "done" | "dropped" | "seen") {
+        return Err(bad_request("state must be done, dropped, or seen"));
+    }
+    let now = tx.now();
+    let row: Option<Option<String>> = tx
+        .prepare_cached("SELECT meta_json FROM events WHERE id = ?1")
+        .map_err(internal_err)?
+        .query_row([event_id], |r| r.get(0))
+        .optional()
+        .map_err(internal_err)?;
+    let Some(meta_raw) = row else {
+        return Err(not_found("no such event"));
+    };
+    tx.prepare_cached(
+        "UPDATE events SET state = ?2, done_at = ?3, done_by = 'owner' WHERE id = ?1",
+    )
+    .map_err(internal_err)?
+    .execute(params![event_id, next, now])
+    .map_err(internal_err)?;
+    if next == "dropped"
+        && let Some(meta) = meta_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<crate::sources::mail_lifecycle::MailEventMeta>(s).ok())
+        && let Some(pe_id) = meta.unassigned_event_id
+    {
+        let _ = tx.execute(
+            "UPDATE project_events SET dismissed_at = ?2 WHERE id = ?1 AND project_id IS NULL",
+            params![pe_id, now],
+        );
+    }
+    tx.emit(EntityKind::Waiting, &format!("event:{event_id}"), ChangeOp::Delete)
+        .map_err(internal_err)?;
+    Ok(WriteResult::Done)
+}
+
+fn event_promote_project_in_tx(
+    tx: &WriteTx<'_>,
+    event_id: i64,
+    name: &str,
+    group: Option<&str>,
+) -> Result<WriteResult, Box<ApiError>> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() {
+        return Err(bad_request("project name cannot be empty"));
+    }
+    let row: Option<(Option<String>, String, Option<String>)> = tx
+        .prepare_cached("SELECT project_id, summary, meta_json FROM events WHERE id = ?1")
+        .map_err(internal_err)?
+        .query_row([event_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()
+        .map_err(internal_err)?;
+    let Some((existing_pid, summary, meta_raw)) = row else {
+        return Err(not_found("no such event"));
+    };
+    if let Some(pid) = existing_pid {
+        return Ok(WriteResult::ProjectAdded {
+            project: ProjectId(pid),
+        });
+    }
+
+    let mut meta: crate::sources::mail_lifecycle::MailEventMeta = meta_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let mut aliases = meta.suggested_aliases.clone();
+    for a in crate::sources::mail_lifecycle::derive_project_aliases(clean_name) {
+        if !aliases.iter().any(|x| x.eq_ignore_ascii_case(&a)) {
+            aliases.push(a);
+        }
+    }
+    let base_slug = slug_from_name(clean_name);
+    let slug = unique_slug(tx, &base_slug).map_err(internal_err)?;
+    let project_file = ProjectFile {
+        version: 1,
+        name: clean_name.to_owned(),
+        slug: Some(slug.clone()),
+        group: normalize_group(group),
+        dirs: Vec::new(),
+        aliases,
+        sources: Vec::new(),
+        patrol: None,
+        actions: Vec::new(),
+        automations: Vec::new(),
+        roles: None,
+        outbound: Vec::new(),
+    };
+    let config_json = serde_json::to_string(&project_file).map_err(internal_err)?;
+    let id = ids::new_id("pj");
+    let now = tx.now();
+    let group_name = normalize_group(group);
+    tx.prepare_cached(
+        "INSERT INTO projects(id, slug, name, node_id, root_path, config_path, config_hash,
+                              config_json, config_error, default_role, group_name, summary, created_at, updated_at)
+         VALUES (?1, ?2, ?3, NULL, '', NULL, NULL, ?4, NULL, 'main', ?5, ?6, ?7, ?7)",
+    )
+    .map_err(internal_err)?
+    .execute(params![id, slug, clean_name, config_json, group_name, summary, now])
+    .map_err(internal_err)?;
+
+    meta.suggested_project = None;
+    let updated_meta = serde_json::to_string(&meta).map_err(internal_err)?;
+    tx.execute(
+        "UPDATE events SET project_id = ?2, meta_json = ?3 WHERE id = ?1",
+        params![event_id, id, updated_meta],
+    )
+    .map_err(internal_err)?;
+    if let Some(pe_id) = &meta.unassigned_event_id {
+        let _ = tx.execute(
+            "UPDATE project_events SET project_id = ?2, dismissed_at = NULL WHERE id = ?1",
+            params![pe_id, id],
+        );
+    }
+    if let Some(prep_lane) = &meta.prep_lane {
+        let _ = tx.execute(
+            "UPDATE lanes SET project_id = ?2 WHERE id = ?1 AND project_id IS NULL",
+            params![prep_lane, id],
+        );
+        let _ = tx.emit(EntityKind::Thread, prep_lane, ChangeOp::Upsert);
+    }
+    tx.emit(EntityKind::Project, &id, ChangeOp::Upsert)
+        .map_err(internal_err)?;
+    tx.emit(EntityKind::Waiting, &format!("event:{event_id}"), ChangeOp::Upsert)
+        .map_err(internal_err)?;
+    Ok(WriteResult::ProjectAdded {
+        project: ProjectId(id),
+    })
 }
 
 fn briefing_refresh_in_tx(tx: &WriteTx<'_>) -> Result<WriteResult, Box<ApiError>> {
@@ -1555,5 +1695,116 @@ actions:
         assert!(!b.date_label.starts_with("day-"), "{}", b.date_label);
         assert!(b.date_label.contains(" 月 ") && b.date_label.contains("周"));
         assert_eq!(b.source_label, "实时汇总");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn event_promote_project_and_resolve_close_the_mail_lifecycle() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap();
+        let lanes = Lanes::new(store.clone());
+        let hooks: Arc<dyn CommandHooks> = Arc::new(ProjectHooks::new(lanes.clone()));
+
+        let tz = jiff::tz::TimeZone::get("Asia/Shanghai").unwrap();
+        let mut owner = crate::sources::mail_lifecycle::OwnerIdentity::default();
+        owner.add_email("alex.chen@localhost");
+        let rec = crate::sources::mail_lifecycle::MailRecord {
+            message_id: "m-prom-1".into(),
+            thread_id: "th-prom-1".into(),
+            folder: "INBOX".into(),
+            from_name: "林商务".into(),
+            from_addr: "lin@localhost".into(),
+            to: vec!["alex.chen@localhost".into()],
+            cc: vec![],
+            subject: "【合同预评审】【请于 [12月16日18点] 前回复】【星海机场20台无人驾驶牵引车项目】".into(),
+            body: "超期未收到将视为无异议。".into(),
+            ts_ms: 1_797_228_776_000,
+            attachments: vec!["合同.docx".into()],
+            unread: true,
+            source_path: None,
+        };
+        let hub_db = crate::sources::hubdb::HubDb::Store(store.clone());
+        tokio::task::spawn_blocking(move || {
+            crate::sources::mail_lifecycle::ingest_mail_records(&hub_db, &[rec], &owner, &tz)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        let event_id: i64 = store
+            .read(|c| {
+                c.query_row(
+                    "SELECT id FROM events WHERE thread_ref = 'th-prom-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(StoreError::from)
+            })
+            .await
+            .unwrap();
+
+        // Waiting view exposes the deadline mail with suggested_project.
+        let waiting_before = store
+            .read(|c| views::waiting(c).map_err(StoreError::from))
+            .await
+            .unwrap();
+        let item = waiting_before
+            .iter()
+            .find(|w| w.id == format!("event:{event_id}"))
+            .expect("mail deadline in waiting");
+        assert!(item.silent_consent);
+        assert_eq!(
+            item.suggested_project.as_deref(),
+            Some("星海机场20台无人驾驶牵引车项目")
+        );
+
+        // One-click promote into a Project links the event and project_events.
+        let WriteResult::ProjectAdded { project } = run_cmd(
+            &store,
+            &hooks,
+            "promote-1",
+            Command::EventPromoteProject {
+                event_id,
+                name: "星海机场20台无人驾驶牵引车项目".into(),
+                group: Some("机场交付".into()),
+            },
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected ProjectAdded");
+        };
+
+        let waiting_after_promote = store
+            .read(|c| views::waiting(c).map_err(StoreError::from))
+            .await
+            .unwrap();
+        let item2 = waiting_after_promote
+            .iter()
+            .find(|w| w.id == format!("event:{event_id}"))
+            .expect("still open until resolved");
+        assert_eq!(item2.project_id.as_ref(), Some(&project));
+        assert!(item2.suggested_project.is_none());
+
+        // Resolve marks event done and removes it from Waiting.
+        run_cmd(
+            &store,
+            &hooks,
+            "resolve-1",
+            Command::EventResolve {
+                event_id,
+                state: "done".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let waiting_after_resolve = store
+            .read(|c| views::waiting(c).map_err(StoreError::from))
+            .await
+            .unwrap();
+        assert!(
+            !waiting_after_resolve
+                .iter()
+                .any(|w| w.id == format!("event:{event_id}"))
+        );
     }
 }

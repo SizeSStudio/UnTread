@@ -14,6 +14,7 @@ pub mod git;
 pub mod hubdb;
 pub mod kb_writer;
 pub mod mail;
+pub mod mail_lifecycle;
 pub mod plugin;
 #[cfg(test)]
 pub(crate) mod testutil;

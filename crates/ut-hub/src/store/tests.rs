@@ -473,7 +473,7 @@ fn v5_to_v6_migration_is_lossless_and_adds_projects_group_name() {
 /// sha256 of each landed migration section (trailing whitespace trimmed, so appending the next marker
 /// after a blank line or not does not count as an edit). Landed sections never change: to alter the
 /// schema, append `-- @migration <n>` at the end of `schema.sql` and add its hash here.
-const FROZEN_SECTIONS: [&str; 10] = [
+const FROZEN_SECTIONS: [&str; 11] = [
     "6d1a88a9bcf011c1e48b65ab59eec6d479cb1763dd28962b527a4f6385d99049",
     "e24a91eb9be873c88232bb3a8533c73cffdff4d6e165b3e77791a1bc269ca3ad",
     // 3: outbox status/lock/fixed-column triggers + outbox.retries (#364, round 3).
@@ -492,6 +492,8 @@ const FROZEN_SECTIONS: [&str; 10] = [
     "86eda5a6fa2710c3e9e1740fda19201077aa343b4daf244dea17cf25832dea83",
     // 10: project_events.source_path and source_url (lossless source archive links).
     "7b891c8ec7e5f181a447e99f2af11f4a9e5397c2fd5fcfc916454c9ef303f7b0",
+    // 11: events.due_at / silent_consent / thread_ref / meta_json (mail deadline lifecycle).
+    "0179f3ed1996419d734dd817f3ac1696eff071bfee74eefe20464007f07b9961",
 ];
 
 fn section_hash(sql: &str) -> String {

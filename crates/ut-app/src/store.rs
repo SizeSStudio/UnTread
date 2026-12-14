@@ -346,6 +346,24 @@ impl AppStore {
         });
     }
 
+    pub(crate) fn resolve_mail_event(self, event_id: i64, state: impl Into<String>) {
+        let state = state.into();
+        self.mutate(|app| {
+            let _ = app.resolve_mail_event(event_id, state);
+        });
+    }
+
+    pub(crate) fn promote_event_project(
+        self,
+        event_id: i64,
+        name: String,
+        group: Option<String>,
+    ) {
+        self.mutate(|app| {
+            let _ = app.promote_event_project(event_id, name, group);
+        });
+    }
+
     pub(crate) fn run_project_automation(self, project_id: ProjectId, automation_id: String) {
         self.mutate(|app| {
             let _ = app.run_project_automation(project_id, automation_id);

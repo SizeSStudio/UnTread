@@ -439,6 +439,11 @@ pub(crate) async fn exec_waiting_list(
                     project_id: None,
                     since: created_at,
                     rank,
+                    due_at: None,
+                    silent_consent: false,
+                    suggested_project: None,
+                    detail: None,
+                    source_path: None,
                 });
             }
 
@@ -487,6 +492,11 @@ pub(crate) async fn exec_waiting_list(
                     project_id: project_id.map(ProjectId),
                     since: updated_at,
                     rank,
+                    due_at: None,
+                    silent_consent: false,
+                    suggested_project: None,
+                    detail: None,
+                    source_path: None,
                 });
             }
 
@@ -518,6 +528,11 @@ pub(crate) async fn exec_waiting_list(
                     project_id: None,
                     since: created_at,
                     rank: 75,
+                    due_at: None,
+                    silent_consent: false,
+                    suggested_project: None,
+                    detail: None,
+                    source_path: None,
                 });
             }
 
@@ -550,10 +565,68 @@ pub(crate) async fn exec_waiting_list(
                     project_id: None,
                     since: created_at,
                     rank: 60,
+                    due_at: None,
+                    silent_consent: false,
+                    suggested_project: None,
+                    detail: None,
+                    source_path: None,
                 });
             }
 
-            // 5. Blocked seat alert.
+            // 5. Open actionable mail deadlines (contract pre-reviews, hard DDL).
+            let mut mail_stmt = conn.prepare_cached(
+                "SELECT id, summary, project_id, created_at, due_at, silent_consent, meta_json
+                 FROM events
+                 WHERE source = 'email' AND state = 'open' AND level IN ('reply', 'decide')
+                 ORDER BY COALESCE(due_at, created_at) ASC",
+            )?;
+            let mail_rows = mail_stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, i64>(5)? != 0,
+                    r.get::<_, Option<String>>(6)?,
+                ))
+            })?;
+            for row in mail_rows {
+                let (id, summary, project_id, created_at, due_at, silent_consent, meta_raw) = row?;
+                let meta: crate::sources::mail_lifecycle::MailEventMeta = meta_raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                let title = if meta.subject.trim().is_empty() {
+                    truncate_chars(&summary, 120)
+                } else {
+                    truncate_chars(&meta.subject, 120)
+                };
+                list.push(WaitingView {
+                    id: format!("event:{id}"),
+                    kind: WaitingKind::MailDeadline,
+                    title,
+                    target: EntityRef {
+                        entity: EntityKind::Waiting,
+                        id: format!("event:{id}"),
+                    },
+                    lane: meta.prep_lane.map(LaneId),
+                    project_id: project_id.clone().map(ProjectId),
+                    since: created_at,
+                    rank: if silent_consent { 105 } else { 92 },
+                    due_at,
+                    silent_consent,
+                    suggested_project: if project_id.is_none() {
+                        meta.suggested_project
+                    } else {
+                        None
+                    },
+                    detail: Some(truncate_chars(&summary, 160)),
+                    source_path: meta.source_path,
+                });
+            }
+
+            // 6. Blocked seat alert.
             let blocked_seat: Option<(String, i64)> = conn
                 .query_row(
                     "SELECT role, since FROM seat WHERE phase = 'blocked' LIMIT 1",
@@ -574,6 +647,11 @@ pub(crate) async fn exec_waiting_list(
                     project_id: None,
                     since,
                     rank: 110,
+                    due_at: None,
+                    silent_consent: false,
+                    suggested_project: None,
+                    detail: None,
+                    source_path: None,
                 });
             }
 

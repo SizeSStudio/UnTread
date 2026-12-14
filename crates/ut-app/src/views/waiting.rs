@@ -2,13 +2,13 @@
 
 use nsh_core::prelude::*;
 use ut_client::app_state::{
-    WaitingFilter, format_approval_status, format_identity, format_review_verdict,
-    format_waiting_kind,
+    WaitingFilter, format_approval_status, format_deadline_countdown, format_identity,
+    format_review_verdict, format_waiting_kind,
 };
 use ut_protocol::api::Decision;
 use ut_protocol::api::types::{ApprovalId, OutboxId};
 use ut_protocol::api::views::{
-    ApprovalKind, ApprovalOption, ApprovalView, EntityKind, WaitingView,
+    ApprovalKind, ApprovalOption, ApprovalView, EntityKind, WaitingKind, WaitingView,
 };
 
 use crate::store::AppStore;
@@ -810,6 +810,149 @@ fn match_selected_waiting(
                     |id: &OutboxId| id.0.clone(),
                     move |id_sig, _| outbox_waiting_detail(store, id_sig.get_untracked()),
                 )
+            },
+        ))
+        .child(when(
+            move || target_key.with(|t| matches!(t, Some((EntityKind::Waiting, id)) if id.starts_with("event:"))),
+            move || {
+                let item = computed(move || {
+                    store.read(|app| {
+                        let id = app.selected_waiting_id.as_deref()?;
+                        app.session.store.waiting.get(id).cloned()
+                    })
+                });
+                view()
+                    .p_5()
+                    .gap_4()
+                    .rounded(ui::radius)
+                    .border_1()
+                    .border_color(ui::border_color)
+                    .bg(ui::card_bg)
+                    .child(
+                        text(move || {
+                            item.with(|w| {
+                                SharedString::from(
+                                    w.as_ref().map(|x| x.title.clone()).unwrap_or_default(),
+                                )
+                            })
+                        })
+                        .text_lg()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(ui::fg),
+                    )
+                    .child(
+                        text(move || {
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis() as i64)
+                                .unwrap_or(0);
+                            item.with(|w| {
+                                let Some(w) = w else {
+                                    return SharedString::default();
+                                };
+                                let mut lines = Vec::new();
+                                if let Some(due) = w.due_at {
+                                    lines.push(format!(
+                                        "截止：{}",
+                                        format_deadline_countdown(due, now, w.silent_consent)
+                                    ));
+                                }
+                                if let Some(detail) = &w.detail {
+                                    lines.push(detail.clone());
+                                }
+                                if let Some(proj) = &w.suggested_project
+                                    && w.project_id.is_none()
+                                {
+                                    lines.push(format!("建议建项：{proj}"));
+                                }
+                                SharedString::from(lines.join("\n"))
+                            })
+                        })
+                        .text_sm()
+                        .text_color(ui::muted_fg),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(when(
+                                move || item.with(|w| w.as_ref().and_then(|x| x.lane.as_ref()).is_some()),
+                                move || {
+                                    action_button(
+                                        "waiting-mail-open-prep-btn",
+                                        "打开后台预研线程 →",
+                                        true,
+                                        || false,
+                                        move || {
+                                            if let Some(lane) =
+                                                item.get_untracked().and_then(|w| w.lane)
+                                            {
+                                                store.select_thread(lane);
+                                            }
+                                        },
+                                    )
+                                },
+                            ))
+                            .child(when(
+                                move || {
+                                    item.with(|w| {
+                                        w.as_ref().is_some_and(|x| {
+                                            x.kind == WaitingKind::MailDeadline
+                                                && x.project_id.is_none()
+                                                && x.suggested_project.is_some()
+                                        })
+                                    })
+                                },
+                                move || {
+                                    action_button(
+                                        "waiting-mail-promote-project-btn",
+                                        "一键创建项目",
+                                        false,
+                                        || false,
+                                        move || {
+                                            if let Some(w) = item.get_untracked()
+                                                && let (Some(eid), Some(name)) = (
+                                                    w.id.strip_prefix("event:")
+                                                        .and_then(|s| s.parse::<i64>().ok()),
+                                                    w.suggested_project,
+                                                )
+                                            {
+                                                store.promote_event_project(eid, name, None);
+                                            }
+                                        },
+                                    )
+                                },
+                            ))
+                            .child(action_button(
+                                "waiting-mail-done-btn",
+                                "标记已处理",
+                                false,
+                                || false,
+                                move || {
+                                    if let Some(eid) = item
+                                        .get_untracked()
+                                        .and_then(|w| w.id.strip_prefix("event:").and_then(|s| s.parse::<i64>().ok()))
+                                    {
+                                        store.resolve_mail_event(eid, "done");
+                                    }
+                                },
+                            ))
+                            .child(action_button(
+                                "waiting-mail-drop-btn",
+                                "无需我回 / 忽略",
+                                false,
+                                || false,
+                                move || {
+                                    if let Some(eid) = item
+                                        .get_untracked()
+                                        .and_then(|w| w.id.strip_prefix("event:").and_then(|s| s.parse::<i64>().ok()))
+                                    {
+                                        store.resolve_mail_event(eid, "dropped");
+                                    }
+                                },
+                            )),
+                    )
             },
         ))
         .child(when(

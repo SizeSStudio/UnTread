@@ -8,8 +8,8 @@ use ut_client::app_state::{
     ApprovalQueueGroup, DesktopAppState, InspectorState, ProjectMode, ProjectSignal, SeatModalTab,
     TodayProjectTab, UNGROUPED_PROJECT_LABEL, civil_from_days, event_distinct_summary,
     event_headline, event_kind_label, format_channel, format_clock, format_component_state,
-    format_day_label, format_kb_freshness, format_outbox_status, format_thread_status,
-    format_waiting_kind, local_day,
+    format_day_label, format_deadline_countdown, format_kb_freshness, format_outbox_status,
+    format_thread_status, format_waiting_kind, local_day,
 };
 use ut_protocol::api::types::{ApprovalId, OutboxId, ProjectId};
 use ut_protocol::api::views::{
@@ -67,11 +67,27 @@ fn sanitize_id(raw: &str) -> String {
         .collect()
 }
 
-fn waiting_accent(kind: WaitingKind) -> AdaptiveColor {
-    match kind {
+fn waiting_accent(w: &WaitingView) -> AdaptiveColor {
+    match w.kind {
         WaitingKind::SeatAlert | WaitingKind::NeedsYou => ui::status_danger_color(),
+        WaitingKind::MailDeadline if w.silent_consent => ui::status_danger_color(),
+        WaitingKind::MailDeadline => ui::status_pending_color(),
         _ => ui::status_pending_color(),
     }
+}
+
+fn parse_mail_event_id(w: &WaitingView) -> Option<i64> {
+    if w.kind != WaitingKind::MailDeadline {
+        return None;
+    }
+    w.id.strip_prefix("event:")?.parse::<i64>().ok()
+}
+
+fn current_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 fn resolve_waiting_outbox(app: &DesktopAppState, w: &WaitingView) -> Option<OutboxId> {
@@ -89,6 +105,16 @@ fn resolve_waiting_outbox(app: &DesktopAppState, w: &WaitingView) -> Option<Outb
 }
 
 pub(crate) fn open_waiting_in_inspector(store: AppStore, w: &WaitingView) {
+    if w.kind == WaitingKind::MailDeadline {
+        if let Some(lane) = &w.lane {
+            store.select_thread(lane.clone());
+            return;
+        }
+        if let Some(pid) = &w.project_id {
+            store.open_project(pid.clone(), ProjectMode::Dossier);
+            return;
+        }
+    }
     let resolved_outbox = store.read_untracked(|app| resolve_waiting_outbox(app, w));
     if let Some(ob_id) = resolved_outbox {
         store.open_outbox_inspector(ob_id);
@@ -374,7 +400,7 @@ fn waiting_row(store: AppStore, w_sig: ReadSignal<WaitingView>) -> impl IntoElem
         .flex_row()
         .items_stretch()
         .border_l(px(3.0))
-        .border_l_color(move || w_sig.with(|w| waiting_accent(w.kind)))
+        .border_l_color(move || w_sig.with(waiting_accent))
         .border_b_1()
         .border_color(ui::border_color)
         .bg(move || {
@@ -410,12 +436,29 @@ fn waiting_row(store: AppStore, w_sig: ReadSignal<WaitingView>) -> impl IntoElem
                                 let w = w_sig.get();
                                 store.read(|app| {
                                     let mut parts = vec![format_waiting_kind(w.kind).to_owned()];
+                                    if let Some(due_at) = w.due_at {
+                                        parts.push(format_deadline_countdown(
+                                            due_at,
+                                            current_epoch_ms(),
+                                            w.silent_consent,
+                                        ));
+                                    } else if w.silent_consent {
+                                        parts.push("超期视为无异议".to_owned());
+                                    }
                                     if let Some(p) = w
                                         .project_id
                                         .as_ref()
                                         .and_then(|pid| app.session.store.projects.get(pid))
                                     {
                                         parts.push(p.name.clone());
+                                    }
+                                    if let Some(detail) = w
+                                        .detail
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        parts.push(detail.to_owned());
                                     }
                                     if let Some(ob) = resolve_waiting_outbox(app, &w)
                                         .and_then(|id| app.session.store.outbox.get(&id))
@@ -434,29 +477,92 @@ fn waiting_row(store: AppStore, w_sig: ReadSignal<WaitingView>) -> impl IntoElem
                             .text_color(ui::muted_fg),
                         ),
                 )
-                .child(quiet_button(
-                    &btn_tid,
-                    move || {
-                        let w = w_sig.get();
-                        store.read(|app| {
-                            match resolve_waiting_outbox(app, &w)
-                                .and_then(|id| app.session.store.outbox.get(&id))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(when(
+                            move || {
+                                w_sig.with(|w| {
+                                    w.kind == WaitingKind::MailDeadline
+                                        && w.project_id.is_none()
+                                        && w.suggested_project
+                                            .as_deref()
+                                            .is_some_and(|s| !s.trim().is_empty())
+                                })
+                            },
                             {
-                                Some(ob) if ob.draft_version > 1 => {
-                                    SharedString::from(format!("核对 v{} →", ob.draft_version))
+                                let clean = clean.clone();
+                                move || {
+                                    quiet_button(
+                                        &format!("today-mail-promote-{clean}"),
+                                        "建项目",
+                                        || false,
+                                        move || store.read(|app| app.is_unpaired()),
+                                        move || {
+                                            let w = w_sig.get_untracked();
+                                            if let (Some(eid), Some(name)) =
+                                                (parse_mail_event_id(&w), w.suggested_project.clone())
+                                            {
+                                                store.promote_event_project(eid, name, None);
+                                            }
+                                        },
+                                    )
                                 }
-                                Some(_) => SharedString::from("核对并发出 →"),
-                                None => SharedString::from("处理 →"),
-                            }
-                        })
-                    },
-                    move || is_selected.get(),
-                    || false,
-                    move || {
-                        let w = w_sig.get_untracked();
-                        open_waiting_in_inspector(store, &w);
-                    },
-                )),
+                            },
+                        ))
+                        .child(when(
+                            move || w_sig.with(|w| parse_mail_event_id(w).is_some()),
+                            {
+                                let clean = clean.clone();
+                                move || {
+                                    quiet_button(
+                                        &format!("today-mail-done-{clean}"),
+                                        "已处理",
+                                        || false,
+                                        move || store.read(|app| app.is_unpaired()),
+                                        move || {
+                                            let w = w_sig.get_untracked();
+                                            if let Some(eid) = parse_mail_event_id(&w) {
+                                                store.resolve_mail_event(eid, "done");
+                                            }
+                                        },
+                                    )
+                                }
+                            },
+                        ))
+                        .child(quiet_button(
+                            &btn_tid,
+                            move || {
+                                let w = w_sig.get();
+                                if w.kind == WaitingKind::MailDeadline {
+                                    return SharedString::from(if w.lane.is_some() {
+                                        "看预研 →"
+                                    } else {
+                                        "查看 →"
+                                    });
+                                }
+                                store.read(|app| {
+                                    match resolve_waiting_outbox(app, &w)
+                                        .and_then(|id| app.session.store.outbox.get(&id))
+                                    {
+                                        Some(ob) if ob.draft_version > 1 => {
+                                            SharedString::from(format!("核对 v{} →", ob.draft_version))
+                                        }
+                                        Some(_) => SharedString::from("核对并发出 →"),
+                                        None => SharedString::from("处理 →"),
+                                    }
+                                })
+                            },
+                            move || is_selected.get(),
+                            || false,
+                            move || {
+                                let w = w_sig.get_untracked();
+                                open_waiting_in_inspector(store, &w);
+                            },
+                        )),
+                ),
         )
 }
 

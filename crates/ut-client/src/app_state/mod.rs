@@ -678,6 +678,14 @@ enum PendingWriteAction {
     DismissMiscEvent {
         event_id: String,
     },
+    ResolveMailEvent {
+        event_id: i64,
+        state: String,
+    },
+    PromoteEventProject {
+        event_id: i64,
+        name: String,
+    },
     RetryOutbox {
         outbox_id: OutboxId,
     },
@@ -1320,6 +1328,35 @@ pub fn format_waiting_kind(kind: WaitingKind) -> &'static str {
         WaitingKind::NotInstalled => "还没装上",
         WaitingKind::NeedsYou => "等你介入",
         WaitingKind::SeatAlert => "席位告警",
+        WaitingKind::MailDeadline => "强时效邮件",
+    }
+}
+
+/// Formats a human-readable countdown badge for a deadline timestamp (`due_at` in Unix ms).
+pub fn format_deadline_countdown(due_at: i64, now_ms: i64, silent_consent: bool) -> String {
+    const HOUR_MS: i64 = 3_600_000;
+    const DAY_MS: i64 = 86_400_000;
+    let diff = due_at - now_ms;
+    let time_part = if diff <= 0 {
+        let past_h = (-diff) / HOUR_MS;
+        if past_h >= 24 {
+            format!("已超期 {} 天", past_h / 24)
+        } else if past_h >= 1 {
+            format!("已超期 {}h", past_h)
+        } else {
+            "已到截止".to_owned()
+        }
+    } else if diff < HOUR_MS {
+        format!("剩 {} 分钟", (diff / 60_000).max(1))
+    } else if diff < 48 * HOUR_MS {
+        format!("剩 {}h", diff / HOUR_MS)
+    } else {
+        format!("剩 {} 天 {}h", diff / DAY_MS, (diff % DAY_MS) / HOUR_MS)
+    };
+    if silent_consent {
+        format!("{time_part} · 超期视为无异议")
+    } else {
+        time_part
     }
 }
 

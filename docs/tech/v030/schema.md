@@ -37,7 +37,7 @@ DDL 在同目录 `schema.sql`，以它为准；这里写每张表为什么存在
 | 消息 | `messages` + `messages_fts` | 渠道消息原文，检索和分拣用；trigram FTS，外部内容表 + 同步触发器；`thread_ref` 只放话题 id，`parent_ref` / `root_ref` 是回复关系，`mention_refs` 是被 @ 的人，「@所有人」存保留值 `@_all`（迁移 4，分拣认「回过」和「@ 本人」用） | 重读 | — |
 | | `source_cursors` | 每个群 / 源读到哪；断线恢复后从这里补拉（§6 验收 1、5） | 持久 | — |
 | | `names` | 内部 ID → 显示名缓存；给我看的文字不出现 ID | 可重建 | — |
-| | `events` | 事件账本：分拣出的「我会去追的事」，`(source, ref)` 去重；我在别处回过就 `done`——`reply`/`decide` 级的要模型看过我的回复才关（同批，或下一批的「已有事项」），「收到/稍后/明天看」这类延后不关；`reviewed_ref` 记模型判「还没了结」时看过的那条回复（迁移 4），同一条不重复问 | 持久 | 显式 `event`（S1 加进 EntityKind） |
+| | `events` | 事件账本：分拣出的「我会去追的事」，`(source, ref)` 去重；我在别处回过就 `done`——`reply`/`decide` 级的要模型看过我的回复才关（同批，或下一批的「已有事项」），「收到/稍后/明天看」这类延后不关；`reviewed_ref` 记模型判「还没了结」时看过的那条回复（迁移 4），同一条不重复问；迁移 11 增加 `due_at` / `silent_consent` / `thread_ref` / `meta_json` 承接强时效邮件（合同预评审等）的倒计时升级、`SENT` 自动 `reply -> watch` 与建项提议 | 持久 | `waiting`（含 `event:<id>`） |
 | 项目 | `projects` | 项目工作区；存 `ut-project.yaml` 的解析结果和错误，因为文件在 Mac 节点上，VPS 上的主读不到原文件 | 持久（config 可重建） | 显式 `project` |
 | | `project_bindings` | 文件里只写显示名，这里记解析成的内部 ID；重名时我选过一次的结果查不回来 | 持久 | — |
 | | `patrols` | 每次巡检一行；最近一条 `ok` 的 `page_md` 就是状态页，旧页用来算「差异」；`sources_read_json` 记这次读了哪些源 | 日志 30 天，每个项目至少留最新 1 条 `ok`（Q11） | 显式 `project` |

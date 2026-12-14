@@ -2501,6 +2501,57 @@
             "cmd"
           ],
           "type": "object"
+        },
+        {
+          "description": "Resolve or dismiss a tracked event (e.g. mark a deadline mail as done/dropped).",
+          "properties": {
+            "cmd": {
+              "const": "event_resolve",
+              "type": "string"
+            },
+            "event_id": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "state": {
+              "description": "`done` | `dropped` | `seen`",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "event_id",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Promote a tracked event (such as a contract review email) into a new Project and link its\nthread/timeline records.",
+          "properties": {
+            "cmd": {
+              "const": "event_promote_project",
+              "type": "string"
+            },
+            "event_id": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "group": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "event_id",
+            "name"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -9356,12 +9407,32 @@
           "const": "not_installed",
           "description": "修复还没出现在我正在用的设备上（12 §4.4）。",
           "type": "string"
+        },
+        {
+          "const": "mail_deadline",
+          "description": "强时效邮件 / 合同预评审待回复或待定夺。",
+          "type": "string"
         }
       ]
     },
     "WaitingView": {
       "description": "「等你 N」的一条。主算，桌面、安卓、飞书、托盘看到同一个 N（README Q7）。\n\n去重：一条要确认的外发只算一条——有 `approvals(kind = send)` 时算那张卡（`kind = outbox_confirm`），\n不再为同一条 `outbox` 另算；`awaiting_auth` 是发送侧的事，单独一条。",
       "properties": {
+        "detail": {
+          "description": "简短补充摘要（发件人、附件、当前阶段、同事回复动态等）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "due_at": {
+          "description": "硬截止时间（如合同预评审回复截止时间）。",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "id": {
           "description": "`<entity>:<id>`。",
           "type": "string"
@@ -9394,9 +9465,27 @@
           "format": "int32",
           "type": "integer"
         },
+        "silent_consent": {
+          "description": "超期未回复是否视为无异议 / 自动同意。",
+          "type": "boolean"
+        },
         "since": {
           "format": "int64",
           "type": "integer"
+        },
+        "source_path": {
+          "description": "本地无损归档原文路径（用于一键查看原件）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "suggested_project": {
+          "description": "未匹配到现有项目时，建议一键新建的项目名。",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "target": {
           "$ref": "#/$defs/EntityRef"
