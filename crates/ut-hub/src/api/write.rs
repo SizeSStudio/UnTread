@@ -159,6 +159,11 @@ pub(crate) async fn write(api: &Api, ctx: WriteCtx, session_id: u64, cmd: Comman
         .await;
     }
 
+    // On-demand external sources sync runs external CLIs asynchronously outside SQLite locks.
+    if let Command::SourcesSync { only } = &cmd {
+        return write_sources_sync(api, &ctx, only.clone()).await;
+    }
+
     let hash = request_hash(&cmd);
     let committed_cmd = cmd.clone();
     let api2 = api.clone();
@@ -732,7 +737,9 @@ fn apply(
             emit_device(tx, device, DeviceRole::Node)?;
             WriteResult::Done
         }
-        Command::BlobPut { .. } | Command::OutboxAiRevise { .. } => {
+        Command::BlobPut { .. }
+        | Command::OutboxAiRevise { .. }
+        | Command::SourcesSync { .. } => {
             return Err(err(ErrorCode::BadRequest, "unexpected"));
         }
         // Approvals and outbox, projects and actions: owned by their packages (CommandHooks).
@@ -1243,4 +1250,59 @@ async fn write_outbox_ai_revise(
         Err(WErr::Api(e)) => Reply::Error(*e),
         Err(WErr::Store(e)) => Reply::Error(internal(e)),
     }
+}
+
+async fn write_sources_sync(api: &Api, ctx: &WriteCtx, only: Option<String>) -> Reply {
+    if !api.device_active(&ctx.device).await {
+        return Reply::Error(api_error(
+            ErrorCode::Forbidden,
+            "this device was removed; pair again",
+        ));
+    }
+    let parsed_only = match only.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => match raw.parse::<crate::sources::Only>() {
+            Ok(v) => Some(v),
+            Err(e) => return Reply::Error(api_error(ErrorCode::BadRequest, e)),
+        },
+    };
+    let Some(home) = api.opts().resolved_home_dir() else {
+        return Reply::Error(api_error(
+            ErrorCode::Unavailable,
+            "hub home directory is not configured for external sources",
+        ));
+    };
+    let Ok(_guard) = api.sources_sync_lock().try_lock() else {
+        return Reply::Error(api_error(
+            ErrorCode::Conflict,
+            "数据源同步正在进行中，请稍候",
+        ));
+    };
+    let home_for_cfg = home.clone();
+    let cfg = match tokio::task::spawn_blocking(move || crate::sources::SourcesConfig::load(&home_for_cfg))
+        .await
+    {
+        Ok(Ok(Some(cfg))) => cfg,
+        Ok(Ok(None)) => {
+            let reply = super::query::sources_status_reply(api).await;
+            return Reply::Written(WriteAck {
+                seq: api.store().current_seq(),
+                result: WriteResult::SourcesSynced(reply),
+            });
+        }
+        Ok(Err(e)) => return Reply::Error(api_error(ErrorCode::Unavailable, e.to_string())),
+        Err(e) => return Reply::Error(internal(e)),
+    };
+    let lark_cli_home = api
+        .opts()
+        .lark_cli_home
+        .clone()
+        .unwrap_or_else(|| home.join("lark-cli"));
+    let src_ctx = crate::sources::SourcesContext::for_hub(&home, api.store().clone(), lark_cli_home);
+    let _ = crate::sources::sync_once(&src_ctx, &cfg, parsed_only).await;
+    let reply = super::query::sources_status_reply(api).await;
+    Reply::Written(WriteAck {
+        seq: api.store().current_seq(),
+        result: WriteResult::SourcesSynced(reply),
+    })
 }

@@ -153,6 +153,9 @@ async fn main() -> ExitCode {
     };
     let nodes = NodeHub::new(store.clone(), lanes.clone(), roles.clone(), node_opts);
     let mut opts = ApiOptions::new(home.blobs());
+    opts.home_dir = Some(home.root().to_path_buf());
+    opts.lark_cli_home = Some(boot.settings.lark_cli_home());
+    opts.active_tz = Some(boot.settings.timer_clock().zone_name());
     // Pairing links point at the relay when there is one, else at this machine's loopback entry.
     opts.invite_url = Some(
         relay_url

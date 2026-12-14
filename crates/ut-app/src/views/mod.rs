@@ -4,10 +4,12 @@
 pub(crate) mod assist;
 pub(crate) mod files;
 pub(crate) mod inspector;
+pub(crate) mod knowledge;
 pub(crate) mod main_chat;
 pub(crate) mod pairing;
 pub(crate) mod project;
 pub(crate) mod seat;
+pub(crate) mod settings;
 pub(crate) mod sidebar;
 pub(crate) mod thread;
 pub(crate) mod today;

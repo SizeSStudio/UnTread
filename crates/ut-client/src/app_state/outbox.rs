@@ -1,5 +1,26 @@
 use super::*;
 
+/// Gentle error-prevention heuristic (Nielsen #5): detects when an outbox draft mentions an
+/// attachment ("附件", "见附", "attached", etc.) while ignoring explicit negations ("无附件",
+/// "没有附件", "no attachment"). Non-blocking: UI uses this to show a calm pre-send reminder.
+pub fn outbox_mentions_attachment(text: &str) -> bool {
+    let cleaned = text
+        .replace("无附件", "")
+        .replace("没有附件", "")
+        .replace("不带附件", "")
+        .replace("无需附件", "")
+        .replace("不含附件", "")
+        .replace("不附带附件", "");
+    let lower = cleaned.to_ascii_lowercase();
+    let lower = lower
+        .replace("no attachment", "")
+        .replace("without attachment", "")
+        .replace("not attached", "");
+    ["附件", "见附", "附上", "附后", "附送", "attached", "attachment"]
+        .iter()
+        .any(|kw| lower.contains(kw))
+}
+
 impl DesktopAppState {
     /// Direction A v8 one-click preflight + hash-lock check + approve/send flow (D26):
     /// 1. Ensures the local draft buffer matches the server version with no unsaved manual edits

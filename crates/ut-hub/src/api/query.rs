@@ -1,13 +1,17 @@
 //! Read-only queries. Each runs in one read transaction (consistent snapshot); `Bootstrap` reads its
 //! `seq` in the same snapshot so the client can subscribe from exactly there.
 
+use std::path::Path;
+use std::time::Duration;
+
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 use ut_protocol::api::types::DeviceId;
 use ut_protocol::api::views::NodeView;
 use ut_protocol::api::views::{
-    ApprovalStatus, ApprovalsPage, OutboxPage, ProjectEventsReply, ReviewsPage, TasksPage,
-    ThreadsPage, TodayBriefingReply,
+    ApprovalStatus, ApprovalsPage, ExternalSourceStatusView, HubDiagnosticsView, OutboxPage,
+    ProjectEventsReply, ProjectsPage, ReviewsPage, SourcesStatusReply, TasksPage, ThreadsPage,
+    TodayBriefingReply,
 };
 use ut_protocol::api::{ApiError, Bootstrap, ErrorCode, ItemsPage, Query, QueryResult, Reply};
 
@@ -15,6 +19,9 @@ use super::views::{self, NodeLive};
 use super::{Api, api_error, blobs, internal};
 use crate::config::roles::RoleTable;
 use crate::store::StoreError;
+
+/// Upper bound on local filesystem skills/MCP discovery so a wedged mount can never hang a query.
+const SKILLS_DISCOVER_TIMEOUT: Duration = Duration::from_secs(3);
 
 const DEFAULT_LIMIT: u32 = 50;
 const MAX_LIMIT: u32 = 200;
@@ -58,6 +65,61 @@ pub(crate) async fn query(api: &Api, q: Query) -> Reply {
             Err(e) => Reply::Error(internal(e)),
         };
     }
+    // Never run filesystem walks (`skills::discover`) while holding a SQLite ReadPool connection:
+    // resolve only the optional project's root_path first, drop the reader, then walk in a bounded
+    // blocking task.
+    if let Query::SkillsList { project } = q {
+        let root: Option<String> = match project {
+            Some(p) => match api
+                .store()
+                .read(move |c| -> Result<Option<String>, QErr> {
+                    Ok(c.prepare_cached("SELECT root_path FROM projects WHERE id = ?1")?
+                        .query_row([&p.0], |r| r.get(0))
+                        .optional()?)
+                })
+                .await
+            {
+                Ok(Some(path)) => Some(path),
+                Ok(None) => return Reply::Error(not_found("project")),
+                Err(QErr::Api(e)) => return Reply::Error(*e),
+                Err(QErr::Store(e)) => return Reply::Error(internal(e)),
+            },
+            None => None,
+        };
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let task = tokio::task::spawn_blocking(move || {
+            crate::skills::discover(home.as_deref(), root.as_deref().map(Path::new))
+        });
+        return match tokio::time::timeout(SKILLS_DISCOVER_TIMEOUT, task).await {
+            Ok(Ok(reply)) => Reply::Ok {
+                result: QueryResult::SkillsList(reply),
+            },
+            Ok(Err(e)) => Reply::Error(internal(e)),
+            Err(_) => {
+                tracing::warn!("Query::SkillsList timed out after {SKILLS_DISCOVER_TIMEOUT:?}");
+                Reply::Ok {
+                    result: QueryResult::SkillsList(ut_protocol::api::views::SkillsListReply {
+                        skills: Vec::new(),
+                        mcp_servers: vec![ut_protocol::api::views::McpServerSummary {
+                            name: "untread".into(),
+                            transport: "bridge".into(),
+                            enabled: true,
+                        }],
+                    }),
+                }
+            }
+        };
+    }
+    if matches!(q, Query::SourcesStatus) {
+        return Reply::Ok {
+            result: QueryResult::SourcesStatus(sources_status_reply(api).await),
+        };
+    }
+    if matches!(q, Query::HubDiagnostics) {
+        return Reply::Ok {
+            result: QueryResult::HubDiagnostics(hub_diagnostics_reply(api).await),
+        };
+    }
     let roles = api.roles().current();
     let nodes = api.nodes().clone();
     let api2 = api.clone();
@@ -72,6 +134,198 @@ pub(crate) async fn query(api: &Api, q: Query) -> Reply {
         Ok(result) => Reply::Ok { result },
         Err(QErr::Api(e)) => Reply::Error(*e),
         Err(QErr::Store(e)) => Reply::Error(internal(e)),
+    }
+}
+
+pub(crate) async fn sources_status_reply(api: &Api) -> SourcesStatusReply {
+    let Some(home) = api.opts().resolved_home_dir() else {
+        return SourcesStatusReply {
+            configured: false,
+            config_error: None,
+            sources: Vec::new(),
+        };
+    };
+    let home_for_cfg = home.clone();
+    let cfg_res = tokio::task::spawn_blocking(move || crate::sources::SourcesConfig::load(&home_for_cfg))
+        .await
+        .ok();
+    let statuses = api
+        .store()
+        .read(|c| crate::sources::read_statuses(c).map_err(StoreError::from))
+        .await
+        .unwrap_or_default();
+    match cfg_res {
+        Some(Ok(Some(cfg))) => {
+            let mut sources = Vec::new();
+            for acc in &cfg.mail.accounts {
+                let key = crate::sources::mail_status_key(&acc.id);
+                let st = statuses.get(&key);
+                sources.push(source_view_row(
+                    format!("mail:{}", acc.id),
+                    "mail",
+                    format!("邮件 · {}", acc.id),
+                    Some(cfg.mail.interval_secs),
+                    cfg.mail.enabled,
+                    st,
+                ));
+            }
+            if cfg.git.enabled
+                || !cfg.git.github_repos.is_empty()
+                || !cfg.git.gitlab_repos.is_empty()
+                || statuses.contains_key(crate::sources::GIT_STATUS_KEY)
+            {
+                let st = statuses.get(crate::sources::GIT_STATUS_KEY);
+                sources.push(source_view_row(
+                    "git".into(),
+                    "git",
+                    "Git 仓库与提交".into(),
+                    Some(cfg.git.interval_secs),
+                    cfg.git.enabled,
+                    st,
+                ));
+            }
+            for p in &cfg.plugins {
+                let key = crate::sources::plugin_status_key(&p.id);
+                let st = statuses.get(&key);
+                sources.push(source_view_row(
+                    format!("plugin:{}", p.id),
+                    "plugin",
+                    format!("插件 · {}", p.id),
+                    Some(p.interval_secs),
+                    p.enabled,
+                    st,
+                ));
+            }
+            let problems = cfg.problems();
+            let config_error = (!problems.is_empty()).then(|| problems.join("; "));
+            SourcesStatusReply {
+                configured: cfg.any_enabled() || !sources.is_empty(),
+                config_error,
+                sources,
+            }
+        }
+        Some(Ok(None)) => SourcesStatusReply {
+            configured: false,
+            config_error: None,
+            sources: Vec::new(),
+        },
+        Some(Err(e)) => SourcesStatusReply {
+            configured: false,
+            config_error: Some(e.to_string()),
+            sources: Vec::new(),
+        },
+        None => SourcesStatusReply {
+            configured: false,
+            config_error: Some("failed to read sources configuration".into()),
+            sources: Vec::new(),
+        },
+    }
+}
+
+fn source_view_row(
+    id: String,
+    kind: &str,
+    label: String,
+    interval_secs: Option<u64>,
+    enabled: bool,
+    st: Option<&crate::sources::SourceStatus>,
+) -> ExternalSourceStatusView {
+    match st {
+        Some(s) => ExternalSourceStatusView {
+            id,
+            kind: kind.to_owned(),
+            label,
+            interval_secs,
+            enabled,
+            ok: s.ok,
+            last_run_at: (s.last_run_at > 0).then_some(s.last_run_at),
+            last_ok_at: s.last_ok_at.filter(|&t| t > 0),
+            fetched: s.fetched,
+            added: s.added,
+            updated: s.updated,
+            unchanged: s.unchanged,
+            skipped: s.skipped,
+            project_events: s.project_events,
+            total_written: s.total_written,
+            error: s.error.clone(),
+        },
+        None => ExternalSourceStatusView {
+            id,
+            kind: kind.to_owned(),
+            label,
+            interval_secs,
+            enabled,
+            ok: false,
+            last_run_at: None,
+            last_ok_at: None,
+            fetched: 0,
+            added: 0,
+            updated: 0,
+            unchanged: 0,
+            skipped: 0,
+            project_events: 0,
+            total_written: 0,
+            error: None,
+        },
+    }
+}
+
+fn shorten_home(path: &Path) -> String {
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from)
+        && let Ok(rel) = path.strip_prefix(&home)
+    {
+        return format!("~/{}", rel.display());
+    }
+    path.display().to_string()
+}
+
+async fn hub_diagnostics_reply(api: &Api) -> HubDiagnosticsView {
+    let home = api.opts().resolved_home_dir();
+    let home_display = home.as_deref().map(shorten_home);
+    let (db_size_bytes, kb_size_bytes, kb_engine) = match home.clone() {
+        Some(h) => tokio::task::spawn_blocking(move || {
+            let db_size = std::fs::metadata(h.join("ut.db"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let kb_path = crate::sources::SourcesContext::kb_path(&h);
+            let kb_size = std::fs::metadata(&kb_path).map(|m| m.len()).unwrap_or(0);
+            let kb_engine = if kb_size > 0 {
+                "native_ut_kb".to_owned()
+            } else {
+                "offline".to_owned()
+            };
+            (db_size, kb_size, kb_engine)
+        })
+        .await
+        .unwrap_or_else(|_| (0, 0, "offline".to_owned())),
+        None => (0, 0, "offline".to_owned()),
+    };
+    let sources = sources_status_reply(api).await;
+    let sources_enabled = sources.sources.iter().filter(|s| s.enabled).count() as u32;
+    let sources_failing = sources
+        .sources
+        .iter()
+        .filter(|s| s.enabled && s.last_run_at.is_some() && !s.ok)
+        .count() as u32;
+    let active_tz = api
+        .opts()
+        .active_tz
+        .clone()
+        .unwrap_or_else(|| crate::timers::TimerClock::from_env().zone_name());
+    HubDiagnosticsView {
+        hub_version: api.info().version.version.clone(),
+        protocol_version: api.info().protocol,
+        schema_version: crate::store::SCHEMA_VERSION,
+        uptime_secs: api.uptime_secs(),
+        active_tz,
+        home_display,
+        db_size_bytes,
+        kb_size_bytes,
+        kb_engine,
+        sources_enabled,
+        sources_failing,
+        relay_state: crate::boot::status::relay_text(api.relay_state()),
+        feishu_state: api.feishu_state(),
     }
 }
 
@@ -224,24 +478,14 @@ fn run(
             domain,
             limit: l,
         } => QueryResult::KbSearch(kb_search(api, &query, domain.as_deref(), limit(l))?),
-        Query::SkillsList { project } => {
-            let root: Option<String> = match &project {
-                Some(p) => Some(
-                    c.prepare_cached("SELECT root_path FROM projects WHERE id = ?1")?
-                        .query_row([&p.0], |r| r.get(0))
-                        .optional()?
-                        .ok_or_else(|| QErr::Api(Box::new(not_found("project"))))?,
-                ),
-                None => None,
-            };
-            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-            QueryResult::SkillsList(crate::skills::discover(
-                home.as_deref(),
-                root.as_deref().map(std::path::Path::new),
-            ))
-        }
+        Query::ProjectList { archived } => QueryResult::ProjectList(ProjectsPage {
+            projects: views::projects_by_archived(c, archived)?,
+        }),
         // Handled before the read transaction.
-        Query::BlobRead { .. } => {
+        Query::BlobRead { .. }
+        | Query::SkillsList { .. }
+        | Query::SourcesStatus
+        | Query::HubDiagnostics => {
             return Err(QErr::Api(Box::new(api_error(
                 ErrorCode::BadRequest,
                 "unexpected",

@@ -207,6 +207,13 @@ pub struct ApiOptions {
     pub invite_url: Option<String>,
     /// Content-addressed blobs (`$UT_HOME/blobs`).
     pub blobs_dir: PathBuf,
+    /// Hub home directory (`$UT_HOME`), used for `Query::SourcesStatus`, `Command::SourcesSync`,
+    /// and `Query::HubDiagnostics` (defaults to `blobs_dir.parent()` when unset).
+    pub home_dir: Option<PathBuf>,
+    /// Directory holding `lark-cli` login credentials for external mail sync.
+    pub lark_cli_home: Option<PathBuf>,
+    /// Active hub timezone name (for `Query::HubDiagnostics`).
+    pub active_tz: Option<String>,
 }
 
 impl ApiOptions {
@@ -215,7 +222,16 @@ impl ApiOptions {
             beat: BEAT,
             invite_url: None,
             blobs_dir: blobs_dir.into(),
+            home_dir: None,
+            lark_cli_home: None,
+            active_tz: None,
         }
+    }
+
+    pub fn resolved_home_dir(&self) -> Option<PathBuf> {
+        self.home_dir
+            .clone()
+            .or_else(|| self.blobs_dir.parent().map(PathBuf::from))
     }
 }
 
@@ -256,6 +272,10 @@ struct Inner {
     /// per-device concurrent cap; a session's spools drop when that session ends.
     blob_spools: crate::node::blob_in::Spools,
     next_session_id: AtomicU64,
+    started_at: std::time::Instant,
+    feishu_state: std::sync::Mutex<String>,
+    /// Serializes on-demand `Command::SourcesSync` runs so concurrent button clicks never pile up.
+    sources_sync_lock: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for Api {
@@ -320,6 +340,9 @@ impl ApiBuilder {
                 auth_failures: devices::FailureLimiter::default(),
                 blob_spools: crate::node::blob_in::Spools::default(),
                 next_session_id: AtomicU64::new(1),
+                started_at: std::time::Instant::now(),
+                feishu_state: std::sync::Mutex::new("off".to_owned()),
+                sources_sync_lock: tokio::sync::Mutex::new(()),
             }),
         }
     }
@@ -465,6 +488,29 @@ impl Api {
             4 => LinkState::Stopped,
             _ => LinkState::Off,
         }
+    }
+
+    pub fn set_feishu_state(&self, state: &str) {
+        if let Ok(mut guard) = self.inner.feishu_state.lock() {
+            *guard = state.to_owned();
+        }
+    }
+
+    pub fn feishu_state(&self) -> String {
+        self.inner
+            .feishu_state
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_else(|| "off".to_owned())
+    }
+
+    pub fn uptime_secs(&self) -> u64 {
+        self.inner.started_at.elapsed().as_secs()
+    }
+
+    pub(crate) fn sources_sync_lock(&self) -> &tokio::sync::Mutex<()> {
+        &self.inner.sources_sync_lock
     }
 
     pub(crate) fn auth_failures(&self) -> &devices::FailureLimiter {

@@ -26,10 +26,12 @@ use crate::ui::{
 use crate::views::{
     assist::skills_panel,
     inspector::inspector_panel,
+    knowledge::knowledge_view,
     main_chat::main_chat_view,
     pairing::{pairing_panel, pairing_view},
     project::project_workbench_view,
     seat::{seat_panel, seat_view},
+    settings::settings_view,
     sidebar::sidebar_view,
     today::today_view,
     waiting::waiting_view,
@@ -91,6 +93,14 @@ fn main_panel(store: AppStore) -> AnyElement {
                 .child(when(
                     move || matches!(route.get(), DesktopRoute::Project { .. }),
                     move || project_workbench_view(store),
+                ))
+                .child(when(
+                    move || matches!(route.get(), DesktopRoute::Settings(_)),
+                    move || settings_view(store),
+                ))
+                .child(when(
+                    move || matches!(route.get(), DesktopRoute::Knowledge),
+                    move || knowledge_view(store),
                 )),
         )
         // `活页` divider: drag left to widen (320 pt … 78% of the stage); `½` / `⅔` snap back.

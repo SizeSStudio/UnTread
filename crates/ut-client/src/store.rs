@@ -537,7 +537,10 @@ impl ClientStore {
             | QueryResult::TodayBriefing(_)
             | QueryResult::KbOverview(_)
             | QueryResult::KbSearch(_)
-            | QueryResult::SkillsList(_) => {}
+            | QueryResult::SkillsList(_)
+            | QueryResult::ProjectList(_)
+            | QueryResult::SourcesStatus(_)
+            | QueryResult::HubDiagnostics(_) => {}
         }
         Ok(())
     }

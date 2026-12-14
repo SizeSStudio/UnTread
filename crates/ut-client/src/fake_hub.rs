@@ -25,15 +25,15 @@ use ut_protocol::api::views::{
     ActionView, ApprovalKind, ApprovalOption, ApprovalOptionKind, ApprovalStatus, ApprovalView,
     ApprovalsPage, BriefingView, ChannelKind, ComponentState, ComponentStatus, DeliveryError,
     DeviceView, DiffFileStat, DiffPayload, EntityKind, EntityRef, EntityView, ExecSegment,
-    FileLocation, HubInfo, HubStatus, Identity, ItemKind, ItemStatus, KbHitView, McpServerSummary,
-    NodeView, OutboxMeta, OutboxPage, OutboxStatus, OutboxView, PatrolStatus, PatrolView,
-    Preflight, PreflightCheck, ProgressView, ProjectAutomationKind, ProjectAutomationStatus,
-    ProjectAutomationView, ProjectConfigState, ProjectDirView,
-    ProjectEventCategory, ProjectEventView, ProjectEventsReply, ProjectStatusPage,
-    ProjectStatusSnapshot, ProjectView,
-    ReviewStatus, ReviewVerdict, ReviewView, ReviewsPage, RolesView, RunView, SeatPhase,
-    SeatTarget, SeatView, SeatWait, SkillEntry, SkillsListReply, SourceRead, SourceView,
-    TargetView, TaskStatus, TaskView, TasksPage, ThreadKind, ThreadStatus, ThreadView, ThreadsPage,
+    ExternalSourceStatusView, FileLocation, HubDiagnosticsView, HubInfo, HubStatus, Identity,
+    ItemKind, ItemStatus, KbHitView, McpServerSummary, NodeView, OutboxMeta, OutboxPage,
+    OutboxStatus, OutboxView, PatrolStatus, PatrolView, Preflight, PreflightCheck, ProgressView,
+    ProjectAutomationKind, ProjectAutomationStatus, ProjectAutomationView, ProjectConfigState,
+    ProjectDirView, ProjectEventCategory, ProjectEventView, ProjectEventsReply,
+    ProjectStatusPage, ProjectStatusSnapshot, ProjectView, ProjectsPage, ReviewStatus,
+    ReviewVerdict, ReviewView, ReviewsPage, RolesView, RunView, SeatPhase, SeatTarget, SeatView,
+    SeatWait, SkillEntry, SkillsListReply, SourceRead, SourceView, SourcesStatusReply, TargetView,
+    TaskStatus, TaskView, TasksPage, ThreadKind, ThreadStatus, ThreadView, ThreadsPage,
     TimelineItem, TodayBriefingReply, ToolCallView, WaitingKind, WaitingView, WorkdirView,
 };
 use ut_protocol::api::{
@@ -239,6 +239,7 @@ impl FakeHub {
                 outbox_pending: 3,
                 summary: Some("排班助手的工作背景与当前边界。".to_owned()),
                 activity_7d: vec![1, 2, 1, 0, 3, 2, 4],
+                archived: false,
                 automations: vec![ProjectAutomationView {
                     id: "pr-autopilot".to_owned(),
                     title: "PR 自动巡检与合入".to_owned(),
@@ -295,6 +296,7 @@ impl FakeHub {
                 outbox_pending: 0,
                 summary: Some("运维手册与发布校对工作区。".to_owned()),
                 activity_7d: vec![0, 1, 0, 2, 1, 0, 1],
+                archived: false,
                 automations: Vec::new(),
             },
         );
@@ -1818,7 +1820,12 @@ impl FakeHub {
                     seq: self.seq,
                     threads: self.threads.values().cloned().collect(),
                     active_runs: self.runs.values().cloned().collect(),
-                    projects: self.projects.values().cloned().collect(),
+                    projects: self
+                        .projects
+                        .values()
+                        .filter(|p| !p.archived)
+                        .cloned()
+                        .collect(),
                     waiting: self.waiting.values().cloned().collect(),
                     approvals: self
                         .approvals
@@ -2107,6 +2114,81 @@ impl FakeHub {
                     limit,
                 )),
             },
+            Query::ProjectList { archived } => Reply::Ok {
+                result: QueryResult::ProjectList(ProjectsPage {
+                    projects: self
+                        .projects
+                        .values()
+                        .filter(|p| p.archived == archived)
+                        .cloned()
+                        .collect(),
+                }),
+            },
+            Query::SourcesStatus => Reply::Ok {
+                result: QueryResult::SourcesStatus(self.demo_sources_status()),
+            },
+            Query::HubDiagnostics => Reply::Ok {
+                result: QueryResult::HubDiagnostics(HubDiagnosticsView {
+                    hub_version: "0.30.0-demo".to_owned(),
+                    protocol_version: PROTOCOL_VERSION,
+                    schema_version: 11,
+                    uptime_secs: 3_600,
+                    active_tz: "Asia/Shanghai".to_owned(),
+                    home_display: Some("~/.local/share/ut-rs/home (demo)".to_owned()),
+                    db_size_bytes: 262_144,
+                    kb_size_bytes: 524_288,
+                    kb_engine: "native_ut_kb".to_owned(),
+                    sources_enabled: 3,
+                    sources_failing: 0,
+                    relay_state: "off (demo)".to_owned(),
+                    feishu_state: "connected (demo)".to_owned(),
+                }),
+            },
+        }
+    }
+
+    fn demo_sources_status(&self) -> SourcesStatusReply {
+        SourcesStatusReply {
+            configured: true,
+            config_error: None,
+            sources: vec![
+                ExternalSourceStatusView {
+                    id: "mail:demo_work".to_owned(),
+                    kind: "mail".to_owned(),
+                    label: "邮件 · 工作邮箱".to_owned(),
+                    interval_secs: Some(300),
+                    enabled: true,
+                    ok: true,
+                    last_run_at: Some(self.now_ms - 120_000),
+                    last_ok_at: Some(self.now_ms - 120_000),
+                    fetched: 12,
+                    added: 1,
+                    updated: 0,
+                    unchanged: 11,
+                    skipped: 0,
+                    project_events: 1,
+                    total_written: 48,
+                    error: None,
+                },
+                ExternalSourceStatusView {
+                    id: "git".to_owned(),
+                    kind: "git".to_owned(),
+                    label: "Git 仓库与提交".to_owned(),
+                    interval_secs: Some(300),
+                    enabled: true,
+                    ok: true,
+                    last_run_at: Some(self.now_ms - 180_000),
+                    last_ok_at: Some(self.now_ms - 180_000),
+                    fetched: 24,
+                    added: 0,
+                    updated: 0,
+                    unchanged: 24,
+                    skipped: 0,
+                    project_events: 0,
+                    total_written: 120,
+                    error: None,
+                },
+            ],
         }
     }
 
@@ -3015,6 +3097,7 @@ impl FakeHub {
                     outbox_pending: 0,
                     summary,
                     activity_7d: Vec::new(),
+                    archived: false,
                     automations: Vec::new(),
                 };
                 self.projects.insert(id.clone(), project.clone());
@@ -3359,12 +3442,36 @@ impl FakeHub {
                     outbox_pending: 0,
                     summary: None,
                     activity_7d: Vec::new(),
+                    archived: false,
                 };
                 self.projects.insert(pid.clone(), view.clone());
                 events.push(self.emit_durable(Change::Upsert {
                     data: Box::new(EntityView::Project(view)),
                 }));
                 Ok((WriteResult::ProjectAdded { project: pid }, None))
+            }
+            Command::ProjectArchive { project, archived } => {
+                let Some(entry) = self.projects.get_mut(&project) else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到目标项目"));
+                };
+                entry.archived = archived;
+                let updated = entry.clone();
+                if archived {
+                    events.push(self.emit_durable(Change::Delete {
+                        entity: EntityKind::Project,
+                        id: project.0,
+                    }));
+                } else {
+                    events.push(self.emit_durable(Change::Upsert {
+                        data: Box::new(EntityView::Project(updated)),
+                    }));
+                }
+                Ok((WriteResult::Done, None))
+            }
+            Command::SourcesSync { .. } => {
+                self.tick();
+                let reply = self.demo_sources_status();
+                Ok((WriteResult::SourcesSynced(reply), None))
             }
             Command::BriefingRefresh => {
                 let now = self.tick();

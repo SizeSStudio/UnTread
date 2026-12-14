@@ -128,9 +128,12 @@ impl TimerClock {
                     .and_then(|n| pick("hub.yaml tz", n))
             })
             .unwrap_or_else(|| {
-                tracing::warn!(
-                    "neither UT_TZ nor hub.yaml tz set; cron timers use the system zone"
-                );
+                static WARNED_NO_TZ: std::sync::Once = std::sync::Once::new();
+                WARNED_NO_TZ.call_once(|| {
+                    tracing::warn!(
+                        "neither UT_TZ nor hub.yaml tz set; cron timers use the system zone"
+                    );
+                });
                 TimeZone::system()
             });
         Self {

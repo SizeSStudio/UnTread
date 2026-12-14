@@ -212,6 +212,15 @@ pub enum Query {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<ProjectId>,
     },
+    /// 项目列表（`archived = true` 时返回已归档项目，供设置页「已归档」恢复）。
+    ProjectList {
+        #[serde(default)]
+        archived: bool,
+    },
+    /// 外部数据源（邮件、Git、插件）的配置与最近同步状态。
+    SourcesStatus,
+    /// 非敏感主端诊断摘要（版本、运行时长、库体积、时区、数据源概览）。
+    HubDiagnostics,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -239,6 +248,9 @@ pub enum QueryResult {
     KbOverview(KbOverviewView),
     KbSearch(KbSearchReply),
     SkillsList(SkillsListReply),
+    ProjectList(ProjectsPage),
+    SourcesStatus(SourcesStatusReply),
+    HubDiagnostics(HubDiagnosticsView),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -503,6 +515,16 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         group: Option<String>,
     },
+    /// 归档或恢复归档项目（`archived = true` 隐藏于侧栏，可在设置「已归档」恢复）。
+    ProjectArchive {
+        project: ProjectId,
+        archived: bool,
+    },
+    /// 立即触发一次外部数据源同步（`only` 可选：`mail` | `git` | `plugins`）。
+    SourcesSync {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        only: Option<String>,
+    },
 }
 
 /// 对一张卡的回答。卡上给了哪些选项，就只能答哪些。
@@ -572,6 +594,8 @@ pub enum WriteResult {
         blob: BlobRef,
         complete: bool,
     },
+    /// `Command::SourcesSync` 完成后的最新数据源状态快照。
+    SourcesSynced(SourcesStatusReply),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

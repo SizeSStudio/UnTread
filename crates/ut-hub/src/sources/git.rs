@@ -332,7 +332,7 @@ pub fn local_items(
             .iter()
             .take(COMMIT_EVENTS_PER_REPO)
             .map(|c| SourceItem {
-                id: format!("git:commit:{}", &c.sha[..c.sha.len().min(12)]),
+                id: format!("git:commit:{project_id}:{}", &c.sha[..c.sha.len().min(12)]),
                 kind: "git_commit".into(),
                 title: if c.subject.is_empty() {
                     format!("{dir_name}: commit {}", &c.sha[..7])
@@ -576,8 +576,12 @@ mod tests {
         assert_eq!(log[0].subject, "Fix crane lock");
         let items = local_items("pj_harbor", "harbor", 7, &log);
         assert_eq!(items.len(), 2);
-        assert_eq!(items[1].id, "git:commit:0123456789ab");
+        assert_eq!(items[1].id, "git:commit:pj_harbor:0123456789ab");
         assert!(items[1].body.is_empty());
+        // Distinct projects referencing the same commit produce distinct keys (zero churn).
+        let other = local_items("pj_dock", "harbor", 7, &log);
+        assert_ne!(items[1].id, other[1].id);
+        assert_eq!(other[1].id, "git:commit:pj_dock:0123456789ab");
     }
 
     #[tokio::test]
