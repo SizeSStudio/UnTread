@@ -281,59 +281,208 @@ pub fn read_preview(raw: &str) -> FilePreview {
     preview
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes `%XX` UTF-8 escapes in a file URI or Markdown link path (`%20`, Chinese filenames).
+fn percent_decode(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_owned();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Strips a `file://` / `file://localhost` prefix, `#L10-L20` / `#anchor` fragment, `:line[:col]`
+/// suffix, and `%XX` escapes into a local path candidate. Rejects remote hosts, non-file URL
+/// schemes, control characters, UNC shares, and `..` traversal.
+fn normalize_file_target(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if s.is_empty() || s.chars().any(char::is_control) {
+        return None;
+    }
+    let from_file_url = if let Some(rest) = s
+        .strip_prefix("file://localhost/")
+        .or_else(|| s.strip_prefix("file://LOCALHOST/"))
+    {
+        s = rest;
+        true
+    } else if let Some(rest) = s.strip_prefix("file:///") {
+        s = rest;
+        true
+    } else if let Some(rest) = s.strip_prefix("file://") {
+        // `file://host/path` (non-empty host other than localhost) is a remote share — reject.
+        if !rest.starts_with('/') {
+            return None;
+        }
+        s = rest;
+        true
+    } else {
+        false
+    };
+
+    if !from_file_url && (platform::has_url_scheme(s) || platform::is_rejected_unc_path(s)) {
+        return None;
+    }
+
+    // Strip `#L10-L20` / `#section` fragment (and `?query` on file:// URIs).
+    if let Some((head, _)) = s.split_once('#') {
+        s = head;
+    }
+    if from_file_url && let Some((head, _)) = s.split_once('?') {
+        s = head;
+    }
+
+    let decoded = if from_file_url || s.contains('%') {
+        percent_decode(s)
+    } else {
+        s.to_owned()
+    };
+
+    // Re-attach the leading `/` stripped from `file:///` unless it is a Windows drive (`C:/...`).
+    let mut path_str = if from_file_url {
+        let bytes = decoded.as_bytes();
+        let win_drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'/' || bytes[2] == b'\\');
+        if win_drive || decoded.starts_with('/') {
+            decoded
+        } else {
+            format!("/{decoded}")
+        }
+    } else {
+        decoded
+    };
+
+    // Strip `:12` / `:12:3` line/column suffixes.
+    while let Some((head, tail)) = path_str.rsplit_once(':') {
+        if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+            path_str = head.to_owned();
+        } else {
+            break;
+        }
+    }
+
+    let trimmed = path_str.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || platform::is_rejected_unc_path(trimmed)
+        || Path::new(trimmed)
+            .components()
+            .any(|c| matches!(c, PathComponent::ParentDir))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn push_artifact_candidate(raw: &str, out: &mut Vec<String>) {
+    let cleaned = raw.trim().trim_end_matches(['.', ',', ':', '!', '?', '*']);
+    let Some(norm) = normalize_file_target(cleaned) else {
+        return;
+    };
+    let Some((_, ext)) = norm.rsplit_once('.') else {
+        return;
+    };
+    if norm.len() < 3
+        || norm.contains("://")
+        || !ARTIFACT_EXTS.contains(&ext.to_ascii_lowercase().as_str())
+    {
+        return;
+    }
+    if !out.iter().any(|x| x == &norm) {
+        out.push(norm);
+    }
+}
+
+/// Extracts Markdown link destinations `[label](dest)` so paths containing spaces, `#L10-L20`, or
+/// `%XX` escapes survive token splitting.
+fn extract_markdown_link_targets(text: &str, out: &mut Vec<String>) {
+    let mut rest = text;
+    while let Some(open) = rest.find("](") {
+        rest = &rest[open + 2..];
+        let (dest, after) = if let Some(inner) = rest.strip_prefix('<') {
+            let Some(end) = inner.find('>') else {
+                continue;
+            };
+            (&inner[..end], &inner[end + 1..])
+        } else {
+            let Some(end) = rest.find(')') else {
+                continue;
+            };
+            let slice = &rest[..end];
+            // Strip optional `"title"` suffix when separated by whitespace before a quote.
+            let dest = slice
+                .split_once(" \"")
+                .or_else(|| slice.split_once(" '"))
+                .map_or(slice, |(d, _)| d);
+            (dest, &rest[end + 1..])
+        };
+        if !dest.contains('\n') {
+            push_artifact_candidate(dest, out);
+        }
+        rest = after;
+    }
+}
+
 /// Path-looking tokens in free text that end in an artifact extension (`report.html`,
-/// `` `src/a.rs:12` ``, `file:///tmp/x.png`); line suffixes and trailing punctuation dropped.
+/// `` `src/a.rs:12` ``, `file:///tmp/x.png`, `[W50.md](file:///tmp/W50.md#L1-L5)`); line/fragment
+/// suffixes and trailing punctuation dropped.
 pub fn extract_path_mentions(text: &str) -> Vec<String> {
     const SEPARATORS: &[char] = &[
         '`', '"', '\'', '(', ')', '[', ']', '{', '}', '<', '>', ',', ';', '|', '，', '。', '；',
         '：', '、', '（', '）', '「', '」', '【', '】', '《', '》', '“', '”', '‘', '’',
     ];
     let mut out: Vec<String> = Vec::new();
+    extract_markdown_link_targets(text, &mut out);
     for token in text.split(|c: char| c.is_whitespace() || SEPARATORS.contains(&c)) {
-        let mut t = token.trim_start_matches("file://");
-        t = t.trim_end_matches(['.', ',', ':', '!', '?', '*']);
-        // `path:12` / `path:12:3`
-        while let Some((head, tail)) = t.rsplit_once(':') {
-            if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
-                t = head;
-            } else {
-                break;
-            }
-        }
-        let Some((_, ext)) = t.rsplit_once('.') else {
-            continue;
-        };
-        if t.len() < 3
-            || t.contains("://")
-            || !ARTIFACT_EXTS.contains(&ext.to_ascii_lowercase().as_str())
-        {
-            continue;
-        }
-        if !out.iter().any(|x| x == t) {
-            out.push(t.to_owned());
-        }
+        push_artifact_candidate(token, &mut out);
     }
     out
+}
+
+/// Resolves `raw` against `bases` to an existing local filesystem entry (file or directory).
+/// Handles `file://` URLs, `#L10-L20` fragments, `%XX` escapes, `~/…`, and relative paths.
+/// `..` is never followed.
+fn resolve_local_entry(raw: &str, bases: &[PathBuf]) -> Option<PathBuf> {
+    let norm = normalize_file_target(raw)?;
+    let p = Path::new(&norm);
+    if p.is_absolute() {
+        return p.exists().then(|| p.to_path_buf());
+    }
+    if let Some(rest) = norm.strip_prefix("~/") {
+        let home = std::env::var_os("HOME").map(PathBuf::from)?;
+        let full = home.join(rest);
+        return full.exists().then_some(full);
+    }
+    bases.iter().map(|b| b.join(p)).find(|f| f.exists())
 }
 
 /// `raw` as an existing local file: absolute as is, `~/…` under home, else under the first `bases`
 /// entry that has it. `..` is never followed.
 pub fn resolve_mention(raw: &str, bases: &[PathBuf]) -> Option<PathBuf> {
-    let p = Path::new(raw);
-    if p.components()
-        .any(|c| matches!(c, PathComponent::ParentDir))
-    {
-        return None;
-    }
-    if p.is_absolute() {
-        return p.is_file().then(|| p.to_path_buf());
-    }
-    if let Some(rest) = raw.strip_prefix("~/") {
-        let home = std::env::var_os("HOME").map(PathBuf::from)?;
-        let full = home.join(rest);
-        return full.is_file().then_some(full);
-    }
-    bases.iter().map(|b| b.join(p)).find(|f| f.is_file())
+    resolve_local_entry(raw, bases).filter(|p| p.is_file())
 }
 
 impl DesktopAppState {
@@ -597,6 +746,67 @@ impl DesktopAppState {
             self.push_toast(e.clone(), ToastTone::Danger);
         }
         self.artifact_browser.preview = Some(preview);
+        self.artifact_browser.reload_tick += 1;
+    }
+
+    /// Handles a clicked Markdown link (`file://…`, local path, relative path against `base_file`
+    /// or the context's directories, or external `http`/`https`/`mailto` URL).
+    pub fn open_markdown_link(
+        &mut self,
+        raw: &str,
+        base_file: Option<&str>,
+        spawn_os_process: bool,
+    ) -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return false;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("mailto:")
+        {
+            if !platform::can_open_in_os_browser(trimmed) {
+                self.push_toast(format!("不允许打开不安全的链接：{trimmed}"), ToastTone::Danger);
+                return false;
+            }
+            if spawn_os_process && let Err(err) = platform::open_in_os_browser(trimmed) {
+                self.push_toast(err.to_string(), ToastTone::Danger);
+                return false;
+            }
+            return true;
+        }
+
+        let mut bases = Vec::new();
+        if let Some(base) = base_file
+            && let Some(parent) = Path::new(base).parent()
+            && parent.is_dir()
+        {
+            bases.push(parent.to_path_buf());
+        }
+        for b in self.artifact_bases() {
+            if !bases.contains(&b) {
+                bases.push(b);
+            }
+        }
+
+        if let Some(resolved) = resolve_local_entry(trimmed, &bases) {
+            let abs = resolved.to_string_lossy().into_owned();
+            if resolved.is_dir() {
+                self.open_files_inspector();
+                self.browse_root(abs);
+            } else {
+                self.open_file_preview(abs);
+            }
+            return true;
+        }
+
+        if !lower.starts_with("file://") && platform::has_url_scheme(trimmed) {
+            self.push_toast(format!("不支持打开此类链接：{trimmed}"), ToastTone::Danger);
+        } else {
+            self.push_toast(format!("本机找不到文件：{trimmed}"), ToastTone::Danger);
+        }
+        false
     }
 
     /// `← 返回列表`.
@@ -801,5 +1011,71 @@ mod tests {
         ));
         app.close_file_preview();
         assert!(app.artifact_browser.preview.is_none());
+    }
+
+    #[test]
+    fn markdown_links_strip_fragments_percent_decode_and_open_in_inspector() {
+        let dir = TempDir::new().unwrap();
+        let md = dir.path().join("W50 周报.md");
+        let html = dir.path().join("summary.html");
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let linked = sub.join("detail.md");
+        std::fs::write(&md, "# 周报\n[detail](sub/detail.md#L1-L2)").unwrap();
+        std::fs::write(&html, "<h1>OK</h1>").unwrap();
+        std::fs::write(&linked, "## 细项").unwrap();
+
+        let encoded_md = format!(
+            "file://{}/W50%20%E5%91%A8%E6%8A%A5.md#L10-L20",
+            dir.path().display()
+        );
+        let msg = format!(
+            "请看 [W50 周报]({encoded_md}) 和 [报告](file://{}/summary.html#top)",
+            dir.path().display()
+        );
+        let mentions = extract_path_mentions(&msg);
+        assert!(mentions.contains(&md.to_string_lossy().into_owned()));
+        assert!(mentions.contains(&html.to_string_lossy().into_owned()));
+
+        let mut app = DesktopAppState::new_connected_demo();
+        // Clicking a file:// URL with percent-encoding and #L10-L20 opens Markdown in 活页.
+        assert!(app.open_markdown_link(&encoded_md, None, false));
+        assert_eq!(
+            app.inspector,
+            Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Files))
+        );
+        assert!(matches!(
+            app.artifact_browser.preview.as_ref().map(|p| &p.body),
+            Some(PreviewBody::Markdown { text, .. }) if text.contains("# 周报")
+        ));
+
+        // Clicking a relative link inside the previewed Markdown resolves against base_file.
+        assert!(app.open_markdown_link(
+            "sub/detail.md#L1-L2",
+            Some(&md.to_string_lossy()),
+            false,
+        ));
+        assert!(matches!(
+            app.artifact_browser.preview.as_ref().map(|p| &p.body),
+            Some(PreviewBody::Markdown { text, .. }) if text.contains("## 细项")
+        ));
+
+        // Clicking an HTML file:// link opens HTML in 活页 and bumps reload_tick.
+        let tick_before = app.artifact_browser.reload_tick;
+        let html_uri = format!("file://{}", html.display());
+        assert!(app.open_markdown_link(&html_uri, None, false));
+        assert!(app.artifact_browser.reload_tick > tick_before);
+        assert!(matches!(
+            app.artifact_browser.preview.as_ref().map(|p| &p.body),
+            Some(PreviewBody::Html(h)) if h.contains("<h1>OK</h1>")
+        ));
+
+        // External https link validates cleanly without spawning in tests.
+        assert!(app.open_markdown_link("https://example.com/docs", None, false));
+        // Unsafe scheme and `..` traversal are rejected.
+        assert!(!app.open_markdown_link("javascript:alert(1)", None, false));
+        assert!(!app.open_markdown_link("../secret.env", Some(&md.to_string_lossy()), false));
+        // In-doc anchor is ignored quietly.
+        assert!(!app.open_markdown_link("#section-1", None, false));
     }
 }

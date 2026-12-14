@@ -742,6 +742,20 @@ impl AppStore {
         self.mutate(|app| app.select_diff_file(path));
     }
 
+    /// Toggles the `产物与文件` view inside the unified right-hand `活页` inspector.
+    pub(crate) fn toggle_files_panel(self) {
+        self.mutate(|app| {
+            if matches!(
+                app.inspector,
+                Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Files))
+            ) {
+                app.close_inspector();
+            } else {
+                app.open_files_inspector();
+            }
+        });
+    }
+
     /// Toggles the Progress view inside the unified right-hand `活页` inspector.
     pub(crate) fn toggle_progress(self) {
         self.mutate(|app| {
@@ -948,6 +962,26 @@ impl AppStore {
     pub(crate) fn open_file_in_inspector(self, raw: String) {
         self.mutate(|app| {
             app.open_file_in_inspector(&raw);
+        });
+    }
+
+    /// A clicked Markdown link (`file://…`, local path, or external `http`/`https`/`mailto` URL).
+    pub(crate) fn open_markdown_link(self, url: String, base_file: Option<String>) {
+        let spawn_os = crate::should_spawn_os_browser();
+        self.mutate(|app| {
+            let _ = app.open_markdown_link(&url, base_file.as_deref(), spawn_os);
+        });
+    }
+
+    /// Native file picker to open any local file (`.md`, `.html`, image, code) in `活页 · 产物与文件`.
+    pub(crate) fn pick_and_preview_file(self) {
+        self.owner.run(|| {
+            pick_files_async("打开本地文件预览", move |paths| {
+                if let Some(first) = paths.into_iter().next() {
+                    let path = first.to_string_lossy().into_owned();
+                    self.mutate(|app| app.open_file_preview(path));
+                }
+            });
         });
     }
 

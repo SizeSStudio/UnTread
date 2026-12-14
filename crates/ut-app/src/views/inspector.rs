@@ -1907,6 +1907,18 @@ pub(crate) fn inspector_panel(store: AppStore) -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap_1()
+                        .child(when(
+                            move || !is_artifact.get(),
+                            move || {
+                                quiet_button(
+                                    "inspector-switch-files-btn",
+                                    "产物与文件",
+                                    || false,
+                                    || false,
+                                    move || store.open_files_inspector(),
+                                )
+                            },
+                        ))
                         .child(
                             view()
                                 .flex_row()
