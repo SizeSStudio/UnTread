@@ -492,6 +492,8 @@ fn apply(
             )?;
             tx.prepare_cached("UPDATE lanes SET last_item_at = ?2 WHERE id = ?1")?
                 .execute(params![lane.0, tx.now()])?;
+            tx.prepare_cached("UPDATE lanes SET archived = 0 WHERE id = ?1 AND archived != 0")?
+                .execute([&lane.0])?;
             // Whether it rides on the running turn is the node's answer; it shows up on the input.
             WriteResult::InputQueued {
                 input: posted.input,
@@ -504,7 +506,21 @@ fn apply(
             pinned,
             archived,
         } => {
-            lane_exists(tx, lane)?;
+            let (kind, _) = lane_exists(tx, lane)?;
+            if *archived == Some(true) {
+                match kind {
+                    ThreadKind::Main => {
+                        return Err(err(ErrorCode::Forbidden, "主对话不能归档"));
+                    }
+                    ThreadKind::Feishu => {
+                        return Err(err(ErrorCode::Forbidden, "飞书镜像线程不能归档"));
+                    }
+                    _ => {}
+                }
+                if active_run(tx, &lane.0)?.is_some() {
+                    return Err(err(ErrorCode::Conflict, "这一轮还在跑，结束后再归档"));
+                }
+            }
             tx.prepare_cached(
                 "UPDATE lanes SET title = COALESCE(?2, title), pinned = COALESCE(?3, pinned),
                                   archived = COALESCE(?4, archived)
@@ -581,6 +597,7 @@ fn apply(
                     None,
                 ))));
             }
+            tx.emit(EntityKind::Thread, &lane.0, ChangeOp::Upsert)?;
             WriteResult::Done
         }
         Command::InputWithdraw { input } => {

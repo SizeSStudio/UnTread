@@ -334,6 +334,9 @@ pub fn end_run(tx: &WriteTx<'_>, run: &RunId, end: &RunEnd) -> Result<bool, Lane
     if n == 0 {
         return Ok(false);
     }
+    let lane: String = tx
+        .prepare_cached("SELECT lane FROM runs WHERE id = ?1")?
+        .query_row([&run.0], |r| r.get(0))?;
     // A terminal lifecycle transition voids every unanswered card owned by this run. This is
     // deliberately centralized here so normal completion, cancellation, fencing and recovery agree.
     crate::outbox::invalidate_run_approvals(tx, &run.0, None, "run_ended")?;
@@ -350,6 +353,8 @@ pub fn end_run(tx: &WriteTx<'_>, run: &RunId, end: &RunEnd) -> Result<bool, Lane
             ChangeOp::Upsert,
         )?;
     }
+    // Push the refreshed `ThreadView` so clients clear `current_run` / `Running` as soon as the turn settles.
+    tx.emit(EntityKind::Thread, &lane, ChangeOp::Upsert)?;
     Ok(true)
 }
 

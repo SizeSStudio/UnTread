@@ -1355,3 +1355,62 @@ fn abandoning_an_interrupted_run_drops_its_inputs_and_waiting_item() {
     );
     assert!(starts(&tick_at(&store, crate::store::now_ms())).is_empty());
 }
+
+/// Starting and ending a run both emit an `EntityKind::Thread` upsert so live clients refresh
+/// `ThreadView.current_run` and `ThreadView.status` instead of staying stuck on `Running`.
+#[test]
+fn run_start_and_end_emit_thread_upserts() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    ensure(&store, general("th_sync"));
+
+    let before_start: i64 = store
+        .read_blocking(|c| {
+            Ok::<_, LaneError>(c.query_row(
+                "SELECT COALESCE(max(seq), 0) FROM change_log",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    post(&store, user("th_sync", "ping"));
+    let run = starts(&tick_at(&store, crate::store::now_ms())).remove(0);
+
+    let start_emits: i64 = store
+        .read_blocking(move |c| {
+            Ok::<_, LaneError>(c.query_row(
+                "SELECT count(*) FROM change_log WHERE seq > ?1 AND entity = 'thread' AND ref = 'th_sync' AND op = 'upsert'",
+                [before_start],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert!(start_emits >= 1, "claiming a run must emit a thread upsert");
+
+    let before_end: i64 = store
+        .read_blocking(|c| {
+            Ok::<_, LaneError>(c.query_row(
+                "SELECT COALESCE(max(seq), 0) FROM change_log",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    let fence = run.fence();
+    assert_eq!(
+        store
+            .write_blocking(move |tx| finish_run(tx, &fence, &RunEnd::new(RunStatus::Done)))
+            .unwrap(),
+        Ok(())
+    );
+    let end_emits: i64 = store
+        .read_blocking(move |c| {
+            Ok::<_, LaneError>(c.query_row(
+                "SELECT count(*) FROM change_log WHERE seq > ?1 AND entity = 'thread' AND ref = 'th_sync' AND op = 'upsert'",
+                [before_end],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(end_emits, 1, "ending a run must emit a thread upsert");
+}

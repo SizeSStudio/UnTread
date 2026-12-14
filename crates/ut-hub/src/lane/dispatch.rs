@@ -38,13 +38,13 @@ use ut_protocol::api::types::{
     AgentSpec, Attempt, DeviceId, Domain, Epoch, InputId, LaneId, Origin, OriginKind, ProjectId,
     RoleName, RunId, TsMs,
 };
-use ut_protocol::api::views::{RunStatus, ThreadKind};
+use ut_protocol::api::views::{EntityKind, RunStatus, ThreadKind};
 use ut_protocol::node::Fence;
 
 use super::runs::{RunEnd, current_attempt, end_run};
 use super::{InputKind, InputPayload, LaneError, Lanes, MAX_BATCH, wire_parse, wire_str};
 use crate::config::roles::{RoleTable, RolesHandle};
-use crate::store::{WriteTx, ids, now_ms};
+use crate::store::{ChangeOp, WriteTx, ids, now_ms};
 
 /// What the launcher needs to know about a lane to decide whether it can take a run.
 #[derive(Debug, Clone, PartialEq)]
@@ -550,6 +550,9 @@ fn tick_lane(
     for p in &batch {
         take.execute(params![p.id, run.0])?;
     }
+    // `ThreadView` carries derived `current_run`, `status` and `queued_inputs`; emit a thread
+    // change alongside the run row so live clients update running state without re-bootstrapping.
+    tx.emit(EntityKind::Thread, lane, ChangeOp::Upsert)?;
     Ok(Some(Action::Start(Box::new(RunStart {
         run,
         lane: row.info.clone(),

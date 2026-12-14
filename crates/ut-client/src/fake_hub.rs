@@ -1887,7 +1887,9 @@ impl FakeHub {
                     }),
                 }
             }
-            Query::ThreadList { project, .. } => {
+            Query::ThreadList {
+                project, archived, ..
+            } => {
                 let threads = self
                     .threads
                     .values()
@@ -1895,6 +1897,7 @@ impl FakeHub {
                         project
                             .as_ref()
                             .is_none_or(|p| t.project_id.as_ref() == Some(p))
+                            && (t.status == ThreadStatus::Archived) == archived
                     })
                     .cloned()
                     .collect();
@@ -2304,14 +2307,34 @@ impl FakeHub {
                 let Some(thread) = self.threads.get_mut(&lane) else {
                     return Err(api_err(ErrorCode::NotFound, "找不到目标线程"));
                 };
+                if archived == Some(true) {
+                    match thread.kind {
+                        ThreadKind::Main => {
+                            return Err(api_err(ErrorCode::Forbidden, "主对话不能归档"));
+                        }
+                        ThreadKind::Feishu => {
+                            return Err(api_err(ErrorCode::Forbidden, "飞书镜像线程不能归档"));
+                        }
+                        _ => {}
+                    }
+                    if thread.current_run.is_some() || thread.status == ThreadStatus::Running {
+                        return Err(api_err(ErrorCode::Conflict, "这一轮还在跑，结束后再归档"));
+                    }
+                }
                 if let Some(t) = title {
                     thread.title = Some(t);
                 }
                 if let Some(p) = pinned {
                     thread.pinned = p;
                 }
-                if archived == Some(true) {
-                    thread.status = ThreadStatus::Archived;
+                match archived {
+                    Some(true) => {
+                        thread.status = ThreadStatus::Archived;
+                    }
+                    Some(false) if thread.status == ThreadStatus::Archived => {
+                        thread.status = ThreadStatus::Idle;
+                    }
+                    _ => {}
                 }
                 let updated = thread.clone();
                 events.push(self.emit_durable(Change::Upsert {

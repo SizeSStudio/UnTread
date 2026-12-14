@@ -1,13 +1,27 @@
 //! Global `主对话` route (`console:main`, Direction A v8 quiet editorial layout).
 
 use nsh_core::prelude::*;
+use ut_protocol::api::views::ThreadStatus;
 
 use crate::store::AppStore;
 use crate::ui;
+use crate::ui::controls::{pill_badge, quiet_button};
 use crate::views::thread::{inspector_toggle_button, lane_conversation_view};
 
 /// Global `主对话` route (`console:main`).
 pub(crate) fn main_chat_view(store: AppStore) -> impl IntoElement {
+    let is_archived = computed(move || {
+        store.read(|app| {
+            app.active_thread()
+                .is_some_and(|t| t.status == ThreadStatus::Archived)
+        })
+    });
+    let can_toggle_archive = computed(move || {
+        store.read(|app| {
+            app.active_thread()
+                .is_some_and(|t| app.can_toggle_thread_archive(t))
+        })
+    });
     view()
         .flex_1()
         .min_w(px(0.0))
@@ -38,11 +52,53 @@ pub(crate) fn main_chat_view(store: AppStore) -> impl IntoElement {
                             text("与飞书私聊同步 · 跨项目对话")
                                 .text_xs()
                                 .text_color(ui::muted_fg),
-                        ),
+                        )
+                        .child(when(
+                            move || is_archived.get(),
+                            || pill_badge("已归档", false),
+                        )),
                 )
                 // The seat already shows in the sidebar footer; here only the `活页` toggle, as on
                 // a project thread (Diff when the lane has edits, else Progress; `⌘\`).
-                .child(inspector_toggle_button(store, "main-chat-inspector-toggle")),
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(when(
+                            move || can_toggle_archive.get() && !is_archived.get(),
+                            move || {
+                                quiet_button(
+                                    "thread-archive-btn",
+                                    "归档",
+                                    || false,
+                                    move || store.read(|app| app.is_unpaired()),
+                                    move || {
+                                        let lane =
+                                            store.read_untracked(|app| app.active_lane.clone());
+                                        store.set_thread_archived(lane, true);
+                                    },
+                                )
+                            },
+                        ))
+                        .child(when(
+                            move || can_toggle_archive.get() && is_archived.get(),
+                            move || {
+                                quiet_button(
+                                    "thread-unarchive-btn",
+                                    "恢复",
+                                    || false,
+                                    move || store.read(|app| app.is_unpaired()),
+                                    move || {
+                                        let lane =
+                                            store.read_untracked(|app| app.active_lane.clone());
+                                        store.set_thread_archived(lane, false);
+                                    },
+                                )
+                            },
+                        ))
+                        .child(inspector_toggle_button(store, "main-chat-inspector-toggle")),
+                ),
         )
         .child(lane_conversation_view(store))
 }

@@ -19,8 +19,8 @@ use ut_protocol::api::views::{
     ApprovalKind, ApprovalStatus, ApprovalView, BriefingView, ChannelKind, ComponentState,
     EntityView, Identity, KbHitView, KbOverviewView, KbSearchReply, OutboxStatus, OutboxView,
     PatrolStatus, ProjectEventCategory, ProjectEventView, ProjectView, ReviewStatus, ReviewVerdict,
-    SeatPhase, SeatView, SeatWait, SkillEntry, SourceRead, SourceView, ThreadStatus, ThreadView,
-    WaitingKind, WaitingView,
+    SeatPhase, SeatView, SeatWait, SkillEntry, SourceRead, SourceView, ThreadKind, ThreadStatus,
+    ThreadView, WaitingKind, WaitingView,
 };
 use ut_protocol::api::{Command, Decision, ErrorCode, HubFrame, WriteResult};
 use zeroize::{Zeroize, Zeroizing};
@@ -636,6 +636,10 @@ enum PendingWriteAction {
     },
     StopRun,
     ResumeRun,
+    ArchiveThread {
+        lane: LaneId,
+        archived: bool,
+    },
     CompactThread,
     HandoffThread,
     SaveOutboxEdit {

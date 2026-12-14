@@ -507,6 +507,19 @@ impl<T: HubTransport> ClientSession<T> {
         self.query(Query::Progress { lane })
     }
 
+    /// Loads archived threads (all or scoped to one project) into `store.threads`.
+    pub fn load_archived_threads(
+        &mut self,
+        project: Option<ProjectId>,
+    ) -> Result<(), SessionError> {
+        self.query(Query::ThreadList {
+            project,
+            archived: true,
+            before: None,
+            limit: Some(50),
+        })
+    }
+
     /// Enqueues a write command with a stable `ClientOpId`, sends if connected, and pumps any
     /// immediately available frames without assuming a synchronous reply.
     pub fn send_command(&mut self, command: Command) -> Result<ClientOpId, SessionError> {

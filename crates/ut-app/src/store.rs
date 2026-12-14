@@ -772,6 +772,12 @@ impl AppStore {
         self.mutate(DesktopAppState::resume_active_run);
     }
 
+    pub(crate) fn set_thread_archived(self, lane: LaneId, archived: bool) {
+        self.mutate(|app| {
+            let _ = app.set_thread_archived(lane, archived);
+        });
+    }
+
     pub(crate) fn simulate_interrupted_turn(self) {
         self.mutate(DesktopAppState::simulate_interrupted_turn_on_active_lane);
     }

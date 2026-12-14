@@ -2151,3 +2151,26 @@ fn assistant_messages_and_code_blocks_copy_in_one_click() -> Result<(), String> 
     app.wait_for("已复制消息")?;
     Ok(())
 }
+
+#[test]
+fn thread_archive_hides_from_sidebar_and_restores_from_dossier() -> Result<(), String> {
+    let mut app = start_desktop();
+    open_thread(&mut app, "th_harbor_sched", "修复夜班")?;
+    app.wait_for("id:thread-archive-btn")?;
+
+    // Archive: thread leaves sidebar, returns to project dossier, and appears under 已归档.
+    app.press("id:thread-archive-btn")?;
+    app.wait_for("id:project-dossier")?;
+    app.wait_for("已归档线程")?;
+    assert!(!app.screen().matches("id:sidebar-thread-th_harbor_sched")?);
+    app.wait_for("id:dossier-archived-toggle")?;
+
+    // Expand archived list and restore back to sidebar.
+    app.press("id:dossier-archived-toggle")?;
+    app.wait_for("id:dossier-unarchive-th_harbor_sched")?;
+    app.press("id:dossier-unarchive-th_harbor_sched")?;
+    app.wait_for("已恢复线程")?;
+    app.wait_for("id:sidebar-thread-th_harbor_sched")?;
+    assert!(!app.screen().matches("id:dossier-archived-toggle")?);
+    Ok(())
+}

@@ -20,7 +20,7 @@ use ut_client::app_state::{
 use ut_protocol::api::types::RoleName;
 use ut_protocol::api::views::{
     ActionView, Identity, OutboxStatus, OutboxView, PatrolStatus, ProjectEventCategory,
-    ProjectEventView, ProjectView, ThreadStatus,
+    ProjectEventView, ProjectView, ThreadStatus, ThreadView,
 };
 
 use crate::store::AppStore;
@@ -291,6 +291,22 @@ fn definition_section(store: AppStore) -> impl IntoElement {
     let draft = signal(String::new());
     let editing_group = signal(false);
     let group_draft = signal(String::new());
+    let show_archived = signal(false);
+
+    let archived_threads = computed(move || {
+        store.read(|app| {
+            app.active_project_id()
+                .map(|pid| {
+                    app.session
+                        .store
+                        .archived_threads_for_project(&pid)
+                        .into_iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+    });
 
     let summary = computed(move || {
         store.read(|app| {
@@ -517,6 +533,25 @@ fn definition_section(store: AppStore) -> impl IntoElement {
             .tabular_nums()
             .text_color(ui::muted_fg),
         )
+        .child(when(
+            move || archived_threads.with(|list| !list.is_empty()),
+            move || {
+                quiet_button(
+                    "dossier-archived-toggle",
+                    move || {
+                        let n = archived_threads.with(Vec::len);
+                        SharedString::from(if show_archived.get() {
+                            format!("收起已归档 {n}")
+                        } else {
+                            format!("已归档 {n}")
+                        })
+                    },
+                    move || show_archived.get(),
+                    || false,
+                    move || show_archived.set(!show_archived.get_untracked()),
+                )
+            },
+        ))
         // Bound directories open in Finder; read sources stay plain labels.
         .child(each(
             computed(move || {
@@ -627,6 +662,66 @@ fn definition_section(store: AppStore) -> impl IntoElement {
             },
         ));
 
+    let archived_panel = when(
+        move || show_archived.get() && archived_threads.with(|list| !list.is_empty()),
+        move || {
+            view()
+                .test_id("dossier-archived-list")
+                .p_2p5()
+                .gap_1()
+                .rounded(ui::radius)
+                .border_1()
+                .border_color(ui::border_color)
+                .bg(ui::card_bg)
+                .child(each(
+                    archived_threads,
+                    |t: &ThreadView| t.id.0.clone(),
+                    move |th, _| {
+                        let lane_open = th.get_untracked().id.clone();
+                        let lane_restore = lane_open.clone();
+                        let row_id = format!("dossier-archived-thread-{}", lane_open.0);
+                        let restore_id = format!("dossier-unarchive-{}", lane_open.0);
+                        view()
+                            .test_id(&row_id)
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .py_0p5()
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .role(AccessibilityRole::Button)
+                                    .label("打开已归档线程")
+                                    .on_press(move || store.select_thread(lane_open.clone()))
+                                    .child(
+                                        text(move || {
+                                            th.with(|t| {
+                                                SharedString::from(
+                                                    t.title
+                                                        .clone()
+                                                        .unwrap_or_else(|| t.id.0.clone()),
+                                                )
+                                            })
+                                        })
+                                        .text_xs()
+                                        .number_of_lines(1)
+                                        .text_color(ui::muted_fg),
+                                    ),
+                            )
+                            .child(quiet_button(
+                                &restore_id,
+                                "恢复",
+                                || false,
+                                move || store.read(|app| app.is_unpaired()),
+                                move || store.set_thread_archived(lane_restore.clone(), false),
+                            ))
+                    },
+                ))
+        },
+    );
+
     view()
         .test_id("dossier-definition")
         .gap_3()
@@ -636,6 +731,7 @@ fn definition_section(store: AppStore) -> impl IntoElement {
         .child(eyebrow)
         .child(title)
         .child(meta)
+        .child(archived_panel)
         .child(prose)
 }
 
@@ -1408,8 +1504,22 @@ fn thread_workbench_view(store: AppStore) -> impl IntoElement {
     let local_workdir = computed(move || store.read(DesktopAppState::active_thread_local_workdir));
     let is_running = computed(move || {
         store.read(|app| {
+            app.active_thread().is_some_and(|t| {
+                t.status != ThreadStatus::Archived
+                    && (t.current_run.is_some() || t.status == ThreadStatus::Running)
+            })
+        })
+    });
+    let is_archived = computed(move || {
+        store.read(|app| {
             app.active_thread()
-                .is_some_and(|t| t.current_run.is_some() || t.status == ThreadStatus::Running)
+                .is_some_and(|t| t.status == ThreadStatus::Archived)
+        })
+    });
+    let can_toggle_archive = computed(move || {
+        store.read(|app| {
+            app.active_thread()
+                .is_some_and(|t| app.can_toggle_thread_archive(t))
         })
     });
     let left = view()
@@ -1452,6 +1562,10 @@ fn thread_workbench_view(store: AppStore) -> impl IntoElement {
             .number_of_lines(1)
             .text_color(ui::fg),
         )
+        .child(when(
+            move || is_archived.get(),
+            || pill_badge("已归档", false),
+        ))
         .child(when(
             move || branch.with(Option::is_some),
             move || {
@@ -1518,6 +1632,36 @@ fn thread_workbench_view(store: AppStore) -> impl IntoElement {
                             "copy" => store.copy_text(path, "路径"),
                             _ => {}
                         }
+                    },
+                )
+            },
+        ))
+        .child(when(
+            move || can_toggle_archive.get() && !is_archived.get(),
+            move || {
+                quiet_button(
+                    "thread-archive-btn",
+                    "归档",
+                    || false,
+                    move || store.read(|app| app.is_unpaired()),
+                    move || {
+                        let lane = store.read_untracked(|app| app.active_lane.clone());
+                        store.set_thread_archived(lane, true);
+                    },
+                )
+            },
+        ))
+        .child(when(
+            move || can_toggle_archive.get() && is_archived.get(),
+            move || {
+                quiet_button(
+                    "thread-unarchive-btn",
+                    "恢复",
+                    || false,
+                    move || store.read(|app| app.is_unpaired()),
+                    move || {
+                        let lane = store.read_untracked(|app| app.active_lane.clone());
+                        store.set_thread_archived(lane, false);
                     },
                 )
             },

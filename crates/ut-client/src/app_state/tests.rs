@@ -3837,3 +3837,63 @@
             [(format!("{p}/notes.md"), format!("{p}/notes.md"))]
         );
     }
+
+    #[test]
+    fn archive_thread_hides_from_project_navigates_to_dossier_and_restores() {
+        let mut app = DesktopAppState::new_connected_demo();
+        let lane = LaneId::from("th_harbor_sched");
+        let pid = ProjectId::from("proj-harbor-roster");
+        app.select_thread(lane.clone());
+        assert!(matches!(
+            &app.route,
+            DesktopRoute::Project { project_id, mode: ProjectMode::Thread } if project_id == &pid
+        ));
+
+        // Main thread is never archivable.
+        let main = app.session.store.main_thread().unwrap().clone();
+        assert!(!app.can_toggle_thread_archive(&main));
+        assert!(!app.set_thread_archived(main.id, true));
+
+        // Archive active project thread -> returns to project dossier, hides from active list,
+        // still appears in archived list and ⌘K palette.
+        assert!(app.set_thread_archived(lane.clone(), true));
+        assert!(matches!(
+            &app.route,
+            DesktopRoute::Project { project_id, mode: ProjectMode::Dossier } if project_id == &pid
+        ));
+        assert!(
+            app.session
+                .store
+                .threads_for_project(&pid)
+                .iter()
+                .all(|t| t.id != lane)
+        );
+        assert!(
+            app.session
+                .store
+                .archived_threads_for_project(&pid)
+                .iter()
+                .any(|t| t.id == lane)
+        );
+        app.open_command_palette();
+        assert!(app.command_palette_results().iter().any(|item| {
+            item.target == PaletteTarget::Thread(lane.clone()) && item.subtitle.contains("已归档")
+        }));
+
+        // Restore thread -> returns to active list.
+        assert!(app.set_thread_archived(lane.clone(), false));
+        assert!(
+            app.session
+                .store
+                .threads_for_project(&pid)
+                .iter()
+                .any(|t| t.id == lane && t.status == ThreadStatus::Idle)
+        );
+        assert!(
+            app.session
+                .store
+                .archived_threads_for_project(&pid)
+                .iter()
+                .all(|t| t.id != lane)
+        );
+    }
