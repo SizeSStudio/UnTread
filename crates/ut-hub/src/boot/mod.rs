@@ -371,6 +371,8 @@ impl Boot {
             deps.nodes.clone(),
             deps.lanes.clone(),
         );
+        core.automations
+            .attach_runtime(tokio::runtime::Handle::current());
         handlers.insert(
             crate::timers::TimerKind::Automation,
             core.automations.timer_handler(),
