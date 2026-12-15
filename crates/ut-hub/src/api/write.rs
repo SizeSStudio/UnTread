@@ -216,10 +216,10 @@ pub(crate) async fn write(api: &Api, ctx: WriteCtx, session_id: u64, cmd: Comman
         return write_presence_heartbeat(api, &ctx, viewing_ref.as_deref()).await;
     }
     if let Command::DreamRollback { run_id } = &cmd {
-        return write_dream_rollback(api, &ctx, run_id).await;
+        return write_dream_rollback(api, &ctx, &cmd, run_id).await;
     }
     if let Command::MemoryForget { path, line, reason } = &cmd {
-        return write_memory_forget(api, &ctx, path, line, reason).await;
+        return write_memory_forget(api, &ctx, &cmd, path, line, reason).await;
     }
 
     let hash = request_hash(&cmd);
@@ -796,12 +796,12 @@ fn apply(
             WriteResult::Done
         }
         Command::WaterLevelSet { rest } => {
-            let tz = crate::soul::owner_timezone();
+            let tz = api.timezone();
             let view = crate::soul::set_water_level_in_tx(tx, *rest, &tz)?;
             WriteResult::WaterLevelUpdated(view)
         }
         Command::WaitingSnooze { approval, preset } => {
-            let tz = crate::soul::owner_timezone();
+            let tz = api.timezone();
             let until_ms = crate::soul::snooze_approval_in_tx(tx, &approval.0, *preset, &tz)
                 .map_err(|msg| err(ErrorCode::BadRequest, msg))?;
             WriteResult::WaitingSnoozed {
@@ -1085,14 +1085,16 @@ enum RevisePrecheck {
         target_display: String,
         body: String,
         instruction: String,
+        style_context: Option<String>,
     },
 }
 
-fn build_outbox_revise_prompt(
+pub(crate) fn build_outbox_revise_prompt(
     channel: ChannelKind,
     target_display: &str,
     body: &str,
     instruction: &str,
+    style_context: Option<&str>,
 ) -> String {
     let channel_label = match channel {
         ChannelKind::FeishuChat => "飞书群聊 (feishu_chat)",
@@ -1101,6 +1103,11 @@ fn build_outbox_revise_prompt(
         ChannelKind::GithubComment => "GitHub 评论 (github_comment)",
         ChannelKind::GitlabComment => "GitLab 评论 (gitlab_comment)",
     };
+    let style_section = style_context
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("\n\n{s}"))
+        .unwrap_or_default();
     format!(
         "请根据用户改稿指令重写以下待发送消息正文。\n\
          要求：\n\
@@ -1108,7 +1115,7 @@ fn build_outbox_revise_prompt(
          2. 保持原意清晰准确，不要编造事实，不要包含任何内部 ID（如 ou_/oc_/om_）或 <at> 标签。\n\n\
          渠道：{channel_label}\n\
          发送目标：{target_display}\n\
-         改稿指令：{instruction}\n\n\
+         改稿指令：{instruction}{style_section}\n\n\
          当前正文：\n{body}"
     )
 }
@@ -1191,17 +1198,24 @@ async fn write_outbox_ai_revise(
                         latest,
                     ))));
                 }
+                let learn_domain =
+                    crate::soul::learning_domain_for_outbox(c, &row.id, &row.origin_lane);
+                let style_context =
+                    crate::soul::draft_style_context_for(c, &row.target_ref, learn_domain)
+                        .ok()
+                        .flatten();
                 Ok(RevisePrecheck::Ready {
                     channel: row.channel,
                     target_display: row.target_display,
                     body: row.body,
                     instruction,
+                    style_context,
                 })
             }
         })
         .await;
 
-    let (channel, target_display, body, instruction) = match precheck {
+    let (channel, target_display, body, instruction, style_context) = match precheck {
         Ok(RevisePrecheck::Replay(ack)) => {
             api.hooks().after_commit(&committed_cmd);
             return Reply::Written(ack);
@@ -1211,12 +1225,19 @@ async fn write_outbox_ai_revise(
             target_display,
             body,
             instruction,
-        }) => (channel, target_display, body, instruction),
+            style_context,
+        }) => (channel, target_display, body, instruction, style_context),
         Err(WErr::Api(e)) => return Reply::Error(*e),
         Err(WErr::Store(e)) => return Reply::Error(internal(e)),
     };
 
-    let prompt = build_outbox_revise_prompt(channel, &target_display, &body, &instruction);
+    let prompt = build_outbox_revise_prompt(
+        channel,
+        &target_display,
+        &body,
+        &instruction,
+        style_context.as_deref(),
+    );
     let agent = views::role_agent(&api.roles().current(), RoleName::Draft);
     let reply = match api
         .nodes()
@@ -1469,12 +1490,90 @@ async fn write_presence_heartbeat(
     })
 }
 
-async fn write_dream_rollback(api: &Api, ctx: &WriteCtx, run_id: &str) -> Reply {
-    if !api.device_active(&ctx.device).await {
-        return Reply::Error(api_error(
-            ErrorCode::Forbidden,
-            "this device was removed; pair again",
-        ));
+async fn check_client_op_replay(
+    api: &Api,
+    ctx: &WriteCtx,
+    hash: &str,
+) -> Result<Option<WriteAck>, Box<ApiError>> {
+    let device = ctx.device.0.clone();
+    let op_id = ctx.client_op_id.0.clone();
+    let hash = hash.to_owned();
+    let res = api
+        .store()
+        .read(move |c| -> Result<Option<WriteAck>, WErr> {
+            if !super::devices::is_active(c, &device)? {
+                return Err(removed());
+            }
+            let prior: Option<(String, String, i64)> = c
+                .prepare_cached(
+                    "SELECT request_hash, result_json, seq FROM client_ops
+                     WHERE device_id = ?1 AND client_op_id = ?2",
+                )?
+                .query_row(params![device, op_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .optional()?;
+            if let Some((h, result, seq)) = prior {
+                if h != hash {
+                    return Err(err(
+                        ErrorCode::ClientOpReused,
+                        "client_op_id was used for a different write",
+                    ));
+                }
+                return Ok(Some(WriteAck {
+                    seq,
+                    result: serde_json::from_str(&result)?,
+                }));
+            }
+            Ok(None)
+        })
+        .await;
+    match res {
+        Ok(ack) => Ok(ack),
+        Err(WErr::Api(e)) => Err(e),
+        Err(WErr::Store(e)) => Err(Box::new(internal(e))),
+    }
+}
+
+async fn record_client_op(
+    api: &Api,
+    ctx: &WriteCtx,
+    hash: String,
+    result: WriteResult,
+) -> Result<WriteAck, Box<ApiError>> {
+    let device = ctx.device.0.clone();
+    let op_id = ctx.client_op_id.0.clone();
+    api.store()
+        .write(move |tx| -> Result<WriteAck, StoreError> {
+            let seq: i64 =
+                tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM change_log", [], |r| {
+                    r.get(0)
+                })?;
+            tx.prepare_cached(
+                "INSERT OR IGNORE INTO client_ops
+                   (device_id, client_op_id, request_hash, result_json, seq, ts)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?
+            .execute(params![
+                device,
+                op_id,
+                hash,
+                serde_json::to_string(&result)?,
+                seq,
+                tx.now()
+            ])?;
+            Ok(WriteAck { seq, result })
+        })
+        .await
+        .map_err(|e| Box::new(internal(e)))
+}
+
+async fn write_dream_rollback(api: &Api, ctx: &WriteCtx, cmd: &Command, run_id: &str) -> Reply {
+    let hash = request_hash(cmd);
+    match check_client_op_replay(api, ctx, &hash).await {
+        Ok(Some(ack)) => return Reply::Written(ack),
+        Ok(None) => {}
+        Err(e) => return Reply::Error(*e),
     }
     let Some(mem) = api.memory() else {
         return Reply::Error(api_error(
@@ -1483,32 +1582,46 @@ async fn write_dream_rollback(api: &Api, ctx: &WriteCtx, run_id: &str) -> Reply 
         ));
     };
     match crate::soul::rollback_dream_run(api.store(), mem, run_id).await {
-        Ok(commits) => Reply::Written(WriteAck {
-            seq: api.store().current_seq(),
-            result: WriteResult::DreamRolledBack {
+        Ok(commits) => {
+            let result = WriteResult::DreamRolledBack {
                 run_id: run_id.to_owned(),
                 commits,
-            },
-        }),
-        Err(msg) if msg.contains("changed since the dream run") => {
+            };
+            match record_client_op(api, ctx, hash, result).await {
+                Ok(ack) => Reply::Written(ack),
+                Err(e) => Reply::Error(*e),
+            }
+        }
+        Err(crate::soul::DreamRollbackError::Conflict(msg)) => {
             Reply::Error(api_error(ErrorCode::Conflict, msg))
         }
-        Err(msg) => Reply::Error(api_error(ErrorCode::BadRequest, msg)),
+        Err(crate::soul::DreamRollbackError::NotFound(id)) => Reply::Error(api_error(
+            ErrorCode::NotFound,
+            format!("找不到记忆沉淀记录 `{id}`"),
+        )),
+        Err(crate::soul::DreamRollbackError::AlreadyRolledBack(id)) => Reply::Error(api_error(
+            ErrorCode::Conflict,
+            format!("记忆沉淀 `{id}` 已回滚过"),
+        )),
+        Err(crate::soul::DreamRollbackError::Io(msg)) => {
+            Reply::Error(api_error(ErrorCode::BadRequest, msg))
+        }
     }
 }
 
 async fn write_memory_forget(
     api: &Api,
     ctx: &WriteCtx,
+    cmd: &Command,
     path: &str,
     line: &str,
     reason: &str,
 ) -> Reply {
-    if !api.device_active(&ctx.device).await {
-        return Reply::Error(api_error(
-            ErrorCode::Forbidden,
-            "this device was removed; pair again",
-        ));
+    let hash = request_hash(cmd);
+    match check_client_op_replay(api, ctx, &hash).await {
+        Ok(Some(ack)) => return Reply::Written(ack),
+        Ok(None) => {}
+        Err(e) => return Reply::Error(*e),
     }
     let Some(mem) = api.memory() else {
         return Reply::Error(api_error(
@@ -1516,15 +1629,19 @@ async fn write_memory_forget(
             "记忆仓库尚未挂载，无法遗忘记忆条目",
         ));
     };
-    let tz = crate::soul::owner_timezone();
+    let tz = api.timezone();
     match crate::soul::owner_forget_line(mem, path, line, reason, &tz).await {
-        Ok((p, archive_path)) => Reply::Written(WriteAck {
-            seq: api.store().current_seq(),
-            result: WriteResult::MemoryForgotten {
+        Ok((p, archive_path)) => {
+            // Only path & archive_path are persisted in client_ops (never the forgotten line text).
+            let result = WriteResult::MemoryForgotten {
                 path: p,
                 archive_path,
-            },
-        }),
+            };
+            match record_client_op(api, ctx, hash, result).await {
+                Ok(ack) => Reply::Written(ack),
+                Err(e) => Reply::Error(*e),
+            }
+        }
         Err(msg) => Reply::Error(api_error(ErrorCode::BadRequest, msg)),
     }
 }

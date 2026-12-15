@@ -1722,7 +1722,7 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<(DecideOutcome, bool)
         .then_some(click.actor_ref.as_str());
     tx.prepare_cached(
         "UPDATE approvals SET status = ?2, decision_json = ?3, decided_by_device = ?4, decided_via = ?5,
-                decided_at = ?6
+                decided_at = ?6, snoozed_until = NULL, snooze_preset = NULL
          WHERE id = ?1",
     )?
     .execute(params![
@@ -1733,6 +1733,9 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<(DecideOutcome, bool)
         click.surface.as_str(),
         tx.now(),
     ])?;
+    if let Err(e) = crate::soul::settle_approval_pushes_in_tx(tx, &approval_id) {
+        tracing::warn!(approval = %approval_id, error = %e, "settling snoozed push rows failed");
+    }
     tx.emit(
         EntityKind::Waiting,
         &format!("approval:{approval_id}"),
@@ -1784,37 +1787,42 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<(DecideOutcome, bool)
             wakes_agent(ob_status, reason.as_deref()),
         )?;
         // Wave 2 style learning hook (§进2.2): capture approved/edited/rejected outbox outcomes
-        // into `learned_items` (strictly keeping work vs personal domains isolated).
-        let has_project: bool = tx
-            .prepare_cached("SELECT project_id IS NOT NULL FROM outbox WHERE id = ?1")?
-            .query_row([&row.id], |r| r.get::<_, i64>(0))
-            .optional()?
-            .unwrap_or(0)
-            != 0;
-        let learn_domain = if !has_project
-            && row.origin_lane == ut_protocol::api::policy::MAIN_LANE_ID
-        {
-            crate::learn::LearningDomain::Personal
-        } else {
-            crate::learn::LearningDomain::Work
-        };
+        // into `learned_items`, fail-closed to `Personal` unless bound to a work project/workbench
+        // lane, keyed on canonical `target_ref` (never display name), and attributing edits to the
+        // owner only when an explicit `by_kind = 'owner'` revision exists.
+        let learn_domain = crate::soul::learning_domain_for_outbox(tx, &row.id, &row.origin_lane);
         let signal = match ob_status {
             OutboxStatus::Approved => {
-                let first_body: Option<String> = tx
-                    .prepare_cached(
-                        "SELECT body FROM outbox_revisions WHERE outbox_id = ?1 AND draft_version = 1",
-                    )?
-                    .query_row([&row.id], |r| r.get(0))
-                    .optional()?;
-                match first_body {
-                    Some(orig) if version > 1 && orig.trim() != row.body.trim() => {
-                        Some(crate::learn::OutboxLearningSignal::EditedThenApproved {
-                            original_body: orig,
-                            final_body: row.body.clone(),
-                            owner_note: None,
-                        })
+                let mut rev_stmt = tx.prepare_cached(
+                    "SELECT body, by_kind FROM outbox_revisions
+                     WHERE outbox_id = ?1 ORDER BY draft_version ASC",
+                )?;
+                let revs: Vec<(String, String)> = rev_stmt
+                    .query_map([&row.id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let first_owner_idx = revs.iter().position(|(_, by)| by == "owner");
+                match first_owner_idx {
+                    Some(idx) => {
+                        let baseline = revs[..idx]
+                            .iter()
+                            .rev()
+                            .find(|(_, by)| by != "owner")
+                            .or_else(|| revs.first())
+                            .map(|(b, _)| b.clone());
+                        match baseline {
+                            Some(orig) if orig.trim() != row.body.trim() => {
+                                Some(crate::learn::OutboxLearningSignal::EditedThenApproved {
+                                    original_body: orig,
+                                    final_body: row.body.clone(),
+                                    owner_note: None,
+                                })
+                            }
+                            _ => Some(crate::learn::OutboxLearningSignal::OriginalApproved {
+                                body: row.body.clone(),
+                            }),
+                        }
                     }
-                    _ => Some(crate::learn::OutboxLearningSignal::OriginalApproved {
+                    None => Some(crate::learn::OutboxLearningSignal::OriginalApproved {
                         body: row.body.clone(),
                     }),
                 }
@@ -1829,7 +1837,7 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<(DecideOutcome, bool)
             && let Err(e) = crate::soul::record_outbox_learning_in_tx(
                 tx,
                 &sig,
-                Some(row.target_display.as_str()),
+                Some(row.target_ref.as_str()),
                 learn_domain,
                 &row.id,
             )

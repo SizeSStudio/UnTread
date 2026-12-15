@@ -725,6 +725,27 @@ impl<T: HubTransport> ClientSession<T> {
         Ok(req_id)
     }
 
+    /// Sends an ephemeral foreground presence heartbeat without entering `WriteQueue` or
+    /// persisting to `cache.json` (never replayed stale after reconnect).
+    pub fn send_ephemeral_heartbeat(
+        &mut self,
+        viewing_ref: Option<String>,
+    ) -> Result<(), SessionError> {
+        self.ensure_not_terminal()?;
+        if !self.connection.state().is_connected() {
+            return Ok(());
+        }
+        let req_id = self.connection.alloc_request_id();
+        let frame = ClientFrame::Write {
+            id: req_id,
+            client_op_id: ClientOpId(format!("hb_{}_{}", now_ms(), req_id)),
+            command: Command::PresenceHeartbeat { viewing_ref },
+        };
+        self.send_frames(vec![frame])?;
+        let _ = self.drive_to_idle();
+        Ok(())
+    }
+
     /// Takes ephemeral `BlobPut` chunk outcomes accumulated since the last call.
     pub fn take_blob_put_outcomes(&mut self) -> Vec<BlobPutOutcome> {
         std::mem::take(&mut self.blob_put_outcomes)

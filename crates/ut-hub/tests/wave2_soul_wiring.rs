@@ -127,13 +127,35 @@ async fn wave2_soul_end_to_end_wiring_invariants() {
             )?;
             tx.execute(
                 "INSERT INTO approvals(id, kind, status, origin_lane, title, detail, options_json, created_at)
-                 VALUES ('ap_snooze_1', 'glance', 'pending', 'console:main', '确认排班', '详情', '[]', ?1)",
+                 VALUES ('ap_snooze_1', 'send', 'pending', 'console:main', '确认排班', '详情', '[]', ?1)",
+                params![tx.now()],
+            )?;
+            tx.execute(
+                "INSERT INTO approvals(id, kind, status, origin_lane, title, detail, options_json, created_at)
+                 VALUES ('ap_ask_live', 'ask', 'pending', 'console:main', '实时提问', '详情', '[]', ?1)",
                 params![tx.now()],
             )?;
             Ok(())
         })
         .await
         .unwrap();
+
+    // Live `ask`/`glance` cards must refuse snoozing and expose no snooze options.
+    let ask_err = store
+        .write({
+            let tz = tz.clone();
+            move |tx| {
+                Ok::<_, ut_hub::store::StoreError>(soul::snooze_approval_in_tx(
+                    tx,
+                    "ap_ask_live",
+                    SnoozePresetKind::TomorrowMorning,
+                    &tz,
+                ))
+            }
+        })
+        .await
+        .unwrap();
+    assert!(ask_err.is_err(), "in-run ask card must not be snoozeable");
 
     let snooze_until = store
         .write({
@@ -151,6 +173,24 @@ async fn wave2_soul_end_to_end_wiring_invariants() {
         .await
         .unwrap();
     assert!(snooze_until > 0);
+    // Re-snoozing settles prior push_queue row rather than leaking duplicates.
+    let snooze_until_2 = store
+        .write({
+            let tz = tz.clone();
+            move |tx| {
+                soul::snooze_approval_in_tx(tx, "ap_snooze_1", SnoozePresetKind::NextMonday, &tz)
+                    .map_err(|e| ut_hub::store::StoreError::Io(std::io::Error::other(e)))
+            }
+        })
+        .await
+        .unwrap();
+    assert!(snooze_until_2 >= snooze_until);
+    let open_buffered = store
+        .read(|c| Ok::<_, ut_hub::store::StoreError>(soul::buffered_morning_count(c)))
+        .await
+        .unwrap();
+    assert_eq!(open_buffered, 1, "re-snooze must settle previous buffered row");
+
     let waiting_rows = store
         .read(|c| waiting(c).map_err(ut_hub::store::StoreError::from))
         .await
@@ -159,7 +199,42 @@ async fn wave2_soul_end_to_end_wiring_invariants() {
         .iter()
         .find(|w| w.id == "approval:ap_snooze_1")
         .expect("approval waiting item");
-    assert_eq!(ap_wait.snoozed_until, Some(snooze_until));
+    assert_eq!(ap_wait.snoozed_until, Some(snooze_until_2));
+    let ask_wait = waiting_rows
+        .iter()
+        .find(|w| w.id == "approval:ap_ask_live")
+        .expect("ask waiting item");
+    assert!(ask_wait.snooze_options.is_empty());
+
+    // Simulate snooze deadline arriving -> drain wakes approval and clears snoozed_until.
+    store
+        .write({
+            let tz = tz.clone();
+            move |tx| -> Result<(), ut_hub::store::StoreError> {
+                tx.execute(
+                    "UPDATE approvals SET snoozed_until = 1 WHERE id = 'ap_snooze_1'",
+                    [],
+                )?;
+                let woke = soul::drain_due_soul_events_in_tx(tx, &tz)?;
+                assert!(woke >= 1);
+                assert_eq!(soul::buffered_morning_count(tx), 0);
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+    let waiting_after_wake = store
+        .read(|c| waiting(c).map_err(ut_hub::store::StoreError::from))
+        .await
+        .unwrap();
+    assert_eq!(
+        waiting_after_wake
+            .iter()
+            .find(|w| w.id == "approval:ap_snooze_1")
+            .unwrap()
+            .snoozed_until,
+        None
+    );
 
     // 5. Outbox style learning -> work vs personal isolation -> permanent veto dismissal.
     let work_id = store
@@ -299,4 +374,87 @@ async fn wave2_soul_end_to_end_wiring_invariants() {
             .unwrap();
     assert!(archive_path.starts_with(".archive/"));
     assert!(repo.read_page(&archive_path).await.unwrap().is_some());
+
+    // 7. Dotted filenames produce the exact same archive_path returned by owner_forget_line.
+    repo.write_page("topics/v0.30.md", "# v0.30\n- 待忘条目\n", "seed")
+        .await
+        .unwrap();
+    let (_p2, archive_dotted) =
+        soul::owner_forget_line(&repo, "topics/v0.30.md", "- 待忘条目", "清理", &tz)
+            .await
+            .unwrap();
+    assert!(
+        repo.read_page(&archive_dotted).await.unwrap().is_some(),
+        "archive path {archive_dotted} must exist"
+    );
+
+    // 8. Vetoing one short rejection note does NOT over-suppress unrelated rejection notes.
+    store
+        .write(|tx| -> Result<(), ut_hub::store::StoreError> {
+            soul::record_outbox_learning_in_tx(
+                tx,
+                &OutboxLearningSignal::Rejected {
+                    draft_body: "d1".into(),
+                    reason: Some("太正式".into()),
+                },
+                Some("email:vendor@localhost"),
+                LearningDomain::Work,
+                "ob_rej_1",
+            )?;
+            let rej_item = soul::list_learned_items(tx, None, false, 50)?
+                .into_iter()
+                .find(|i| i.content.contains("太正式"))
+                .expect("rejection note stored");
+            assert!(soul::veto_learned_item_in_tx(tx, &rej_item.id, None)?);
+            let inserted = soul::record_outbox_learning_in_tx(
+                tx,
+                &OutboxLearningSignal::Rejected {
+                    draft_body: "d2".into(),
+                    reason: Some("别提报价".into()),
+                },
+                Some("email:vendor@localhost"),
+                LearningDomain::Work,
+                "ob_rej_2",
+            )?;
+            assert_eq!(inserted, 1, "unrelated rejection note must not be suppressed");
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // 9. Fail-closed learning domain: personal `th_*` lane -> Personal, project lane -> Work.
+    store
+        .write(|tx| -> Result<(), ut_hub::store::StoreError> {
+            tx.execute(
+                "INSERT INTO lanes(id, kind, domain, title, role, created_at)
+                 VALUES ('th_personal_chat', 'general', 'personal', '私聊线程', 'main', ?1)",
+                params![tx.now()],
+            )?;
+            assert_eq!(
+                soul::learning_domain_for_outbox(tx, "ob_nonexistent", "th_personal_chat"),
+                LearningDomain::Personal
+            );
+            assert_eq!(
+                soul::learning_domain_for_outbox(tx, "ob_nonexistent", "unknown_lane"),
+                LearningDomain::Personal
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // 10. Briefing dream_diff clears after latest run is rolled back (does not fall back to older runs).
+    let briefing_after_rb = store
+        .read(|c| today_briefing(c).map_err(ut_hub::store::StoreError::from))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(briefing_after_rb.dream_diff.is_none());
+    assert!(
+        briefing_after_rb
+            .learned_recent
+            .iter()
+            .all(|l| l.domain == ut_protocol::api::views::LearningDomainView::Work),
+        "Today briefing must never surface personal-domain learned items"
+    );
 }

@@ -249,6 +249,9 @@ struct Inner {
         Mutex<HashMap<String, tokio::sync::oneshot::Sender<ut_protocol::node::CommandOutcome>>>,
     /// Warms in flight, by lane ([`warm`]).
     warm: Mutex<HashMap<LaneId, warm::Warm>>,
+    /// SHA-256 of the last owner anchor block sent on `(lane, attempt)` so consecutive owner turns
+    /// in the same reused session don't re-send identical ~2 KB anchor text.
+    last_anchor_hash: Mutex<HashMap<(LaneId, ut_protocol::api::types::Attempt), String>>,
 }
 
 /// `n` of a `c<n>.<tag>` command id.
@@ -296,6 +299,7 @@ impl NodeHub {
                 gap_acks: Mutex::default(),
                 one_shots: Mutex::default(),
                 warm: Mutex::default(),
+                last_anchor_hash: Mutex::default(),
             }),
         }
     }

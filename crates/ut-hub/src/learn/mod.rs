@@ -259,7 +259,7 @@ pub fn extract_learning_candidates(
         }
         OutboxLearningSignal::Rejected { reason, .. } => {
             if let Some(reason) = reason.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
-                let content = format!("给该对象起草时避免：{reason}");
+                let content = format!("{REJECTION_NOTE_PREFIX}{reason}");
                 out.push(cx.item(LearnedKind::StyleNote, content.clone(), content));
             }
         }
@@ -270,6 +270,19 @@ pub fn extract_learning_candidates(
         }
     }
     out
+}
+
+const REJECTION_NOTE_PREFIX: &str = "给该对象起草时避免：";
+
+/// Strips fixed boilerplate prefixes so fuzzy dismissal matching compares the actual substance
+/// rather than letting a shared template prefix suppress unrelated rejection notes.
+pub fn dismissal_probe_text(content: &str) -> &str {
+    let trimmed = content.trim();
+    trimmed
+        .strip_prefix(REJECTION_NOTE_PREFIX)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed)
 }
 
 /// The owner vetoes an item: it stops being used, and its fingerprint goes to `dismissals` so it
@@ -283,7 +296,7 @@ pub fn veto_learned_item(
     DismissalRecord {
         id: format!("dis_{}", item.id),
         kind: DismissalKind::LearnedItem,
-        fingerprint: normalize_fingerprint(&item.content),
+        fingerprint: normalize_fingerprint(dismissal_probe_text(&item.content)),
         reason: reason
             .map(|r| r.trim().to_owned())
             .filter(|r| !r.is_empty()),
@@ -316,7 +329,12 @@ fn usable(
         return false;
     }
     matches!(
-        matcher.check(DismissalKind::LearnedItem, &item.content, false, dismissals),
+        matcher.check(
+            DismissalKind::LearnedItem,
+            dismissal_probe_text(&item.content),
+            false,
+            dismissals,
+        ),
         DismissalVerdict::Allow
     )
 }

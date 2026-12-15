@@ -1628,10 +1628,23 @@ fn latest_patrol_verdict(c: &Connection, project_id: &str) -> rusqlite::Result<O
 }
 
 fn briefing_facts(c: &Connection, now: i64) -> rusqlite::Result<BriefingFacts> {
-    let must_reply: i64 = c.query_row(
+    let pending_approvals: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM approvals
+             WHERE status = 'pending' AND (snoozed_until IS NULL OR snoozed_until <= ?1)",
+            [now],
+            |r| r.get(0),
+        )
+        .or_else(|_| {
+            c.query_row(
+                "SELECT COUNT(*) FROM approvals WHERE status = 'pending'",
+                [],
+                |r| r.get(0),
+            )
+        })?;
+    let other_must_reply: i64 = c.query_row(
         "SELECT
-           (SELECT COUNT(*) FROM approvals WHERE status = 'pending')
-         + (SELECT COUNT(*) FROM outbox
+           (SELECT COUNT(*) FROM outbox
               WHERE status IN ('queued_unsent', 'awaiting_auth', 'failed', 'unknown')
                 AND (status <> 'queued_unsent' OR approval_id IS NULL))
          + (SELECT COUNT(*) FROM tasks WHERE status = 'needs_you')
@@ -1641,6 +1654,7 @@ fn briefing_facts(c: &Connection, now: i64) -> rusqlite::Result<BriefingFacts> {
         [],
         |r| r.get(0),
     )?;
+    let must_reply = pending_approvals + other_must_reply;
     let mut waiting_projects = Vec::new();
     let mut stmt = c.prepare_cached(
         "SELECT p.name FROM approvals a
@@ -1743,6 +1757,14 @@ pub(crate) fn synthesize_briefing(
     c: &Connection,
     generated_at: i64,
 ) -> rusqlite::Result<BriefingView> {
+    synthesize_briefing_in_tz(c, generated_at, &crate::soul::owner_timezone())
+}
+
+pub(crate) fn synthesize_briefing_in_tz(
+    c: &Connection,
+    generated_at: i64,
+    tz: &jiff::tz::TimeZone,
+) -> rusqlite::Result<BriefingView> {
     let facts = briefing_facts(c, generated_at)?;
     let mut clauses = Vec::new();
     if facts.must_reply > 0 {
@@ -1807,15 +1829,19 @@ pub(crate) fn synthesize_briefing(
             facts.unassigned_events
         ));
     }
-    let tz = crate::soul::owner_timezone();
     let wl = crate::soul::get_water_level(c);
-    let water_level = crate::soul::water_level_view(&wl, generated_at, &tz);
-    let dream_diff = crate::soul::list_dream_runs(c, 1)
-        .ok()
-        .and_then(|mut v| v.pop())
-        .filter(|d| d.rolled_back_at.is_none());
+    let water_level = crate::soul::water_level_view(&wl, generated_at, tz);
+    let dream_diff = crate::soul::latest_active_dream_diff(c, generated_at)
+        .map(|d| crate::soul::dream_diff_to_view(&d, None));
     let buffered_night_count = crate::soul::buffered_morning_count(c);
-    let learned_recent = crate::soul::list_learned_items(c, None, false, 5).unwrap_or_default();
+    // Keep Today briefing work-scoped so personal-domain few-shot bodies never bleed in (§读5.1).
+    let learned_recent = crate::soul::list_learned_items(
+        c,
+        Some(ut_protocol::api::views::LearningDomainView::Work),
+        false,
+        5,
+    )
+    .unwrap_or_default();
 
     let (verdict, whisper) = if wl.is_rest() {
         // DESIGN §寸6: in 省心 mode, keep the morning briefing calm & short (only must-reply + blockers).
@@ -1873,11 +1899,19 @@ pub(crate) fn synthesize_briefing(
 }
 
 pub fn today_briefing(c: &Connection) -> rusqlite::Result<Option<BriefingView>> {
+    today_briefing_in_tz(c, &crate::soul::owner_timezone())
+}
+
+pub fn today_briefing_in_tz(
+    c: &Connection,
+    tz: &jiff::tz::TimeZone,
+) -> rusqlite::Result<Option<BriefingView>> {
     // The persisted row is an audit trail. Re-synthesize on every read so stale rows and the old
     // empty-state boilerplate cannot hide live approvals, patrols, or project activity.
-    Ok(Some(sanitize_briefing(synthesize_briefing(
+    Ok(Some(sanitize_briefing(synthesize_briefing_in_tz(
         c,
         crate::store::now_ms(),
+        tz,
     )?)))
 }
 
@@ -2190,12 +2224,18 @@ pub fn nodes(
 /// 「等你 N」, computed by the hub so every surface shows the same N (README Q7). A send approval and
 /// its outbox row count once (the card); `awaiting_auth` is its own entry.
 pub fn waiting(c: &Connection) -> rusqlite::Result<Vec<WaitingView>> {
+    waiting_in_tz(c, &crate::soul::owner_timezone())
+}
+
+pub fn waiting_in_tz(
+    c: &Connection,
+    tz: &jiff::tz::TimeZone,
+) -> rusqlite::Result<Vec<WaitingView>> {
     let mut out = Vec::new();
     let now = crate::store::now_ms();
-    let tz = crate::soul::owner_timezone();
     let mut stmt = c.prepare_cached(
         "SELECT a.id, a.kind, a.title, a.origin_lane, a.created_at, l.project_id,
-                a.snoozed_until, o.send_by
+                a.snoozed_until, o.send_by, a.expires_at
          FROM approvals a
          LEFT JOIN lanes l ON l.id = a.origin_lane
          LEFT JOIN outbox o ON o.id = a.outbox_id
@@ -2211,9 +2251,10 @@ pub fn waiting(c: &Connection) -> rusqlite::Result<Vec<WaitingView>> {
             r.get::<_, Option<String>>(5)?,
             r.get::<_, Option<i64>>(6)?,
             r.get::<_, Option<i64>>(7)?,
+            r.get::<_, Option<i64>>(8)?,
         ))
     })? {
-        let (id, kind, title, lane, since, project, snoozed_until, send_by) = row?;
+        let (id, kind, title, lane, since, project, snoozed_until, send_by, expires_at) = row?;
         let (kind, rank) = match wire_parse::<ApprovalKind>(&kind) {
             Some(ApprovalKind::Send) => (WaitingKind::OutboxConfirm, 10),
             Some(ApprovalKind::Ask) => (WaitingKind::Ask, 20),
@@ -2221,7 +2262,16 @@ pub fn waiting(c: &Connection) -> rusqlite::Result<Vec<WaitingView>> {
             Some(ApprovalKind::Review) => (WaitingKind::ReviewVerdict, 40),
             _ => (WaitingKind::Approval, 30),
         };
-        let snooze_options = crate::soul::snooze_options_for(now, &tz, send_by);
+        let effective_deadline = match (send_by, expires_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        // In-run ask/glance cards block an active agent turn and are never snoozeable.
+        let snooze_options = if matches!(kind, WaitingKind::Ask | WaitingKind::Glance) {
+            Vec::new()
+        } else {
+            crate::soul::snooze_options_for(now, tz, effective_deadline)
+        };
         out.push(WaitingView {
             id: format!("approval:{id}"),
             kind,

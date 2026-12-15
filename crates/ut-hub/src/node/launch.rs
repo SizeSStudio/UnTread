@@ -231,7 +231,16 @@ pub(super) async fn start(hub: NodeHub, run: RunStart) {
     // Reuse the node's live session for this lane if it is the lane's current one. Seat lanes only:
     // nodes now list task-type sessions too (so heartbeats don't drop their runs), but those runs
     // pick their agent per run (`other_than_producer`) and each start their own session as before.
-    let live = run.lane.seat_lane
+    // DESIGN §读5.1: non-owner runs (jobs, timers, system notices) on a personal lane must NEVER
+    // reuse or resume an owner seat session once Full-scope `self/` anchors entered that session.
+    let session_has_anchors = lock(&hub.inner.last_anchor_hash)
+        .keys()
+        .any(|(l, _)| l == &run.lane.id);
+    let isolate_personal_non_owner = run.lane.domain == ut_protocol::api::types::Domain::Personal
+        && run.origin.kind != ut_protocol::api::types::OriginKind::Owner
+        && session_has_anchors;
+    let live = !isolate_personal_non_owner
+        && run.lane.seat_lane
         && lock(&hub.inner.links).get(&node).is_some_and(|l| {
             run.attempt > 0
                 && l.sessions.iter().any(|s| {
@@ -240,7 +249,11 @@ pub(super) async fn start(hub: NodeHub, run: RunStart) {
         });
     let ttl = hub.inner.opts.bridge_ttl_ms;
     let tokens = hub.mcp().map(|m| m.tokens().clone());
-    let turn_prefix = build_turn_context_prefix(&hub, &run).await;
+    let turn_prefix = build_turn_context_prefix(&hub, &run, live).await;
+    let anchor_hash = turn_prefix.as_ref().map(|(_, h)| h.clone());
+    let prefix_text = turn_prefix.map(|(t, _)| t);
+    let prefix_applied =
+        prefix_text.is_some() && !joined(&run.inputs).text.trim_start().starts_with('/');
     let r = run.clone();
     let n = node.clone();
     let prepared = hub
@@ -251,9 +264,10 @@ pub(super) async fn start(hub: NodeHub, run: RunStart) {
                 &r,
                 &n,
                 live,
+                isolate_personal_non_owner,
                 ttl,
                 tokens.as_ref(),
-                turn_prefix.as_deref(),
+                prefix_text.as_deref(),
             )
             .map_err(store_err)
         })
@@ -271,6 +285,11 @@ pub(super) async fn start(hub: NodeHub, run: RunStart) {
             return;
         }
     };
+    if prefix_applied && let Some(hash) = anchor_hash {
+        let mut cache = lock(&hub.inner.last_anchor_hash);
+        cache.retain(|(l, _), _| l != &fence.lane);
+        cache.insert((fence.lane.clone(), fence.attempt), hash);
+    }
     let new_session = matches!(cmd, NodeCmd::StartSession(_));
     // Attachments go first, on the same ordered link, so the node has them when the command lands.
     match push_attachments(&hub, &node, cmd_attachments(&cmd)).await {
@@ -304,77 +323,81 @@ pub(super) async fn start(hub: NodeHub, run: RunStart) {
     );
 }
 
-/// Builds optional Wave 2 per-turn user-message context (never `system`, DESIGN §读1.2 / §读1.3):
-/// 1. Owner dynamic anchors (`self/practice.md`, `VOICE.md`, outlooks, rest-day line, last night's
-///    `USER.md`/`MEMORY.md` dream diff) — STRICTLY when `self_scope == Full` AND `Domain::Personal`
-///    (never for work lanes, timers, tasks, approvals, or other people).
-/// 2. Draft style notes & few-shot examples when `role == Draft` (strictly keeping work drafts
-///    isolated from personal lessons).
-async fn build_turn_context_prefix(hub: &NodeHub, run: &RunStart) -> Option<String> {
-    use ut_protocol::api::types::{Domain, RoleName, SelfScope};
+/// Builds optional Wave 2 per-turn owner anchor context (never `system`, DESIGN §读1.2 / §读1.3):
+/// Owner dynamic anchors (`self/practice.md`, `VOICE.md`, outlooks, rest-day line, last night's
+/// `USER.md`/`MEMORY.md` dream diff) — STRICTLY when `self_scope == Full` AND `Domain::Personal`
+/// (never for work lanes, timers, tasks, approvals, or other people).
+///
+/// Deduplicated per `(lane, attempt)` while reusing a live session so unchanged ~2 KB anchors are
+/// not re-sent on every consecutive owner turn, while still refreshing immediately if water level,
+/// `self/practice.md`, `VOICE.md`, outlooks, or dream diff change.
+async fn build_turn_context_prefix(
+    hub: &NodeHub,
+    run: &RunStart,
+    reuse_live: bool,
+) -> Option<(String, String)> {
+    use ut_protocol::api::types::{Domain, SelfScope};
 
-    let mut blocks: Vec<String> = Vec::new();
     let scope = self_scope(run.origin.kind, run.venue);
-    if scope == SelfScope::Full
-        && run.lane.domain == Domain::Personal
-        && let Some(memory) = hub.mcp().and_then(|m| m.memory().cloned())
-    {
-        let tz = crate::soul::owner_timezone();
-        let (water_level, latest_dream) = hub
-            .store()
-            .read(|c| {
-                Ok::<_, crate::store::StoreError>((
-                    crate::soul::get_water_level(c),
-                    crate::soul::latest_active_dream_diff(c),
-                ))
-            })
-            .await
-            .unwrap_or((crate::push::WaterLevel::Normal, None));
-        match crate::memory::anchors::build_owner_anchors(
-            &memory,
-            crate::memory::anchors::AnchorScope::OwnerPersonal,
-            &water_level,
-            latest_dream.as_ref(),
-            now_ms(),
-            &tz,
-        )
+    if scope != SelfScope::Full || run.lane.domain != Domain::Personal {
+        return None;
+    }
+    let memory = hub.mcp().and_then(|m| m.memory().cloned())?;
+    let tz = hub
+        .api()
+        .map(crate::api::Api::timezone)
+        .unwrap_or_else(crate::soul::owner_timezone);
+    let now = now_ms();
+    let (water_level, latest_dream) = hub
+        .store()
+        .read(move |c| {
+            Ok::<_, crate::store::StoreError>((
+                crate::soul::get_water_level(c),
+                crate::soul::latest_active_dream_diff(c, now),
+            ))
+        })
         .await
+        .unwrap_or((crate::push::WaterLevel::Normal, None));
+    let block = match crate::memory::anchors::build_owner_anchors(
+        &memory,
+        crate::memory::anchors::AnchorScope::OwnerPersonal,
+        &water_level,
+        latest_dream.as_ref(),
+        now,
+        &tz,
+    )
+    .await
+    {
+        Ok(Some(b)) if !b.trim().is_empty() => b,
+        Ok(_) => return None,
+        Err(e) => {
+            tracing::warn!(run = %run.run, error = %e, "building owner anchors failed");
+            return None;
+        }
+    };
+    let hash = hex::encode(Sha256::digest(block.as_bytes()));
+    if reuse_live {
+        let cache = lock(&hub.inner.last_anchor_hash);
+        if cache
+            .get(&(run.lane.id.clone(), run.attempt))
+            .map(String::as_str)
+            == Some(hash.as_str())
         {
-            Ok(Some(block)) if !block.trim().is_empty() => blocks.push(block),
-            Ok(_) => {}
-            Err(e) => tracing::warn!(run = %run.run, error = %e, "building owner anchors failed"),
+            return None;
         }
     }
-
-    if run.lane.role == RoleName::Draft {
-        let target_domain = if run.lane.domain == Domain::Personal && scope == SelfScope::Full {
-            crate::learn::LearningDomain::Personal
-        } else {
-            crate::learn::LearningDomain::Work
-        };
-        if let Ok(Some(style_block)) = hub
-            .store()
-            .read(move |c| {
-                crate::soul::draft_style_context_for(c, "", target_domain)
-                    .map_err(crate::store::StoreError::from)
-            })
-            .await
-            && !style_block.trim().is_empty()
-        {
-            blocks.push(style_block);
-        }
-    }
-
-    (!blocks.is_empty()).then(|| blocks.join("\n\n"))
+    Some((block, hash))
 }
 
 /// In one transaction: session (new or reused), bridge token, exec segment, and the command to send.
 /// Also returns the run's `last_event_seq` (the resend cursor).
+#[allow(clippy::too_many_arguments)]
 fn prepare(
     tx: &WriteTx<'_>,
     run: &RunStart,
     node: &DeviceId,
     reuse: bool,
+    isolate_personal_non_owner: bool,
     ttl: i64,
     tokens: Option<&crate::mcp::TokenAuthority>,
     turn_prefix: Option<&str>,
@@ -417,7 +440,11 @@ fn prepare(
         (run.attempt, None)
     } else {
         let attempt = open_session(tx, &run.run, node, &run.agent, slot, "released")?;
-        let resume = resume_ref(tx, &run.lane.id, node, attempt, &agent_json)?;
+        let resume = if isolate_personal_non_owner {
+            None
+        } else {
+            resume_ref(tx, &run.lane.id, node, attempt, &agent_json)?
+        };
         (attempt, resume)
     };
     if run.lane.seat_lane
@@ -449,10 +476,14 @@ fn prepare(
     )?;
     let mut input = joined(&run.inputs);
     if let Some(prefix) = turn_prefix.map(str::trim).filter(|s| !s.is_empty()) {
-        if input.text.trim().is_empty() {
-            input.text = prefix.to_owned();
-        } else {
-            input.text = format!("{prefix}\n\n---\n\n{}", input.text);
+        // Never prepend context ahead of a slash command (`/review`, `/clear`, skill invocation)
+        // because CLI agents parse slash commands strictly from column 0.
+        if !input.text.trim_start().starts_with('/') {
+            if input.text.trim().is_empty() {
+                input.text = prefix.to_owned();
+            } else {
+                input.text = format!("{prefix}\n\n---\n\n{}", input.text);
+            }
         }
     }
     if reuse {

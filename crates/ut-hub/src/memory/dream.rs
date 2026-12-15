@@ -464,7 +464,7 @@ fn archive_slug(path: &str) -> String {
 
 /// `.archive/YYYY-MM-DD/<slug>.md`; `self/` pages archive under `self/.archive/…` so they keep
 /// `self/`'s visibility and access rules (§读5.1).
-fn archive_path_for(path: &str, date: &str) -> String {
+pub fn archive_path_for(path: &str, date: &str) -> String {
     let slug = archive_slug(path);
     if let Some(rest) = path.strip_prefix("self/") {
         format!("self/.archive/{date}/{}.md", archive_slug(rest))
@@ -810,26 +810,32 @@ pub async fn owner_forget_entry(
 
 /// 按编号回滚: restores every page in `diff` to its `before_content`. Checks all pages first and
 /// refuses (writing nothing) if any changed after the run, so an owner edit is never clobbered.
+/// Pages already equal to `before_content` are treated as already restored (idempotent recovery).
 /// Archive records stay as the audit trail. Returns the rollback commit SHAs.
 pub async fn rollback_dream_diff(
     repo: &MemoryRepo,
     diff: &DreamDiff,
 ) -> Result<Vec<String>, DreamError> {
+    let mut to_restore: Vec<&DreamFileDiff> = Vec::new();
     for f in &diff.files {
         let current = repo
             .read_page(&f.path)
             .await?
             .map(|p| p.content)
             .unwrap_or_default();
+        if current == f.before_content {
+            continue;
+        }
         if current != f.after_content {
             return Err(DreamError::Conflict {
                 path: f.path.clone(),
             });
         }
+        to_restore.push(f);
     }
     let mut shas = Vec::new();
     let mut rolled_back: Vec<&DreamFileDiff> = Vec::new();
-    for f in &diff.files {
+    for f in to_restore {
         match repo
             .write_page(
                 &f.path,

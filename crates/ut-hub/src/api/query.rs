@@ -892,9 +892,12 @@ fn run(
                 status_snapshots,
             })
         }
-        Query::TodayBriefing => QueryResult::TodayBriefing(TodayBriefingReply {
-            briefing: views::today_briefing(c)?,
-        }),
+        Query::TodayBriefing => {
+            let tz = api.timezone();
+            QueryResult::TodayBriefing(TodayBriefingReply {
+                briefing: views::today_briefing_in_tz(c, &tz)?,
+            })
+        }
         Query::KbOverview => QueryResult::KbOverview(kb_overview(api)?),
         Query::KbSearch {
             query,
@@ -905,7 +908,7 @@ fn run(
             projects: views::projects_by_archived(c, archived)?,
         }),
         Query::SoulStatus => {
-            let tz = crate::soul::owner_timezone();
+            let tz = api.timezone();
             QueryResult::SoulStatus(Box::new(crate::soul::soul_status_view(
                 c,
                 crate::store::now_ms(),
@@ -1341,7 +1344,8 @@ fn bootstrap(
         r.get(0)
     })?;
     let (threads, _) = views::threads(c, None, Some(false), None, MAX_LIMIT)?;
-    let waiting = views::waiting(c)?;
+    let tz = api.timezone();
+    let waiting = views::waiting_in_tz(c, &tz)?;
     let (approvals, _) = views::approvals(c, Some(ApprovalStatus::Pending), None, None, MAX_LIMIT)?;
     let (outbox, _) = views::outbox_page(c, None, None, true, None, MAX_LIMIT)?;
     let (tasks, _) = views::tasks(c, roles, None, true, None, MAX_LIMIT)?;
