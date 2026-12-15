@@ -1,14 +1,98 @@
 //! S3 controller methods on [`DesktopAppState`]: owner-only chart & `self/` pages, five-ring
 //! summary, and browser MCP discovery status.
 
+use std::path::PathBuf;
+
 use ut_protocol::api::Command;
 use ut_protocol::api::views::{
     BrowserMcpStatusView, FiveRingsView, OwnerChartView, SelfPageContentView,
 };
 
-use super::{DesktopAppState, PendingWriteAction, ToastTone};
+use super::board::BoardCardTarget;
+use super::{DesktopAppState, DesktopRoute, PendingWriteAction, ProjectMode, ToastTone};
 
 impl DesktopAppState {
+    /// Opens the S3 cross-project 5-column Kanban board (`DesktopRoute::Board`).
+    pub fn open_board(&mut self) {
+        self.save_active_draft();
+        self.confirming_action = None;
+        self.route = DesktopRoute::Board;
+        self.user_navigated_since_startup = true;
+    }
+
+    /// Opens the S3 Five-Ring (`办 / 读 / 参 / 觉 / 改`) overview and refreshes live metrics.
+    pub fn open_five_rings(&mut self) {
+        self.save_active_draft();
+        self.confirming_action = None;
+        self.route = DesktopRoute::FiveRings;
+        self.user_navigated_since_startup = true;
+        self.refresh_five_rings();
+    }
+
+    /// Opens the S3 owner-only chart & `self/` workspace and refreshes live chart data.
+    pub fn open_chart(&mut self) {
+        self.save_active_draft();
+        self.confirming_action = None;
+        self.route = DesktopRoute::Chart;
+        self.user_navigated_since_startup = true;
+        self.refresh_owner_chart();
+    }
+
+    /// Toggles the S3 collapsible bottom embedded PTY terminal drawer (`⌘J`).
+    pub fn toggle_terminal(&mut self) {
+        self.terminal_open = !self.terminal_open;
+    }
+
+    /// Closes the S3 embedded PTY terminal drawer.
+    pub fn close_terminal(&mut self) {
+        self.terminal_open = false;
+    }
+
+    /// Navigates from a card on the S3 cross-project Kanban board to its owning destination.
+    pub fn open_board_target(&mut self, target: BoardCardTarget) {
+        match target {
+            BoardCardTarget::Thread(lane) => self.select_thread(lane),
+            BoardCardTarget::Project(project_id) => {
+                self.open_project(project_id, ProjectMode::Dossier);
+            }
+            BoardCardTarget::Outbox(outbox_id) => {
+                self.open_outbox_inspector(outbox_id);
+            }
+            BoardCardTarget::Waiting => self.open_waiting(),
+        }
+    }
+
+    /// Resolves the best working directory for the embedded PTY terminal from the active project
+    /// (falling back to the current user's `$HOME` when outside a local project).
+    pub fn active_terminal_cwd(&self) -> Option<PathBuf> {
+        let project_id = match &self.route {
+            DesktopRoute::Project { project_id, .. } => Some(project_id.clone()),
+            _ => self
+                .session
+                .store
+                .threads
+                .get(&self.active_lane)
+                .and_then(|t| t.project_id.clone()),
+        };
+        if let Some(pid) = project_id
+            && let Some(proj) = self.session.store.projects.get(&pid)
+            && let Some(path) = proj.dirs.iter().find_map(|dir| {
+                let trimmed = dir.path.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let p = PathBuf::from(trimmed);
+                p.is_dir().then_some(p)
+            })
+        {
+            return Some(path);
+        }
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+    }
+
     /// Requests the owner's chart + `self/` page index (`Query::OwnerChart`).
     pub fn refresh_owner_chart(&mut self) {
         if !self.session.connection.state().is_connected() {

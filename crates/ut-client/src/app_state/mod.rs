@@ -130,6 +130,12 @@ pub enum DesktopRoute {
     Settings(SettingsSection),
     /// S3 read-only Knowledge Base Explorer (`ut-kb`).
     Knowledge,
+    /// S3 cross-project 5-column Kanban board.
+    Board,
+    /// S3 Five-Ring (`办 / 读 / 参 / 觉 / 改`) operational overview.
+    FiveRings,
+    /// S3 owner-only chart & `self/` workspace.
+    Chart,
 }
 
 /// Width preset for the on-demand right-hand `活页` (Inspector) pane: its share of the stage
@@ -510,6 +516,11 @@ pub enum PaletteTarget {
     Today,
     MainChat,
     Seat,
+    Knowledge,
+    Board,
+    FiveRings,
+    Chart,
+    Terminal,
     Project(ProjectId),
     Thread(LaneId),
     WaitingItem(String),
@@ -977,6 +988,8 @@ pub struct DesktopAppState {
     /// S3 browser MCP availability & opt-in status (`Query::BrowserMcpStatus`).
     pub browser_mcp_status: Option<BrowserMcpStatusView>,
     pub browser_mcp_loading: bool,
+    /// S3 collapsible bottom embedded PTY terminal drawer (`⌘J`).
+    pub terminal_open: bool,
     /// Set once the user navigates explicitly after startup so late Bootstrap does not jump them.
     pub(crate) user_navigated_since_startup: bool,
 }

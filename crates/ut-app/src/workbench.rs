@@ -25,6 +25,9 @@ use crate::ui::{
 };
 use crate::views::{
     assist::skills_panel,
+    board::board_view,
+    chart::chart_view,
+    five_rings::five_rings_view,
     inspector::inspector_panel,
     knowledge::knowledge_view,
     main_chat::main_chat_view,
@@ -33,6 +36,7 @@ use crate::views::{
     seat::{seat_panel, seat_view},
     settings::settings_view,
     sidebar::sidebar_view,
+    terminal::terminal_drawer,
     today::today_view,
     waiting::waiting_view,
 };
@@ -52,6 +56,7 @@ fn sanitize_cmdk_id(raw: &str) -> String {
 fn main_panel(store: AppStore) -> AnyElement {
     let route = computed(move || store.read(|app| app.route.clone()));
     let inspector_open = computed(move || store.read(|app| app.inspector.is_some()));
+    let terminal_open = computed(move || store.read(|app| app.terminal_open));
     let drag_from = stored(0.0_f32);
 
     view()
@@ -68,39 +73,64 @@ fn main_panel(store: AppStore) -> AnyElement {
         .child(
             view()
                 .flex_1()
+                .flex_col()
                 .min_w(px(0.0))
+                .min_h(px(0.0))
                 .bg(ui::surface_bg)
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .bg(ui::surface_bg)
+                        .child(when(
+                            move || matches!(route.get(), DesktopRoute::Today),
+                            move || today_view(store),
+                        ))
+                        .child(when(
+                            move || matches!(route.get(), DesktopRoute::MainChat),
+                            move || main_chat_view(store),
+                        ))
+                        .child(when(
+                            move || matches!(route.get(), DesktopRoute::Waiting),
+                            move || waiting_view(store),
+                        ))
+                        .child(when(
+                            move || matches!(route.get(), DesktopRoute::Seat),
+                            move || seat_view(store),
+                        ))
+                        .child(when(
+                            move || matches!(route.get(), DesktopRoute::Pairing),
+                            move || pairing_view(store),
+                        ))
+                        .child(when(
+                            move || matches!(route.get(), DesktopRoute::Project { .. }),
+                            move || project_workbench_view(store),
+                        ))
+                        .child(when(
+                            move || matches!(route.get(), DesktopRoute::Settings(_)),
+                            move || settings_view(store),
+                        ))
+                        .child(when(
+                            move || matches!(route.get(), DesktopRoute::Knowledge),
+                            move || knowledge_view(store),
+                        ))
+                        .child(when(
+                            move || matches!(route.get(), DesktopRoute::Board),
+                            move || board_view(store),
+                        ))
+                        .child(when(
+                            move || matches!(route.get(), DesktopRoute::FiveRings),
+                            move || five_rings_view(store),
+                        ))
+                        .child(when(
+                            move || matches!(route.get(), DesktopRoute::Chart),
+                            move || chart_view(store),
+                        )),
+                )
                 .child(when(
-                    move || matches!(route.get(), DesktopRoute::Today),
-                    move || today_view(store),
-                ))
-                .child(when(
-                    move || matches!(route.get(), DesktopRoute::MainChat),
-                    move || main_chat_view(store),
-                ))
-                .child(when(
-                    move || matches!(route.get(), DesktopRoute::Waiting),
-                    move || waiting_view(store),
-                ))
-                .child(when(
-                    move || matches!(route.get(), DesktopRoute::Seat),
-                    move || seat_view(store),
-                ))
-                .child(when(
-                    move || matches!(route.get(), DesktopRoute::Pairing),
-                    move || pairing_view(store),
-                ))
-                .child(when(
-                    move || matches!(route.get(), DesktopRoute::Project { .. }),
-                    move || project_workbench_view(store),
-                ))
-                .child(when(
-                    move || matches!(route.get(), DesktopRoute::Settings(_)),
-                    move || settings_view(store),
-                ))
-                .child(when(
-                    move || matches!(route.get(), DesktopRoute::Knowledge),
-                    move || knowledge_view(store),
+                    move || terminal_open.get(),
+                    move || terminal_drawer(store),
                 )),
         )
         // `活页` divider: drag left to widen (320 pt … 78% of the stage); `½` / `⅔` snap back.
@@ -1225,6 +1255,15 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
         },
         move |_| store.toggle_settings(),
     );
+    // `⌘J` (`Ctrl+J`): toggle the collapsible bottom embedded PTY terminal drawer.
+    on_key_with(
+        "mod+j",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| store.toggle_terminal(),
+    );
     // `⌘Enter` (`Ctrl+Enter`) sends from whichever composer has the focus; in `⌘Enter 发送` mode
     // plain Enter is the field's line break.
     on_key_with(
@@ -1244,7 +1283,7 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
             ..Default::default()
         },
         move |_| {
-            let (cmdk_open, create_open, modal_open, pop_open, insp_open, in_settings) =
+            let (cmdk_open, create_open, modal_open, pop_open, insp_open, term_open, in_settings) =
                 store.read_untracked(|app| {
                     (
                         app.command_palette_open,
@@ -1252,6 +1291,7 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
                         app.seat_modal_open,
                         app.running_popover_open,
                         app.inspector.is_some(),
+                        app.terminal_open,
                         matches!(app.route, DesktopRoute::Settings(_)),
                     )
                 });
@@ -1267,6 +1307,8 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
                 store.toggle_running_popover();
             } else if insp_open {
                 store.close_inspector();
+            } else if term_open {
+                store.close_terminal();
             } else if in_settings {
                 store.close_settings();
             }

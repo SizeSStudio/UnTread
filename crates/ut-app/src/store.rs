@@ -290,7 +290,10 @@ impl AppStore {
                 DesktopRoute::Seat
                 | DesktopRoute::Pairing
                 | DesktopRoute::Settings(_)
-                | DesktopRoute::Knowledge => Open::Nothing,
+                | DesktopRoute::Knowledge
+                | DesktopRoute::Board
+                | DesktopRoute::FiveRings
+                | DesktopRoute::Chart => Open::Nothing,
             }
         });
         match what {
@@ -611,6 +614,74 @@ impl AppStore {
     #[allow(dead_code)]
     pub(crate) fn set_kb_domain_filter(self, domain: Option<String>) {
         self.mutate(|app| app.set_kb_domain_filter(domain));
+    }
+
+    // ---------------------------------------------------------------- S3 Board, Five Rings, Chart & Terminal
+
+    pub(crate) fn open_board(self) {
+        self.mutate(DesktopAppState::open_board);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn open_board_target(self, target: ut_client::app_state::BoardCardTarget) {
+        self.mutate(|app| app.open_board_target(target));
+    }
+
+    pub(crate) fn open_five_rings(self) {
+        self.mutate(DesktopAppState::open_five_rings);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn refresh_five_rings(self) {
+        self.mutate(DesktopAppState::refresh_five_rings);
+    }
+
+    pub(crate) fn open_chart(self) {
+        self.mutate(DesktopAppState::open_chart);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn refresh_owner_chart(self) {
+        self.mutate(DesktopAppState::refresh_owner_chart);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn open_self_page(self, path: String) {
+        self.mutate(|app| app.open_self_page(path));
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn save_owner_self_profile(
+        self,
+        birth_date: String,
+        birth_time: String,
+        gender: String,
+        timezone: Option<String>,
+        place: Option<String>,
+    ) -> bool {
+        let mut ok = false;
+        self.mutate(|app| {
+            ok = app.save_owner_self_profile(birth_date, birth_time, gender, timezone, place);
+        });
+        ok
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn refresh_browser_mcp_status(self) {
+        self.mutate(DesktopAppState::refresh_browser_mcp_status);
+    }
+
+    pub(crate) fn toggle_terminal(self) {
+        self.mutate(DesktopAppState::toggle_terminal);
+    }
+
+    pub(crate) fn close_terminal(self) {
+        self.mutate(DesktopAppState::close_terminal);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn active_terminal_cwd(self) -> Option<std::path::PathBuf> {
+        self.read_untracked(DesktopAppState::active_terminal_cwd)
     }
 
     // ---------------------------------------------------------------- High-concurrency sidebar & Today board
