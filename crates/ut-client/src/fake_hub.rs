@@ -23,18 +23,21 @@ use ut_protocol::api::types::{
 };
 use ut_protocol::api::views::{
     ActionView, ApprovalKind, ApprovalOption, ApprovalOptionKind, ApprovalStatus, ApprovalView,
-    ApprovalsPage, BriefingView, ChannelKind, ComponentState, ComponentStatus, DeliveryError,
-    DeviceView, DiffFileStat, DiffPayload, EntityKind, EntityRef, EntityView, ExecSegment,
-    ExternalSourceStatusView, FileLocation, HubDiagnosticsView, HubInfo, HubStatus, Identity,
-    ItemKind, ItemStatus, KbHitView, McpServerSummary, NodeView, OutboxMeta, OutboxPage,
-    OutboxStatus, OutboxView, PatrolStatus, PatrolView, Preflight, PreflightCheck, ProgressView,
+    ApprovalsPage, BaziChartView, BriefingView, BrowserMcpEntryView, BrowserMcpStatusView,
+    ChannelKind, ChartPillarView, ComponentState, ComponentStatus, DecadeLuckView, DeliveryError,
+    DeviceView, DiffFileStat, DiffPayload, ElementCountView, EntityKind, EntityRef, EntityView,
+    ExecSegment, ExternalSourceStatusView, FileLocation, FiveRingSlotView, FiveRingsView,
+    HubDiagnosticsView, HubInfo, HubStatus, Identity, ItemKind, ItemStatus, KbHitView,
+    McpServerSummary, NodeView, OutboxMeta, OutboxPage, OutboxStatus, OutboxView, OwnerChartView,
+    PalaceSummaryView, PatrolStatus, PatrolView, Preflight, PreflightCheck, ProgressView,
     ProjectAutomationKind, ProjectAutomationStatus, ProjectAutomationView, ProjectConfigState,
     ProjectDirView, ProjectEventCategory, ProjectEventView, ProjectEventsReply,
     ProjectStatusPage, ProjectStatusSnapshot, ProjectView, ProjectsPage, ReviewStatus,
-    ReviewVerdict, ReviewView, ReviewsPage, RolesView, RunView, SeatPhase, SeatTarget, SeatView,
-    SeatWait, SkillEntry, SkillsListReply, SourceRead, SourceView, SourcesStatusReply, TargetView,
-    TaskStatus, TaskView, TasksPage, ThreadKind, ThreadStatus, ThreadView, ThreadsPage,
-    TimelineItem, TodayBriefingReply, ToolCallView, WaitingKind, WaitingView, WorkdirView,
+    ReviewVerdict, ReviewView, ReviewsPage, RingHighlightView, RolesView, RunView, SeatPhase,
+    SeatTarget, SeatView, SeatWait, SelfPageContentView, SelfPageSummaryView, SkillEntry,
+    SkillsListReply, SourceRead, SourceView, SourcesStatusReply, TargetView, TaskStatus, TaskView,
+    TasksPage, ThreadKind, ThreadStatus, ThreadView, ThreadsPage, TimelineItem, TodayBriefingReply,
+    ToolCallView, WaitingKind, WaitingView, WorkdirView,
 };
 use ut_protocol::api::{
     ApiError, Bootstrap, ClientFrame, Command, Decision, ErrorCode, HubFrame, ItemsPage, Query,
@@ -2144,6 +2147,240 @@ impl FakeHub {
                     feishu_state: "connected (demo)".to_owned(),
                 }),
             },
+            Query::OwnerChart => Reply::Ok {
+                result: QueryResult::OwnerChart(Box::new(self.demo_owner_chart(
+                    "1992-08-15",
+                    "10:30",
+                    "male",
+                ))),
+            },
+            Query::OwnerSelfPage { path } => {
+                if !path.starts_with("self/") || path.contains("..") {
+                    Reply::Error(ApiError {
+                        code: ErrorCode::BadRequest,
+                        message: "仅支持读取 self/ 目录下的 Markdown 页面".to_owned(),
+                        latest: None,
+                    })
+                } else {
+                    Reply::Ok {
+                        result: QueryResult::OwnerSelfPage(SelfPageContentView {
+                            path: path.clone(),
+                            title: "2026-12 月度复盘（演示）".to_owned(),
+                            content: "# 2026-12 月度复盘（演示）\n\n- 节奏：重点收口核心工作流与稳定性。\n- 观察：先验证真实运行链路，再推进新模块。\n".to_owned(),
+                        }),
+                    }
+                }
+            }
+            Query::FiveRingsSummary => Reply::Ok {
+                result: QueryResult::FiveRingsSummary(self.demo_five_rings()),
+            },
+            Query::BrowserMcpStatus => Reply::Ok {
+                result: QueryResult::BrowserMcpStatus(BrowserMcpStatusView {
+                    ready_count: 1,
+                    opt_in_note: "节点浏览器 MCP 注入默认关闭；启动节点时可显式传入 --browser-mcp-cmd 开启。".to_owned(),
+                    entries: vec![
+                        BrowserMcpEntryView {
+                            name: "ego-browser".to_owned(),
+                            kind: "cli".to_owned(),
+                            transport: "cli".to_owned(),
+                            installed: true,
+                            enabled: true,
+                            status_label: "本机已安装（演示）".to_owned(),
+                        },
+                        BrowserMcpEntryView {
+                            name: "playwright-mcp".to_owned(),
+                            kind: "node_opt_in".to_owned(),
+                            transport: "stdio".to_owned(),
+                            installed: false,
+                            enabled: false,
+                            status_label: "未安装".to_owned(),
+                        },
+                    ],
+                }),
+            },
+        }
+    }
+
+    fn demo_owner_chart(&self, date: &str, time: &str, gender: &str) -> OwnerChartView {
+        let gender_cn = if gender == "female" { "女" } else { "男" };
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="760" height="220" viewBox="0 0 760 220"><rect x="0" y="0" width="760" height="220" rx="12" fill="#FAF9F7" stroke="#E5E2DC"/><text x="28" y="42" font-size="16" font-weight="600" fill="#1F1E1C">四柱八字 · 演示虚构盘</text><text x="28" y="72" font-size="13" fill="#6F6D68">壬申 · 戊申 · 己巳 · 己巳</text></svg>"##.to_owned();
+        let palace_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="760" height="220" viewBox="0 0 760 220"><rect x="0" y="0" width="760" height="220" rx="12" fill="#FAF9F7" stroke="#E5E2DC"/><text x="28" y="42" font-size="16" font-weight="600" fill="#1F1E1C">十二宫盘 · 演示虚构盘</text></svg>"##.to_owned();
+        OwnerChartView {
+            configured: true,
+            profile_summary: Some(format!("公历 {date} {time} · {gender_cn}（演示虚构）")),
+            birth_date: Some(date.to_owned()),
+            birth_time: Some(time.to_owned()),
+            gender: Some(gender.to_owned()),
+            timezone: Some("Asia/Shanghai".to_owned()),
+            place: Some("示例城".to_owned()),
+            bazi: Some(BaziChartView {
+                solar_text: format!("{date} {time}"),
+                lunar_text: "壬申年七月十七 巳时".to_owned(),
+                zodiac: "猴".to_owned(),
+                solar_term: "立秋".to_owned(),
+                day_master: "己".to_owned(),
+                day_master_element: "土".to_owned(),
+                life_palace: "乙巳".to_owned(),
+                body_palace: "辛亥".to_owned(),
+                fetal_origin: "己亥".to_owned(),
+                pillars: vec![
+                    ChartPillarView {
+                        label: "年柱".into(),
+                        stem: "壬".into(),
+                        branch: "申".into(),
+                        gan_zhi: "壬申".into(),
+                        nayin: "剑锋金".into(),
+                        ten_god: "正财".into(),
+                        hidden_stems: vec!["庚".into(), "壬".into(), "戊".into()],
+                        stem_element: "水".into(),
+                        branch_element: "金".into(),
+                    },
+                    ChartPillarView {
+                        label: "月柱".into(),
+                        stem: "戊".into(),
+                        branch: "申".into(),
+                        gan_zhi: "戊申".into(),
+                        nayin: "大驿土".into(),
+                        ten_god: "劫财".into(),
+                        hidden_stems: vec!["庚".into(), "壬".into(), "戊".into()],
+                        stem_element: "土".into(),
+                        branch_element: "金".into(),
+                    },
+                    ChartPillarView {
+                        label: "日柱".into(),
+                        stem: "己".into(),
+                        branch: "巳".into(),
+                        gan_zhi: "己巳".into(),
+                        nayin: "大林木".into(),
+                        ten_god: "日主".into(),
+                        hidden_stems: vec!["丙".into(), "庚".into(), "戊".into()],
+                        stem_element: "土".into(),
+                        branch_element: "火".into(),
+                    },
+                    ChartPillarView {
+                        label: "时柱".into(),
+                        stem: "己".into(),
+                        branch: "巳".into(),
+                        gan_zhi: "己巳".into(),
+                        nayin: "大林木".into(),
+                        ten_god: "比肩".into(),
+                        hidden_stems: vec!["丙".into(), "庚".into(), "戊".into()],
+                        stem_element: "土".into(),
+                        branch_element: "火".into(),
+                    },
+                ],
+                elements: vec![
+                    ElementCountView { element: "木".into(), count: 0, percent: 0 },
+                    ElementCountView { element: "火".into(), count: 2, percent: 25 },
+                    ElementCountView { element: "土".into(), count: 3, percent: 38 },
+                    ElementCountView { element: "金".into(), count: 2, percent: 25 },
+                    ElementCountView { element: "水".into(), count: 1, percent: 13 },
+                ],
+                decades: vec![
+                    DecadeLuckView { start_age: 3, end_age: 12, start_year: 1995, gan_zhi: "己酉".into(), ten_god: "比肩".into() },
+                    DecadeLuckView { start_age: 13, end_age: 22, start_year: 2005, gan_zhi: "庚戌".into(), ten_god: "伤官".into() },
+                    DecadeLuckView { start_age: 23, end_age: 32, start_year: 2015, gan_zhi: "辛亥".into(), ten_god: "食神".into() },
+                    DecadeLuckView { start_age: 33, end_age: 42, start_year: 2025, gan_zhi: "壬子".into(), ten_god: "正财".into() },
+                ],
+                palaces: vec![
+                    PalaceSummaryView { name: "命宫".into(), gan_zhi: "乙巳".into(), branch: "巳".into(), is_life_palace: true, is_body_palace: false, note: Some("立命之宫".into()) },
+                    PalaceSummaryView { name: "兄弟".into(), gan_zhi: "甲辰".into(), branch: "辰".into(), is_life_palace: false, is_body_palace: false, note: None },
+                    PalaceSummaryView { name: "夫妻".into(), gan_zhi: "癸卯".into(), branch: "卯".into(), is_life_palace: false, is_body_palace: false, note: None },
+                    PalaceSummaryView { name: "子女".into(), gan_zhi: "壬寅".into(), branch: "寅".into(), is_life_palace: false, is_body_palace: false, note: None },
+                    PalaceSummaryView { name: "财帛".into(), gan_zhi: "癸丑".into(), branch: "丑".into(), is_life_palace: false, is_body_palace: false, note: None },
+                    PalaceSummaryView { name: "疾厄".into(), gan_zhi: "壬子".into(), branch: "子".into(), is_life_palace: false, is_body_palace: false, note: None },
+                    PalaceSummaryView { name: "迁移".into(), gan_zhi: "辛亥".into(), branch: "亥".into(), is_life_palace: false, is_body_palace: true, note: Some("身宫所在".into()) },
+                    PalaceSummaryView { name: "交友".into(), gan_zhi: "庚戌".into(), branch: "戌".into(), is_life_palace: false, is_body_palace: false, note: None },
+                    PalaceSummaryView { name: "官禄".into(), gan_zhi: "己酉".into(), branch: "酉".into(), is_life_palace: false, is_body_palace: false, note: None },
+                    PalaceSummaryView { name: "田宅".into(), gan_zhi: "戊申".into(), branch: "申".into(), is_life_palace: false, is_body_palace: false, note: None },
+                    PalaceSummaryView { name: "福德".into(), gan_zhi: "丁未".into(), branch: "未".into(), is_life_palace: false, is_body_palace: false, note: None },
+                    PalaceSummaryView { name: "父母".into(), gan_zhi: "丙午".into(), branch: "午".into(), is_life_palace: false, is_body_palace: false, note: None },
+                ],
+                svg_markup: svg,
+                palace_svg_markup: palace_svg,
+            }),
+            self_pages: vec![SelfPageSummaryView {
+                path: "self/reviews/2026-12.md".to_owned(),
+                category: "review".to_owned(),
+                title: "2026-12 月度复盘（演示）".to_owned(),
+                summary: Some("演示复盘摘要：先收口稳定性，再推进 S3 能力。".to_owned()),
+                size_bytes: 180,
+            }],
+            notice: None,
+        }
+    }
+
+    fn demo_five_rings(&self) -> FiveRingsView {
+        let projects = self.projects.values().filter(|p| !p.archived).count() as u64;
+        let waiting = self
+            .approvals
+            .values()
+            .filter(|a| a.status == ApprovalStatus::Pending)
+            .count() as u64;
+        FiveRingsView {
+            generated_at: self.now_ms,
+            rings: vec![
+                FiveRingSlotView {
+                    id: "do".into(),
+                    name: "办".into(),
+                    summary: format!("{projects} 个活跃项目 · {waiting} 项待定夺"),
+                    metric_label: "待定夺".into(),
+                    metric_value: waiting,
+                    highlights: vec![RingHighlightView {
+                        title: format!("当前 {waiting} 项待定夺"),
+                        detail: Some("点击进入跨项目看板".into()),
+                        target: Some("board".into()),
+                    }],
+                },
+                FiveRingSlotView {
+                    id: "read".into(),
+                    name: "读".into(),
+                    summary: "本地知识库与多源同步已接入".into(),
+                    metric_label: "知识库".into(),
+                    metric_value: 42,
+                    highlights: vec![RingHighlightView {
+                        title: "浏览本地知识库".into(),
+                        detail: Some("支持全文检索与来源筛选".into()),
+                        target: Some("knowledge".into()),
+                    }],
+                },
+                FiveRingSlotView {
+                    id: "cross".into(),
+                    name: "参".into(),
+                    summary: "多源脉络与个人命盘互参就绪".into(),
+                    metric_label: "7 日脉络".into(),
+                    metric_value: 14,
+                    highlights: vec![RingHighlightView {
+                        title: "查看四柱与十二宫盘".into(),
+                        detail: Some("仅本人客户端可见".into()),
+                        target: Some("chart".into()),
+                    }],
+                },
+                FiveRingSlotView {
+                    id: "aware".into(),
+                    name: "觉".into(),
+                    summary: "1 篇复盘档案已归档".into(),
+                    metric_label: "复盘档案".into(),
+                    metric_value: 1,
+                    highlights: vec![RingHighlightView {
+                        title: "2026-12 月度复盘（演示）".into(),
+                        detail: Some("self/reviews/2026-12.md".into()),
+                        target: Some("self:self/reviews/2026-12.md".into()),
+                    }],
+                },
+                FiveRingSlotView {
+                    id: "change".into(),
+                    name: "改".into(),
+                    summary: "规则与定时节律正常运行".into(),
+                    metric_label: "演化记录".into(),
+                    metric_value: 3,
+                    highlights: vec![RingHighlightView {
+                        title: "查看数据源与系统设置".into(),
+                        detail: Some("调整默认模型、快捷键与外部同步".into()),
+                        target: Some("settings".into()),
+                    }],
+                },
+            ],
         }
     }
 
@@ -3472,6 +3709,16 @@ impl FakeHub {
                 self.tick();
                 let reply = self.demo_sources_status();
                 Ok((WriteResult::SourcesSynced(reply), None))
+            }
+            Command::OwnerSelfProfileSave {
+                birth_date,
+                birth_time,
+                gender,
+                ..
+            } => {
+                self.tick();
+                let view = self.demo_owner_chart(&birth_date, &birth_time, &gender);
+                Ok((WriteResult::OwnerChart(Box::new(view)), None))
             }
             Command::BriefingRefresh => {
                 let now = self.tick();

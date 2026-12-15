@@ -68,7 +68,7 @@ use crate::seat::{
 };
 use crate::supervisor::{SupervisedOutcome, SupervisorConfig, TurnControl, TurnSupervisor};
 use crate::version::{ExternalPinStore, build_version_report, probe_acp_agent};
-use agent_client_protocol::v1::schema::ContentBlock;
+use agent_client_protocol::v1::schema::{ContentBlock, McpServer, McpServerStdio};
 
 /// Maximum size of a `ut-project.yaml` file accepted by `ProjectWatch` (1 MiB, per `ut-protocol`).
 const MAX_PROJECT_FILE_BYTES: u64 = 1024 * 1024;
@@ -76,6 +76,34 @@ const MAX_PROJECT_FILE_BYTES: u64 = 1024 * 1024;
 pub const DEFAULT_RUN_COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
 /// Default output byte ceiling for `NodeCmd::RunCommand` (256 KiB).
 pub const DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES: usize = 256 * 1024;
+
+/// Opt-in stdio Browser MCP server configuration for `ut-node` (S3, 12 §9.1).
+///
+/// Strictly OFF by default (new host capabilities require explicit owner opt-in); never injected
+/// into `SessionMode::ReadOnly` or one-shot light roles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserMcpConfig {
+    pub name: String,
+    pub command: PathBuf,
+    pub args: Vec<String>,
+}
+
+impl BrowserMcpConfig {
+    /// Builds an ACP `McpServer::Stdio` entry when `mode` permits browser automation.
+    pub fn to_acp_server(&self, mode: SessionMode) -> Option<McpServer> {
+        if mode == SessionMode::ReadOnly {
+            return None;
+        }
+        let name = if self.name.trim().is_empty() {
+            "browser".to_owned()
+        } else {
+            self.name.trim().to_owned()
+        };
+        Some(McpServer::Stdio(
+            McpServerStdio::new(name, self.command.clone()).args(self.args.clone()),
+        ))
+    }
+}
 
 /// Configuration for [`NodeRuntime`].
 #[derive(Debug, Clone)]
@@ -455,6 +483,7 @@ struct RuntimeInner {
     journal: Arc<StdMutex<EventJournal>>,
     received_blobs: Arc<StdMutex<HashMap<BlobRef, NamedTempFile>>>,
     out_tx: mpsc::UnboundedSender<NodeFrame>,
+    browser_mcp: Arc<StdRwLock<Option<BrowserMcpConfig>>>,
     #[cfg(unix)]
     mcp_tx: mpsc::UnboundedSender<ForwardedMcpCall>,
 }
@@ -1472,7 +1501,7 @@ impl RuntimeInner {
         let redactor = Redactor::new().with_secret(start.bridge.token.0.clone());
 
         #[cfg(unix)]
-        let (bridge_opt, mcp_servers) = {
+        let (bridge_opt, mut mcp_servers) = {
             let Some(bridge_res) = starting
                 .run_cancellable(HubMcpBridge::start(
                     &self.config.node_exe,
@@ -1500,7 +1529,16 @@ impl RuntimeInner {
             }
         };
         #[cfg(not(unix))]
-        let mcp_servers = vec![];
+        let mut mcp_servers = vec![];
+        if let Some(browser_srv) = self
+            .browser_mcp
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|cfg| cfg.to_acp_server(start.mode))
+        {
+            mcp_servers.push(browser_srv);
+        }
 
         let stop_start_bridge = |#[cfg(unix)] bridge_opt: Option<HubMcpBridge>| {
             #[cfg(unix)]
@@ -3024,6 +3062,7 @@ impl NodeRuntime {
             journal: Arc::new(StdMutex::new(EventJournal::default())),
             received_blobs: Arc::new(StdMutex::new(HashMap::new())),
             out_tx,
+            browser_mcp: Arc::new(StdRwLock::new(None)),
             #[cfg(unix)]
             mcp_tx,
         });
@@ -3061,6 +3100,17 @@ impl NodeRuntime {
             lease_stop,
             probe_stop,
         }
+    }
+
+    /// Configures an opt-in stdio browser MCP server (default off; never injected into `ReadOnly`
+    /// sessions or one-shot light roles).
+    pub fn with_browser_mcp(self, cfg: BrowserMcpConfig) -> Self {
+        *self
+            .inner
+            .browser_mcp
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(cfg);
+        self
     }
 
     pub fn seat_handle(&self) -> Arc<StdMutex<SeatController>> {
@@ -4316,5 +4366,26 @@ mod tests {
             res.outcome
         );
         rt.shutdown_all().await;
+    }
+
+    #[test]
+    fn browser_mcp_opt_in_is_refused_in_read_only_mode() {
+        let cfg = BrowserMcpConfig {
+            name: "playwright".into(),
+            command: PathBuf::from("/usr/local/bin/playwright-mcp"),
+            args: vec!["--headless".into()],
+        };
+        assert!(cfg.to_acp_server(SessionMode::ReadOnly).is_none());
+        let srv = cfg
+            .to_acp_server(SessionMode::Widest)
+            .expect("writable mode should receive opt-in browser MCP");
+        match srv {
+            McpServer::Stdio(s) => {
+                assert_eq!(s.name, "playwright");
+                assert_eq!(s.command, PathBuf::from("/usr/local/bin/playwright-mcp"));
+                assert_eq!(s.args, vec!["--headless".to_owned()]);
+            }
+            other => panic!("expected Stdio MCP server, got {other:?}"),
+        }
     }
 }

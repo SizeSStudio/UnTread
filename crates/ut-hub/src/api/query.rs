@@ -9,9 +9,10 @@ use serde_json::Value;
 use ut_protocol::api::types::DeviceId;
 use ut_protocol::api::views::NodeView;
 use ut_protocol::api::views::{
-    ApprovalStatus, ApprovalsPage, ExternalSourceStatusView, HubDiagnosticsView, OutboxPage,
-    ProjectEventsReply, ProjectsPage, ReviewsPage, SourcesStatusReply, TasksPage, ThreadsPage,
-    TodayBriefingReply,
+    ApprovalStatus, ApprovalsPage, BrowserMcpStatusView, ExternalSourceStatusView, FiveRingSlotView,
+    FiveRingsView, HubDiagnosticsView, OutboxPage, OwnerChartView, ProjectEventsReply,
+    ProjectsPage, ReviewsPage, RingHighlightView, SelfPageContentView, SelfPageSummaryView,
+    SourcesStatusReply, TasksPage, ThreadsPage, TodayBriefingReply,
 };
 use ut_protocol::api::{ApiError, Bootstrap, ErrorCode, ItemsPage, Query, QueryResult, Reply};
 
@@ -118,6 +119,24 @@ pub(crate) async fn query(api: &Api, q: Query) -> Reply {
     if matches!(q, Query::HubDiagnostics) {
         return Reply::Ok {
             result: QueryResult::HubDiagnostics(hub_diagnostics_reply(api).await),
+        };
+    }
+    if matches!(q, Query::OwnerChart) {
+        return Reply::Ok {
+            result: QueryResult::OwnerChart(Box::new(owner_chart_reply(api).await)),
+        };
+    }
+    if let Query::OwnerSelfPage { path } = q {
+        return owner_self_page_reply(api, &path).await;
+    }
+    if matches!(q, Query::FiveRingsSummary) {
+        return Reply::Ok {
+            result: QueryResult::FiveRingsSummary(five_rings_reply(api).await),
+        };
+    }
+    if matches!(q, Query::BrowserMcpStatus) {
+        return Reply::Ok {
+            result: QueryResult::BrowserMcpStatus(browser_mcp_status_reply().await),
         };
     }
     let roles = api.roles().current();
@@ -329,6 +348,374 @@ async fn hub_diagnostics_reply(api: &Api) -> HubDiagnosticsView {
     }
 }
 
+fn classify_self_page(path: &str) -> &'static str {
+    if path.starts_with("self/reviews/") {
+        "review"
+    } else if path.starts_with("self/outlooks/") {
+        "outlook"
+    } else if path.starts_with("self/charts/") {
+        "chart"
+    } else {
+        "note"
+    }
+}
+
+pub(crate) async fn owner_chart_reply(api: &Api) -> OwnerChartView {
+    let Some(mem) = api.memory() else {
+        return crate::chart::build_owner_chart(
+            None,
+            Vec::new(),
+            Some("记忆仓库尚未挂载，请在主端配置 agent-home 后查看。".into()),
+        );
+    };
+    let mut notice = None;
+    let profile = match mem.read_self_profile().await {
+        Ok(Some(doc)) => match crate::chart::parse_self_yaml(&doc.raw_yaml) {
+            Ok(p) => p,
+            Err(e) => {
+                notice = Some(e);
+                None
+            }
+        },
+        Ok(None) => None,
+        Err(_) => {
+            notice = Some("读取 self.yaml 失败。".into());
+            None
+        }
+    };
+    let self_pages: Vec<SelfPageSummaryView> = mem
+        .list_prefix("self")
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|it| it.path.ends_with(".md"))
+        .map(|it| SelfPageSummaryView {
+            category: classify_self_page(&it.path).to_owned(),
+            title: if it.title.trim().is_empty() {
+                it.path.clone()
+            } else {
+                it.title
+            },
+            summary: it.summary,
+            size_bytes: it.bytes as u64,
+            path: it.path,
+        })
+        .collect();
+    crate::chart::build_owner_chart(profile.as_ref(), self_pages, notice)
+}
+
+async fn owner_self_page_reply(api: &Api, raw_path: &str) -> Reply {
+    let path = raw_path.trim().trim_start_matches('/');
+    if !path.starts_with("self/") || path.contains("..") || !path.ends_with(".md") {
+        return Reply::Error(api_error(
+            ErrorCode::BadRequest,
+            "仅支持读取 self/ 目录下的 Markdown 页面",
+        ));
+    }
+    let Some(mem) = api.memory() else {
+        return Reply::Error(api_error(
+            ErrorCode::Unavailable,
+            "记忆仓库尚未挂载",
+        ));
+    };
+    match mem.read_page(path).await {
+        Ok(Some(page)) => {
+            let title = page
+                .content
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("# "))
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| page.path.clone());
+            Reply::Ok {
+                result: QueryResult::OwnerSelfPage(SelfPageContentView {
+                    path: page.path,
+                    title,
+                    content: page.content,
+                }),
+            }
+        }
+        Ok(None) => Reply::Error(not_found("self page")),
+        Err(e) => Reply::Error(api_error(ErrorCode::BadRequest, e.to_string())),
+    }
+}
+
+async fn browser_mcp_status_reply() -> BrowserMcpStatusView {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let task = tokio::task::spawn_blocking(move || {
+        crate::skills::discover_browser_mcp(home.as_deref(), None)
+    });
+    match tokio::time::timeout(SKILLS_DISCOVER_TIMEOUT, task).await {
+        Ok(Ok(v)) => v,
+        _ => BrowserMcpStatusView {
+            ready_count: 0,
+            opt_in_note: "检测浏览器 MCP 超时，请稍后重试。".into(),
+            entries: Vec::new(),
+        },
+    }
+}
+
+async fn five_rings_reply(api: &Api) -> FiveRingsView {
+    let now = crate::store::now_ms();
+    // 1. SQLite summary counts & highlights
+    let (
+        active_projects,
+        running_runs,
+        pending_approvals,
+        pending_outbox,
+        waiting_items,
+        active_timers,
+        recent_events_7d,
+        top_do_highlights,
+    ) = api
+        .store()
+        .read(move |c| -> Result<_, StoreError> {
+            let count_u64 = |sql: &str| -> rusqlite::Result<u64> {
+                c.query_row(sql, [], |r| r.get::<_, i64>(0))
+                    .map(|v| v.max(0) as u64)
+            };
+            let active_projects = count_u64("SELECT COUNT(*) FROM projects WHERE archived = 0")?;
+            let running_runs = count_u64(
+                "SELECT COUNT(*) FROM runs WHERE status IN ('starting', 'running')",
+            )?;
+            let pending_approvals =
+                count_u64("SELECT COUNT(*) FROM approvals WHERE status = 'pending'")?;
+            let pending_outbox = count_u64(
+                "SELECT COUNT(*) FROM outbox WHERE status IN ('draft', 'approved', 'awaiting_auth')",
+            )?;
+            let waiting_items: u64 = pending_approvals + pending_outbox;
+            let active_timers = count_u64("SELECT COUNT(*) FROM jobs WHERE enabled = 1").unwrap_or(0);
+            let week_ago = now - 7 * 24 * 3600 * 1000;
+            let recent_events_7d: u64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM events WHERE dismissed_at IS NULL AND ts >= ?1",
+                    [week_ago],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|v| v.max(0) as u64)
+                .unwrap_or(0);
+
+            let mut highlights = Vec::new();
+            let mut st = c.prepare(
+                "SELECT id, name FROM projects WHERE archived = 0 ORDER BY updated_at DESC LIMIT 3",
+            )?;
+            for (id, name) in st
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .flatten()
+            {
+                highlights.push(RingHighlightView {
+                    title: name,
+                    detail: Some("活跃项目".into()),
+                    target: Some(format!("project:{id}")),
+                });
+            }
+            Ok((
+                active_projects,
+                running_runs,
+                pending_approvals,
+                pending_outbox,
+                waiting_items,
+                active_timers,
+                recent_events_7d,
+                highlights,
+            ))
+        })
+        .await
+        .unwrap_or((0, 0, 0, 0, 0, 0, 0, Vec::new()));
+
+    // 2. KB & sources & memory summaries
+    let kb_docs = kb_overview(api)
+        .ok()
+        .map(|k| k.documents)
+        .unwrap_or(0);
+    let sources = sources_status_reply(api).await;
+    let enabled_sources = sources.sources.iter().filter(|s| s.enabled).count() as u64;
+    let failing_sources = sources
+        .sources
+        .iter()
+        .filter(|s| s.enabled && s.last_run_at.is_some() && !s.ok)
+        .count() as u64;
+
+    let (memory_pages, self_pages, recent_commits, chart_configured, day_master_summary) =
+        if let Some(mem) = api.memory() {
+            let all_pages = mem.list_prefix("").await.unwrap_or_default();
+            let self_list: Vec<_> = all_pages
+                .iter()
+                .filter(|p| p.path.starts_with("self/") && p.path.ends_with(".md"))
+                .cloned()
+                .collect();
+            let commits = mem.history(5).await.unwrap_or_default();
+            let profile = mem
+                .read_self_profile()
+                .await
+                .ok()
+                .flatten()
+                .and_then(|d| crate::chart::parse_self_yaml(&d.raw_yaml).ok().flatten());
+            let dm = profile.as_ref().map(|p| {
+                let b = crate::chart::compute_bazi(p);
+                format!("日主 {}（{}）· 命宫 {}", b.day_master, b.day_master_element, b.life_palace)
+            });
+            (
+                all_pages.len() as u64,
+                self_list,
+                commits,
+                profile.is_some(),
+                dm,
+            )
+        } else {
+            (0, Vec::new(), Vec::new(), false, None)
+        };
+
+    let review_pages: Vec<_> = self_pages
+        .iter()
+        .filter(|p| p.path.starts_with("self/reviews/") || p.path.starts_with("self/outlooks/"))
+        .collect();
+
+    let mut do_highlights = vec![RingHighlightView {
+        title: if waiting_items > 0 {
+            format!("待你定夺 {waiting_items} 项（审批 {pending_approvals} · 外发 {pending_outbox}）")
+        } else {
+            "当前无阻塞待决项".into()
+        },
+        detail: Some(format!("运行中 {running_runs} 条 · 活跃项目 {active_projects} 个")),
+        target: Some("board".into()),
+    }];
+    do_highlights.extend(top_do_highlights);
+
+    let mut read_highlights = vec![
+        RingHighlightView {
+            title: format!("本地知识库 {kb_docs} 篇已索引"),
+            detail: Some(if failing_sources > 0 {
+                format!("外部来源 {enabled_sources} 个（{failing_sources} 个异常）")
+            } else {
+                format!("外部来源 {enabled_sources} 个同步正常")
+            }),
+            target: Some("knowledge".into()),
+        },
+        RingHighlightView {
+            title: format!("长期记忆与笔记 {memory_pages} 篇"),
+            detail: Some(format!("其中 self/ 私人页 {} 篇", self_pages.len())),
+            target: Some("chart".into()),
+        },
+    ];
+    for s in sources.sources.iter().take(2) {
+        read_highlights.push(RingHighlightView {
+            title: s.label.clone(),
+            detail: Some(if s.ok {
+                format!("已写入 {} 条", s.total_written)
+            } else if let Some(err) = &s.error {
+                err.clone()
+            } else {
+                "尚未运行".into()
+            }),
+            target: Some("settings".into()),
+        });
+    }
+
+    let mut cross_highlights = vec![RingHighlightView {
+        title: if chart_configured {
+            "本命盘已就绪（仅本人客户端可见）".into()
+        } else {
+            "尚未配置出生信息，点击进入命盘配置".into()
+        },
+        detail: day_master_summary.or_else(|| Some("四柱八字 · 十二宫 · 复盘互参".into())),
+        target: Some("chart".into()),
+    }];
+    cross_highlights.push(RingHighlightView {
+        title: format!("近 7 天跨来源事件 {recent_events_7d} 条"),
+        detail: Some("聚合邮件、Git 与巡检多视角脉络".into()),
+        target: Some("today".into()),
+    });
+
+    let mut aware_highlights: Vec<RingHighlightView> = review_pages
+        .iter()
+        .take(3)
+        .map(|p| RingHighlightView {
+            title: if p.title.trim().is_empty() {
+                p.path.clone()
+            } else {
+                p.title.clone()
+            },
+            detail: p.summary.clone().or_else(|| Some(p.path.clone())),
+            target: Some(format!("self:{}", p.path)),
+        })
+        .collect();
+    if aware_highlights.is_empty() {
+        aware_highlights.push(RingHighlightView {
+            title: "暂无落档复盘或前瞻".into(),
+            detail: Some("可在主对话发起月度/项目复盘，自动归档到 self/reviews/".into()),
+            target: Some("chart".into()),
+        });
+    }
+
+    let mut change_highlights: Vec<RingHighlightView> = recent_commits
+        .iter()
+        .take(3)
+        .map(|c| RingHighlightView {
+            title: c.summary.clone(),
+            detail: Some(format!("提交 {}", &c.sha[..c.sha.len().min(7)])),
+            target: Some("settings".into()),
+        })
+        .collect();
+    if change_highlights.is_empty() {
+        change_highlights.push(RingHighlightView {
+            title: format!("已启用 {active_timers} 项定时巡检与自动化"),
+            detail: Some("可在设置中调整规则、数据源与默认偏好".into()),
+            target: Some("settings".into()),
+        });
+    }
+
+    FiveRingsView {
+        generated_at: now,
+        rings: vec![
+            FiveRingSlotView {
+                id: "do".into(),
+                name: "办".into(),
+                summary: format!("{active_projects} 个活跃项目 · {running_runs} 条在跑 · {waiting_items} 项待决"),
+                metric_label: "待定夺".into(),
+                metric_value: waiting_items,
+                highlights: do_highlights,
+            },
+            FiveRingSlotView {
+                id: "read".into(),
+                name: "读".into(),
+                summary: format!("知识库 {kb_docs} 篇 · 外部来源 {enabled_sources} 路 · 记忆 {memory_pages} 篇"),
+                metric_label: "知识库".into(),
+                metric_value: kb_docs,
+                highlights: read_highlights,
+            },
+            FiveRingSlotView {
+                id: "cross".into(),
+                name: "参".into(),
+                summary: if chart_configured {
+                    "多源事件与个人命盘已接入，支持交叉对照".into()
+                } else {
+                    format!("近 7 天汇总 {recent_events_7d} 条多源事件，可补充本命盘视角")
+                },
+                metric_label: "7 日脉络".into(),
+                metric_value: recent_events_7d,
+                highlights: cross_highlights,
+            },
+            FiveRingSlotView {
+                id: "aware".into(),
+                name: "觉".into(),
+                summary: format!("{} 篇复盘/前瞻 · {} 项定时节律", review_pages.len(), active_timers),
+                metric_label: "复盘档案".into(),
+                metric_value: review_pages.len() as u64,
+                highlights: aware_highlights,
+            },
+            FiveRingSlotView {
+                id: "change".into(),
+                name: "改".into(),
+                summary: format!("最近 {} 条记忆/规则演化 · {} 项自动化在轨", recent_commits.len(), active_timers),
+                metric_label: "演化记录".into(),
+                metric_value: recent_commits.len() as u64,
+                highlights: change_highlights,
+            },
+        ],
+    }
+}
+
 fn run(
     c: &Connection,
     api: &Api,
@@ -485,7 +872,11 @@ fn run(
         Query::BlobRead { .. }
         | Query::SkillsList { .. }
         | Query::SourcesStatus
-        | Query::HubDiagnostics => {
+        | Query::HubDiagnostics
+        | Query::OwnerChart
+        | Query::OwnerSelfPage { .. }
+        | Query::FiveRingsSummary
+        | Query::BrowserMcpStatus => {
             return Err(QErr::Api(Box::new(api_error(
                 ErrorCode::BadRequest,
                 "unexpected",

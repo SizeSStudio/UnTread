@@ -16,12 +16,12 @@ use ut_protocol::api::types::{
     TsMs,
 };
 use ut_protocol::api::views::{
-    ApprovalKind, ApprovalStatus, ApprovalView, BriefingView, ChannelKind, ComponentState,
-    EntityView, HubDiagnosticsView, Identity, KbHitView, KbOverviewView, KbSearchReply,
-    OutboxStatus, OutboxView, PatrolStatus, ProjectEventCategory, ProjectEventView,
-    ProjectStatusSnapshot, ProjectView, ReviewStatus, ReviewVerdict, SeatPhase, SeatView,
-    SeatWait, SkillEntry, SourceRead, SourceView, SourcesStatusReply, ThreadKind, ThreadStatus,
-    ThreadView, WaitingKind, WaitingView,
+    ApprovalKind, ApprovalStatus, ApprovalView, BriefingView, BrowserMcpStatusView, ChannelKind,
+    ComponentState, EntityView, FiveRingsView, HubDiagnosticsView, Identity, KbHitView,
+    KbOverviewView, KbSearchReply, OutboxStatus, OutboxView, OwnerChartView, PatrolStatus,
+    ProjectEventCategory, ProjectEventView, ProjectStatusSnapshot, ProjectView, ReviewStatus,
+    ReviewVerdict, SeatPhase, SeatView, SeatWait, SelfPageContentView, SkillEntry, SourceRead,
+    SourceView, SourcesStatusReply, ThreadKind, ThreadStatus, ThreadView, WaitingKind, WaitingView,
 };
 use ut_protocol::api::{Command, Decision, ErrorCode, HubFrame, WriteResult};
 use zeroize::{Zeroize, Zeroizing};
@@ -720,6 +720,7 @@ enum PendingWriteAction {
         archived: bool,
     },
     SyncSources,
+    SaveOwnerSelfProfile,
 }
 
 /// Tracks an acknowledged `OutboxEdit` whose `Durable` event has not arrived yet (N4 split batch).
@@ -960,6 +961,22 @@ pub struct DesktopAppState {
     pub archived_loading: bool,
     /// Active domain filter in the S3 Knowledge Base Explorer (`None` = all domains).
     pub kb_domain_filter: Option<String>,
+    /// S3 owner-only chart & `self/` index (`Query::OwnerChart`).
+    pub owner_chart: Option<OwnerChartView>,
+    pub owner_chart_loading: bool,
+    pub owner_chart_saving: bool,
+    pub owner_chart_error: Option<String>,
+    /// S3 currently opened `self/*.md` page (`Query::OwnerSelfPage`).
+    pub owner_self_page: Option<SelfPageContentView>,
+    pub owner_self_page_loading: bool,
+    pub owner_self_page_error: Option<String>,
+    /// S3 live five-ring overview (`Query::FiveRingsSummary`).
+    pub five_rings: Option<FiveRingsView>,
+    pub five_rings_loading: bool,
+    pub five_rings_error: Option<String>,
+    /// S3 browser MCP availability & opt-in status (`Query::BrowserMcpStatus`).
+    pub browser_mcp_status: Option<BrowserMcpStatusView>,
+    pub browser_mcp_loading: bool,
     /// Set once the user navigates explicitly after startup so late Bootstrap does not jump them.
     pub(crate) user_navigated_since_startup: bool,
 }
@@ -1007,6 +1024,8 @@ impl Drop for LiveRuntime {
 mod approvals;
 mod assist;
 pub use assist::{AssistTarget, ComposerAssistState, GitBranches, workdir_pill_label};
+pub mod board;
+pub use board::{BoardCard, BoardCardTarget, BoardColumn, BoardColumnKind};
 pub mod composer_assist;
 mod folio;
 pub use folio::{
@@ -1029,6 +1048,7 @@ pub use model_catalog::{
 mod outbox;
 pub use outbox::outbox_mentions_attachment;
 mod persistence;
+mod s3;
 mod settings;
 pub use settings::{
     DESKTOP_SHORTCUTS, KB_DOMAIN_FILTERS, SettingsGroup, SettingsSection, ShortcutItem,

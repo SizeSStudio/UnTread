@@ -26,6 +26,8 @@ gix = { version = "=0.91.0", default-features = false, features = ["sha1", "revi
 hex = "=0.4.3"
 # Time zones for cron (`UT_TZ` / system zone); same crate croner evaluates with.
 jiff = "=1.1.0"
+# S3 Chinese solar/lunar calendar & Eight-Char (BaZi) computation (12 §7.1).
+tyme4rs = "=1.5.1"
 hmac = "=0.13.0"
 futures-util = "=0.3.34"
 prost = "=0.14.6"

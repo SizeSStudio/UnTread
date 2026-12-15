@@ -4,6 +4,7 @@
 
 pub mod app_state;
 pub mod blob_spool;
+pub mod chart_render;
 pub mod connection;
 pub mod diff_parser;
 pub mod fake_hub;
@@ -20,6 +21,8 @@ pub mod preferences;
 pub mod profile_store;
 pub mod session;
 pub mod store;
+#[cfg(not(target_os = "android"))]
+pub mod terminal;
 pub mod transport;
 pub mod workbench;
 pub mod write_queue;

@@ -383,6 +383,18 @@ impl DesktopAppState {
             (Query::HubDiagnostics, QueryResult::HubDiagnostics(diag)) => {
                 self.apply_hub_diagnostics_reply(diag);
             }
+            (Query::OwnerChart, QueryResult::OwnerChart(view)) => {
+                self.apply_owner_chart_reply(*view);
+            }
+            (Query::OwnerSelfPage { .. }, QueryResult::OwnerSelfPage(page)) => {
+                self.apply_owner_self_page_reply(page);
+            }
+            (Query::FiveRingsSummary, QueryResult::FiveRingsSummary(rings)) => {
+                self.apply_five_rings_reply(rings);
+            }
+            (Query::BrowserMcpStatus, QueryResult::BrowserMcpStatus(status)) => {
+                self.apply_browser_mcp_status_reply(status);
+            }
             _ => {}
         }
     }
@@ -421,6 +433,21 @@ impl DesktopAppState {
             }
             Query::ProjectList { archived: true } => {
                 self.archived_loading = false;
+            }
+            Query::OwnerChart => {
+                self.owner_chart_loading = false;
+                self.owner_chart_error = Some(message);
+            }
+            Query::OwnerSelfPage { .. } => {
+                self.owner_self_page_loading = false;
+                self.owner_self_page_error = Some(message);
+            }
+            Query::FiveRingsSummary => {
+                self.five_rings_loading = false;
+                self.five_rings_error = Some(message);
+            }
+            Query::BrowserMcpStatus => {
+                self.browser_mcp_loading = false;
             }
             _ => {}
         }

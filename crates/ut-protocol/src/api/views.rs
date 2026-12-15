@@ -1285,3 +1285,185 @@ pub struct HubDiagnosticsView {
     #[serde(default)]
     pub feishu_state: String,
 }
+
+// ---------------------------------------------------------------- S3: 命盘 / 五环 / 浏览器 MCP
+
+/// 八字四柱中的单柱（年/月/日/时）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ChartPillarView {
+    /// 柱名（年柱 / 月柱 / 日柱 / 时柱）。
+    pub label: String,
+    pub stem: String,
+    pub branch: String,
+    pub gan_zhi: String,
+    pub nayin: String,
+    /// 相对日主的十神（日柱为「日主」）。
+    pub ten_god: String,
+    /// 地支藏干。
+    #[serde(default)]
+    pub hidden_stems: Vec<String>,
+    /// 天干五行。
+    pub stem_element: String,
+    /// 地支五行。
+    pub branch_element: String,
+}
+
+/// 五行计数与占比（木 / 火 / 土 / 金 / 水）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ElementCountView {
+    pub element: String,
+    pub count: u32,
+    pub percent: u32,
+}
+
+/// 大运单步。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DecadeLuckView {
+    pub start_age: u32,
+    pub end_age: u32,
+    pub start_year: i32,
+    pub gan_zhi: String,
+    pub ten_god: String,
+}
+
+/// 十二宫单宫摘要（基于农历与命宫/身宫排布）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PalaceSummaryView {
+    /// 宫名（命宫 / 兄弟 / 夫妻 / 子女 / 财帛 / 疾厄 / 迁移 / 交友 / 官禄 / 田宅 / 福德 / 父母）。
+    pub name: String,
+    /// 该宫地支与天干（五虎遁月起宫干）。
+    pub gan_zhi: String,
+    pub branch: String,
+    #[serde(default)]
+    pub is_life_palace: bool,
+    #[serde(default)]
+    pub is_body_palace: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// 四柱八字与十二宫结构化排盘（纯 Rust `tyme4rs` 计算 + SVG 图）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BaziChartView {
+    pub solar_text: String,
+    pub lunar_text: String,
+    pub zodiac: String,
+    pub solar_term: String,
+    pub day_master: String,
+    pub day_master_element: String,
+    pub life_palace: String,
+    pub body_palace: String,
+    pub fetal_origin: String,
+    #[serde(default)]
+    pub pillars: Vec<ChartPillarView>,
+    #[serde(default)]
+    pub elements: Vec<ElementCountView>,
+    #[serde(default)]
+    pub decades: Vec<DecadeLuckView>,
+    #[serde(default)]
+    pub palaces: Vec<PalaceSummaryView>,
+    /// 四柱与五行 SVG 矢量图（单色克制语义，可由 `resvg` 栅格化或导出）。
+    pub svg_markup: String,
+    /// 十二宫方盘 SVG 矢量图。
+    pub palace_svg_markup: String,
+}
+
+/// `self/` 目录下单篇复盘/前瞻/卦象页面索引（仅客户端本人会话可见）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SelfPageSummaryView {
+    /// 相对路径（如 `self/reviews/2026-12.md`）。
+    pub path: String,
+    /// 分类（`review` / `outlook` / `chart` / `note`）。
+    pub category: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    pub size_bytes: u64,
+}
+
+/// `Query::OwnerChart` / `Command::OwnerSelfProfileSave` 返回：仅本人客户端可见的命盘与 `self/` 复盘索引。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OwnerChartView {
+    pub configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub birth_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub birth_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gender: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bazi: Option<BaziChartView>,
+    #[serde(default)]
+    pub self_pages: Vec<SelfPageSummaryView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+}
+
+/// `Query::OwnerSelfPage` 返回：`self/` 下单篇文档全文（仅本人客户端可见）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SelfPageContentView {
+    pub path: String,
+    pub title: String,
+    pub content: String,
+}
+
+/// 五环视图中单环内的一条真实高亮项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RingHighlightView {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// 点击跳往的视图提示（`today` / `board` / `knowledge` / `chart` / `settings` / `project:<id>` / `thread:<lane>` / `self:<path>`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+/// 五环视图中的单环（办 / 读 / 参 / 觉 / 改）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FiveRingSlotView {
+    /// 环标识（`do` / `read` / `cross` / `aware` / `change`）。
+    pub id: String,
+    /// 中文名（办 / 读 / 参 / 觉 / 改）。
+    pub name: String,
+    /// 一句话状态摘要。
+    pub summary: String,
+    /// 核心计数指标（如「待定夺 2」「知识库 2154 篇」）。
+    pub metric_label: String,
+    pub metric_value: u64,
+    #[serde(default)]
+    pub highlights: Vec<RingHighlightView>,
+}
+
+/// `Query::FiveRingsSummary` 返回：按 DESIGN §0.8 五环组织的全局实时视图。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FiveRingsView {
+    pub generated_at: TsMs,
+    pub rings: Vec<FiveRingSlotView>,
+}
+
+/// 单个浏览器 MCP / 浏览器自动化工具的可用性摘要（绝不含命令参数、地址、令牌或环境变量）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BrowserMcpEntryView {
+    pub name: String,
+    /// `mcp` / `cli` / `node_opt_in`。
+    pub kind: String,
+    pub transport: String,
+    pub installed: bool,
+    pub enabled: bool,
+    pub status_label: String,
+}
+
+/// `Query::BrowserMcpStatus` 返回：浏览器 MCP 接入与检测状态。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BrowserMcpStatusView {
+    pub ready_count: u32,
+    pub opt_in_note: String,
+    #[serde(default)]
+    pub entries: Vec<BrowserMcpEntryView>,
+}
