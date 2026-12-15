@@ -150,7 +150,22 @@ pub(crate) async fn run(api: Api, mut wire: Wire) {
         return;
     };
     match (role, hello) {
-        (DeviceRole::Client, _) => {
+        (DeviceRole::Client, hello) => {
+            // 12 §4.4: record desktop/android client version on auth and close satisfied
+            // "还没装上" deliveries automatically.
+            let version = hello.channel().version.clone();
+            let dev_id = device.0.clone();
+            if let Err(e) = api
+                .store()
+                .write(move |tx| {
+                    crate::deliveries::record_version_and_settle_in_tx(tx, &dev_id, &version)
+                        .map(|_| ())
+                        .map_err(StoreError::from)
+                })
+                .await
+            {
+                tracing::warn!(device = %device, error = %e, "failed to record client version report");
+            }
             let session_id = api.next_session_id();
             client(api.clone(), conn, device.clone(), session_id, kicks).await;
             // Half-done uploads belong to this session only (a relay resume keeps the session,

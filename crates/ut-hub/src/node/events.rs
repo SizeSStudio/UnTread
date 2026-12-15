@@ -48,27 +48,7 @@ pub(super) fn record_version(
     device: &DeviceId,
     v: &VersionReport,
 ) -> rusqlite::Result<()> {
-    tx.execute(
-        "INSERT INTO version_reports(device_id, component, commit_sha, version, build_seq, target, built_at,
-                                     externals_json, reported_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-         ON CONFLICT(device_id, component, commit_sha) DO UPDATE SET
-           version = excluded.version, build_seq = excluded.build_seq, target = excluded.target,
-           built_at = excluded.built_at, externals_json = excluded.externals_json,
-           reported_at = excluded.reported_at",
-        params![
-            device.0,
-            wire_str(&v.component),
-            v.commit,
-            v.version,
-            v.build_seq.map(|b| b as i64),
-            v.target,
-            v.built_at,
-            serde_json::to_string(&v.externals).unwrap_or_else(|_| "[]".into()),
-            tx.now()
-        ],
-    )?;
-    tx.emit(EntityKind::Device, &device.0, ChangeOp::Upsert)?;
+    let _ = crate::deliveries::record_version_and_settle_in_tx(tx, &device.0, v)?;
     Ok(())
 }
 

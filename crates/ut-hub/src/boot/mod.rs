@@ -262,6 +262,23 @@ impl Boot {
                 .await
                 .map_err(|e| BootError::Start(format!("seeding the owner's name: {e}")))?;
         }
+        // 12 §4.4: record this hub binary's running build into `version_reports` and settle any
+        // pending `hub` deliveries whose commit / build_seq is now installed.
+        let hub_ver = crate::api::hub_version();
+        if let Err(e) = store
+            .write(move |tx| {
+                crate::deliveries::record_version_and_settle_in_tx(
+                    tx,
+                    crate::deliveries::HUB_VERSION_DEVICE_ID,
+                    &hub_ver,
+                )
+                .map(|_| ())
+                .map_err(StoreError::from)
+            })
+            .await
+        {
+            tracing::warn!(error = %e, "recording hub self version report failed");
+        }
         let outbox = Outbox::new(store.clone()).with_owner(self.settings.owner_feishu.clone());
         Ok(Core {
             automations: Arc::new(
