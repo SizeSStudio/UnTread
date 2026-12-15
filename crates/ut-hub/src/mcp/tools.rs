@@ -453,6 +453,8 @@ pub(crate) async fn exec_waiting_list(
                     suggested_project: None,
                     detail: None,
                     source_path: None,
+                    snoozed_until: None,
+                    snooze_options: Vec::new(),
                 });
             }
 
@@ -506,6 +508,8 @@ pub(crate) async fn exec_waiting_list(
                     suggested_project: None,
                     detail: None,
                     source_path: None,
+                    snoozed_until: None,
+                    snooze_options: Vec::new(),
                 });
             }
 
@@ -542,6 +546,8 @@ pub(crate) async fn exec_waiting_list(
                     suggested_project: None,
                     detail: None,
                     source_path: None,
+                    snoozed_until: None,
+                    snooze_options: Vec::new(),
                 });
             }
 
@@ -579,6 +585,8 @@ pub(crate) async fn exec_waiting_list(
                     suggested_project: None,
                     detail: None,
                     source_path: None,
+                    snoozed_until: None,
+                    snooze_options: Vec::new(),
                 });
             }
 
@@ -632,6 +640,8 @@ pub(crate) async fn exec_waiting_list(
                     },
                     detail: Some(truncate_chars(&summary, 160)),
                     source_path: meta.source_path,
+                    snoozed_until: None,
+                    snooze_options: Vec::new(),
                 });
             }
 
@@ -661,6 +671,8 @@ pub(crate) async fn exec_waiting_list(
                     suggested_project: None,
                     detail: None,
                     source_path: None,
+                    snoozed_until: None,
+                    snooze_options: Vec::new(),
                 });
             }
 

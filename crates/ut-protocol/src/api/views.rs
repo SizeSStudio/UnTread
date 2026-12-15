@@ -944,6 +944,22 @@ pub struct BriefingView {
     pub source_label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub whisper: Option<String>,
+    /// 当前水位（常态 / 省心中 · 第 N 天，DESIGN §寸6）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub water_level: Option<WaterLevelView>,
+    /// 最近一次夜间 dream 记忆变动摘要（可一键回滚，DESIGN §读1.3）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dream_diff: Option<DreamRunView>,
+    /// 夜间或超限攒入今早的推送条数（DESIGN §寸2 / §触1.1）。
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub buffered_night_count: u32,
+    /// 最近学到的起草风格与偏好条目（可在「学到的」面板一键否决，DESIGN §进3.2）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub learned_recent: Vec<LearnedItemView>,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1185,6 +1201,12 @@ pub struct WaitingView {
     /// 本地无损归档原文路径（用于一键查看原件）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_path: Option<String>,
+    /// 若已暂缓，记录恢复提醒的时间戳（DESIGN §触1.1）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_until: Option<TsMs>,
+    /// 当前可用的 3 档暂缓选项（今晚 / 明早 / 下周一，自动裁掉晚于截止时间的档）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snooze_options: Vec<SnoozeOptionView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1794,4 +1816,120 @@ pub struct HubSettingsPatch {
     pub git: Option<GitSourcePatch>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<PluginSourcePatch>,
+}
+
+/// 省心/常态水位（DESIGN §寸6）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WaterLevelMode {
+    Normal,
+    Rest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WaterLevelView {
+    pub mode: WaterLevelMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<TsMs>,
+    /// 省心中第 N 天（常态为 0）。
+    #[serde(default)]
+    pub days_in_rest: u32,
+}
+
+/// 「等你」卡片 3 档暂缓预设（DESIGN §触1.1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SnoozePresetKind {
+    Tonight,
+    TomorrowMorning,
+    NextMonday,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SnoozeOptionView {
+    pub preset: SnoozePresetKind,
+    pub label: String,
+    pub until_ms: TsMs,
+}
+
+/// 夜间 `dream` 单文件变动摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DreamFileDiffSummary {
+    pub path: String,
+    pub added_count: u32,
+    pub removed_count: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_lines: Vec<String>,
+}
+
+/// 一次夜间 `dream` 沉淀记录（可按编号回滚，DESIGN §读1.3）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DreamRunView {
+    pub run_id: String,
+    pub ts_ms: TsMs,
+    pub summary_line: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<DreamFileDiffSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub archive_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolled_back_at: Option<TsMs>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LearnedKindView {
+    Memory,
+    StyleNote,
+    FewShotExample,
+    Insight,
+    ReminderPref,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LearningDomainView {
+    Work,
+    Personal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LearnedStatusView {
+    Active,
+    Vetoed,
+}
+
+/// 「学到的」清单单条（DESIGN §进2.2 / §进3.2）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LearnedItemView {
+    pub id: String,
+    pub kind: LearnedKindView,
+    pub domain: LearningDomainView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_key: Option<String>,
+    pub summary: String,
+    pub content: String,
+    pub provenance: String,
+    pub created_at: TsMs,
+    pub status: LearnedStatusView,
+}
+
+/// Wave 2 魂层状态总览（水位、最近一次 dream 变动、学到的条数、今日推送配额）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SoulStatusView {
+    pub water_level: WaterLevelView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_dream: Option<DreamRunView>,
+    #[serde(default)]
+    pub active_learned_count: u32,
+    #[serde(default)]
+    pub buffered_morning_count: u32,
+    #[serde(default)]
+    pub proactive_sent_today: u32,
+    pub daily_cap: u32,
 }

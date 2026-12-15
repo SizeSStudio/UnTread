@@ -247,6 +247,13 @@ fn job_route(what: &str, explicit_lane: Option<&str>) -> JobRoute {
             context: json!({"project_patrol": true, "read_only": true}),
         };
     }
+    if normalized == "dream" || normalized == "nightly_dream" {
+        return JobRoute {
+            lane: explicit_lane.unwrap_or("job:dream").into(),
+            kind: "dream",
+            context: json!({"dream": true, "limits": {"max_delete_ratio": 0.2, "max_net_add": 6}}),
+        };
+    }
     if matches!(
         normalized.as_str(),
         "morning_briefing" | "evening_wrap" | "weekly_review"

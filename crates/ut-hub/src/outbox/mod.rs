@@ -1783,6 +1783,59 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<(DecideOutcome, bool)
             }),
             wakes_agent(ob_status, reason.as_deref()),
         )?;
+        // Wave 2 style learning hook (§进2.2): capture approved/edited/rejected outbox outcomes
+        // into `learned_items` (strictly keeping work vs personal domains isolated).
+        let has_project: bool = tx
+            .prepare_cached("SELECT project_id IS NOT NULL FROM outbox WHERE id = ?1")?
+            .query_row([&row.id], |r| r.get::<_, i64>(0))
+            .optional()?
+            .unwrap_or(0)
+            != 0;
+        let learn_domain = if !has_project
+            && row.origin_lane == ut_protocol::api::policy::MAIN_LANE_ID
+        {
+            crate::learn::LearningDomain::Personal
+        } else {
+            crate::learn::LearningDomain::Work
+        };
+        let signal = match ob_status {
+            OutboxStatus::Approved => {
+                let first_body: Option<String> = tx
+                    .prepare_cached(
+                        "SELECT body FROM outbox_revisions WHERE outbox_id = ?1 AND draft_version = 1",
+                    )?
+                    .query_row([&row.id], |r| r.get(0))
+                    .optional()?;
+                match first_body {
+                    Some(orig) if version > 1 && orig.trim() != row.body.trim() => {
+                        Some(crate::learn::OutboxLearningSignal::EditedThenApproved {
+                            original_body: orig,
+                            final_body: row.body.clone(),
+                            owner_note: None,
+                        })
+                    }
+                    _ => Some(crate::learn::OutboxLearningSignal::OriginalApproved {
+                        body: row.body.clone(),
+                    }),
+                }
+            }
+            OutboxStatus::Rejected => Some(crate::learn::OutboxLearningSignal::Rejected {
+                draft_body: row.body.clone(),
+                reason: reason.clone(),
+            }),
+            _ => None,
+        };
+        if let Some(sig) = signal
+            && let Err(e) = crate::soul::record_outbox_learning_in_tx(
+                tx,
+                &sig,
+                Some(row.target_display.as_str()),
+                learn_domain,
+                &row.id,
+            )
+        {
+            tracing::warn!(outbox = %row.id, error = %e, "outbox style learning failed");
+        }
         outbox_change = Some((row.id, ob_status));
     } else {
         let text = match new_status {

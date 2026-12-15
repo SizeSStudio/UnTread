@@ -539,6 +539,65 @@ impl DesktopAppState {
                         );
                     }
                     (
+                        Some(PendingWriteAction::WaterLevelSet { rest }),
+                        WriteResult::WaterLevelUpdated(view),
+                    ) => {
+                        if let Some(st) = self.soul_status.as_mut() {
+                            st.water_level = view.clone();
+                        }
+                        if let Some(b) = self.today_briefing.as_mut() {
+                            b.water_level = Some(view);
+                        }
+                        let _ = self.session.query(ut_protocol::api::Query::TodayBriefing);
+                        self.push_toast(
+                            if rest {
+                                "已切至省心水位：只推要紧事，非紧急留在客户端"
+                            } else {
+                                "已恢复常态水位"
+                            },
+                            ToastTone::Positive,
+                        );
+                    }
+                    (
+                        Some(PendingWriteAction::WaitingSnooze),
+                        WriteResult::WaitingSnoozed { .. },
+                    ) => {
+                        self.push_toast("已暂缓提醒，到点再提醒你", ToastTone::Positive);
+                    }
+                    (
+                        Some(PendingWriteAction::DreamRollback { run_id }),
+                        WriteResult::DreamRolledBack { .. },
+                    ) => {
+                        for r in &mut self.dream_history {
+                            if r.run_id == run_id {
+                                r.rolled_back_at = Some(1);
+                            }
+                        }
+                        let _ = self.session.query(ut_protocol::api::Query::TodayBriefing);
+                        let _ = self.session.load_soul_status();
+                        self.push_toast("已回滚昨晚的记忆变动", ToastTone::Positive);
+                    }
+                    (
+                        Some(PendingWriteAction::MemoryForget { path }),
+                        WriteResult::MemoryForgotten { .. },
+                    ) => {
+                        self.push_toast(
+                            format!("已遗忘 {path} 中的该条记忆（原文已归档）"),
+                            ToastTone::Positive,
+                        );
+                    }
+                    (
+                        Some(PendingWriteAction::LearnedVeto { id }),
+                        WriteResult::LearnedVetoed { .. },
+                    ) => {
+                        self.learned_items.retain(|i| i.id != id);
+                        if let Some(b) = self.today_briefing.as_mut() {
+                            b.learned_recent.retain(|i| i.id != id);
+                        }
+                        let _ = self.session.load_soul_status();
+                        self.push_toast("已否决该条学到的偏好，以后不再采用", ToastTone::Positive);
+                    }
+                    (
                         Some(PendingWriteAction::AiReviseOutbox {
                             outbox_id,
                             base_version,

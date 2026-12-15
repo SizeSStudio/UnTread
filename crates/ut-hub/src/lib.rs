@@ -19,6 +19,7 @@ pub mod outbox;
 pub mod pair_link;
 pub mod push;
 pub mod skills;
+pub mod soul;
 pub mod sources;
 pub mod store;
 pub mod timers;

@@ -699,6 +699,19 @@ enum PendingWriteAction {
         outbox_id: OutboxId,
         restore_version: u32,
     },
+    WaterLevelSet {
+        rest: bool,
+    },
+    WaitingSnooze,
+    DreamRollback {
+        run_id: String,
+    },
+    MemoryForget {
+        path: String,
+    },
+    LearnedVeto {
+        id: String,
+    },
     SetProjectGroup {
         group: Option<String>,
     },
@@ -1043,6 +1056,13 @@ pub struct DesktopAppState {
     pub project_view_health:
         HashMap<(ProjectId, String), ut_protocol::api::views::ProjectViewHealthView>,
     pub project_view_health_loading: BTreeSet<(ProjectId, String)>,
+    /// Wave 2: soul status (water level, latest dream diff, active learned count, push cap).
+    pub soul_status: Option<ut_protocol::api::views::SoulStatusView>,
+    pub soul_loading: bool,
+    pub learned_items: Vec<ut_protocol::api::views::LearnedItemView>,
+    pub learned_loading: bool,
+    pub dream_history: Vec<ut_protocol::api::views::DreamRunView>,
+    pub dream_loading: bool,
     /// Set once the user navigates explicitly after startup so late Bootstrap does not jump them.
     pub(crate) user_navigated_since_startup: bool,
 }

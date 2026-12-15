@@ -212,6 +212,15 @@ pub(crate) async fn write(api: &Api, ctx: WriteCtx, session_id: u64, cmd: Comman
         )
         .await;
     }
+    if let Command::PresenceHeartbeat { viewing_ref } = &cmd {
+        return write_presence_heartbeat(api, &ctx, viewing_ref.as_deref()).await;
+    }
+    if let Command::DreamRollback { run_id } = &cmd {
+        return write_dream_rollback(api, &ctx, run_id).await;
+    }
+    if let Command::MemoryForget { path, line, reason } = &cmd {
+        return write_memory_forget(api, &ctx, path, line, reason).await;
+    }
 
     let hash = request_hash(&cmd);
     let committed_cmd = cmd.clone();
@@ -786,6 +795,27 @@ fn apply(
             emit_device(tx, device, DeviceRole::Node)?;
             WriteResult::Done
         }
+        Command::WaterLevelSet { rest } => {
+            let tz = crate::soul::owner_timezone();
+            let view = crate::soul::set_water_level_in_tx(tx, *rest, &tz)?;
+            WriteResult::WaterLevelUpdated(view)
+        }
+        Command::WaitingSnooze { approval, preset } => {
+            let tz = crate::soul::owner_timezone();
+            let until_ms = crate::soul::snooze_approval_in_tx(tx, &approval.0, *preset, &tz)
+                .map_err(|msg| err(ErrorCode::BadRequest, msg))?;
+            WriteResult::WaitingSnoozed {
+                approval: approval.clone(),
+                until_ms,
+            }
+        }
+        Command::LearnedVeto { id, reason } => {
+            let found = crate::soul::veto_learned_item_in_tx(tx, id, reason.clone())?;
+            if !found {
+                return Err(err(ErrorCode::NotFound, "找不到该条已学习记录"));
+            }
+            WriteResult::LearnedVetoed { id: id.clone() }
+        }
         Command::BlobPut { .. }
         | Command::OutboxAiRevise { .. }
         | Command::SourcesSync { .. }
@@ -793,7 +823,10 @@ fn apply(
         | Command::HubSettingsUpdate { .. }
         | Command::JobToggle { .. }
         | Command::JobRunNow { .. }
-        | Command::RoleBindingUpdate { .. } => {
+        | Command::RoleBindingUpdate { .. }
+        | Command::PresenceHeartbeat { .. }
+        | Command::DreamRollback { .. }
+        | Command::MemoryForget { .. } => {
             return Err(err(ErrorCode::BadRequest, "unexpected"));
         }
         // Approvals and outbox, projects and actions: owned by their packages (CommandHooks).
@@ -1409,6 +1442,91 @@ async fn write_owner_self_profile_save(
         seq: api.store().current_seq(),
         result: WriteResult::OwnerChart(Box::new(view)),
     })
+}
+
+async fn write_presence_heartbeat(
+    api: &Api,
+    ctx: &WriteCtx,
+    viewing_ref: Option<&str>,
+) -> Reply {
+    if !api.device_active(&ctx.device).await {
+        return Reply::Error(api_error(
+            ErrorCode::Forbidden,
+            "this device was removed; pair again",
+        ));
+    }
+    let viewing = viewing_ref.map(str::to_owned);
+    if let Err(e) = api
+        .store()
+        .write(move |tx| crate::soul::record_presence_in_tx(tx, viewing.as_deref()))
+        .await
+    {
+        return Reply::Error(internal(e));
+    }
+    Reply::Written(WriteAck {
+        seq: api.store().current_seq(),
+        result: WriteResult::PresenceAck,
+    })
+}
+
+async fn write_dream_rollback(api: &Api, ctx: &WriteCtx, run_id: &str) -> Reply {
+    if !api.device_active(&ctx.device).await {
+        return Reply::Error(api_error(
+            ErrorCode::Forbidden,
+            "this device was removed; pair again",
+        ));
+    }
+    let Some(mem) = api.memory() else {
+        return Reply::Error(api_error(
+            ErrorCode::Unavailable,
+            "记忆仓库尚未挂载，无法回滚 dream 变动",
+        ));
+    };
+    match crate::soul::rollback_dream_run(api.store(), mem, run_id).await {
+        Ok(commits) => Reply::Written(WriteAck {
+            seq: api.store().current_seq(),
+            result: WriteResult::DreamRolledBack {
+                run_id: run_id.to_owned(),
+                commits,
+            },
+        }),
+        Err(msg) if msg.contains("changed since the dream run") => {
+            Reply::Error(api_error(ErrorCode::Conflict, msg))
+        }
+        Err(msg) => Reply::Error(api_error(ErrorCode::BadRequest, msg)),
+    }
+}
+
+async fn write_memory_forget(
+    api: &Api,
+    ctx: &WriteCtx,
+    path: &str,
+    line: &str,
+    reason: &str,
+) -> Reply {
+    if !api.device_active(&ctx.device).await {
+        return Reply::Error(api_error(
+            ErrorCode::Forbidden,
+            "this device was removed; pair again",
+        ));
+    }
+    let Some(mem) = api.memory() else {
+        return Reply::Error(api_error(
+            ErrorCode::Unavailable,
+            "记忆仓库尚未挂载，无法遗忘记忆条目",
+        ));
+    };
+    let tz = crate::soul::owner_timezone();
+    match crate::soul::owner_forget_line(mem, path, line, reason, &tz).await {
+        Ok((p, archive_path)) => Reply::Written(WriteAck {
+            seq: api.store().current_seq(),
+            result: WriteResult::MemoryForgotten {
+                path: p,
+                archive_path,
+            },
+        }),
+        Err(msg) => Reply::Error(api_error(ErrorCode::BadRequest, msg)),
+    }
 }
 
 async fn write_hub_settings_update(

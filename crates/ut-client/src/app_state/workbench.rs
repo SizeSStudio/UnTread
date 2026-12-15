@@ -196,6 +196,12 @@ impl DesktopAppState {
             project_view_error: None,
             project_view_health: HashMap::new(),
             project_view_health_loading: BTreeSet::new(),
+            soul_status: None,
+            soul_loading: false,
+            learned_items: Vec::new(),
+            learned_loading: false,
+            dream_history: Vec::new(),
+            dream_loading: false,
             user_navigated_since_startup: false,
         };
         app.hydrate_initial_views_from_session();
@@ -1109,6 +1115,8 @@ impl DesktopAppState {
                 suggested_project: None,
                 detail: None,
                 source_path: None,
+                snoozed_until: None,
+                snooze_options: Vec::new(),
             });
         let mut needs_you = needs_you;
         needs_you.extend(failed_outbox);
@@ -2622,6 +2630,12 @@ impl DesktopAppState {
         self.project_view_error = None;
         self.project_view_health.clear();
         self.project_view_health_loading.clear();
+        self.soul_status = None;
+        self.soul_loading = false;
+        self.learned_items.clear();
+        self.learned_loading = false;
+        self.dream_history.clear();
+        self.dream_loading = false;
     }
 
     /// Clears transient query `*_loading` flags while disconnected so refresh controls never stay
@@ -2639,6 +2653,9 @@ impl DesktopAppState {
             &mut self.hub_settings_loading,
             &mut self.archived_loading,
             &mut self.project_view_loading,
+            &mut self.soul_loading,
+            &mut self.learned_loading,
+            &mut self.dream_loading,
         ] {
             if *flag {
                 *flag = false;
@@ -2720,6 +2737,183 @@ impl DesktopAppState {
                 self.project_view_error = Some(err.to_string());
                 false
             }
+        }
+    }
+
+    /// Loads Wave 2 soul status (`Query::SoulStatus`).
+    pub fn refresh_soul_status(&mut self) -> bool {
+        self.soul_loading = true;
+        match self.session.load_soul_status() {
+            Ok(()) => {
+                self.poll_events();
+                true
+            }
+            Err(_) => {
+                self.soul_loading = false;
+                false
+            }
+        }
+    }
+
+    /// Loads learned style notes & few-shot examples (`Query::LearnedList`).
+    pub fn refresh_learned_items(
+        &mut self,
+        domain: Option<ut_protocol::api::views::LearningDomainView>,
+        include_vetoed: bool,
+    ) -> bool {
+        self.learned_loading = true;
+        match self.session.load_learned_list(domain, include_vetoed) {
+            Ok(()) => {
+                self.poll_events();
+                true
+            }
+            Err(_) => {
+                self.learned_loading = false;
+                false
+            }
+        }
+    }
+
+    /// Loads nightly `dream` run history (`Query::DreamHistory`).
+    pub fn refresh_dream_history(&mut self, limit: Option<u32>) -> bool {
+        self.dream_loading = true;
+        match self.session.load_dream_history(limit) {
+            Ok(()) => {
+                self.poll_events();
+                true
+            }
+            Err(_) => {
+                self.dream_loading = false;
+                false
+            }
+        }
+    }
+
+    /// Switches owner water level (`Normal` / `Rest`, DESIGN §寸6).
+    pub fn set_water_level(&mut self, rest: bool) -> bool {
+        if !self.require_paired_for_write() {
+            return false;
+        }
+        match self.session.send_command(Command::WaterLevelSet { rest }) {
+            Ok(op_id) => {
+                self.pending_actions
+                    .insert(op_id, PendingWriteAction::WaterLevelSet { rest });
+                self.poll_events();
+                true
+            }
+            Err(err) => {
+                self.push_toast(err.to_string(), ToastTone::Danger);
+                false
+            }
+        }
+    }
+
+    /// Applies 3-tier snooze (`Tonight` / `TomorrowMorning` / `NextMonday`) to a pending approval card.
+    pub fn snooze_waiting_item(
+        &mut self,
+        approval: ApprovalId,
+        preset: ut_protocol::api::views::SnoozePresetKind,
+    ) -> bool {
+        if !self.require_paired_for_write() {
+            return false;
+        }
+        match self.session.send_command(Command::WaitingSnooze {
+            approval: approval.clone(),
+            preset,
+        }) {
+            Ok(op_id) => {
+                self.pending_actions
+                    .insert(op_id, PendingWriteAction::WaitingSnooze);
+                self.poll_events();
+                true
+            }
+            Err(err) => {
+                self.push_toast(err.to_string(), ToastTone::Danger);
+                false
+            }
+        }
+    }
+
+    /// Rolls back a nightly `dream` run by `run_id` (`Command::DreamRollback`, DESIGN §读1.3).
+    pub fn rollback_dream_run(&mut self, run_id: String) -> bool {
+        if !self.require_paired_for_write() {
+            return false;
+        }
+        match self.session.send_command(Command::DreamRollback {
+            run_id: run_id.clone(),
+        }) {
+            Ok(op_id) => {
+                self.pending_actions
+                    .insert(op_id, PendingWriteAction::DreamRollback { run_id });
+                self.poll_events();
+                true
+            }
+            Err(err) => {
+                self.push_toast(err.to_string(), ToastTone::Danger);
+                false
+            }
+        }
+    }
+
+    /// Owner explicit memory forget (`Command::MemoryForget`, DESIGN §读1.3).
+    pub fn forget_memory_entry(&mut self, path: String, line: String, reason: String) -> bool {
+        if !self.require_paired_for_write() {
+            return false;
+        }
+        match self.session.send_command(Command::MemoryForget {
+            path: path.clone(),
+            line,
+            reason,
+        }) {
+            Ok(op_id) => {
+                self.pending_actions
+                    .insert(op_id, PendingWriteAction::MemoryForget { path });
+                self.poll_events();
+                true
+            }
+            Err(err) => {
+                self.push_toast(err.to_string(), ToastTone::Danger);
+                false
+            }
+        }
+    }
+
+    /// Vetoes a learned item immediately (`Command::LearnedVeto`, DESIGN §进3.2).
+    pub fn veto_learned_item(&mut self, id: String, reason: Option<String>) -> bool {
+        if !self.require_paired_for_write() {
+            return false;
+        }
+        match self.session.send_command(Command::LearnedVeto {
+            id: id.clone(),
+            reason,
+        }) {
+            Ok(op_id) => {
+                self.pending_actions
+                    .insert(op_id, PendingWriteAction::LearnedVeto { id });
+                self.poll_events();
+                true
+            }
+            Err(err) => {
+                self.push_toast(err.to_string(), ToastTone::Danger);
+                false
+            }
+        }
+    }
+
+    /// Reports foreground client presence heartbeat (`Command::PresenceHeartbeat`, DESIGN §触1.1).
+    pub fn send_presence_heartbeat(&mut self, viewing_ref: Option<String>) -> bool {
+        if self.is_unpaired() || !self.session.connection.state().is_connected() {
+            return false;
+        }
+        if self
+            .session
+            .send_command(Command::PresenceHeartbeat { viewing_ref })
+            .is_ok()
+        {
+            self.poll_events();
+            true
+        } else {
+            false
         }
     }
 

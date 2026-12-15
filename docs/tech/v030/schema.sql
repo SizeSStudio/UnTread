@@ -861,3 +861,65 @@ ALTER TABLE events ADD COLUMN thread_ref TEXT;
 ALTER TABLE events ADD COLUMN meta_json TEXT;
 CREATE INDEX events_due_open ON events(state, due_at) WHERE due_at IS NOT NULL;
 CREATE INDEX events_thread ON events(source, thread_ref) WHERE thread_ref IS NOT NULL;
+
+-- @migration 12：Wave 2 魂层核心持久化（分寸总闸门推队列、驳回指纹库、等待卡 3 档暂缓、夜间 dream_runs 审计与风格自学习 learned_items）。
+PRAGMA user_version = 12;
+ALTER TABLE approvals ADD COLUMN snoozed_until INTEGER;
+ALTER TABLE approvals ADD COLUMN snooze_preset TEXT;
+
+CREATE TABLE dismissals (
+  id              TEXT PRIMARY KEY,
+  kind            TEXT NOT NULL,
+  fingerprint     TEXT NOT NULL,
+  reason          TEXT,
+  dismissed_at    INTEGER NOT NULL,
+  retried_once    INTEGER NOT NULL DEFAULT 0,
+  permanent       INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE INDEX dismissals_kind_time ON dismissals(kind, dismissed_at DESC);
+CREATE INDEX dismissals_kind_fp ON dismissals(kind, fingerprint);
+
+CREATE TABLE push_queue (
+  id              TEXT PRIMARY KEY,
+  category        TEXT NOT NULL,
+  entity_ref      TEXT,
+  title           TEXT NOT NULL,
+  body            TEXT NOT NULL,
+  lane_id         TEXT,
+  status          TEXT NOT NULL,
+  enqueued_at     INTEGER NOT NULL,
+  deliver_after   INTEGER,
+  send_by         INTEGER,
+  snooze_preset   TEXT,
+  delivered_at    INTEGER,
+  channels_json   TEXT
+) STRICT;
+CREATE INDEX push_queue_pending ON push_queue(status, deliver_after);
+CREATE INDEX push_queue_time ON push_queue(enqueued_at DESC);
+
+CREATE TABLE dream_runs (
+  id                TEXT PRIMARY KEY,
+  ts_ms             INTEGER NOT NULL,
+  summary_line      TEXT NOT NULL,
+  diff_json         TEXT NOT NULL,
+  archive_paths_json TEXT NOT NULL DEFAULT '[]',
+  commits_json      TEXT NOT NULL DEFAULT '[]',
+  rolled_back_at    INTEGER,
+  created_at        INTEGER NOT NULL
+) STRICT;
+CREATE INDEX dream_runs_time ON dream_runs(ts_ms DESC);
+
+CREATE TABLE learned_items (
+  id              TEXT PRIMARY KEY,
+  kind            TEXT NOT NULL,
+  domain          TEXT NOT NULL,
+  recipient_key   TEXT,
+  summary         TEXT NOT NULL,
+  content         TEXT NOT NULL,
+  provenance      TEXT NOT NULL,
+  status          TEXT NOT NULL DEFAULT 'active',
+  created_at      INTEGER NOT NULL,
+  vetoed_at       INTEGER
+) STRICT;
+CREATE INDEX learned_items_domain_status ON learned_items(domain, status, created_at DESC);
+CREATE INDEX learned_items_recipient ON learned_items(recipient_key, status, created_at DESC);
