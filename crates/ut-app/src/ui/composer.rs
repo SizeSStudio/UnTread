@@ -106,7 +106,13 @@ where
     // composer keep Enter-to-send).
     let store = use_context::<crate::store::AppStore>();
     let cmd_enter = computed(move || {
-        store.is_some_and(|s| s.read(|app| app.preferences.send_shortcut == SendShortcut::CmdEnter))
+        store.is_some_and(|s| {
+            s.read(|app| {
+                app.preferences.send_shortcut == SendShortcut::CmdEnter
+                    && !app.slash_popover_open()
+                    && !app.mention_popover_open()
+            })
+        })
     });
     let token = NEXT_FIELD_TOKEN.with(|n| {
         let t = n.get();

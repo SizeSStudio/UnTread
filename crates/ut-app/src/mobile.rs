@@ -1226,6 +1226,16 @@ pub(crate) fn mobile_shell(show_demo_controls: bool) -> impl IntoElement {
 pub(crate) fn mobile_shell_with_store(store: AppStore) -> impl IntoElement {
     provide_context(store);
     set_interval(EVENT_PUMP_PERIOD, move || store.poll_events());
+    on_key_with(
+        "mod+enter",
+        KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            ..Default::default()
+        },
+        move |_| {
+            let _ = ui::composer::submit_focused_field();
+        },
+    );
 
     let initial_tab = store.read_untracked(|app| {
         if app.is_unpaired() && !app.is_demo_mode {
