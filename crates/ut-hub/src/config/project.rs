@@ -362,8 +362,12 @@ pub fn validate_loopback_health_path(raw: &str) -> Result<(), String> {
     if !trimmed.starts_with('/') || trimmed.starts_with("//") {
         return Err("health_path must start with a single `/`".into());
     }
-    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) || trimmed.contains("..") {
-        return Err("health_path contains invalid characters or `..`".into());
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\\' | '?' | '#'))
+        || trimmed.contains("..")
+    {
+        return Err("health_path contains invalid characters (`\\`, `?`, `#`, `..`)".into());
     }
     Ok(())
 }

@@ -66,6 +66,59 @@ pub(crate) fn read_checked(
     Ok(Some(buf))
 }
 
+/// Result of [`read_regular_bounded`].
+pub(crate) struct BoundedFile {
+    pub bytes: Vec<u8>,
+    pub mtime_ms: Option<i64>,
+}
+
+/// Reads any regular file (without requiring `0600` mode) without a check-then-read gap: opens
+/// once with `O_NOFOLLOW | O_NONBLOCK`, verifies regular file on the opened fd (`fstat`), reads at
+/// most `max` bytes, and returns bytes + `mtime_ms` (or `None` when not found).
+pub(crate) fn read_regular_bounded(
+    path: &Path,
+    max: u64,
+) -> Result<Option<BoundedFile>, FileError> {
+    let io = |source: std::io::Error| FileError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    let Some(file) = open(path)? else {
+        return Ok(None);
+    };
+    let meta = file.metadata().map_err(io)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+        let ft = meta.file_type();
+        if !ft.is_file() || ft.is_fifo() || ft.is_socket() {
+            return Err(FileError::NotAFile {
+                path: path.to_owned(),
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    if !meta.file_type().is_file() {
+        return Err(FileError::NotAFile {
+            path: path.to_owned(),
+        });
+    }
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64);
+    let mut bytes = Vec::new();
+    file.take(max + 1).read_to_end(&mut bytes).map_err(io)?;
+    if bytes.len() as u64 > max {
+        return Err(FileError::TooLarge {
+            path: path.to_owned(),
+            max,
+        });
+    }
+    Ok(Some(BoundedFile { bytes, mtime_ms }))
+}
+
 #[cfg(unix)]
 fn open(path: &Path) -> Result<Option<std::fs::File>, FileError> {
     use rustix::fs::{Mode, OFlags};

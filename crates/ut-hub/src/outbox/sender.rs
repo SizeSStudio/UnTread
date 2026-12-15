@@ -591,6 +591,38 @@ fn claim_in_tx(
             )?;
             continue;
         }
+        // Defense in depth: never auto-send an unapproved Bot git comment using the owner's
+        // personal `gh`/`glab` login when dedicated bot git credentials are not configured.
+        if identity == Identity::Bot
+            && matches!(
+                channel,
+                ut_protocol::api::views::ChannelKind::GithubComment
+                    | ut_protocol::api::views::ChannelKind::GitlabComment
+            )
+            && !row.confirm
+            && !crate::outbox::git_comment::has_bot_credentials(channel)
+        {
+            let reason = "未配置机器人专用 Git 凭据（UT_BOT_GH_TOKEN/UT_BOT_GITLAB_TOKEN），拒绝免审批以本机账号代发";
+            tx.execute(
+                "UPDATE outbox SET status = 'failed', error_json = ?2, updated_at = ?3
+                 WHERE id = ?1 AND status IN ('approved', 'queued_unsent')",
+                params![
+                    row.id,
+                    json!({"reason":"git_bot_credentials_missing", "hint": reason}).to_string(),
+                    tx.now()
+                ],
+            )?;
+            lane_event(
+                tx,
+                &row.lane,
+                &format!("{}:git_bot_credentials_missing", row.id),
+                InputKind::Outbox,
+                status_text(OutboxStatus::Failed, &row.display),
+                json!({"outbox_id": row.id, "status":"failed", "reason":"git_bot_credentials_missing"}),
+                true,
+            )?;
+            continue;
+        }
         // The guard is in the WHERE: a confirmed row only moves if its lock still matches its content.
         let n = tx.execute(
             "UPDATE outbox SET status = 'sending', error_json = ?3, updated_at = ?2
