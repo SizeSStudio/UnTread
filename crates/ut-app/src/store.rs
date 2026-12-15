@@ -467,32 +467,58 @@ impl AppStore {
         });
     }
 
+    /// Reactive effective dark-mode check: pinned Light/Dark overrides, while `System` tracks
+    /// `nsh`'s live `dark()` signal so switching back to `System` never reads a stale cached value.
+    pub(crate) fn is_effective_dark(self) -> bool {
+        match self.read(|app| app.preferences.theme_mode) {
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+            ThemeMode::System => dark(),
+        }
+    }
+
     pub(crate) fn toggle_theme(self) {
-        let dark = self.mutate(|app| {
-            app.toggle_theme();
-            let next = if app.theme_dark {
+        let next_dark = !self.is_effective_dark();
+        self.mutate(|app| {
+            let next = if next_dark {
                 ThemeMode::Dark
             } else {
                 ThemeMode::Light
             };
             app.set_theme_mode(next);
-            app.theme_dark
+            app.theme_dark = next_dark;
         });
-        crate::ui::apply_color_scheme(dark);
+        crate::ui::apply_color_scheme(next_dark);
     }
 
     // ---------------------------------------------------------------- Settings, Preferences, Archive & Knowledge
 
     pub(crate) fn open_settings(self, section: SettingsSection) {
-        self.mutate(|app| app.open_settings(section));
+        self.mutate(|app| {
+            app.command_palette_open = false;
+            app.create_project_modal.open = false;
+            app.seat_modal_open = false;
+            app.running_popover_open = false;
+            app.inspector = None;
+            app.open_settings(section);
+        });
     }
 
     pub(crate) fn close_settings(self) {
-        self.mutate(DesktopAppState::close_settings);
+        self.mutate(|app| {
+            app.settings_search.clear();
+            app.close_settings();
+        });
     }
 
     pub(crate) fn toggle_settings(self) {
-        self.mutate(DesktopAppState::toggle_settings);
+        let in_settings = self.read_untracked(|app| matches!(app.route, DesktopRoute::Settings(_)));
+        if in_settings {
+            self.close_settings();
+        } else {
+            let sec = self.read_untracked(|app| app.settings_section);
+            self.open_settings(sec);
+        }
     }
 
     pub(crate) fn set_settings_section(self, section: SettingsSection) {
@@ -506,11 +532,6 @@ impl AppStore {
     pub(crate) fn set_theme_mode(self, mode: ThemeMode) {
         self.mutate(|app| app.set_theme_mode(mode));
         crate::ui::apply_theme_mode(mode);
-        if mode == ThemeMode::System {
-            // Keep the sun / moon toggle in step with what the OS shows now.
-            let dark = dark();
-            self.mutate(|app| app.theme_dark = dark);
-        }
     }
 
     pub(crate) fn set_font_scale(self, scale: FontScale) {
@@ -551,6 +572,7 @@ impl AppStore {
 
     pub(crate) fn restore_default_preferences(self) {
         self.mutate(DesktopAppState::restore_default_preferences);
+        crate::ui::apply_theme_mode(ThemeMode::System);
     }
 
     pub(crate) fn refresh_sources_status(self) {

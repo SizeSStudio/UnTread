@@ -199,6 +199,7 @@ fn button_row<P: Fn() + 'static, C: IntoElement>(
 
 fn settings_header(store: AppStore, section: Memo<SettingsSection>) -> impl IntoElement {
     let changed = computed(move || store.read(|app| app.preferences.changed_count()));
+    let confirm_reset = signal(false);
     view().w_full().items_center().px_8().pt_6().pb_4().child(
         view()
             .w_full()
@@ -244,12 +245,43 @@ fn settings_header(store: AppStore, section: Memo<SettingsSection>) -> impl Into
                             ))
                         },
                     ))
-                    .child(action_button(
-                        "settings-reset-btn",
-                        "恢复默认设置",
-                        false,
-                        move || changed.get() == 0,
-                        move || store.restore_default_preferences(),
+                    .child(when(
+                        move || !confirm_reset.get() || changed.get() == 0,
+                        move || {
+                            action_button(
+                                "settings-reset-btn",
+                                "恢复默认设置",
+                                false,
+                                move || changed.get() == 0,
+                                move || confirm_reset.set(true),
+                            )
+                        },
+                    ))
+                    .child(when(
+                        move || confirm_reset.get() && changed.get() > 0,
+                        move || {
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(quiet_button(
+                                    "settings-reset-cancel-btn",
+                                    "取消",
+                                    || false,
+                                    || false,
+                                    move || confirm_reset.set(false),
+                                ))
+                                .child(action_button(
+                                    "settings-reset-confirm-btn",
+                                    "确认恢复",
+                                    true,
+                                    || false,
+                                    move || {
+                                        confirm_reset.set(false);
+                                        store.restore_default_preferences();
+                                    },
+                                ))
+                        },
                     )),
             ),
     )
@@ -1098,7 +1130,12 @@ fn sources_section(store: AppStore) -> impl IntoElement {
                             "sources-refresh-btn",
                             "刷新状态",
                             || false,
-                            move || store.read(|app| app.sources_loading),
+                            move || {
+                                store.read(|app| {
+                                    app.sources_loading
+                                        || !app.session.connection.state().is_connected()
+                                })
+                            },
                             move || store.refresh_sources_status(),
                         ))
                         .child(action_button(
@@ -1185,7 +1222,7 @@ fn sources_section(store: AppStore) -> impl IntoElement {
                     each(
                         sources,
                         |s: &ExternalSourceStatusView| s.id.clone(),
-                        move |src, _| source_row(store, src.get_untracked(), syncing),
+                        move |src, _| source_row(store, src, syncing),
                     ),
                 )
             },
@@ -1194,15 +1231,13 @@ fn sources_section(store: AppStore) -> impl IntoElement {
 
 fn source_row(
     store: AppStore,
-    src: ExternalSourceStatusView,
+    src: ReadSignal<ExternalSourceStatusView>,
     syncing: Memo<bool>,
 ) -> impl IntoElement {
-    let id = sanitize_id(&src.id);
-    let kind = src.kind.clone();
-    let dot = source_dot(&src);
-    let offset = store.read_untracked(|app| app.timeline_utc_offset_minutes);
-    let meta = source_meta(&src, offset);
-    let error = src.error.as_deref().map(calm_error);
+    let initial = src.get_untracked();
+    let id = sanitize_id(&initial.id);
+    let error_id = format!("source-error-{id}");
+    let kind = initial.kind;
     view()
         .test_id(&format!("source-row-{id}"))
         .flex_row()
@@ -1212,40 +1247,50 @@ fn source_row(
         .py_3()
         .border_t_1()
         .border_color(ui::border_color)
-        .child(status_dot(dot))
+        .child(status_dot(move || src.with(source_dot)))
         .child(
             view()
                 .flex_1()
                 .min_w(px(0.0))
                 .gap_0p5()
                 .child(
-                    text(src.label.clone())
+                    text(move || src.with(|s| SharedString::from(s.label.clone())))
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(ui::fg),
                 )
                 .child(
-                    text(meta)
-                        .text_xs()
-                        .tabular_nums()
-                        .number_of_lines(2)
-                        .text_color(ui::muted_fg),
+                    text(move || {
+                        let offset = store.read(|app| app.timeline_utc_offset_minutes);
+                        src.with(|s| SharedString::from(source_meta(s, offset)))
+                    })
+                    .text_xs()
+                    .tabular_nums()
+                    .number_of_lines(2)
+                    .text_color(ui::muted_fg),
                 )
-                .when(error.is_some(), |v| {
-                    v.child(
-                        text(error.clone().unwrap_or_default())
-                            .test_id(&format!("source-error-{id}"))
-                            .text_xs()
-                            .number_of_lines(2)
-                            .text_color(ui::status_danger_color),
-                    )
-                }),
+                .child(when(
+                    move || src.with(|s| s.error.is_some()),
+                    move || {
+                        text(move || {
+                            src.with(|s| {
+                                SharedString::from(
+                                    s.error.as_deref().map(calm_error).unwrap_or_default(),
+                                )
+                            })
+                        })
+                        .test_id(&error_id)
+                        .text_xs()
+                        .number_of_lines(2)
+                        .text_color(ui::status_danger_color)
+                    },
+                )),
         )
         .child(quiet_button(
             &format!("source-sync-{id}"),
-            "单独同步",
+            "同步此类",
             || false,
-            move || syncing.get(),
+            move || syncing.get() || store.read(|app| app.is_unpaired()),
             move || store.sync_sources_now(Some(kind.clone())),
         ))
 }
@@ -1312,7 +1357,12 @@ fn archived_section(store: AppStore) -> impl IntoElement {
                     "archived-refresh-btn",
                     "刷新",
                     || false,
-                    move || store.read(|app| app.archived_loading),
+                    move || {
+                        store.read(|app| {
+                            app.archived_loading
+                                || !app.session.connection.state().is_connected()
+                        })
+                    },
                     move || store.refresh_archived_items(),
                 )),
         )
@@ -1335,11 +1385,11 @@ fn archived_section(store: AppStore) -> impl IntoElement {
                                 projects,
                                 |(id, ..): &(ProjectId, String, String)| id.0.clone(),
                                 move |row, _| {
-                                    let (id, name, sub) = row.get_untracked();
+                                    let id = row.with_untracked(|(id, ..)| id.clone());
                                     archived_row(
                                         &format!("archived-project-{}", sanitize_id(&id.0)),
-                                        name,
-                                        sub,
+                                        move || row.with(|(_, name, _)| SharedString::from(name.clone())),
+                                        move || row.with(|(_, _, sub)| SharedString::from(sub.clone())),
                                         &format!("archived-project-restore-{}", sanitize_id(&id.0)),
                                         "恢复到侧栏",
                                         move || store.archive_project(id.clone(), false),
@@ -1369,11 +1419,11 @@ fn archived_section(store: AppStore) -> impl IntoElement {
                                 threads,
                                 |(id, ..): &(LaneId, String, String)| id.0.clone(),
                                 move |row, _| {
-                                    let (lane, title, sub) = row.get_untracked();
+                                    let lane = row.with_untracked(|(id, ..)| id.clone());
                                     archived_row(
                                         &format!("archived-thread-{}", sanitize_id(&lane.0)),
-                                        title,
-                                        sub,
+                                        move || row.with(|(_, title, _)| SharedString::from(title.clone())),
+                                        move || row.with(|(_, _, sub)| SharedString::from(sub.clone())),
                                         &format!(
                                             "archived-thread-restore-{}",
                                             sanitize_id(&lane.0)
@@ -1420,14 +1470,19 @@ fn archived_empty(test_id: &str, label: &'static str) -> impl IntoElement + use<
         .child(text(label).text_xs().text_color(ui::muted_fg))
 }
 
-fn archived_row<F: Fn() + 'static>(
+fn archived_row<T, S, F>(
     test_id: &str,
-    title: String,
-    subtitle: String,
+    title: T,
+    subtitle: S,
     button_id: &str,
     button_label: &'static str,
     on_restore: F,
-) -> impl IntoElement + use<F> {
+) -> impl IntoElement + use<T, S, F>
+where
+    T: IntoReactive<SharedString> + 'static,
+    S: IntoReactive<SharedString> + 'static,
+    F: Fn() + 'static,
+{
     view()
         .test_id(test_id)
         .flex_row()
@@ -1592,7 +1647,12 @@ fn diagnostics_section(store: AppStore) -> impl IntoElement {
                             "diagnostics-refresh-btn",
                             "刷新诊断",
                             || false,
-                            move || store.read(|app| app.diagnostics_loading),
+                            move || {
+                                store.read(|app| {
+                                    app.diagnostics_loading
+                                        || !app.session.connection.state().is_connected()
+                                })
+                            },
                             move || store.refresh_hub_diagnostics(),
                         ))
                         .child(action_button(

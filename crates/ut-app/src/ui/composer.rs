@@ -97,6 +97,9 @@ where
     let value = std::rc::Rc::new(value);
     let value_for_input = value.clone();
     let is_empty = computed(move || value().is_empty());
+    let disabled = Rc::new(disabled);
+    let disabled_for_input = disabled.clone();
+    let disabled_for_chord = disabled.clone();
     let on_submit = Rc::new(on_submit);
     let on_submit_chord = on_submit.clone();
     // The device preference, when the app shell provides its store (tests mounting the bare
@@ -123,7 +126,7 @@ where
     input()
         .test_id(test_id)
         .element_ref(&input_ref)
-        .disabled(disabled)
+        .disabled(move || disabled_for_input())
         .multiline(true)
         .submit_behavior(move || {
             if cmd_enter.get() {
@@ -134,8 +137,9 @@ where
         })
         .on_focus(move || {
             let submit = on_submit_chord.clone();
+            let is_disabled = disabled_for_chord.clone();
             let submit: Rc<dyn Fn()> = Rc::new(move || {
-                if !composing.get_untracked() {
+                if !composing.get_untracked() && !is_disabled() {
                     submit();
                 }
             });

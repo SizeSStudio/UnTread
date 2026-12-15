@@ -140,15 +140,18 @@ pub fn apply_color_scheme(dark: bool) {
         Appearance::Light
     });
     // The native window frame (titlebar) follows too, not only the content.
-    crate::ffi::sync_native_appearance(dark);
+    crate::ffi::sync_native_appearance(Some(dark));
 }
 
 /// Applies a saved [`ThemeMode`](ut_client::preferences::ThemeMode): `System` hands the surface
-/// back to the OS appearance, `Light` / `Dark` pin it (content and native frame).
+/// and native window frame back to the OS appearance, `Light` / `Dark` pin both.
 pub fn apply_theme_mode(mode: ut_client::preferences::ThemeMode) {
     use ut_client::preferences::ThemeMode;
     match mode {
-        ThemeMode::System => set_color_scheme(Appearance::System),
+        ThemeMode::System => {
+            set_color_scheme(Appearance::System);
+            crate::ffi::sync_native_appearance(None);
+        }
         ThemeMode::Light => apply_color_scheme(false),
         ThemeMode::Dark => apply_color_scheme(true),
     }

@@ -705,7 +705,7 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                                 .gap_0p5()
                                 // Sun in the dark, moon in the light: the icon names where it goes.
                                 .child(when(
-                                    move || store.read(|app| app.theme_dark),
+                                    move || store.is_effective_dark(),
                                     move || {
                                         icon_button(
                                             "toggle-theme-btn",
@@ -718,7 +718,7 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                                     },
                                 ))
                                 .child(when(
-                                    move || !store.read(|app| app.theme_dark),
+                                    move || !store.is_effective_dark(),
                                     move || {
                                         icon_button(
                                             "toggle-theme-btn",
