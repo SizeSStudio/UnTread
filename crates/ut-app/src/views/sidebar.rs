@@ -2,7 +2,7 @@
 //!
 //! Layout:
 //! - E3 mark + `UnTread`, sun / moon appearance toggle
-//! - `搜索 ⌘K` command palette trigger
+//! - `搜索 ⌘K` command palette trigger and the quiet `随手记` (`⌘⇧N`) quick capture
 //! - Top-level nav (`今日` with pending count badge, `主对话`, `知识库`)
 //! - `项目 N` header + `● 运行中 M` quick-jump popover + `+` native folder picker
 //! - IME-safe keyword filter + `仅看活跃` toggle
@@ -740,36 +740,50 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                                 )),
                         ),
                 )
-                // 2. Search trigger bar (`搜索 ⌘K`)
-                .child(clickable_row(
-                    "open-cmdk-btn",
-                    || false,
-                    move || store.open_command_palette(),
+                // 2. Search trigger bar (`搜索 ⌘K`) with the quiet `随手记` (`⌘⇧N`) beside it
+                .child(
                     view()
                         .flex_row()
                         .items_center()
-                        .justify_between()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded(ui::radius)
-                        .border_1()
-                        .border_color(ui::border_color)
-                        .bg(ui::surface_bg)
-                        .child(
+                        .gap_1()
+                        .child(view().flex_1().min_w(px(0.0)).child(clickable_row(
+                            "open-cmdk-btn",
+                            || false,
+                            move || store.open_command_palette(),
                             view()
                                 .flex_row()
                                 .items_center()
-                                .gap_1p5()
-                                .child(icon(Icon::Search, 13.0, ui::muted_fg))
-                                .child(text("搜索").text_xs().text_color(ui::muted_fg)),
-                        )
-                        .child(
-                            text("⌘K")
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ui::muted_fg),
-                        ),
-                ))
+                                .justify_between()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(ui::radius)
+                                .border_1()
+                                .border_color(ui::border_color)
+                                .bg(ui::surface_bg)
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(icon(Icon::Search, 13.0, ui::muted_fg))
+                                        .child(text("搜索").text_xs().text_color(ui::muted_fg)),
+                                )
+                                .child(
+                                    text("⌘K")
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ui::muted_fg),
+                                ),
+                        )))
+                        .child(quiet_button_with_tooltip(
+                            "nav-quick-note",
+                            "随手记",
+                            "随手记（⌘⇧N）",
+                            move || store.quick_note_open.get(),
+                            || false,
+                            move || store.open_quick_note(),
+                        )),
+                )
                 // 3. Top-level nav: `今日`, `主对话`, `知识库`
                 .child(
                     view()

@@ -22,7 +22,10 @@ use ut_protocol::api::types::{
     ActionId, ApprovalId, ClientOpId, DeviceId, ItemId, LaneId, OutboxId, ProjectId, RoleName,
 };
 use ut_protocol::api::views::{
-    HubSettingsPatch, LearningDomainView, ProjectEventCategory, ProjectEventView, SnoozePresetKind,
+    BodyEntryKindView, CrosscheckSourcesView, HubSettingsPatch, LearningDomainView,
+    OutlookHorizonView, OutlookItemView, PersonalReviewKindView, PersonalReviewStatusView,
+    ProjectEventCategory, ProjectEventView, RevisitFeelingView, SelfItemKindView,
+    SelfItemPolarityView, SelfItemStatusView, SnoozePresetKind,
 };
 
 use crate::ui::controls::{pick_directory_async, pick_files_async};
@@ -70,6 +73,10 @@ pub(crate) struct AppStore {
     /// Laid-out widths (pt) of the stage and the `活页`: where a divider drag starts from.
     pub stage_width: Signal<f32>,
     pub inspector_width_px: Signal<f32>,
+    /// The global `⌘⇧N` 随手记 sheet. UI-only: the text never enters `DesktopAppState`, so a
+    /// dismissed draft leaves nothing behind.
+    pub quick_note_open: Signal<bool>,
+    pub quick_note_draft: Signal<String>,
 }
 
 impl AppStore {
@@ -100,6 +107,8 @@ impl AppStore {
             composer_focus_tick: signal(0),
             stage_width: signal(0.0),
             inspector_width_px: signal(0.0),
+            quick_note_open: signal(false),
+            quick_note_draft: signal(String::new()),
         }
     }
 
@@ -114,6 +123,8 @@ impl AppStore {
             composer_focus_tick: signal(0),
             stage_width: signal(0.0),
             inspector_width_px: signal(0.0),
+            quick_note_open: signal(false),
+            quick_note_draft: signal(String::new()),
         }
     }
 
@@ -946,6 +957,187 @@ impl AppStore {
         self.mutate(|app| {
             let _ = app.veto_learned_item(id, reason);
         });
+    }
+
+    // ---------------------------------------------------------------- Wave 3 life workbench
+
+    pub(crate) fn refresh_life_workbench(self, limit: Option<u32>) {
+        self.mutate(|app| {
+            let _ = app.refresh_life_workbench(limit);
+        });
+    }
+
+    pub(crate) fn cast_liuyao_reading(
+        self,
+        question: String,
+        method: String,
+        numbers: Option<Vec<u32>>,
+        coins: Option<Vec<u8>>,
+        matter_id: Option<String>,
+    ) {
+        self.mutate(|app| {
+            let _ = app.cast_liuyao_reading(question, method, numbers, coins, matter_id);
+        });
+    }
+
+    pub(crate) fn revisit_reading(self, id: String, feeling: RevisitFeelingView, owner_words: String) {
+        self.mutate(|app| {
+            let _ = app.revisit_reading(id, feeling, owner_words);
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_crosscheck(
+        self,
+        kind: String,
+        question: String,
+        sources: CrosscheckSourcesView,
+        agreements: String,
+        divergences: String,
+        blind_spots: String,
+        suggestion: String,
+    ) {
+        self.mutate(|app| {
+            let _ = app.create_crosscheck(
+                kind,
+                question,
+                sources,
+                agreements,
+                divergences,
+                blind_spots,
+                suggestion,
+            );
+        });
+    }
+
+    pub(crate) fn revisit_crosscheck(
+        self,
+        id: String,
+        feeling: RevisitFeelingView,
+        owner_words: String,
+    ) {
+        self.mutate(|app| {
+            let _ = app.revisit_crosscheck(id, feeling, owner_words);
+        });
+    }
+
+    pub(crate) fn create_outlook(
+        self,
+        horizon: OutlookHorizonView,
+        period: String,
+        intention_words: String,
+        items: Vec<OutlookItemView>,
+        reading_ids: Vec<String>,
+    ) {
+        self.mutate(|app| {
+            let _ = app.create_outlook(horizon, period, intention_words, items, reading_ids);
+        });
+    }
+
+    pub(crate) fn revisit_outlook(
+        self,
+        id: String,
+        item_index: Option<u32>,
+        feeling: RevisitFeelingView,
+        owner_words: String,
+    ) {
+        self.mutate(|app| {
+            let _ = app.revisit_outlook(id, item_index, feeling, owner_words);
+        });
+    }
+
+    pub(crate) fn submit_personal_review(
+        self,
+        id: Option<String>,
+        kind: PersonalReviewKindView,
+        period: String,
+        draft_facts: Option<String>,
+        owner_reflection: Option<String>,
+        status: Option<PersonalReviewStatusView>,
+    ) {
+        self.mutate(|app| {
+            let _ =
+                app.submit_personal_review(id, kind, period, draft_facts, owner_reflection, status);
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_self_item(
+        self,
+        id: Option<String>,
+        kind: SelfItemKindView,
+        polarity: SelfItemPolarityView,
+        title: String,
+        detail: String,
+        status: Option<SelfItemStatusView>,
+        owner_words: Option<String>,
+    ) {
+        self.mutate(|app| {
+            let _ = app.save_self_item(id, kind, polarity, title, detail, status, owner_words);
+        });
+    }
+
+    pub(crate) fn record_noticing(
+        self,
+        self_item_id: String,
+        first_by_owner: bool,
+        prompted: bool,
+        owner_words: Option<String>,
+        ref_note: Option<String>,
+    ) {
+        self.mutate(|app| {
+            let _ = app.record_noticing(self_item_id, first_by_owner, prompted, owner_words, ref_note);
+        });
+    }
+
+    pub(crate) fn add_life_note(
+        self,
+        text: String,
+        domain: Option<LearningDomainView>,
+        surface: Option<String>,
+        matter_id: Option<String>,
+    ) {
+        self.mutate(|app| {
+            let _ = app.add_life_note(text, domain, surface, matter_id);
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_body_entry(
+        self,
+        date: Option<String>,
+        kind: BodyEntryKindView,
+        summary: String,
+        sleep_minutes: Option<u32>,
+        energy_level: Option<u8>,
+        steps: Option<u32>,
+        note: Option<String>,
+    ) {
+        self.mutate(|app| {
+            let _ =
+                app.add_body_entry(date, kind, summary, sleep_minutes, energy_level, steps, note);
+        });
+    }
+
+    /// Opens the global 随手记 sheet with an empty field.
+    pub(crate) fn open_quick_note(self) {
+        self.quick_note_draft.set(String::new());
+        self.quick_note_open.set(true);
+    }
+
+    /// Closes the sheet and drops whatever was typed, so no text lingers in memory.
+    pub(crate) fn close_quick_note(self) {
+        self.quick_note_draft.set(String::new());
+        self.quick_note_open.set(false);
+    }
+
+    /// Sends the draft as a desktop 随手记, then clears and closes; a blank draft only closes.
+    pub(crate) fn submit_quick_note(self) {
+        let text = self.quick_note_draft.get_untracked().trim().to_owned();
+        self.close_quick_note();
+        if !text.is_empty() {
+            self.add_life_note(text, None, Some("desktop".into()), None);
+        }
     }
 
     /// Bumps `rev` only when a heartbeat actually went out, so an offline retry never re-renders.
