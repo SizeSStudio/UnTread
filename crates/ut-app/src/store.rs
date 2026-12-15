@@ -513,6 +513,7 @@ impl AppStore {
     // ---------------------------------------------------------------- Settings, Preferences, Archive & Knowledge
 
     pub(crate) fn open_settings(self, section: SettingsSection) {
+        self.close_quick_note();
         self.mutate(|app| {
             app.command_palette_open = false;
             app.create_project_modal.open = false;
@@ -974,16 +975,17 @@ impl AppStore {
         numbers: Option<Vec<u32>>,
         coins: Option<Vec<u8>>,
         matter_id: Option<String>,
-    ) {
-        self.mutate(|app| {
-            let _ = app.cast_liuyao_reading(question, method, numbers, coins, matter_id);
-        });
+    ) -> bool {
+        self.mutate(|app| app.cast_liuyao_reading(question, method, numbers, coins, matter_id))
     }
 
-    pub(crate) fn revisit_reading(self, id: String, feeling: RevisitFeelingView, owner_words: String) {
-        self.mutate(|app| {
-            let _ = app.revisit_reading(id, feeling, owner_words);
-        });
+    pub(crate) fn revisit_reading(
+        self,
+        id: String,
+        feeling: RevisitFeelingView,
+        owner_words: String,
+    ) -> bool {
+        self.mutate(|app| app.revisit_reading(id, feeling, owner_words))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -996,9 +998,9 @@ impl AppStore {
         divergences: String,
         blind_spots: String,
         suggestion: String,
-    ) {
+    ) -> bool {
         self.mutate(|app| {
-            let _ = app.create_crosscheck(
+            app.create_crosscheck(
                 kind,
                 question,
                 sources,
@@ -1006,8 +1008,8 @@ impl AppStore {
                 divergences,
                 blind_spots,
                 suggestion,
-            );
-        });
+            )
+        })
     }
 
     pub(crate) fn revisit_crosscheck(
@@ -1015,10 +1017,8 @@ impl AppStore {
         id: String,
         feeling: RevisitFeelingView,
         owner_words: String,
-    ) {
-        self.mutate(|app| {
-            let _ = app.revisit_crosscheck(id, feeling, owner_words);
-        });
+    ) -> bool {
+        self.mutate(|app| app.revisit_crosscheck(id, feeling, owner_words))
     }
 
     pub(crate) fn create_outlook(
@@ -1028,10 +1028,8 @@ impl AppStore {
         intention_words: String,
         items: Vec<OutlookItemView>,
         reading_ids: Vec<String>,
-    ) {
-        self.mutate(|app| {
-            let _ = app.create_outlook(horizon, period, intention_words, items, reading_ids);
-        });
+    ) -> bool {
+        self.mutate(|app| app.create_outlook(horizon, period, intention_words, items, reading_ids))
     }
 
     pub(crate) fn revisit_outlook(
@@ -1040,10 +1038,8 @@ impl AppStore {
         item_index: Option<u32>,
         feeling: RevisitFeelingView,
         owner_words: String,
-    ) {
-        self.mutate(|app| {
-            let _ = app.revisit_outlook(id, item_index, feeling, owner_words);
-        });
+    ) -> bool {
+        self.mutate(|app| app.revisit_outlook(id, item_index, feeling, owner_words))
     }
 
     pub(crate) fn submit_personal_review(
@@ -1054,11 +1050,10 @@ impl AppStore {
         draft_facts: Option<String>,
         owner_reflection: Option<String>,
         status: Option<PersonalReviewStatusView>,
-    ) {
+    ) -> bool {
         self.mutate(|app| {
-            let _ =
-                app.submit_personal_review(id, kind, period, draft_facts, owner_reflection, status);
-        });
+            app.submit_personal_review(id, kind, period, draft_facts, owner_reflection, status)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1071,10 +1066,8 @@ impl AppStore {
         detail: String,
         status: Option<SelfItemStatusView>,
         owner_words: Option<String>,
-    ) {
-        self.mutate(|app| {
-            let _ = app.save_self_item(id, kind, polarity, title, detail, status, owner_words);
-        });
+    ) -> bool {
+        self.mutate(|app| app.save_self_item(id, kind, polarity, title, detail, status, owner_words))
     }
 
     pub(crate) fn record_noticing(
@@ -1084,10 +1077,10 @@ impl AppStore {
         prompted: bool,
         owner_words: Option<String>,
         ref_note: Option<String>,
-    ) {
+    ) -> bool {
         self.mutate(|app| {
-            let _ = app.record_noticing(self_item_id, first_by_owner, prompted, owner_words, ref_note);
-        });
+            app.record_noticing(self_item_id, first_by_owner, prompted, owner_words, ref_note)
+        })
     }
 
     pub(crate) fn add_life_note(
@@ -1096,10 +1089,8 @@ impl AppStore {
         domain: Option<LearningDomainView>,
         surface: Option<String>,
         matter_id: Option<String>,
-    ) {
-        self.mutate(|app| {
-            let _ = app.add_life_note(text, domain, surface, matter_id);
-        });
+    ) -> bool {
+        self.mutate(|app| app.add_life_note(text, domain, surface, matter_id))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1112,15 +1103,19 @@ impl AppStore {
         energy_level: Option<u8>,
         steps: Option<u32>,
         note: Option<String>,
-    ) {
+    ) -> bool {
         self.mutate(|app| {
-            let _ =
-                app.add_body_entry(date, kind, summary, sleep_minutes, energy_level, steps, note);
-        });
+            app.add_body_entry(date, kind, summary, sleep_minutes, energy_level, steps, note)
+        })
     }
 
-    /// Opens the global 随手记 sheet with an empty field.
+    /// Opens the global 随手记 sheet with an empty field (ignored while unpaired; closes ⌘K so
+    /// focus never collides underneath the modal backdrop).
     pub(crate) fn open_quick_note(self) {
+        if self.read_untracked(|app| app.is_unpaired()) {
+            return;
+        }
+        self.mutate(DesktopAppState::close_command_palette);
         self.quick_note_draft.set(String::new());
         self.quick_note_open.set(true);
     }
@@ -1131,12 +1126,16 @@ impl AppStore {
         self.quick_note_open.set(false);
     }
 
-    /// Sends the draft as a desktop 随手记, then clears and closes; a blank draft only closes.
+    /// Sends the draft as a desktop 随手记, then clears and closes only when accepted; a blank
+    /// draft simply closes.
     pub(crate) fn submit_quick_note(self) {
         let text = self.quick_note_draft.get_untracked().trim().to_owned();
-        self.close_quick_note();
-        if !text.is_empty() {
-            self.add_life_note(text, None, Some("desktop".into()), None);
+        if text.is_empty() {
+            self.close_quick_note();
+            return;
+        }
+        if self.add_life_note(text, None, Some("desktop".into()), None) {
+            self.close_quick_note();
         }
     }
 
@@ -1154,6 +1153,7 @@ impl AppStore {
     // ---------------------------------------------------------------- ⌘K command palette & toast
 
     pub(crate) fn open_command_palette(self) {
+        self.close_quick_note();
         self.mutate(DesktopAppState::open_command_palette);
     }
 
@@ -1168,6 +1168,9 @@ impl AppStore {
     }
 
     pub(crate) fn toggle_command_palette(self) {
+        if !self.read_untracked(|app| app.command_palette_open) {
+            self.close_quick_note();
+        }
         self.mutate(DesktopAppState::toggle_command_palette);
     }
 
@@ -1799,6 +1802,7 @@ impl AppStore {
     }
 
     pub(crate) fn submit_pairing_link(self) {
+        self.close_quick_note();
         self.mutate(|app| {
             let _ = app.submit_pairing_link();
         });
@@ -1813,6 +1817,7 @@ impl AppStore {
     }
 
     pub(crate) fn unpair_current_hub(self) {
+        self.close_quick_note();
         self.mutate(DesktopAppState::unpair_current_hub);
     }
 

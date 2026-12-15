@@ -780,7 +780,7 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                             "随手记",
                             "随手记（⌘⇧N）",
                             move || store.quick_note_open.get(),
-                            || false,
+                            move || store.read(|app| app.is_unpaired()),
                             move || store.open_quick_note(),
                         )),
                 )
