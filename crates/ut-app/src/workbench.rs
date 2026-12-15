@@ -1150,6 +1150,91 @@ fn create_project_modal_overlay(store: AppStore) -> impl IntoElement {
 
 /// Floating single-slot toast. It sits just under the top bar, clear of every bottom composer and
 /// sticky footer (dossier `开线程跟进`, outbox send), and clears itself (`ToastNotice::expires_at`).
+/// The global 3-second `随手记` sheet (`⌘⇧N`): one focused line, Enter / `⌘Enter` keeps it,
+/// `Esc` drops it. Either way the field is emptied before the sheet goes.
+fn quick_note_overlay(store: AppStore) -> impl IntoElement {
+    let input_ref = element_ref();
+    nsh_core::element::after_render(move || input_ref.focus());
+    view()
+        .test_id("quick-note-modal")
+        .absolute()
+        .inset(px(0.0))
+        .z_index(46)
+        .items_center()
+        .pt(px(120.0))
+        .px_4()
+        .child(
+            view()
+                .test_id("quick-note-backdrop")
+                .absolute()
+                .inset(px(0.0))
+                .bg(ui::backdrop_color)
+                .role(AccessibilityRole::Button)
+                .label("关闭随手记")
+                .on_press(move || store.close_quick_note()),
+        )
+        .child(
+            view()
+                .test_id("quick-note-card")
+                .w_full()
+                .max_w(px(520.0))
+                .gap_3()
+                .p_4()
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(ui::border_color)
+                .bg(ui::surface_bg)
+                .shadow_lg()
+                .on_press(|| {})
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            text("随手记")
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ui::fg),
+                        )
+                        .child(
+                            text("Enter 记下 · Esc 关闭")
+                                .text_xs()
+                                .text_color(ui::muted_fg),
+                        ),
+                )
+                .child(focused_ime_input_field(
+                    "quick-note-input",
+                    "记一句，只进你的个人时间线…",
+                    input_ref,
+                    || false,
+                    move || store.quick_note_draft.get(),
+                    move |v| store.quick_note_draft.set(v.to_owned()),
+                    move |_| store.submit_quick_note(),
+                ))
+                .child(
+                    view()
+                        .flex_row()
+                        .justify_end()
+                        .gap_2()
+                        .child(quiet_button(
+                            "quick-note-cancel",
+                            "取消",
+                            || false,
+                            || false,
+                            move || store.close_quick_note(),
+                        ))
+                        .child(action_button(
+                            "quick-note-submit",
+                            "记下",
+                            true,
+                            move || store.quick_note_draft.with(|d| d.trim().is_empty()),
+                            move || store.submit_quick_note(),
+                        )),
+                ),
+        )
+}
+
 fn toast_overlay(store: AppStore) -> impl IntoElement {
     view()
         .test_id("toast-banner")
@@ -1332,8 +1417,23 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
         },
         move |_| store.toggle_terminal(),
     );
+    // `⌘⇧N` (`Ctrl+Shift+N`): the 3-second 随手记 sheet, from anywhere.
+    on_key_with(
+        "mod+shift+n",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| {
+            if store.quick_note_open.get_untracked() {
+                store.close_quick_note();
+            } else {
+                store.open_quick_note();
+            }
+        },
+    );
     // `⌘Enter` (`Ctrl+Enter`) sends from whichever composer has the focus; in `⌘Enter 发送` mode
-    // plain Enter is the field's line break.
+    // plain Enter is the field's line break. The 随手记 sheet sits over everything, so it wins.
     on_key_with(
         "mod+enter",
         KeyOptions {
@@ -1341,7 +1441,11 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
             ..Default::default()
         },
         move |_| {
-            let _ = ui::composer::submit_focused_field();
+            if store.quick_note_open.get_untracked() {
+                store.submit_quick_note();
+            } else {
+                let _ = ui::composer::submit_focused_field();
+            }
         },
     );
     on_key_with(
@@ -1363,7 +1467,9 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
                         matches!(app.route, DesktopRoute::Settings(_)),
                     )
                 });
-            if cmdk_open {
+            if store.quick_note_open.get_untracked() {
+                store.close_quick_note();
+            } else if cmdk_open {
                 store.escape_command_palette();
             } else if create_open {
                 store.close_create_project_modal();
@@ -1425,6 +1531,10 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
         .child(when(
             move || store.read(|app| app.command_palette_open),
             move || command_palette_overlay(store),
+        ))
+        .child(when(
+            move || store.quick_note_open.get(),
+            move || quick_note_overlay(store),
         ))
         .child(when(
             move || store.read(|app| app.toast.is_some()),
