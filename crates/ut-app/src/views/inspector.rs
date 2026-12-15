@@ -1,6 +1,6 @@
 //! On-demand right-hand contextual `活页` (Inspector) pane (12 §5.1, D26).
 //!
-//! Five modes sharing a quiet hairline frame with `½` (55%) / `⅔` (70%) width presets and close:
+//! Six modes sharing a quiet hairline frame with `½` (55%) / `⅔` (70%) width presets and close:
 //! 1. `InspectorState::Outbox(outbox_id)` — letter-sheet draft editor, Feishu structured card
 //!    preview, inline AI draft revision, live sha256 lock, and sticky bottom one-click send bar.
 //! 2. `InspectorState::Approval(approval_id)` — approval / ask / glance / review cards with full
@@ -10,22 +10,26 @@
 //! 4. `InspectorState::Event(event)` — read-only evidence card for a timeline / unassigned event
 //!    (quote, source, jump to thread / outbox, follow up in a new thread).
 //! 5. `InspectorState::KbHit(hit)` — read-only quote card for a `⌘K` `ut-kb` search hit.
+//! 6. `InspectorState::ProjectView { .. }` — a project's declared `html_file` page (directory-jailed
+//!    `ut-artifact://` WebView) or `loopback_app` (plain loopback-only WebView, health-gated), with
+//!    an extra `全宽` width preset.
 
 use nsh_core::prelude::*;
 use ut_client::app_state::{
     DesktopAppState, INSPECTOR_MIN_WIDTH, InspectorState, InspectorWidthPreset, ThreadArtifactTab,
-    agent_spec_label, civil_from_days, event_distinct_summary, event_headline, format_channel,
-    format_clock, format_event_category, format_event_source, format_identity, format_kb_engine,
-    format_kb_freshness, format_kb_updated_at, format_outbox_status, format_role_binding,
-    format_thread_status, local_day, outbox_mentions_attachment,
+    agent_spec_label, civil_from_days, clamp_inspector_width, event_distinct_summary,
+    event_headline, format_channel, format_clock, format_event_category, format_event_source,
+    format_identity, format_kb_engine, format_kb_freshness, format_kb_updated_at,
+    format_outbox_status, format_role_binding, format_thread_status, local_day,
+    outbox_mentions_attachment,
 };
 use ut_client::diff_parser::ParsedFileDiff;
 use ut_client::workbench::DiffViewMode;
-use ut_protocol::api::types::{ApprovalId, LaneId, OutboxId, ProjectId};
+use ut_protocol::api::types::{ActionId, ApprovalId, LaneId, OutboxId, ProjectId};
 use ut_protocol::api::views::{
     ChannelKind, FeishuCardAction, FeishuCardField, FeishuCardSpec, Identity, KbHitView,
-    OutboxStatus, PreflightCheck, ProgressView, ProjectEventCategory, ProjectEventView,
-    ThreadStatus,
+    OutboxRevisionView, OutboxStatus, OutboxView, PreflightCheck, ProgressView,
+    ProjectEventCategory, ProjectEventView, ProjectView, ProjectViewKind, ThreadStatus,
 };
 
 use crate::store::AppStore;
@@ -255,6 +259,7 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
     let id_offline = outbox_id.clone();
     let id_inflight = outbox_id.clone();
     let id_failed = outbox_id.clone();
+    let id_revisions = outbox_id.clone();
 
     let is_stale = computed(move || store.read(|app| app.outbox_is_stale(&id_stale)));
     let has_unsaved = computed(move || store.read(|app| app.outbox_has_unsaved_edits(&id_dirty)));
@@ -340,7 +345,9 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
     let is_busy = computed(move || {
         ob_memo.with(|opt| {
             let Some(o) = opt else { return false };
-            let Some(aid) = o.approval_id.as_ref() else { return false };
+            let Some(aid) = o.approval_id.as_ref() else {
+                return false;
+            };
             store.read(|app| app.is_one_click_send_busy(&o.id, aid))
         })
     });
@@ -398,6 +405,7 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                 let id_reject = id_reject.clone();
                 let id_retry = id_retry.clone();
                 let id_retry_dis = id_retry_dis.clone();
+                let id_revisions = id_revisions.clone();
 
                 view()
                     .flex_1()
@@ -755,6 +763,13 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                 ),
                                         ),
                                 )
+                                // Revision history + one-click restore (Issue #464)
+                                .child(outbox_revisions_section(
+                                    store,
+                                    id_revisions,
+                                    ob_memo,
+                                    has_unsaved,
+                                ))
                                 // Inline AI revision bar
                                 .child(when(supports_ai, move || {
                                     let av = id_ai_val.clone();
@@ -1193,6 +1208,222 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                     )
             },
         ))
+}
+
+// ---------------------------------------------------------------- Outbox revision history (Issue #464)
+
+/// Who wrote a revision, in plain words (`outbox_revisions.by_kind`).
+fn revision_editor_label(by_kind: &str) -> &'static str {
+    match by_kind {
+        "owner" => "我",
+        "agent" => "AI",
+        "patrol" => "AI 巡检",
+        _ => "系统",
+    }
+}
+
+fn format_age(now: i64, ts: i64) -> String {
+    let minutes = now.saturating_sub(ts).max(0) / 60_000;
+    match minutes {
+        0 => "刚刚".to_owned(),
+        1..60 => format!("{minutes} 分钟前"),
+        60..1440 => format!("{} 小时前", minutes / 60),
+        _ => format!("{} 天前", minutes / 1440),
+    }
+}
+
+/// First non-empty line of a revision, trimmed to a calm one-line preview.
+fn revision_preview(text: &str) -> String {
+    const MAX: usize = 60;
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("（空）");
+    if line.chars().count() > MAX {
+        format!("{}…", line.chars().take(MAX).collect::<String>())
+    } else {
+        line.to_owned()
+    }
+}
+
+/// Statuses whose draft can still be rewritten, so an older revision may be restored over it.
+const fn revision_restorable(status: OutboxStatus) -> bool {
+    matches!(
+        status,
+        OutboxStatus::QueuedUnsent
+            | OutboxStatus::Approved
+            | OutboxStatus::Failed
+            | OutboxStatus::AwaitingAuth
+    )
+}
+
+/// `修订历史（N 版）`: newest-first snapshots of the draft; restoring one writes it back as a new
+/// version (new hash, prior approval voided), never in place.
+fn outbox_revisions_section(
+    store: AppStore,
+    outbox_id: OutboxId,
+    ob_memo: Memo<Option<OutboxView>>,
+    has_unsaved: Memo<bool>,
+) -> impl IntoElement {
+    let revisions = computed(move || {
+        ob_memo.with(|o| o.as_ref().map(|o| o.revisions.clone()).unwrap_or_default())
+    });
+    let current = computed(move || ob_memo.with(|o| o.as_ref().map_or(0, |o| o.draft_version)));
+    let restorable = computed(move || {
+        ob_memo.with(|o| o.as_ref().is_some_and(|o| revision_restorable(o.status)))
+    });
+    // `None` follows the default: open once there is more than one version.
+    let expanded_choice = signal::<Option<bool>>(None);
+    let expanded = computed(move || {
+        expanded_choice
+            .get()
+            .unwrap_or_else(|| revisions.with(|r| r.len() > 1))
+    });
+
+    when(
+        move || revisions.with(|r| !r.is_empty()),
+        move || {
+            let outbox_id = outbox_id.clone();
+            view()
+                .test_id("outbox-revisions")
+                .gap_1p5()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(section_label(move || {
+                            revisions.with(|r| {
+                                SharedString::from(format!("修订历史（{} 版）", r.len()))
+                            })
+                        }))
+                        .child(quiet_button(
+                            "outbox-revisions-toggle",
+                            move || SharedString::from(if expanded.get() { "收起" } else { "展开" }),
+                            || false,
+                            || false,
+                            move || expanded_choice.set(Some(!expanded.get_untracked())),
+                        )),
+                )
+                .child(when(
+                    move || expanded.get(),
+                    move || {
+                        let outbox_id = outbox_id.clone();
+                        view()
+                            .gap_1p5()
+                            .child(
+                                view()
+                                    .rounded(ui::radius)
+                                    .border_1()
+                                    .border_color(ui::border_color)
+                                    .overflow_hidden()
+                                    .child(each(
+                                        revisions,
+                                        |r: &OutboxRevisionView| r.draft_version,
+                                        move |rev, _| {
+                                            let version = rev.get_untracked().draft_version;
+                                            let restore_id = outbox_id.clone();
+                                            let is_current =
+                                                move || rev.with(|r| r.draft_version == current.get());
+                                            view()
+                                                .test_id(&format!("outbox-rev-{version}"))
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2()
+                                                .px_3()
+                                                .py_2()
+                                                .border_b_1()
+                                                .border_color(ui::border_color)
+                                                .child(pill_badge(
+                                                    move || {
+                                                        rev.with(|r| {
+                                                            SharedString::from(
+                                                                if r.draft_version == current.get() {
+                                                                    format!("v{} · 当前", r.draft_version)
+                                                                } else {
+                                                                    format!("v{}", r.draft_version)
+                                                                },
+                                                            )
+                                                        })
+                                                    },
+                                                    false,
+                                                ))
+                                                .child(
+                                                    view()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .gap_0p5()
+                                                        .child(
+                                                            text(move || {
+                                                                let now = store.read(|app| app.timeline_now_ms());
+                                                                rev.with(|r| {
+                                                                    SharedString::from(format!(
+                                                                        "{} · {}",
+                                                                        revision_editor_label(&r.by_kind),
+                                                                        format_age(now, r.ts)
+                                                                    ))
+                                                                })
+                                                            })
+                                                            .text_xs()
+                                                            .tabular_nums()
+                                                            .text_color(ui::muted_fg),
+                                                        )
+                                                        .child(
+                                                            text(move || {
+                                                                rev.with(|r| {
+                                                                    SharedString::from(revision_preview(&r.text))
+                                                                })
+                                                            })
+                                                            .test_id(&format!("outbox-rev-preview-{version}"))
+                                                            .text_xs()
+                                                            .number_of_lines(1)
+                                                            .text_color(ui::fg),
+                                                        ),
+                                                )
+                                                .child(when(
+                                                    move || !is_current() && restorable.get(),
+                                                    move || {
+                                                        let restore_id = restore_id.clone();
+                                                        quiet_button(
+                                                            &format!("outbox-restore-rev-{version}"),
+                                                            "恢复此版本",
+                                                            || false,
+                                                            move || {
+                                                                has_unsaved.get()
+                                                                    || store.read(|app| app.is_unpaired())
+                                                            },
+                                                            move || {
+                                                                store.restore_outbox_revision(
+                                                                    restore_id.clone(),
+                                                                    version,
+                                                                );
+                                                            },
+                                                        )
+                                                    },
+                                                ))
+                                        },
+                                    )),
+                            )
+                            .child(when(
+                                move || restorable.get(),
+                                move || {
+                                    text(move || {
+                                        SharedString::from(if has_unsaved.get() {
+                                            "有未保存的手改，先保存后再恢复历史版本。"
+                                        } else {
+                                            "恢复历史版本会生成新版草稿并作废旧审批，需重新确认后发送。"
+                                        })
+                                    })
+                                    .test_id("outbox-revisions-note")
+                                    .text_xs()
+                                    .text_color(ui::muted_fg)
+                                },
+                            ))
+                    },
+                ))
+        },
+    )
 }
 
 // ---------------------------------------------------------------- Mode 3: Thread artifacts (HTML / Diff / Progress)
@@ -2111,6 +2342,500 @@ fn kb_hit_inspector_body(store: AppStore, hit: ReadSignal<KbHitView>) -> impl In
     )
 }
 
+// ---------------------------------------------------------------- Mode 6: Declared project view (Issue #464)
+
+/// What a view's `refresh_action` / `start_action` id names in its project.
+#[derive(Clone, PartialEq)]
+enum ViewTrigger {
+    Action(ActionId),
+    Automation(String),
+}
+
+fn resolve_view_trigger(project: &ProjectView, id: Option<&str>) -> Option<ViewTrigger> {
+    let id = id?;
+    if project.actions.iter().any(|a| a.id.0 == id) {
+        Some(ViewTrigger::Action(ActionId::from(id)))
+    } else if project.automations.iter().any(|a| a.id == id) {
+        Some(ViewTrigger::Automation(id.to_owned()))
+    } else {
+        None
+    }
+}
+
+/// Runs a view's trigger through the same paths as the dossier buttons, so `confirm: true` actions
+/// still raise the dossier's confirmation banner.
+fn fire_view_trigger(store: AppStore, project_id: ProjectId, trigger: ViewTrigger) {
+    match trigger {
+        ViewTrigger::Action(action) => store.request_action(project_id, action),
+        ViewTrigger::Automation(id) => store.run_project_automation(project_id, id),
+    }
+}
+
+/// Plain bordered notice used for the loading / error / offline states of a project view.
+fn view_notice(test_id: &str, title: impl IntoReactive<SharedString>) -> View {
+    view()
+        .test_id(test_id)
+        .p_4()
+        .gap_2()
+        .rounded(ui::radius)
+        .border_1()
+        .border_color(ui::border_color)
+        .bg(ui::card_bg)
+        .child(
+            text(title)
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ui::fg),
+        )
+}
+
+fn project_view_inspector_body(
+    store: AppStore,
+    project_id: ProjectId,
+    view_id: String,
+) -> impl IntoElement {
+    let (pid_e, vid_e) = (project_id.clone(), view_id.clone());
+    let entry = computed(move || {
+        store.read(|app| {
+            app.session
+                .store
+                .projects
+                .get(&pid_e)
+                .and_then(|p| p.views.iter().find(|v| v.id == vid_e).cloned())
+        })
+    });
+    let pid_t = project_id.clone();
+    let triggers = computed(move || {
+        store.read(|app| {
+            let Some(p) = app.session.store.projects.get(&pid_t) else {
+                return (None, None);
+            };
+            entry.with(|e| match e {
+                Some(e) => (
+                    resolve_view_trigger(p, e.refresh_action.as_deref()),
+                    resolve_view_trigger(p, e.start_action.as_deref()),
+                ),
+                None => (None, None),
+            })
+        })
+    });
+    let is_html = computed(move || {
+        entry.with(|e| {
+            e.as_ref()
+                .is_some_and(|e| e.kind == ProjectViewKind::HtmlFile)
+        })
+    });
+    let is_loopback = computed(move || {
+        entry.with(|e| {
+            e.as_ref()
+                .is_some_and(|e| e.kind == ProjectViewKind::LoopbackApp)
+        })
+    });
+
+    // HTML file state (only meaningful while this view is the open one).
+    let (pid_c, vid_c) = (project_id.clone(), view_id.clone());
+    let content = computed(move || {
+        store.read(|app| {
+            app.project_view_content
+                .as_ref()
+                .filter(|c| c.project_id == pid_c && c.view_id == vid_c)
+                .cloned()
+        })
+    });
+    let html_loading = computed(move || store.read(|app| app.project_view_loading));
+    let html_error = computed(move || store.read(|app| app.project_view_error.clone()));
+
+    // Loopback health state.
+    let key_h = (project_id.clone(), view_id.clone());
+    let key_l = key_h.clone();
+    let health = computed(move || store.read(|app| app.project_view_health.get(&key_h).cloned()));
+    let probing =
+        computed(move || store.read(|app| app.project_view_health_loading.contains(&key_l)));
+
+    let browser_target = computed(move || {
+        entry.with(|e| {
+            let e = e.as_ref()?;
+            match e.kind {
+                ProjectViewKind::HtmlFile => content
+                    .with(|c| c.as_ref().map(|c| c.resolved_path.clone()))
+                    .or_else(|| e.resolved_path.clone())
+                    .filter(|p| ui::webview::is_local_html_path(p)),
+                ProjectViewKind::LoopbackApp => ui::webview::validate_loopback_url(&e.target).ok(),
+            }
+        })
+    });
+
+    let (pid_refresh, vid_refresh) = (project_id.clone(), view_id.clone());
+    let refresh = move || {
+        if is_html.get_untracked() {
+            store.refresh_open_project_view();
+        } else {
+            store.probe_project_view_health(pid_refresh.clone(), vid_refresh.clone());
+        }
+    };
+    let refresh_bar = refresh.clone();
+    let refresh_retry = refresh.clone();
+    let refresh_reprobe = refresh;
+    let pid_regen = project_id.clone();
+    let pid_gen = project_id.clone();
+    let pid_start = project_id;
+
+    let utility_bar = move || {
+        let refresh_bar = refresh_bar.clone();
+        let pid_regen = pid_regen.clone();
+        view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .px_4()
+            .py_2()
+            .border_b_1()
+            .border_color(ui::border_color)
+            .child(
+                view()
+                    .test_id("project-view-heading")
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .min_w(px(0.0))
+                    .child(
+                        text(move || {
+                            entry.with(|e| {
+                                SharedString::from(
+                                    e.as_ref().map(|e| e.title.clone()).unwrap_or_default(),
+                                )
+                            })
+                        })
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .number_of_lines(1)
+                        .text_color(ui::fg),
+                    )
+                    .child(pill_badge(
+                        move || {
+                            SharedString::from(if is_html.get() {
+                                "本地页面"
+                            } else {
+                                "本地应用"
+                            })
+                        },
+                        false,
+                    )),
+            )
+            .child(view().flex_1())
+            .child(quiet_button(
+                "project-view-refresh-btn",
+                "刷新",
+                || false,
+                move || {
+                    if is_html.get() {
+                        html_loading.get()
+                    } else {
+                        probing.get()
+                    }
+                },
+                refresh_bar,
+            ))
+            .child(when(
+                move || is_html.get() && triggers.with(|t| t.0.is_some()),
+                move || {
+                    let pid = pid_regen.clone();
+                    quiet_button(
+                        "project-view-regenerate-btn",
+                        "重新生成",
+                        || false,
+                        move || store.read(|app| app.is_unpaired()),
+                        move || {
+                            if let Some(t) = triggers.with_untracked(|t| t.0.clone()) {
+                                fire_view_trigger(store, pid.clone(), t);
+                            }
+                        },
+                    )
+                },
+            ))
+            .child(action_button(
+                "project-view-browser-btn",
+                "系统浏览器打开",
+                false,
+                move || browser_target.with(Option::is_none),
+                move || {
+                    if let Some(target) = browser_target.get_untracked() {
+                        store.open_html_in_browser(target);
+                    }
+                },
+            ))
+    };
+
+    let html_area = move || {
+        let gen_pid = pid_gen.clone();
+        let retry = refresh_retry.clone();
+        view()
+            .flex_1()
+            .min_h(px(0.0))
+            .gap_2()
+            // Loaded: WebView keyed by path + digest so a regenerated file remounts fresh.
+            .child(when(
+                move || content.with(Option::is_some) && html_error.with(Option::is_none),
+                move || {
+                    let pages = computed(move || {
+                        content.with(|c| {
+                            c.as_ref()
+                                .map(|c| {
+                                    vec![(
+                                        c.resolved_path.clone(),
+                                        c.sha256.clone(),
+                                        c.mtime_ms.unwrap_or_default(),
+                                    )]
+                                })
+                                .unwrap_or_default()
+                        })
+                    });
+                    view()
+                        .flex_1()
+                        .min_h(px(280.0))
+                        .gap_1p5()
+                        .child(each(
+                            pages,
+                            |(p, sha, mtime): &(String, String, i64)| format!("{p}#{sha}#{mtime}"),
+                            move |page, _| {
+                                let (path, _, mtime) = page.get_untracked();
+                                html_artifact_webview_for_path(
+                                    (!path.is_empty()).then_some(path),
+                                    u64::try_from(mtime).ok(),
+                                    move || {
+                                        content.with(|c| {
+                                            c.as_ref().map(|c| c.html.clone()).unwrap_or_default()
+                                        })
+                                    },
+                                )
+                            },
+                        ))
+                        .child(
+                            text(move || {
+                                let offset = store.read(|app| app.timeline_utc_offset_minutes);
+                                content.with(|c| {
+                                    let Some(c) = c else {
+                                        return SharedString::default();
+                                    };
+                                    let sha: String = c.sha256.chars().take(12).collect();
+                                    SharedString::from(match c.mtime_ms {
+                                        Some(ts) => format!(
+                                            "更新于 {} · 校验 {sha}",
+                                            format_clock(ts, offset)
+                                        ),
+                                        None => format!("校验 {sha}"),
+                                    })
+                                })
+                            })
+                            .test_id("project-view-meta")
+                            .text_xs()
+                            .tabular_nums()
+                            .text_color(ui::muted_fg),
+                        )
+                },
+            ))
+            .child(when(
+                move || {
+                    content.with(Option::is_none)
+                        && html_error.with(Option::is_none)
+                        && html_loading.get()
+                },
+                || view_notice("project-view-loading", "正在读取页面…"),
+            ))
+            .child(when(
+                move || html_error.with(Option::is_some) && !html_loading.get(),
+                move || {
+                    let gen_pid = gen_pid.clone();
+                    let retry = retry.clone();
+                    view_notice("project-view-error", "暂时无法显示这个页面")
+                        .child(
+                            text(move || SharedString::from(html_error.get().unwrap_or_default()))
+                                .test_id("project-view-error-text")
+                                .text_xs()
+                                .text_color(ui::muted_fg),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .gap_2()
+                                .child(action_button(
+                                    "project-view-retry-btn",
+                                    "重试",
+                                    false,
+                                    || false,
+                                    retry,
+                                ))
+                                .child(when(
+                                    move || triggers.with(|t| t.0.is_some()),
+                                    move || {
+                                        let pid = gen_pid.clone();
+                                        action_button(
+                                            "project-view-generate-btn",
+                                            "立即生成",
+                                            true,
+                                            move || store.read(|app| app.is_unpaired()),
+                                            move || {
+                                                if let Some(t) =
+                                                    triggers.with_untracked(|t| t.0.clone())
+                                                {
+                                                    fire_view_trigger(store, pid.clone(), t);
+                                                }
+                                            },
+                                        )
+                                    },
+                                )),
+                        )
+                },
+            ))
+    };
+
+    let loopback_area = move || {
+        let start_pid = pid_start.clone();
+        let reprobe = refresh_reprobe.clone();
+        let online = computed(move || health.with(|h| h.as_ref().is_some_and(|h| h.online)));
+        view()
+            .flex_1()
+            .min_h(px(0.0))
+            .gap_2()
+            .child(when(
+                move || probing.get() && health.with(Option::is_none),
+                || view_notice("project-view-probing", "正在检测本地服务…"),
+            ))
+            .child(when(
+                move || online.get(),
+                move || {
+                    let urls = computed(move || {
+                        entry.with(|e| {
+                            e.as_ref()
+                                .map(|e| vec![e.target.clone()])
+                                .unwrap_or_default()
+                        })
+                    });
+                    view()
+                        .flex_1()
+                        .min_h(px(280.0))
+                        .gap_1p5()
+                        .child(
+                            view()
+                                .test_id("project-view-online")
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(status_dot(ui::status_online_color))
+                                .child(
+                                    text(move || {
+                                        health.with(|h| {
+                                            SharedString::from(
+                                                match h.as_ref().and_then(|h| h.status_code) {
+                                                    Some(code) => {
+                                                        format!("本地服务在线 · HTTP {code}")
+                                                    }
+                                                    None => "本地服务在线".to_owned(),
+                                                },
+                                            )
+                                        })
+                                    })
+                                    .text_xs()
+                                    .text_color(ui::muted_fg),
+                                ),
+                        )
+                        .child(each(urls, String::clone, |url, _| {
+                            ui::webview::loopback_app_webview(url.get_untracked())
+                        }))
+                },
+            ))
+            .child(when(
+                move || !online.get() && !(probing.get() && health.with(Option::is_none)),
+                move || {
+                    let start_pid = start_pid.clone();
+                    let reprobe = reprobe.clone();
+                    view_notice("project-view-offline", move || {
+                        SharedString::from(if health.with(Option::is_some) {
+                            "本地服务未启动"
+                        } else {
+                            "尚未检测本地服务"
+                        })
+                    })
+                    .child(
+                        text(move || {
+                            health.with(|h| {
+                                SharedString::from(
+                                    h.as_ref()
+                                        .and_then(|h| h.detail.clone())
+                                        .unwrap_or_else(|| "没有收到本地服务的响应".to_owned()),
+                                )
+                            })
+                        })
+                        .test_id("project-view-offline-detail")
+                        .text_xs()
+                        .text_color(ui::muted_fg),
+                    )
+                    .child(
+                        text("本地回环服务仅在运行该服务的节点本机可访问")
+                            .text_xs()
+                            .text_color(ui::muted_fg),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .gap_2()
+                            .child(when(
+                                move || triggers.with(|t| t.1.is_some()),
+                                move || {
+                                    let pid = start_pid.clone();
+                                    action_button(
+                                        "project-view-start-btn",
+                                        "启动服务",
+                                        true,
+                                        move || store.read(|app| app.is_unpaired()),
+                                        move || {
+                                            if let Some(t) =
+                                                triggers.with_untracked(|t| t.1.clone())
+                                            {
+                                                fire_view_trigger(store, pid.clone(), t);
+                                            }
+                                        },
+                                    )
+                                },
+                            ))
+                            .child(action_button(
+                                "project-view-reprobe-btn",
+                                "重新检测",
+                                false,
+                                move || probing.get(),
+                                reprobe,
+                            )),
+                    )
+                },
+            ))
+    };
+
+    view()
+        .test_id("inspector-project-view")
+        .flex_1()
+        .min_h(px(0.0))
+        .child(when(
+            move || entry.with(Option::is_none),
+            || empty_state("这个项目视图已不在项目配置中"),
+        ))
+        .child(when(
+            move || entry.with(Option::is_some),
+            move || {
+                let html_area = html_area.clone();
+                let loopback_area = loopback_area.clone();
+                view().flex_1().min_h(px(0.0)).child(utility_bar()).child(
+                    view()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .p_4()
+                        .child(when(move || is_html.get(), html_area))
+                        .child(when(move || is_loopback.get(), loopback_area)),
+                )
+            },
+        ))
+}
+
 // ---------------------------------------------------------------- Root Inspector Panel
 
 /// Renders the right-hand contextual `活页` pane when `app.inspector.is_some()`.
@@ -2150,6 +2875,24 @@ fn inspector_panel_inner(store: AppStore, mobile: bool) -> impl IntoElement {
         store.read(|app| match &app.inspector {
             Some(InspectorState::KbHit(hit)) => vec![hit.clone()],
             _ => Vec::new(),
+        })
+    });
+    let project_view_slot = computed(move || {
+        store.read(|app| match &app.inspector {
+            Some(InspectorState::ProjectView {
+                project_id,
+                view_id,
+            }) => vec![(project_id.clone(), view_id.clone())],
+            _ => Vec::new(),
+        })
+    });
+    let is_project_view = computed(move || project_view_slot.with(|s| !s.is_empty()));
+    // `全宽`: the widest a dragged `活页` may go (`INSPECTOR_MAX_FRACTION` of the stage).
+    let full_selected = computed(move || {
+        let stage = store.stage_width.get();
+        store.read(|app| {
+            app.inspector_custom_width
+                .is_some_and(|w| stage > 0.0 && w >= clamp_inspector_width(f32::MAX, stage) - 0.5)
         })
     });
 
@@ -2238,7 +2981,10 @@ fn inspector_panel_inner(store: AppStore, mobile: bool) -> impl IntoElement {
                                     Some(InspectorState::KbHit(_)) => {
                                         SharedString::from("知识库 · 只读")
                                     }
-                                    Some(InspectorState::ProjectView { project_id, view_id }) => {
+                                    Some(InspectorState::ProjectView {
+                                        project_id,
+                                        view_id,
+                                    }) => {
                                         let label = app
                                             .session
                                             .store
@@ -2316,6 +3062,18 @@ fn inspector_panel_inner(store: AppStore, mobile: bool) -> impl IntoElement {
                                             );
                                         },
                                     ))
+                                    .child(when(
+                                        move || is_project_view.get(),
+                                        move || {
+                                            quiet_button(
+                                                "inspector-width-full",
+                                                "全宽",
+                                                move || full_selected.get(),
+                                                || false,
+                                                move || store.set_inspector_custom_width(f32::MAX),
+                                            )
+                                        },
+                                    ))
                             },
                         ))
                         .child(when(
@@ -2368,6 +3126,15 @@ fn inspector_panel_inner(store: AppStore, mobile: bool) -> impl IntoElement {
             |hit: &KbHitView| format!("{}#{}", hit.artifact_id, hit.heading),
             move |hit_sig, _| kb_hit_inspector_body(store, hit_sig),
         ))
+        // Mode 6: Declared project view (keyed by project + view id)
+        .child(each(
+            project_view_slot,
+            |(p, v): &(ProjectId, String)| format!("{}#{v}", p.0),
+            move |slot, _| {
+                let (project_id, view_id) = slot.get_untracked();
+                project_view_inspector_body(store, project_id, view_id)
+            },
+        ))
 }
 
 #[cfg(test)]
@@ -2376,6 +3143,7 @@ mod tests {
     use nsh_core::element::desktop::window as app_window;
     use nsh_engine::{EngineConfig, Points, Root, Size};
     use nsh_testing::Headless;
+    use ut_protocol::api::views::ProjectViewHealthView;
 
     #[component]
     fn DeferredOutbox() -> impl IntoElement {
@@ -2405,6 +3173,197 @@ mod tests {
                     },
                 ))
         })
+    }
+
+    const HARBOR: &str = "proj-harbor-roster";
+
+    fn harbor_view(state: &mut DesktopAppState, view_id: &str) -> ProjectId {
+        let pid = ProjectId::from(HARBOR);
+        state.inspector = Some(InspectorState::ProjectView {
+            project_id: pid.clone(),
+            view_id: view_id.to_owned(),
+        });
+        pid
+    }
+
+    fn offline_health(pid: &ProjectId, view_id: &str) -> ProjectViewHealthView {
+        ProjectViewHealthView {
+            project_id: pid.clone(),
+            view_id: view_id.to_owned(),
+            url: "http://127.0.0.1:18765".to_owned(),
+            online: false,
+            status_code: None,
+            detail: Some("连接被拒绝（演示）".to_owned()),
+            checked_at: 0,
+        }
+    }
+
+    /// A `loopback_app` whose last probe found it down.
+    #[component]
+    fn OfflineLoopbackView() -> impl IntoElement {
+        app_window().id("main").title("UnTread").content(|| {
+            let mut state = DesktopAppState::new_connected_demo();
+            let pid = harbor_view(&mut state, "ops_console");
+            state.project_view_health.insert(
+                (pid.clone(), "ops_console".to_owned()),
+                offline_health(&pid, "ops_console"),
+            );
+            view()
+                .flex_1()
+                .child(inspector_panel_mobile(AppStore::from_state(state)))
+        })
+    }
+
+    /// A `loopback_app` whose declared target is not a loopback address.
+    #[component]
+    fn RemoteTargetView() -> impl IntoElement {
+        app_window().id("main").title("UnTread").content(|| {
+            let mut state = DesktopAppState::new_connected_demo();
+            let pid = harbor_view(&mut state, "ops_console");
+            if let Some(v) = state
+                .session
+                .store
+                .projects
+                .get_mut(&pid)
+                .and_then(|p| p.views.iter_mut().find(|v| v.id == "ops_console"))
+            {
+                v.target = "http://example.com:18765".to_owned();
+            }
+            let mut health = offline_health(&pid, "ops_console");
+            health.online = true;
+            health.status_code = Some(200);
+            state
+                .project_view_health
+                .insert((pid, "ops_console".to_owned()), health);
+            view()
+                .flex_1()
+                .child(inspector_panel_mobile(AppStore::from_state(state)))
+        })
+    }
+
+    /// Puts `ob_harbor_vendor_2` at v2 with two revisions in `status`, open in the `活页`.
+    fn outbox_with_history(status: OutboxStatus) -> AppStore {
+        let mut state = DesktopAppState::new_connected_demo();
+        let id = OutboxId::from("ob_harbor_vendor_2");
+        if let Some(ob) = state.session.store.outbox.get_mut(&id) {
+            let v1 = ob.revisions[0].clone();
+            // Same body as v1 so the editor buffer the demo already seeded stays clean.
+            ob.draft_version = 2;
+            ob.status = status;
+            ob.revisions = vec![
+                OutboxRevisionView {
+                    draft_version: 2,
+                    text: ob.text.clone(),
+                    content_hash: "h2".to_owned(),
+                    by_kind: "agent".to_owned(),
+                    ts: v1.ts + 60_000,
+                },
+                v1,
+            ];
+        }
+        state.open_outbox_inspector(id);
+        AppStore::from_state(state)
+    }
+
+    #[component]
+    fn SentOutboxHistory() -> impl IntoElement {
+        app_window().id("main").title("UnTread").content(|| {
+            view()
+                .flex_1()
+                .child(inspector_panel_mobile(outbox_with_history(
+                    OutboxStatus::Sent,
+                )))
+        })
+    }
+
+    #[component]
+    fn AwaitingAuthOutboxHistory() -> impl IntoElement {
+        app_window().id("main").title("UnTread").content(|| {
+            view()
+                .flex_1()
+                .child(inspector_panel_mobile(outbox_with_history(
+                    OutboxStatus::AwaitingAuth,
+                )))
+        })
+    }
+
+    fn start(root: Root) -> Headless {
+        Headless::start(EngineConfig {
+            viewport: Size::new(Points(500.0), Points(820.0)),
+            ..EngineConfig::new(root)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn offline_loopback_offers_start_and_reprobe_then_mounts_when_online() -> Result<(), String> {
+        let mut app = start(Root::of::<OfflineLoopbackView>());
+        app.wait_for("id:project-view-offline >> text:本地服务未启动")?;
+        app.wait_for("text:连接被拒绝（演示）")?;
+        app.wait_for("text:本地回环服务仅在运行该服务的节点本机可访问")?;
+        assert!(app.screen().enabled("id:project-view-start-btn")?);
+        assert!(!app.screen().matches("id:inspector-loopback-webview")?);
+        app.press("id:project-view-start-btn")?;
+        // The demo hub answers the re-probe as online.
+        app.press("id:project-view-reprobe-btn")?;
+        app.wait_for("id:project-view-online")?;
+        app.wait_for("id:inspector-loopback-webview")?;
+        assert!(!app.screen().matches("id:project-view-offline")?);
+        Ok(())
+    }
+
+    #[test]
+    fn non_loopback_target_is_refused_instead_of_mounted() -> Result<(), String> {
+        let mut app = start(Root::of::<RemoteTargetView>());
+        app.wait_for("id:inspector-loopback-refused")?;
+        app.wait_for("text:/^仅允许 127.0.0.1、localhost 或 \\[::1\\]：http:\\/\\/example.com/")?;
+        assert!(!app.screen().matches("id:inspector-loopback-webview")?);
+        assert!(!app.screen().enabled("id:project-view-browser-btn")?);
+        Ok(())
+    }
+
+    #[test]
+    fn sent_outbox_shows_history_without_restore() -> Result<(), String> {
+        let mut app = start(Root::of::<SentOutboxHistory>());
+        app.wait_for("id:outbox-revisions >> text:修订历史（2 版）")?;
+        app.wait_for("id:outbox-rev-2 >> text:v2 · 当前")?;
+        app.wait_for("id:outbox-rev-2 >> text:/^AI · /")?;
+        app.wait_for("id:outbox-rev-1 >> text:v1")?;
+        assert!(!app.screen().matches("id:outbox-restore-rev-1")?);
+        assert!(!app.screen().matches("id:outbox-revisions-note")?);
+        Ok(())
+    }
+
+    #[test]
+    fn awaiting_auth_outbox_can_restore_an_older_revision() -> Result<(), String> {
+        let mut app = start(Root::of::<AwaitingAuthOutboxHistory>());
+        app.wait_for("id:outbox-rev-1")?;
+        assert!(app.screen().enabled("id:outbox-restore-rev-1")?);
+        assert!(!app.screen().matches("id:outbox-restore-rev-2")?);
+        app.wait_for("id:outbox-revisions-note")?;
+        Ok(())
+    }
+
+    #[test]
+    fn revision_helpers_read_plainly() {
+        assert_eq!(revision_editor_label("owner"), "我");
+        assert_eq!(revision_editor_label("agent"), "AI");
+        assert_eq!(revision_editor_label("patrol"), "AI 巡检");
+        assert_eq!(revision_editor_label("hub"), "系统");
+        assert_eq!(format_age(120_000, 0), "2 分钟前");
+        assert_eq!(format_age(0, 10), "刚刚");
+        assert_eq!(revision_preview("\n  第一行  \n第二行"), "第一行");
+        assert_eq!(revision_preview(&"长".repeat(80)).chars().count(), 61);
+        for s in [
+            OutboxStatus::Sent,
+            OutboxStatus::Sending,
+            OutboxStatus::Rejected,
+            OutboxStatus::Invalidated,
+            OutboxStatus::Expired,
+            OutboxStatus::Unknown,
+        ] {
+            assert!(!revision_restorable(s), "{s:?}");
+        }
     }
 
     #[test]
