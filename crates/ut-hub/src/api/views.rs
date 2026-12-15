@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use ut_protocol::api::policy::is_seat_lane;
 use ut_protocol::api::project::{
-    ActionNodeKeyword, ActionNodeSel, ActionRun, ProjectFile, SourceSpec,
+    ActionNodeKeyword, ActionNodeSel, ActionRun, ProjectFile, ProjectViewSpec, SourceSpec,
 };
 use ut_protocol::api::roles::AgentChoice;
 use ut_protocol::api::types::*;
@@ -443,6 +443,28 @@ const OUTBOX_COLS: &str = "id, project_id, origin_lane, origin_kind, origin_labe
     identity, body, meta_json, draft_version, content_hash, status, confirm_required, preflight_json,
     approval_id, attempts, send_by, sent_at, error_json, created_at, updated_at";
 
+fn outbox_revisions_for(c: &Connection, outbox_id: &str) -> rusqlite::Result<Vec<OutboxRevisionView>> {
+    let mut st = c.prepare_cached(
+        "SELECT draft_version, body, content_hash, by_kind, ts
+         FROM outbox_revisions
+         WHERE outbox_id = ?1
+         ORDER BY draft_version DESC
+         LIMIT 20",
+    )?;
+    let rows = st
+        .query_map([outbox_id], |r| {
+            Ok(OutboxRevisionView {
+                draft_version: r.get(0)?,
+                text: r.get(1)?,
+                content_hash: r.get(2)?,
+                by_kind: r.get(3)?,
+                ts: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 fn outbox_row(r: &Row<'_>) -> rusqlite::Result<OutboxView> {
     Ok(OutboxView {
         id: OutboxId(r.get(0)?),
@@ -470,15 +492,21 @@ fn outbox_row(r: &Row<'_>) -> rusqlite::Result<OutboxView> {
         send_by: r.get(17)?,
         sent_at: r.get(18)?,
         error: json(r.get(19)?),
+        revisions: Vec::new(),
         created_at: r.get(20)?,
         updated_at: r.get(21)?,
     })
 }
 
 pub fn outbox(c: &Connection, id: &str) -> rusqlite::Result<Option<OutboxView>> {
-    c.prepare_cached(&format!("SELECT {OUTBOX_COLS} FROM outbox WHERE id = ?1"))?
+    let mut item = c
+        .prepare_cached(&format!("SELECT {OUTBOX_COLS} FROM outbox WHERE id = ?1"))?
         .query_row([id], outbox_row)
-        .optional()
+        .optional()?;
+    if let Some(ref mut v) = item {
+        v.revisions = outbox_revisions_for(c, &v.id.0)?;
+    }
+    Ok(item)
 }
 
 /// Not yet terminal (for `Bootstrap`).
@@ -495,7 +523,7 @@ pub fn outbox_page(
 ) -> rusqlite::Result<(Vec<OutboxView>, Option<String>)> {
     let (bk, bid) = parse_cursor(before);
     let status = status.map(|s| crate::lane::wire_str(&s));
-    let rows = c
+    let mut rows = c
         .prepare_cached(&format!(
             "SELECT {OUTBOX_COLS} FROM outbox
              WHERE (?1 IS NULL OR project_id = ?1) AND (?2 IS NULL OR status = ?2)
@@ -513,6 +541,9 @@ pub fn outbox_page(
             },
         )?
         .collect::<Result<Vec<_>, _>>()?;
+    for (v, _, _) in &mut rows {
+        v.revisions = outbox_revisions_for(c, &v.id.0)?;
+    }
     Ok(cursor_page(rows, limit))
 }
 
@@ -827,6 +858,10 @@ pub fn project(c: &Connection, id: &str) -> rusqlite::Result<Option<ProjectView>
         ))?
         .query_row([&id], |r| r.get(0))?;
     let automations = crate::boot::automations::views_for_project(c, &id, file.as_ref())?;
+    let views = file
+        .as_ref()
+        .map(|f| project_view_entries(&root, f))
+        .unwrap_or_default();
     let activity_7d = project_activity_7d(c, &id)?;
     Ok(Some(ProjectView {
         id: ProjectId(id),
@@ -852,12 +887,68 @@ pub fn project(c: &Connection, id: &str) -> rusqlite::Result<Option<ProjectView>
         actions,
         sources,
         automations,
+        views,
         default_role: wire_parse(&role).unwrap_or(RoleName::Main),
         outbox_pending: outbox_pending.max(0) as u32,
         summary,
         activity_7d,
         archived: archived_at.is_some(),
     }))
+}
+
+fn project_view_entries(root_path: &str, file: &ProjectFile) -> Vec<ProjectViewEntry> {
+    let root = std::path::Path::new(root_path);
+    let canonical_root = std::fs::canonicalize(root).ok();
+    file.views
+        .iter()
+        .map(|spec| match spec {
+            ProjectViewSpec::HtmlFile {
+                id,
+                title,
+                path,
+                refresh_action,
+            } => {
+                let resolved_path = if crate::config::project::validate_html_view_path(path).is_ok()
+                {
+                    let candidate = root.join(path.trim());
+                    match (&canonical_root, std::fs::canonicalize(&candidate)) {
+                        (Some(cr), Ok(cf)) if cf.starts_with(cr) && cf.is_file() => {
+                            Some(cf.to_string_lossy().into_owned())
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                ProjectViewEntry {
+                    id: id.clone(),
+                    title: title.clone(),
+                    kind: ProjectViewKind::HtmlFile,
+                    target: path.clone(),
+                    resolved_path,
+                    health_path: None,
+                    refresh_action: refresh_action.clone(),
+                    start_action: None,
+                }
+            }
+            ProjectViewSpec::LoopbackApp {
+                id,
+                title,
+                url,
+                health_path,
+                start_action,
+            } => ProjectViewEntry {
+                id: id.clone(),
+                title: title.clone(),
+                kind: ProjectViewKind::LoopbackApp,
+                target: url.clone(),
+                resolved_path: None,
+                health_path: health_path.clone(),
+                refresh_action: None,
+                start_action: start_action.clone(),
+            },
+        })
+        .collect()
 }
 
 /// Owner's civil calendar offset (UTC+8): day buckets and briefing labels follow the owner's day,

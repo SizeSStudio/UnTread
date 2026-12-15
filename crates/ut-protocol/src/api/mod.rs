@@ -233,6 +233,16 @@ pub enum Query {
     BrowserMcpStatus,
     /// 主端热生效运营设置（飞书观察、Triage、外部数据源、定时任务、主端时区；不含密钥与命令路径）。
     HubSettings,
+    /// 读取项目声明式 `html_file` 视图的内容（防路径穿越与符号链接逃逸，Issue #464）。
+    ProjectViewContent {
+        project: ProjectId,
+        view_id: String,
+    },
+    /// 探测项目声明式 `loopback_app` 视图的本机回环健康态（仅允许 127.0.0.1 / localhost / ::1，Issue #464）。
+    ProjectViewHealth {
+        project: ProjectId,
+        view_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -268,6 +278,8 @@ pub enum QueryResult {
     FiveRingsSummary(FiveRingsView),
     BrowserMcpStatus(BrowserMcpStatusView),
     HubSettings(Box<HubSettingsView>),
+    ProjectViewContent(ProjectViewContentView),
+    ProjectViewHealth(ProjectViewHealthView),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -411,6 +423,12 @@ pub enum Command {
         outbox: OutboxId,
         draft_version: u32,
         instruction: String,
+    },
+    /// 从历史修订版本一键恢复为新版草稿（递增 `draft_version`、重算哈希锁、作废旧审批卡）。
+    OutboxRestoreRevision {
+        outbox: OutboxId,
+        draft_version: u32,
+        restore_version: u32,
     },
     /// 允许手动重试的状态由 [`policy::outbox_retryable`] 唯一定义（`failed | expired | awaiting_auth | unknown`；
     /// `unknown` 绝不自动重发，仅允许用户核实卡片上「可能已发出」提示后手动重试）。

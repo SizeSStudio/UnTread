@@ -1279,6 +1279,7 @@ async fn lark_rig(no_id: bool) -> (TempDir, std::path::PathBuf, Outbox, Sender) 
     let router = Router {
         owner: Arc::new(lark),
         bot: Arc::new(BotTransport::new(api)),
+        git_comment: None,
     };
     let sender = Sender::new(outbox.clone(), Arc::new(router), fast_cfg());
     (dir, cli_dir, outbox, sender)

@@ -19,6 +19,7 @@
 //! [`crate::lane::post_in_tx`], so its next run sees the real status.
 
 pub mod cards;
+pub mod git_comment;
 pub mod hooks;
 pub mod lark_cli;
 pub mod port;
@@ -739,9 +740,17 @@ pub(crate) fn reply_context(
     let Some(reply_to) = meta.reply_to.as_deref() else {
         return Ok(None);
     };
+    if matches!(
+        channel,
+        ChannelKind::GithubComment | ChannelKind::GitlabComment
+    ) {
+        git_comment::validate_comment_target(channel, target_ref, Some(reply_to))
+            .map_err(OutboxError::Invalid)?;
+        return Ok(None);
+    }
     if !matches!(channel, ChannelKind::FeishuChat | ChannelKind::FeishuDm) {
         return Err(OutboxError::Invalid(
-            "reply_to is only supported for Feishu messages".into(),
+            "reply_to is only supported for Feishu and GitHub/GitLab comment messages".into(),
         ));
     }
     let row: Option<(String, String, String, String, Option<String>)> = conn
@@ -1882,16 +1891,24 @@ pub(crate) fn preflight_in_tx(
         && !contains_internal_id(&row.target_display);
     let no_internal_ids_ok =
         !contains_internal_id(&row.body) && !meta_contains_internal_id(&row.meta);
-    let transport_ok = matches!(row.channel, ChannelKind::FeishuChat | ChannelKind::FeishuDm);
+    let transport_ok = matches!(
+        row.channel,
+        ChannelKind::FeishuChat
+            | ChannelKind::FeishuDm
+            | ChannelKind::GithubComment
+            | ChannelKind::GitlabComment
+    );
+    let transport_label = match row.channel {
+        ChannelKind::FeishuChat | ChannelKind::FeishuDm => "飞书发送器已安装",
+        ChannelKind::GithubComment => "GitHub 评论发送器（gh）已安装",
+        ChannelKind::GitlabComment => "GitLab 评论发送器（glab）已安装",
+        _ => "该外部渠道尚未安装真实发送器，已阻断",
+    };
     let mut checks = vec![
         PreflightCheck {
             name: "transport_installed".to_owned(),
             ok: transport_ok,
-            detail: Some(if transport_ok {
-                "飞书发送器已安装".into()
-            } else {
-                "该外部渠道尚未安装真实发送器，已阻断".into()
-            }),
+            detail: Some(transport_label.into()),
         },
         PreflightCheck {
             name: "body_non_empty".to_owned(),
@@ -1921,6 +1938,24 @@ pub(crate) fn preflight_in_tx(
             }),
         },
     ];
+    if matches!(
+        row.channel,
+        ChannelKind::GithubComment | ChannelKind::GitlabComment
+    ) {
+        let git_target = git_comment::validate_comment_target(
+            row.channel,
+            &row.target_ref,
+            row.meta.reply_to.as_deref(),
+        );
+        checks.push(PreflightCheck {
+            name: "git_comment_target".to_owned(),
+            ok: git_target.is_ok(),
+            detail: Some(match git_target {
+                Ok(desc) => format!("评论落点校验通过：{desc}"),
+                Err(e) => e,
+            }),
+        });
+    }
     if row.meta.feishu_card.is_some() {
         let compat_ok = matches!(row.channel, ChannelKind::FeishuChat | ChannelKind::FeishuDm);
         checks.push(PreflightCheck {
@@ -2038,4 +2073,392 @@ pub(crate) fn discard_in_tx(
         false,
     )?;
     Ok(true)
+}
+
+/// Restores a prior revision from `outbox_revisions` as a brand-new draft version (Issue #464 P2).
+///
+/// Delegates to [`edit_in_tx`] so `draft_version` increments, `content_hash` recomputes, any prior
+/// approval card is superseded, and preflight is cleared — keeping every hash-lock invariant intact.
+pub(crate) fn restore_revision_in_tx(
+    tx: &WriteTx<'_>,
+    id: &str,
+    current_draft_version: u32,
+    restore_version: u32,
+    by_ref: Option<&str>,
+) -> Result<Edited, OutboxError> {
+    let row = load_outbox(tx, id)?.ok_or_else(|| OutboxError::NotFound(id.to_owned()))?;
+    if row.draft_version != current_draft_version {
+        return Err(OutboxError::StaleVersion {
+            id: row.id,
+            current: row.draft_version,
+        });
+    }
+    let body: Option<String> = tx
+        .prepare_cached(
+            "SELECT body FROM outbox_revisions WHERE outbox_id = ?1 AND draft_version = ?2",
+        )?
+        .query_row(params![row.id, restore_version], |r| r.get(0))
+        .optional()?;
+    let Some(body) = body else {
+        return Err(OutboxError::Invalid(format!(
+            "找不到发件箱 {id} 的历史版本 v{restore_version}"
+        )));
+    };
+    edit_in_tx(tx, &row, &body, EditBy::Owner, by_ref)
+}
+
+/// One draft entry emitted by a deterministic project `automation` or `action` script via
+/// `UT_OUTBOX_DRAFTS_FILE` (JSON array or JSONL, Issue #464 P0).
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ScriptDraftEntry {
+    pub outbound_id: String,
+    pub body: String,
+    #[serde(default)]
+    pub reply_to: Option<String>,
+    #[serde(default)]
+    pub subject: Option<String>,
+    #[serde(default)]
+    pub cc: Vec<String>,
+    #[serde(default)]
+    pub feishu_card: Option<ut_protocol::api::views::FeishuCardSpec>,
+    #[serde(default)]
+    pub idem_key: Option<String>,
+    #[serde(default)]
+    pub send_by: Option<i64>,
+}
+
+/// Outcome of ingesting a script's `UT_OUTBOX_DRAFTS_FILE`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScriptDraftIngestReport {
+    pub queued: usize,
+    pub deduplicated: usize,
+    pub rejected: Vec<String>,
+}
+
+const MAX_SCRIPT_DRAFTS_PER_RUN: usize = 50;
+
+/// Parses a JSON array or newline-delimited JSON (JSONL) script draft payload.
+pub fn parse_script_drafts(raw: &str) -> Result<Vec<ScriptDraftEntry>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('[') {
+        let list: Vec<ScriptDraftEntry> =
+            serde_json::from_str(trimmed).map_err(|e| format!("invalid JSON array: {e}"))?;
+        if list.len() > MAX_SCRIPT_DRAFTS_PER_RUN {
+            return Err(format!(
+                "too many drafts ({} > {MAX_SCRIPT_DRAFTS_PER_RUN})",
+                list.len()
+            ));
+        }
+        return Ok(list);
+    }
+    let mut out = Vec::new();
+    for (idx, line) in trimmed.lines().enumerate() {
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        if out.len() >= MAX_SCRIPT_DRAFTS_PER_RUN {
+            return Err(format!(
+                "too many drafts (>{MAX_SCRIPT_DRAFTS_PER_RUN} lines)"
+            ));
+        }
+        let item: ScriptDraftEntry = serde_json::from_str(l)
+            .map_err(|e| format!("line {}: invalid JSON draft: {e}", idx + 1))?;
+        out.push(item);
+    }
+    Ok(out)
+}
+
+/// Ingests deterministic script drafts into UnTread's single `outbox` table inside `tx`
+/// (Issue #464 P0).
+///
+/// Every draft MUST reference an `outbound_id` declared in the project's `ut-project.yaml`,
+/// resolves its destination through the hub's authoritative bindings/sources, and strictly keeps
+/// `Owner` sends behind an approval card and `Bot` sends confirmed unless already owner-confirmed.
+pub fn ingest_script_drafts_in_tx(
+    tx: &WriteTx<'_>,
+    project_id: &str,
+    source_label: &str,
+    entries: &[ScriptDraftEntry],
+) -> Result<ScriptDraftIngestReport, StoreError> {
+    use ut_protocol::api::policy::MAIN_LANE_ID;
+    use ut_protocol::api::project::{OutboundSpec, ProjectFile};
+
+    let mut report = ScriptDraftIngestReport::default();
+    if entries.is_empty() {
+        return Ok(report);
+    }
+    let config_json: Option<String> = tx
+        .prepare_cached("SELECT config_json FROM projects WHERE id = ?1 AND archived_at IS NULL")?
+        .query_row([project_id], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let Some(raw_cfg) = config_json else {
+        report
+            .rejected
+            .push("项目缺少 ut-project.yaml 配置，无法校验外发渠道".into());
+        return Ok(report);
+    };
+    let Ok(file) = serde_json::from_str::<ProjectFile>(&raw_cfg) else {
+        report
+            .rejected
+            .push("项目配置解析失败，无法入队草稿".into());
+        return Ok(report);
+    };
+
+    for (idx, entry) in entries.iter().enumerate() {
+        let oid = entry.outbound_id.trim();
+        let body = entry.body.trim();
+        if oid.is_empty() || body.is_empty() {
+            report
+                .rejected
+                .push(format!("draft #{}: outbound_id 或 body 为空", idx + 1));
+            continue;
+        }
+        let Some(spec) = file.outbound.iter().find(|o| match o {
+            OutboundSpec::Owner { id, .. } | OutboundSpec::Bot { id, .. } => id.0 == oid,
+        }) else {
+            report
+                .rejected
+                .push(format!("draft #{}: 未在 ut-project.yaml 声明渠道 `{oid}`", idx + 1));
+            continue;
+        };
+
+        let (identity, file_confirm, channel, target_ref) = match resolve_script_outbound(
+            tx,
+            project_id,
+            &file,
+            spec,
+        ) {
+            Ok(v) => v,
+            Err(reason) => {
+                report
+                    .rejected
+                    .push(format!("draft #{} ({oid}): {reason}", idx + 1));
+                continue;
+            }
+        };
+
+        // Security bottom line: Owner sends ALWAYS require approval; script-generated Bot drafts
+        // also default to confirm_required = true (only `confirm: false` already owner-confirmed
+        // in `kv` is allowed to auto-send).
+        let confirm = match identity {
+            Identity::Owner => true,
+            Identity::Bot => {
+                if file_confirm {
+                    true
+                } else {
+                    // Check owner-confirmed relaxation record in `kv`.
+                    let kv_key = format!("outbound_confirmed:{project_id}:{oid}");
+                    let confirmed: bool = tx
+                        .prepare_cached("SELECT 1 FROM kv WHERE key = ?1")?
+                        .query_row([&kv_key], |_| Ok(true))
+                        .optional()?
+                        .unwrap_or(false);
+                    !confirmed
+                }
+            }
+        };
+
+        let meta = OutboxMeta {
+            subject: entry.subject.clone(),
+            cc: entry.cc.clone(),
+            reply_to: entry.reply_to.clone(),
+            feishu_card: entry.feishu_card.clone(),
+        };
+
+        // Pre-validate git comment targets so broken drafts fail loudly instead of poisoning outbox.
+        if matches!(
+            channel,
+            ChannelKind::GithubComment | ChannelKind::GitlabComment
+        ) && let Err(reason) =
+            git_comment::validate_comment_target(channel, &target_ref, meta.reply_to.as_deref())
+        {
+            report
+                .rejected
+                .push(format!("draft #{} ({oid}): {reason}", idx + 1));
+            continue;
+        }
+
+        let raw_idem = match entry.idem_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(k) => format!("script:{project_id}:{source_label}:{k}"),
+            None => {
+                let mut h = Sha256::new();
+                h.update(project_id.as_bytes());
+                h.update(b"\0");
+                h.update(source_label.as_bytes());
+                h.update(b"\0");
+                h.update(oid.as_bytes());
+                h.update(b"\0");
+                h.update(meta.reply_to.as_deref().unwrap_or("").as_bytes());
+                h.update(b"\0");
+                h.update(body.as_bytes());
+                format!("script:{}", &hex::encode(h.finalize())[..32])
+            }
+        };
+
+        let existed: bool = tx
+            .prepare_cached("SELECT 1 FROM outbox WHERE idem_key = ?1")?
+            .query_row([&raw_idem], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        if existed {
+            report.deduplicated += 1;
+            continue;
+        }
+
+        let req = SendRequest {
+            origin_lane: MAIN_LANE_ID.to_owned(),
+            origin_run: None,
+            origin: Origin {
+                kind: OriginKind::Job,
+                label: format!("automation:{source_label}"),
+            },
+            project_id: Some(project_id.to_owned()),
+            outbound_id: Some(oid.to_owned()),
+            channel,
+            target_ref,
+            identity,
+            confirm,
+            body: body.to_owned(),
+            meta,
+            send_by: entry.send_by,
+        };
+        match enqueue_in_tx(tx, &req, Some(&raw_idem)) {
+            Ok(_) => {
+                report.queued += 1;
+                let _ = tx.emit(EntityKind::Project, project_id, ChangeOp::Upsert);
+            }
+            Err(e) => {
+                report
+                    .rejected
+                    .push(format!("draft #{} ({oid}): {e}", idx + 1));
+            }
+        }
+    }
+    Ok(report)
+}
+
+fn resolve_script_outbound(
+    tx: &WriteTx<'_>,
+    project_id: &str,
+    file: &ut_protocol::api::project::ProjectFile,
+    spec: &ut_protocol::api::project::OutboundSpec,
+) -> Result<(Identity, bool, ChannelKind, String), String> {
+    use ut_protocol::api::project::{BotChannelSpec, ChannelSpec, OutboundSpec, SourceSpec};
+
+    enum Reg<'a> {
+        Bound { kind: &'static str, display: &'a str },
+        Email(&'a [String]),
+        Github(&'a str),
+        Gitlab(&'a str),
+    }
+
+    let (identity, confirm, channel, reg) = match spec {
+        OutboundSpec::Owner { channel, .. } => match channel {
+            ChannelSpec::FeishuChat { chat } => (
+                Identity::Owner,
+                true,
+                ChannelKind::FeishuChat,
+                Reg::Bound { kind: "chat", display: chat },
+            ),
+            ChannelSpec::FeishuDm { person } => (
+                Identity::Owner,
+                true,
+                ChannelKind::FeishuDm,
+                Reg::Bound { kind: "person", display: person },
+            ),
+            ChannelSpec::Email { to, .. } => (
+                Identity::Owner,
+                true,
+                ChannelKind::Email,
+                Reg::Email(to),
+            ),
+            ChannelSpec::GithubComment { source } => (
+                Identity::Owner,
+                true,
+                ChannelKind::GithubComment,
+                Reg::Github(&source.0),
+            ),
+            ChannelSpec::GitlabComment { source } => (
+                Identity::Owner,
+                true,
+                ChannelKind::GitlabComment,
+                Reg::Gitlab(&source.0),
+            ),
+        },
+        OutboundSpec::Bot {
+            channel, confirm, ..
+        } => match channel {
+            BotChannelSpec::FeishuChat { chat } => (
+                Identity::Bot,
+                *confirm,
+                ChannelKind::FeishuChat,
+                Reg::Bound { kind: "chat", display: chat },
+            ),
+            BotChannelSpec::FeishuDm { person } => (
+                Identity::Bot,
+                *confirm,
+                ChannelKind::FeishuDm,
+                Reg::Bound { kind: "person", display: person },
+            ),
+            BotChannelSpec::GithubComment { source } => (
+                Identity::Bot,
+                *confirm,
+                ChannelKind::GithubComment,
+                Reg::Github(&source.0),
+            ),
+            BotChannelSpec::GitlabComment { source } => (
+                Identity::Bot,
+                *confirm,
+                ChannelKind::GitlabComment,
+                Reg::Gitlab(&source.0),
+            ),
+        },
+    };
+
+    let target_ref = match reg {
+        Reg::Bound { kind, display } => tx
+            .query_row(
+                "SELECT ref FROM project_bindings WHERE project_id = ?1 AND kind = ?2 AND display = ?3",
+                params![project_id, kind, display],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("目标 `{display}` 尚未绑定内部 ID，请先在项目里绑定"))?,
+        Reg::Email(to) => {
+            if to.is_empty() {
+                return Err("邮件收件人为空".into());
+            }
+            to.join(", ")
+        }
+        Reg::Github(src_id) => file
+            .sources
+            .iter()
+            .find_map(|s| match s {
+                SourceSpec::Github { id, repo, .. } if id.0 == src_id => Some(repo.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| format!("找不到 GitHub 数据源 `{src_id}`"))?,
+        Reg::Gitlab(src_id) => {
+            let (host, project) = file
+                .sources
+                .iter()
+                .find_map(|s| match s {
+                    SourceSpec::Gitlab {
+                        id, host, project, ..
+                    } if id.0 == src_id => Some((host.as_deref(), project.as_str())),
+                    _ => None,
+                })
+                .ok_or_else(|| format!("找不到 GitLab 数据源 `{src_id}`"))?;
+            let h = crate::mcp::normalize_gitlab_host(host)?;
+            let p = crate::mcp::normalize_gitlab_project(project)?;
+            format!("{h}/{p}")
+        }
+    };
+    Ok((identity, confirm, channel, target_ref))
 }

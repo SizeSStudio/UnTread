@@ -566,6 +566,8 @@ fn claim_in_tx(
             channel,
             ut_protocol::api::views::ChannelKind::FeishuChat
                 | ut_protocol::api::views::ChannelKind::FeishuDm
+                | ut_protocol::api::views::ChannelKind::GithubComment
+                | ut_protocol::api::views::ChannelKind::GitlabComment
         ) {
             let reason =
                 format!("channel {channel:?} has no installed transport; delivery is refused");

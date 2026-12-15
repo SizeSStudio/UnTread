@@ -82,6 +82,9 @@ pub struct ProjectFile {
     /// 项目级长运行机制（定时脚本/守护任务），由 hub `timers` 调度并在项目卷宗呈现。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automations: Vec<AutomationSpec>,
+    /// 项目级高密度可视化视图（静态 HTML 看板或本地回环 Web 台，Issue #464）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<ProjectViewSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roles: Option<ProjectRoles>,
     #[serde(default)]
@@ -230,6 +233,33 @@ pub struct AutomationSpec {
     /// 默认启用；UI 里暂停/恢复会覆写 `timers.status`。
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+/// 项目级受控高密度视图（Issue #464）：零 JS 桥、零宿主凭证注入。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProjectViewSpec {
+    /// 项目产出的静态 HTML 文件（相对项目根目录，禁止路径穿越）。
+    HtmlFile {
+        id: String,
+        title: String,
+        path: String,
+        /// 可选：视图顶部一键触发的刷新动作（`actions[].id` 或 `automations[].id`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refresh_action: Option<String>,
+    },
+    /// 项目自带的本机回环 Web 控制台（仅允许 `http://127.0.0.1` / `http://localhost` / `http://[::1]`）。
+    LoopbackApp {
+        id: String,
+        title: String,
+        url: String,
+        /// 可选：健康探测相对路径（如 `/api/health`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        health_path: Option<String>,
+        /// 可选：未启动时一键拉起的动作（`actions[].id` 或 `automations[].id`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_action: Option<String>,
+    },
 }
 
 /// 直接跑命令，或交给一个 agent 按说明干。

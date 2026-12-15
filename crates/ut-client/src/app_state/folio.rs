@@ -410,6 +410,22 @@ impl DesktopAppState {
             (Query::HubSettings, QueryResult::HubSettings(view)) => {
                 self.apply_hub_settings_reply(*view);
             }
+            (Query::ProjectViewContent { .. }, QueryResult::ProjectViewContent(view)) => {
+                self.project_view_loading = false;
+                self.project_view_error = None;
+                if matches!(
+                    &self.inspector,
+                    Some(InspectorState::ProjectView { project_id, view_id })
+                        if *project_id == view.project_id && *view_id == view.view_id
+                ) {
+                    self.project_view_content = Some(view);
+                }
+            }
+            (Query::ProjectViewHealth { .. }, QueryResult::ProjectViewHealth(health)) => {
+                let key = (health.project_id.clone(), health.view_id.clone());
+                self.project_view_health_loading.remove(&key);
+                self.project_view_health.insert(key, health);
+            }
             _ => {}
         }
     }
@@ -484,6 +500,20 @@ impl DesktopAppState {
             Query::HubSettings => {
                 self.hub_settings_loading = false;
                 self.hub_settings_error = Some(message);
+            }
+            Query::ProjectViewContent { project, view_id } => {
+                if matches!(
+                    &self.inspector,
+                    Some(InspectorState::ProjectView { project_id, view_id: vid })
+                        if project_id == project && vid == view_id
+                ) {
+                    self.project_view_loading = false;
+                    self.project_view_error = Some(message);
+                }
+            }
+            Query::ProjectViewHealth { project, view_id } => {
+                self.project_view_health_loading
+                    .remove(&(project.clone(), view_id.clone()));
             }
             _ => {}
         }

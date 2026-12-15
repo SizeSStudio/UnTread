@@ -203,6 +203,11 @@ pub enum InspectorState {
     Event(ProjectEventView),
     /// A `⌘K` knowledge-base hit, read-only quote card.
     KbHit(KbHitView),
+    /// A declarative project view (`ut-project.yaml views:`, Issue #464): static HTML or loopback app.
+    ProjectView {
+        project_id: ProjectId,
+        view_id: String,
+    },
 }
 
 /// Project board tab on the `今日` folio (Direction A v8: `需关注 | 今日有动静 | 全部项目 | 按分组`).
@@ -690,6 +695,10 @@ enum PendingWriteAction {
         outbox_id: OutboxId,
         base_version: u32,
     },
+    RestoreOutboxRevision {
+        outbox_id: OutboxId,
+        restore_version: u32,
+    },
     SetProjectGroup {
         group: Option<String>,
     },
@@ -1026,6 +1035,14 @@ pub struct DesktopAppState {
     pub browser_mcp_loading: bool,
     /// S3 collapsible bottom embedded PTY terminal drawer (`⌘J`).
     pub terminal_open: bool,
+    /// Issue #464: loaded HTML content for the currently inspected `html_file` project view.
+    pub project_view_content: Option<ut_protocol::api::views::ProjectViewContentView>,
+    pub project_view_loading: bool,
+    pub project_view_error: Option<String>,
+    /// Issue #464: cached loopback health probes keyed by `(project_id, view_id)`.
+    pub project_view_health:
+        HashMap<(ProjectId, String), ut_protocol::api::views::ProjectViewHealthView>,
+    pub project_view_health_loading: BTreeSet<(ProjectId, String)>,
     /// Set once the user navigates explicitly after startup so late Bootstrap does not jump them.
     pub(crate) user_navigated_since_startup: bool,
 }

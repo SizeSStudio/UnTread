@@ -545,7 +545,9 @@ impl ClientStore {
             | QueryResult::OwnerSelfPage(_)
             | QueryResult::FiveRingsSummary(_)
             | QueryResult::BrowserMcpStatus(_)
-            | QueryResult::HubSettings(_) => {}
+            | QueryResult::HubSettings(_)
+            | QueryResult::ProjectViewContent(_)
+            | QueryResult::ProjectViewHealth(_) => {}
         }
         Ok(())
     }

@@ -25,6 +25,7 @@ use crate::outbox::Outbox;
 use crate::outbox::cards::{
     ApprovalCards, BotCardPoster, CardPoster, PosterUpdater, RepushOnReconnect,
 };
+use crate::outbox::git_comment::GitCommentTransport;
 use crate::outbox::lark_cli::{LarkCli, LarkCliConfig};
 use crate::outbox::sender::Sender;
 use crate::outbox::transport::{
@@ -87,13 +88,21 @@ impl FeishuOut {
                         Duration::from_secs,
                     ),
                 },
-                redactor,
+                redactor.clone(),
             ));
             let bot: Arc<dyn Transport> = match app {
                 Some(a) => Arc::new(BotTransport::new(a.api.clone())),
                 None => Arc::new(NoBot),
             };
-            Arc::new(Router { owner, bot })
+            let git_comment: Arc<dyn Transport> = Arc::new(GitCommentTransport::new(
+                settings.ut_home.clone(),
+                redactor,
+            ));
+            Arc::new(Router {
+                owner,
+                bot,
+                git_comment: Some(git_comment),
+            })
         });
         let sender = Arc::new(Sender::new(outbox.clone(), transport, settings.sender()));
         let (cards, poster) = match (app, settings.owner_feishu.clone()) {

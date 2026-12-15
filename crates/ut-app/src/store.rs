@@ -825,6 +825,34 @@ impl AppStore {
         });
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn restore_outbox_revision(self, id: OutboxId, restore_version: u32) {
+        self.mutate(|app| {
+            let _ = app.restore_outbox_revision(id, restore_version);
+        });
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn open_project_view(self, project_id: ProjectId, view_id: String) {
+        self.mutate(|app| {
+            let _ = app.open_project_view(project_id, view_id);
+        });
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn refresh_open_project_view(self) {
+        self.mutate(|app| {
+            let _ = app.refresh_open_project_view();
+        });
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn probe_project_view_health(self, project_id: ProjectId, view_id: String) {
+        self.mutate(|app| {
+            let _ = app.probe_project_view_health(project_id, view_id);
+        });
+    }
+
     pub(crate) fn one_click_send_outbox(self, id: OutboxId) {
         self.mutate(|app| {
             let _ = app.one_click_send_outbox(id);

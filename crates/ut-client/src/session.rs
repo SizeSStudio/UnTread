@@ -286,6 +286,8 @@ pub const fn is_view_query(query: &Query) -> bool {
             | Query::FiveRingsSummary
             | Query::BrowserMcpStatus
             | Query::HubSettings
+            | Query::ProjectViewContent { .. }
+            | Query::ProjectViewHealth { .. }
     )
 }
 
@@ -586,6 +588,24 @@ impl<T: HubTransport> ClientSession<T> {
     /// Loads hot-reloading hub operational settings (`Query::HubSettings`).
     pub fn load_hub_settings(&mut self) -> Result<(), SessionError> {
         self.query(Query::HubSettings)
+    }
+
+    /// Loads HTML content for a project's declarative `html_file` view (`Query::ProjectViewContent`).
+    pub fn load_project_view_content(
+        &mut self,
+        project: ProjectId,
+        view_id: String,
+    ) -> Result<(), SessionError> {
+        self.query(Query::ProjectViewContent { project, view_id })
+    }
+
+    /// Probes loopback health for a project's declarative `loopback_app` view (`Query::ProjectViewHealth`).
+    pub fn load_project_view_health(
+        &mut self,
+        project: ProjectId,
+        view_id: String,
+    ) -> Result<(), SessionError> {
+        self.query(Query::ProjectViewHealth { project, view_id })
     }
 
     /// Takes the `(active_project_id, active_thread_id)` restored from `cache.json` once.
@@ -1093,6 +1113,7 @@ impl<T: HubTransport> ClientSession<T> {
                 | Command::OutboxEdit { outbox, .. }
                 | Command::OutboxPreflight { outbox, .. }
                 | Command::OutboxAiRevise { outbox, .. }
+                | Command::OutboxRestoreRevision { outbox, .. }
                     if self.store.outbox.get(outbox).is_none_or(|o| {
                         matches!(
                             o.status,

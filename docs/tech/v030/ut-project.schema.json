@@ -561,6 +561,84 @@
       },
       "type": "object"
     },
+    "ProjectViewSpec": {
+      "description": "项目级受控高密度视图（Issue #464）：零 JS 桥、零宿主凭证注入。",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "项目产出的静态 HTML 文件（相对项目根目录，禁止路径穿越）。",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "html_file",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "refresh_action": {
+              "description": "可选：视图顶部一键触发的刷新动作（`actions[].id` 或 `automations[].id`）。",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "title",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "项目自带的本机回环 Web 控制台（仅允许 `http://127.0.0.1` / `http://localhost` / `http://[::1]`）。",
+          "properties": {
+            "health_path": {
+              "description": "可选：健康探测相对路径（如 `/api/health`）。",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "loopback_app",
+              "type": "string"
+            },
+            "start_action": {
+              "description": "可选：未启动时一键拉起的动作（`actions[].id` 或 `automations[].id`）。",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "title": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "title",
+            "url"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "ReadOnlyRole": {
       "description": "只读模式的角色（`SessionMode::ReadOnly`）。",
       "enum": [
@@ -825,6 +903,13 @@
       "format": "uint32",
       "minimum": 0,
       "type": "integer"
+    },
+    "views": {
+      "description": "项目级高密度可视化视图（静态 HTML 看板或本地回环 Web 台，Issue #464）。",
+      "items": {
+        "$ref": "#/$defs/ProjectViewSpec"
+      },
+      "type": "array"
     }
   },
   "required": [

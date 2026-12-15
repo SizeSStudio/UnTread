@@ -2238,6 +2238,16 @@ fn inspector_panel_inner(store: AppStore, mobile: bool) -> impl IntoElement {
                                     Some(InspectorState::KbHit(_)) => {
                                         SharedString::from("知识库 · 只读")
                                     }
+                                    Some(InspectorState::ProjectView { project_id, view_id }) => {
+                                        let label = app
+                                            .session
+                                            .store
+                                            .projects
+                                            .get(project_id)
+                                            .and_then(|p| p.views.iter().find(|v| v.id == *view_id))
+                                            .map_or("项目视图", |v| v.title.as_str());
+                                        SharedString::from(label.to_owned())
+                                    }
                                     None => SharedString::from("活页"),
                                 })
                             })
