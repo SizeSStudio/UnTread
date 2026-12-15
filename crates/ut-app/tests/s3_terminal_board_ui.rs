@@ -201,9 +201,17 @@ fn terminal_drawer_toggles_runs_real_pty_command_and_closes() -> Result<(), Stri
         Duration::from_secs(20),
     )?;
 
-    // `Ctrl+C` interrupts a running command and the shell stays usable.
-    app.type_text("id:terminal-input", "sleep 30")?;
+    // `Ctrl+C` interrupts a running command and the shell stays usable. Wait for the pre-sleep
+    // marker so SIGINT always lands on the foreground `sleep 30` job rather than racing ZLE/bash.
+    app.type_text(
+        "id:terminal-input",
+        "printf 'UT_S3_%s\\n' SLEEPING && sleep 30",
+    )?;
     app.submit("id:terminal-input")?;
+    app.wait_for_within(
+        "id:terminal-screen >> text:UT_S3_SLEEPING",
+        Duration::from_secs(20),
+    )?;
     app.press("id:terminal-ctrl-c")?;
     app.type_text("id:terminal-input", "printf 'UT_S3_%s\\n' AFTER_INT")?;
     app.submit("id:terminal-input")?;
@@ -243,17 +251,17 @@ fn settings_skills_displays_browser_mcp_status_and_refresh() -> Result<(), Strin
 
     app.wait_for("id:settings-browser-mcp-group")?;
     app.wait_for("text:浏览器协作（Browser MCP）")?;
-    // The demo hub has a local CLI but no browser server in any agent profile: still off.
-    app.wait_for("id:settings-browser-mcp-state >> text:默认关闭")?;
+    // The demo hub has a local CLI but no browser server in any agent profile.
+    app.wait_for("id:settings-browser-mcp-state >> text:未接入代理")?;
     app.wait_for(
-        "id:settings-browser-mcp-status >> text:默认不让执行节点操作浏览器，需要时再显式开启",
+        "id:settings-browser-mcp-status >> text:代理配置未接入浏览器 MCP；节点端主动注入默认关闭",
     )?;
     app.wait_for("id:settings-browser-mcp-tools >> text:1 个可用")?;
     app.wait_for("id:settings-browser-mcp-tool-ego-browser >> text:ego-browser")?;
     app.wait_for("id:settings-browser-mcp-tool-playwright-mcp >> text:未安装")?;
     assert!(!app.screen().matches("id:settings-browser-mcp-empty")?);
     app.wait_for(
-        "id:settings-browser-mcp-policy >> text:默认关闭，只在你明确开启后才生效；只读巡检、群聊和非你本人的会话会自动拒绝浏览器操作。",
+        "id:settings-browser-mcp-policy >> text:节点端浏览器主动注入默认关闭，仅在你显式开启后生效，且只读巡检、群聊和非你本人的会话会自动拒绝；代理配置里手动启用的服务请自行控制作用范围。",
     )?;
     app.wait_for("id:settings-browser-mcp-policy >> text:/--browser-mcp-cmd/")?;
 
@@ -261,14 +269,14 @@ fn settings_skills_displays_browser_mcp_status_and_refresh() -> Result<(), Strin
     assert!(app.screen().enabled("id:settings-browser-mcp-refresh")?);
     app.press("id:settings-browser-mcp-refresh")?;
     app.wait_for("id:settings-browser-mcp-refresh >> text:刷新检测")?;
-    app.wait_for("id:settings-browser-mcp-state >> text:默认关闭")?;
+    app.wait_for("id:settings-browser-mcp-state >> text:未接入代理")?;
 
-    // Settings search finds the group by its browser words.
-    for q in ["浏览器", "browser"] {
+    // Settings search finds the group by its browser words (including its own title).
+    for q in ["浏览器", "浏览器协作", "browser", "browser mcp"] {
         app.clear("id:settings-search-input")?;
         app.type_text("id:settings-search-input", q)?;
+        app.wait_for_gone("id:settings-nav-appearance", Duration::from_secs(5))?;
         app.wait_for("id:settings-nav-skills")?;
-        assert!(!app.screen().matches("id:settings-nav-appearance")?);
     }
     Ok(())
 }

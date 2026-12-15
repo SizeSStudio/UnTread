@@ -682,7 +682,13 @@ fn mcp_row(server: McpServerSummary) -> impl IntoElement {
 }
 
 /// `技能与 MCP` tab of the settings modal.
-pub(crate) fn skills_panel(store: AppStore) -> impl IntoElement {
+pub(crate) fn skills_panel(store: AppStore) -> AnyElement {
+    skills_panel_with_footer(store, None)
+}
+
+/// `技能与 MCP` scrollable panel with an optional trailing section rendered inside the same scroll
+/// container (used by Settings → `技能与 MCP` to append the Browser MCP card without pinning it).
+pub(crate) fn skills_panel_with_footer(store: AppStore, footer: Option<AnyElement>) -> AnyElement {
     let skills = computed(move || store.read(DesktopAppState::filtered_skills));
     let total =
         computed(move || store.read(|app| app.active_skills().map_or(0, |r| r.skills.len())));
@@ -693,70 +699,76 @@ pub(crate) fn skills_panel(store: AppStore) -> impl IntoElement {
                 .unwrap_or_default()
         })
     });
-    scroll().test_id("seat-modal-skills").flex_1().child(
-        view()
-            .px_5()
-            .py_4()
-            .gap_3()
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(section_label("本机技能 · 在输入框打 / 直接用"))
-                    .child(view().flex_1())
-                    .child(view().test_id("skills-modal-count").child(pill_badge(
-                        move || SharedString::from(format!("{} 个技能", total.get())),
-                        false,
-                    )))
-                    .child(icon_button(
-                        "skills-modal-refresh",
-                        Icon::Refresh,
-                        "重新读取技能与 MCP",
-                        move || store.read(|app| app.assist.skills_loading),
-                        || false,
-                        move || store.refresh_skills(),
-                    )),
-            )
-            .child(text_field(
-                "skills-modal-search",
-                "按名称、描述、来源筛选…",
-                false,
-                move || store.read(|app| app.assist.skills_filter.clone()),
-                move |v: &str| store.set_skills_filter(v.to_owned()),
-            ))
-            .child(when(
-                move || store.read(|app| app.assist.skills_error.is_some()),
-                move || {
-                    text(move || {
-                        store.read(|app| {
-                            SharedString::from(app.assist.skills_error.clone().unwrap_or_default())
-                        })
+    let mut body = view()
+        .px_5()
+        .py_4()
+        .gap_3()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(section_label("本机技能 · 在输入框打 / 直接用"))
+                .child(view().flex_1())
+                .child(view().test_id("skills-modal-count").child(pill_badge(
+                    move || SharedString::from(format!("{} 个技能", total.get())),
+                    false,
+                )))
+                .child(icon_button(
+                    "skills-modal-refresh",
+                    Icon::Refresh,
+                    "重新读取技能与 MCP",
+                    move || store.read(|app| app.assist.skills_loading),
+                    || false,
+                    move || store.refresh_skills(),
+                )),
+        )
+        .child(text_field(
+            "skills-modal-search",
+            "按名称、描述、来源筛选…",
+            false,
+            move || store.read(|app| app.assist.skills_filter.clone()),
+            move |v: &str| store.set_skills_filter(v.to_owned()),
+        ))
+        .child(when(
+            move || store.read(|app| app.assist.skills_error.is_some()),
+            move || {
+                text(move || {
+                    store.read(|app| {
+                        SharedString::from(app.assist.skills_error.clone().unwrap_or_default())
                     })
-                    .test_id("skills-modal-fallback-note")
-                    .text_xs()
-                    .text_color(ui::status_pending_color)
-                },
-            ))
-            .child(when(
-                move || skills.with(Vec::is_empty),
-                || empty_state("没有匹配的技能"),
-            ))
-            .child(view().child(each(
-                skills,
-                |s: &SkillEntry| format!("{}:{}", s.scope, s.name),
-                move |s, _| skill_row(store, s.get_untracked()),
-            )))
-            .child(view().h(px(8.0)))
-            .child(section_label("MCP 服务（只读）"))
-            .child(when(
-                move || servers.with(Vec::is_empty),
-                || empty_state("没有配置 MCP 服务"),
-            ))
-            .child(view().child(each(
-                servers,
-                |m: &McpServerSummary| m.name.clone(),
-                move |m, _| mcp_row(m.get_untracked()),
-            ))),
-    )
+                })
+                .test_id("skills-modal-fallback-note")
+                .text_xs()
+                .text_color(ui::status_pending_color)
+            },
+        ))
+        .child(when(
+            move || skills.with(Vec::is_empty),
+            || empty_state("没有匹配的技能"),
+        ))
+        .child(view().child(each(
+            skills,
+            |s: &SkillEntry| format!("{}:{}", s.scope, s.name),
+            move |s, _| skill_row(store, s.get_untracked()),
+        )))
+        .child(view().h(px(8.0)))
+        .child(section_label("MCP 服务（只读）"))
+        .child(when(
+            move || servers.with(Vec::is_empty),
+            || empty_state("没有配置 MCP 服务"),
+        ))
+        .child(view().child(each(
+            servers,
+            |m: &McpServerSummary| m.name.clone(),
+            move |m, _| mcp_row(m.get_untracked()),
+        )));
+    if let Some(extra) = footer {
+        body = body.child(extra);
+    }
+    scroll()
+        .test_id("seat-modal-skills")
+        .flex_1()
+        .child(body)
+        .into_element()
 }
