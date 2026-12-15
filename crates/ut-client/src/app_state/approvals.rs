@@ -141,6 +141,23 @@ impl DesktopAppState {
         self.session.write_queue.has_active_approval(id)
     }
 
+    /// True if a one-click outbox send (either its preflight or its auto-approval) is currently
+    /// active in memory. Always tracks live `pending_actions` rather than a persisted snapshot so
+    /// a failed or rejected preflight immediately re-enables the send button.
+    pub fn is_one_click_send_busy(&self, outbox_id: &OutboxId, approval_id: &ApprovalId) -> bool {
+        self.is_approval_busy(approval_id)
+            || self.pending_actions.values().any(|action| {
+                matches!(
+                    action,
+                    PendingWriteAction::PreflightOutbox {
+                        outbox_id: oid,
+                        auto_approve_after_preflight: Some(aid),
+                        ..
+                    } if oid == outbox_id && aid == approval_id
+                )
+            })
+    }
+
     /// True if an approval decision for `id` was sent once, lost its reply, and expired unknown (N8).
     pub fn is_approval_outcome_unknown(&self, id: &ApprovalId) -> bool {
         self.session.write_queue.has_unknown_approval(id)

@@ -20,7 +20,6 @@ use ut_client::app_state::{
     format_thread_status, local_day, outbox_mentions_attachment,
 };
 use ut_client::diff_parser::ParsedFileDiff;
-use ut_client::store::PendingActionKind;
 use ut_client::workbench::DiffViewMode;
 use ut_protocol::api::types::{ApprovalId, LaneId, OutboxId, ProjectId};
 use ut_protocol::api::views::{
@@ -342,14 +341,7 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
         ob_memo.with(|opt| {
             let Some(o) = opt else { return false };
             let Some(aid) = o.approval_id.as_ref() else { return false };
-            store.read(|app| {
-                // A single send starts with preflight, before approval enters the queue.
-                app.is_approval_busy(aid) || app.session.restored_pending_actions().iter().any(|intent| {
-                    matches!(&intent.kind, PendingActionKind::OneClickSend {
-                        outbox_id, approval_id, draft_version, ..
-                    } if outbox_id == &o.id && approval_id == aid && *draft_version == o.draft_version)
-                })
-            })
+            store.read(|app| app.is_one_click_send_busy(&o.id, aid))
         })
     });
     let is_retryable = move || {
@@ -738,10 +730,8 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                                     let Some(o) = opt else {
                                                                         return SharedString::default();
                                                                     };
-                                                                    let short = &o.content_hash
-                                                                        [..o.content_hash
-                                                                            .len()
-                                                                            .min(12)];
+                                                                    let short: String =
+                                                                        o.content_hash.chars().take(12).collect();
                                                                     SharedString::from(format!(
                                                                         "校验码 {short}"
                                                                     ))
@@ -833,7 +823,11 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                     "outbox-ai-send-btn",
                                                     "改稿",
                                                     false,
-                                                    move || ai_pending.get(),
+                                                    move || {
+                                                        ai_pending.get()
+                                                            || is_busy.get()
+                                                            || store.read(|app| app.is_unpaired())
+                                                    },
                                                     move || {
                                                         let instr = store.read_untracked(|app| {
                                                             app.outbox_ai_instructions
@@ -856,7 +850,11 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                 .child(chip_button(
                                                     "outbox-ai-chip-short",
                                                     "更简短",
-                                                    move || ai_pending.get(),
+                                                    move || {
+                                                        ai_pending.get()
+                                                            || is_busy.get()
+                                                            || store.read(|app| app.is_unpaired())
+                                                    },
                                                     move || {
                                                         store.revise_outbox_with_ai(
                                                             cs.clone(),
@@ -867,7 +865,11 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                 .child(chip_button(
                                                     "outbox-ai-chip-soft",
                                                     "更委婉",
-                                                    move || ai_pending.get(),
+                                                    move || {
+                                                        ai_pending.get()
+                                                            || is_busy.get()
+                                                            || store.read(|app| app.is_unpaired())
+                                                    },
                                                     move || {
                                                         store.revise_outbox_with_ai(
                                                             cso.clone(),
@@ -878,7 +880,11 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                 .child(chip_button(
                                                     "outbox-ai-chip-deadline",
                                                     "补截止日",
-                                                    move || ai_pending.get(),
+                                                    move || {
+                                                        ai_pending.get()
+                                                            || is_busy.get()
+                                                            || store.read(|app| app.is_unpaired())
+                                                    },
                                                     move || {
                                                         store.revise_outbox_with_ai(
                                                             cdl.clone(),
@@ -974,8 +980,8 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                 let Some(o) = opt else {
                                                     return SharedString::default();
                                                 };
-                                                let short = &o.content_hash
-                                                    [..o.content_hash.len().min(8)];
+                                                let short: String =
+                                                    o.content_hash.chars().take(8).collect();
                                                 SharedString::from(format!(
                                                     "草稿 v{} · 校验码 {short}",
                                                     o.draft_version
@@ -1027,6 +1033,9 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                             .child(action_button(
                                                 "outbox-one-click-send",
                                                 move || {
+                                                    if is_queued_offline.get() {
+                                                        return SharedString::from("已排队待发");
+                                                    }
                                                     if is_busy.get() {
                                                         return SharedString::from("正在发送…");
                                                     }
@@ -1052,7 +1061,11 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                         "inspector-outbox-save-btn",
                                                         "保存修改",
                                                         false,
-                                                        || false,
+                                                        move || {
+                                                            is_busy.get()
+                                                                || ai_pending.get()
+                                                                || store.read(|app| app.is_unpaired())
+                                                        },
                                                         move || {
                                                             store.save_outbox_edit(
                                                                 isv_inner.clone(),
@@ -1065,7 +1078,12 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                 "inspector-outbox-preflight-btn",
                                                 "预检",
                                                 || false,
-                                                move || is_busy.get() || ai_pending.get(),
+                                                move || {
+                                                    is_busy.get()
+                                                        || is_stale.get()
+                                                        || ai_pending.get()
+                                                        || store.read(|app| app.is_unpaired())
+                                                },
                                                 move || store.run_outbox_preflight(ipf.clone()),
                                             ))
                                             .child(when(
@@ -1136,7 +1154,8 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                             "inspector-outbox-reject-btn",
                                             "删除待发",
                                             move || {
-                                                ai_pending.get()
+                                                is_busy.get()
+                                                    || ai_pending.get()
                                                     || !store.read(|app| {
                                                         app.can_discard_outbox(&id_del_dis)
                                                     })
@@ -1494,6 +1513,8 @@ fn siblings(app: &DesktopAppState) -> Vec<Sibling> {
                 (SiblingSignal::Running, "运行中")
             } else if active.contains(&t.id) {
                 (SiblingSignal::Review, "待复核")
+            } else if t.status == ThreadStatus::Waiting {
+                (SiblingSignal::Review, format_thread_status(t.status))
             } else if app.is_thread_unread(&t.id) {
                 (SiblingSignal::Unread, "未读")
             } else {
@@ -2060,8 +2081,9 @@ fn kb_hit_inspector_body(store: AppStore, hit: ReadSignal<KbHitView>) -> impl In
             .child(
                 text(move || {
                     let engine = store.read(|app| {
-                        app.kb_search_reply
+                        app.kb_explorer_reply
                             .as_ref()
+                            .or(app.kb_search_reply.as_ref())
                             .map(|r| {
                                 format!(
                                     "{} · {}",

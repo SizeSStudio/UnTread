@@ -250,6 +250,16 @@ impl DesktopAppState {
             | WriteOutcome::OutcomeUnknown { op_id, .. } => op_id.clone(),
         };
         let action = self.pending_actions.remove(&op_id);
+        let refresh_pending_intents = matches!(
+            action,
+            Some(PendingWriteAction::PreflightOutbox {
+                auto_approve_after_preflight: Some(_),
+                ..
+            }) | Some(PendingWriteAction::DecideApproval {
+                is_send_approve: true,
+                ..
+            })
+        );
         match outcome {
             WriteOutcome::Committed { ack, .. } | WriteOutcome::AckedPendingStream { ack, .. } => {
                 match (action, ack.result) {
@@ -898,6 +908,9 @@ impl DesktopAppState {
                 self.notice = Some(message.clone());
                 self.push_toast(message, ToastTone::Danger);
             }
+        }
+        if refresh_pending_intents {
+            self.persist_pending_action_intents();
         }
     }
 

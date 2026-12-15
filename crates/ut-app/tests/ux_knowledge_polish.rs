@@ -31,7 +31,7 @@ fn desktop() -> (tempfile::TempDir, Headless) {
 fn knowledge_filters_keep_the_query_and_open_the_matching_excerpt() -> Result<(), String> {
     let (_dir, mut app) = desktop();
     app.press("id:nav-knowledge")?;
-    for label in ["文档 4", "切片 128", "事件 87", "实体 42", "待入库 3"] {
+    for label in ["文档 4", "片段 128", "事件 87", "主题 42", "待入库 3"] {
         app.wait_for(&format!("id:kb-overview >> text:{label}"))?;
     }
     let input = "id:knowledge-search-input";

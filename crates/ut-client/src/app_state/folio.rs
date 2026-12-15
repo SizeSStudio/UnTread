@@ -193,8 +193,8 @@ pub fn event_distinct_summary(event: &ProjectEventView) -> Option<&str> {
 /// Words for a KB engine id (`ut_kb` → `本地知识库`).
 pub fn format_kb_engine(engine: &str) -> &str {
     match engine {
-        "ut_kb" | "ut-kb" => "本地知识库",
-        "legacy_ts" => "历史知识库",
+        "ut_kb" | "ut-kb" | "native_ut_kb" => "本地知识库",
+        "legacy_ts" | "legacy_bridge" => "历史知识库",
         other => other,
     }
 }
@@ -365,10 +365,22 @@ impl DesktopAppState {
             (Query::SkillsList { project }, QueryResult::SkillsList(reply)) => {
                 self.apply_skills_reply(project, reply);
             }
-            (Query::KbSearch { query, .. }, QueryResult::KbSearch(reply)) => {
+            (Query::KbSearch { query, domain, limit }, QueryResult::KbSearch(reply)) => {
                 self.apply_mention_kb_reply(&query, &reply);
-                // Typing outruns the hub: only the reply for the current query is shown.
-                if query == self.kb_search_query {
+                // Dedicated S3 Knowledge Explorer slot (limit 25, scoped by `kb_domain_filter`).
+                if limit == Some(super::settings::KB_EXPLORER_SEARCH_LIMIT)
+                    && query == self.kb_explorer_query
+                    && domain == self.kb_domain_filter
+                {
+                    self.kb_explorer_reply = Some(reply.clone());
+                    self.kb_explorer_loading = false;
+                    self.kb_explorer_error = None;
+                }
+                // `⌘K` palette slot (unscoped, independent of Knowledge Explorer).
+                if limit != Some(super::settings::KB_EXPLORER_SEARCH_LIMIT)
+                    && domain.is_none()
+                    && query == self.kb_search_query
+                {
                     self.kb_search_reply = Some(reply);
                     self.kb_search_loading = false;
                     self.kb_search_error = None;
@@ -412,10 +424,27 @@ impl DesktopAppState {
                     self.push_toast(format!("早报读取失败：{message}"), ToastTone::Danger);
                 }
             }
-            Query::KbSearch { query, .. } if *query == self.kb_search_query => {
-                self.kb_search_loading = false;
-                self.kb_search_reply = None;
-                self.kb_search_error = Some(message);
+            Query::KbSearch {
+                query,
+                domain,
+                limit,
+            } => {
+                if *limit == Some(super::settings::KB_EXPLORER_SEARCH_LIMIT)
+                    && *query == self.kb_explorer_query
+                    && *domain == self.kb_domain_filter
+                {
+                    self.kb_explorer_loading = false;
+                    self.kb_explorer_reply = None;
+                    self.kb_explorer_error = Some(message.clone());
+                }
+                if *limit != Some(super::settings::KB_EXPLORER_SEARCH_LIMIT)
+                    && domain.is_none()
+                    && *query == self.kb_search_query
+                {
+                    self.kb_search_loading = false;
+                    self.kb_search_reply = None;
+                    self.kb_search_error = Some(message);
+                }
             }
             Query::ProjectEvents { .. } => {
                 self.push_toast(format!("事件时间线读取失败：{message}"), ToastTone::Danger);
