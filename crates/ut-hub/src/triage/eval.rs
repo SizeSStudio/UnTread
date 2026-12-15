@@ -136,6 +136,7 @@ pub fn chat_of(case: &GoldCase) -> Vec<ChatMsg> {
     case.messages
         .iter()
         .map(|m| ChatMsg {
+            surface: "feishu".into(),
             msg_ref: m.msg_ref.clone(),
             chat_ref: m.chat.clone(),
             sender_ref: m.sender.clone(),

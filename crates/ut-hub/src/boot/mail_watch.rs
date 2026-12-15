@@ -263,6 +263,7 @@ pub async fn run_tick(
             "SELECT id, summary, project_id, created_at, due_at, silent_consent, meta_json
              FROM events
              WHERE source = 'email' AND state = 'open' AND level IN ('reply', 'decide')
+               AND meta_json IS NOT NULL
              ORDER BY COALESCE(due_at, created_at) ASC",
         )?;
         let rows = stmt.query_map([], |r| {

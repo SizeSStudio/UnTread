@@ -236,11 +236,72 @@ fn store_message(
     cfg: &IngestConfig,
     msg: &IncomingMessage,
 ) -> Result<Ingested, IngestError> {
-    let existing: Option<i64> = tx
-        .prepare_cached("SELECT id FROM messages WHERE surface = 'feishu' AND msg_ref = ?1")?
-        .query_row([&msg.message_id], |r| r.get(0))
+    let existing: Option<(i64, Option<String>)> = tx
+        .prepare_cached(
+            "SELECT id, json_extract(media_json, '$.via')
+             FROM messages WHERE surface = 'feishu' AND msg_ref = ?1",
+        )?
+        .query_row([&msg.message_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
-    if let Some(row) = existing {
+    if let Some((row, via)) = existing {
+        // If the user observer somehow captured an owner↔bot DM message before bot WS delivered
+        // it (e.g. `owner_dm_chat` was unset on first boot), still deliver the owner's instruction
+        // to the main lane and advance `source_cursors` so the instruction is never silently lost.
+        if via.as_deref() == Some("user_observer") {
+            let chat_type = msg
+                .chat_type
+                .clone()
+                .or_else(|| known_chat_type(tx, &msg.chat_id).ok().flatten())
+                .or_else(|| {
+                    (cfg.owner_dm_chat.as_deref() == Some(msg.chat_id.as_str()))
+                        .then(|| "p2p".to_owned())
+                });
+            let kind = sender_kind(tx, cfg, msg)?;
+            let route = route(cfg, chat_type.as_deref(), &msg.chat_id, kind);
+            let now = tx.now();
+            tx.prepare_cached(
+                "INSERT INTO source_cursors(surface, chat_ref, last_ts, last_msg_ref, updated_at)
+                 VALUES ('feishu', ?1, ?2, ?3, ?4)
+                 ON CONFLICT(surface, chat_ref) DO UPDATE SET
+                   last_msg_ref = CASE WHEN excluded.last_ts >= last_ts THEN excluded.last_msg_ref ELSE last_msg_ref END,
+                   last_ts = max(last_ts, excluded.last_ts),
+                   updated_at = excluded.updated_at",
+            )?
+            .execute(params![msg.chat_id, msg.create_time_ms, msg.message_id, now])?;
+            let mut lane = None;
+            if let Some(target) = route.lane {
+                if cfg.main_lane == MAIN_LANE {
+                    ensure_main_lane(tx)?;
+                }
+                let ev = LaneEvent {
+                    lane: LaneId(target.clone()),
+                    kind: InputKind::User,
+                    source: route.source.to_owned(),
+                    source_msg_id: format!("msg:{row}"),
+                    origin: Origin {
+                        kind: OriginKind::Owner,
+                        label: "飞书私聊".to_owned(),
+                    },
+                    device: None,
+                    payload: InputPayload {
+                        text: msg.text(),
+                        data: json!({ "message_row": row }),
+                        ..InputPayload::default()
+                    },
+                    not_before: None,
+                };
+                match post_in_tx(tx, &ev) {
+                    Ok(p) if !p.duplicate => lane = Some(target),
+                    Ok(_) => {}
+                    Err(e) => return Err(IngestError::Lane(e)),
+                }
+            }
+            return Ok(Ingested {
+                row,
+                inserted: false,
+                lane,
+            });
+        }
         return Ok(Ingested {
             row,
             inserted: false,

@@ -239,6 +239,7 @@ fn batch_msg(msg_ref: &str, text: &str, owner: bool) -> BatchMessage {
     BatchMessage {
         row: 1,
         msg: ChatMsg {
+            surface: "feishu".into(),
             msg_ref: msg_ref.into(),
             chat_ref: "c".into(),
             sender_ref: "s".into(),
@@ -3025,6 +3026,7 @@ fn the_project_catalog_is_optional_in_the_prompt() {
     let batch = vec![BatchMessage {
         row: 1,
         msg: ChatMsg {
+            surface: "feishu".into(),
             msg_ref: "m1".into(),
             chat_ref: "c1".into(),
             sender_ref: "s1".into(),

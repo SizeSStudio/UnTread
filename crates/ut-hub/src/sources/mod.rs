@@ -9,7 +9,7 @@
 
 pub mod config;
 pub mod digest;
-mod exec;
+pub(crate) mod exec;
 pub mod git;
 pub mod hubdb;
 pub mod kb_writer;
