@@ -901,7 +901,7 @@ impl<T: HubTransport> ClientSession<T> {
             let snap = self.store.export_cache_with_pending_actions(
                 self.cached_active_project_id.clone(),
                 self.cached_active_thread_id.clone(),
-                self.write_queue.clone(),
+                self.write_queue.without_sensitive_commands(),
                 self.restored_pending_actions.clone(),
             );
             if let Err(err) = cache.save(&snap) {

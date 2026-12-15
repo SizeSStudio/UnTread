@@ -1356,10 +1356,18 @@ async fn write_owner_self_profile_save(
             "记忆仓库尚未挂载，无法保存 self.yaml",
         ));
     };
-    let yaml = crate::chart::format_self_yaml(&profile);
+    let existing = mem.read_self_profile().await.ok().flatten();
+    let target_path = existing
+        .as_ref()
+        .map(|d| d.path.as_str())
+        .unwrap_or("self.yaml");
+    let yaml = crate::chart::merge_self_yaml(
+        existing.as_ref().map(|d| d.raw_yaml.as_str()),
+        &profile,
+    );
     // Commit message intentionally omits birth details (DESIGN §读5.1).
     if let Err(e) = mem
-        .write_page("self.yaml", &yaml, "update self.yaml profile")
+        .write_page(target_path, &yaml, "update self profile")
         .await
     {
         return Reply::Error(api_error(ErrorCode::Internal, e.to_string()));

@@ -474,30 +474,38 @@ async fn five_rings_reply(api: &Api) -> FiveRingsView {
                 c.query_row(sql, [], |r| r.get::<_, i64>(0))
                     .map(|v| v.max(0) as u64)
             };
-            let active_projects = count_u64("SELECT COUNT(*) FROM projects WHERE archived = 0")?;
+            let active_projects =
+                count_u64("SELECT COUNT(*) FROM projects WHERE archived_at IS NULL")?;
             let running_runs = count_u64(
                 "SELECT COUNT(*) FROM runs WHERE status IN ('starting', 'running')",
             )?;
             let pending_approvals =
                 count_u64("SELECT COUNT(*) FROM approvals WHERE status = 'pending'")?;
             let pending_outbox = count_u64(
-                "SELECT COUNT(*) FROM outbox WHERE status IN ('draft', 'approved', 'awaiting_auth')",
+                "SELECT COUNT(*) FROM outbox WHERE status IN ('queued_unsent', 'approved', 'awaiting_auth')",
             )?;
             let waiting_items: u64 = pending_approvals + pending_outbox;
-            let active_timers = count_u64("SELECT COUNT(*) FROM jobs WHERE enabled = 1").unwrap_or(0);
+            let active_timers = count_u64("SELECT COUNT(*) FROM timers WHERE status = 'active'")?;
             let week_ago = now - 7 * 24 * 3600 * 1000;
-            let recent_events_7d: u64 = c
+            let recent_project_events: u64 = c
                 .query_row(
-                    "SELECT COUNT(*) FROM events WHERE dismissed_at IS NULL AND ts >= ?1",
+                    "SELECT COUNT(*) FROM project_events WHERE dismissed_at IS NULL AND occurred_at >= ?1",
                     [week_ago],
                     |r| r.get::<_, i64>(0),
                 )
-                .map(|v| v.max(0) as u64)
-                .unwrap_or(0);
+                .map(|v| v.max(0) as u64)?;
+            let recent_triage_events: u64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM events WHERE state IN ('open', 'seen', 'done') AND created_at >= ?1",
+                    [week_ago],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|v| v.max(0) as u64)?;
+            let recent_events_7d = recent_project_events + recent_triage_events;
 
             let mut highlights = Vec::new();
             let mut st = c.prepare(
-                "SELECT id, name FROM projects WHERE archived = 0 ORDER BY updated_at DESC LIMIT 3",
+                "SELECT id, name FROM projects WHERE archived_at IS NULL ORDER BY updated_at DESC LIMIT 3",
             )?;
             for (id, name) in st
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
@@ -521,7 +529,10 @@ async fn five_rings_reply(api: &Api) -> FiveRingsView {
             ))
         })
         .await
-        .unwrap_or((0, 0, 0, 0, 0, 0, 0, Vec::new()));
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "FiveRingsSummary store query failed");
+            (0, 0, 0, 0, 0, 0, 0, Vec::new())
+        });
 
     // 2. KB & sources & memory summaries
     let kb_docs = kb_overview(api)

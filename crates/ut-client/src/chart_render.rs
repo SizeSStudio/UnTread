@@ -3,20 +3,27 @@
 //! Used by S3 chart views (and PNG export) so complex Chinese SVG diagrams (四柱八字 / 十二宫方盘)
 //! render identically across desktop platforms with crisp HiDPI scaling.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use resvg::{tiny_skia, usvg};
+
+static SYSTEM_FONTDB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
+
+fn cached_fontdb() -> Arc<usvg::fontdb::Database> {
+    Arc::clone(SYSTEM_FONTDB.get_or_init(|| {
+        let mut db = usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        Arc::new(db)
+    }))
+}
 
 /// Rasterizes an SVG document to PNG bytes scaled to `target_width` (capped to 4096 px).
 pub fn rasterize_svg_to_png(svg_markup: &str, target_width: u32) -> Result<Vec<u8>, String> {
     if svg_markup.trim().is_empty() {
         return Err("SVG 内容为空".into());
     }
-    let mut fontdb = usvg::fontdb::Database::new();
-    fontdb.load_system_fonts();
-
     let opt = usvg::Options {
-        fontdb: Arc::new(fontdb),
+        fontdb: cached_fontdb(),
         ..usvg::Options::default()
     };
     let tree = usvg::Tree::from_str(svg_markup, &opt).map_err(|e| format!("SVG 解析失败：{e}"))?;

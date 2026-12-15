@@ -86,11 +86,11 @@ pub struct TerminalSession {
     parser: Arc<Mutex<vt100::Parser>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Mutex<Box<dyn Write + Send>>,
-    child: Mutex<Box<dyn Child + Send + Sync>>,
+    child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
     exited: Arc<AtomicBool>,
     exit_code: Arc<AtomicI32>,
     revision: Arc<AtomicU64>,
-    _reader: Option<JoinHandle<()>>,
+    _reader: JoinHandle<()>,
 }
 
 impl std::fmt::Debug for TerminalSession {
@@ -134,12 +134,17 @@ fn build_safe_command(program: &str, args: &[String], cwd: &Path) -> CommandBuil
     cmd.cwd(cwd);
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
-    // Ensure UnTread internal secret env vars (if ever present) are never inherited by shells.
+    // Scrub hub / deployment secret env vars (aligned with `ut-hub/src/boot/secrets.rs`).
     for key in [
-        "UT_RELAY_TOKEN",
-        "UT_BRIDGE_TOKEN",
-        "UT_SECRETS",
         "FEISHU_APP_SECRET",
+        "FCM_PRIVATE_KEY",
+        "RELAY_TOKEN",
+        "RELAY_REMOTE_TOKEN",
+        "RUSTFS_ACCESS_KEY",
+        "RUSTFS_SECRET_KEY",
+        "UT_S3_ACCESS_KEY",
+        "UT_S3_SECRET_KEY",
+        "UT_VAULT_PERSONAL_KEY",
     ] {
         cmd.env_remove(key);
     }
@@ -231,7 +236,7 @@ impl TerminalSession {
                 exited_bg.store(true, Ordering::Release);
                 rev_bg.fetch_add(1, Ordering::Release);
             })
-            .ok();
+            .map_err(|e| format!("启动终端读取线程失败：{e}"))?;
 
         Ok(Self {
             cwd: cwd.to_path_buf(),
@@ -239,7 +244,7 @@ impl TerminalSession {
             parser,
             master: Mutex::new(pair.master),
             writer: Mutex::new(writer),
-            child: Mutex::new(child),
+            child: Mutex::new(Some(child)),
             exited,
             exit_code,
             revision,
@@ -318,7 +323,8 @@ impl TerminalSession {
 
     /// Polls child exit status without blocking.
     fn poll_exit(&self) -> Option<i32> {
-        if let Ok(mut child) = self.child.lock()
+        if let Ok(mut slot) = self.child.lock()
+            && let Some(child) = slot.as_mut()
             && let Ok(Some(status)) = child.try_wait()
         {
             let code = status.exit_code() as i32;
@@ -441,9 +447,17 @@ impl TerminalSession {
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
-        if let Ok(mut child) = self.child.lock() {
+        let taken = self.child.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(mut child) = taken {
             let _ = child.kill();
-            let _ = child.wait();
+            // Try non-blocking reap first; if still tearing down, reap off the UI thread.
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = std::thread::Builder::new()
+                    .name("ut-terminal-reap".into())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+            }
         }
     }
 }

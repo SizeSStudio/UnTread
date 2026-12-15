@@ -405,8 +405,12 @@ fn is_browser_mcp_name(name: &str) -> bool {
         || lower.contains("playwright")
         || lower.contains("puppeteer")
         || lower.contains("chrome")
-        || lower.contains("cua")
-        || lower.contains("ego")
+        || lower == "ego"
+        || lower.starts_with("ego-")
+        || lower.starts_with("ego_")
+        || lower == "cua"
+        || lower.starts_with("cua-")
+        || lower.starts_with("cua_")
 }
 
 fn binary_on_path(bin: &str) -> bool {

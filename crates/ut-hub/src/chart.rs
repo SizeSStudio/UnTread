@@ -215,6 +215,28 @@ pub fn parse_self_yaml(yaml: &str) -> Result<Option<BirthProfile>, String> {
     validate_birth_input(date, time, gender, tz, place).map(Some)
 }
 
+/// Renders a clean canonical `self.yaml` document for `agent-home/self.yaml`, preserving any
+/// existing non-`birth` top-level keys (such as lens notes or preferences).
+pub fn merge_self_yaml(existing: Option<&str>, profile: &BirthProfile) -> String {
+    let birth_val = serde_yaml_ng::to_value(CanonicalBirth {
+        calendar: "solar",
+        date: &profile.birth_date,
+        time: &profile.birth_time,
+        gender: &profile.gender,
+        timezone: profile.timezone.as_deref(),
+        place: profile.place.as_deref(),
+    });
+    if let (Some(raw), Ok(bv)) = (existing, birth_val)
+        && let Ok(mut root) = serde_yaml_ng::from_str::<serde_yaml_ng::Mapping>(raw)
+    {
+        root.insert(serde_yaml_ng::Value::String("birth".into()), bv);
+        if let Ok(merged) = serde_yaml_ng::to_string(&root) {
+            return format!("# 仅本人可见，不进知识库、工作台或他人会话\n{merged}");
+        }
+    }
+    format_self_yaml(profile)
+}
+
 /// Renders a clean canonical `self.yaml` document for `agent-home/self.yaml`.
 pub fn format_self_yaml(profile: &BirthProfile) -> String {
     let doc = CanonicalSelfYaml {

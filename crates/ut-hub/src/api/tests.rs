@@ -2598,6 +2598,30 @@ async fn s3_owner_chart_five_rings_and_browser_mcp_queries() {
     .await
     .unwrap();
 
+    // Seed real active project, timer, and project_event so FiveRingsSummary verifies exact SQL.
+    let now = crate::store::now_ms();
+    store
+        .write(move |tx| -> Result<(), crate::store::StoreError> {
+            tx.execute(
+                "INSERT INTO projects(id, slug, name, root_path, default_role, created_at, updated_at)
+                 VALUES ('pj_ring_demo', 'ring-demo', '五环测试项目', '/tmp/ring-demo', 'main', ?1, ?1)",
+                rusqlite::params![now],
+            )?;
+            tx.execute(
+                "INSERT INTO timers(id, kind, due_at, status, created_by)
+                 VALUES ('job:ring-patrol', 'schedule', ?1, 'active', 'owner')",
+                rusqlite::params![now + 60_000],
+            )?;
+            tx.execute(
+                "INSERT INTO project_events(id, project_id, category, title, summary, source, occurred_at, created_at)
+                 VALUES ('pe_ring_1', 'pj_ring_demo', 'progress', '阶段进展', '完成里程碑', 'git', ?1, ?1)",
+                rusqlite::params![now],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
     let mut opts = ApiOptions::new(dir.path().join("blobs"));
     opts.home_dir = Some(dir.path().to_path_buf());
     opts.invite_url = Some("ws://127.0.0.1:7840/v1/api".into());
@@ -2679,7 +2703,7 @@ async fn s3_owner_chart_five_rings_and_browser_mcp_queries() {
         .await;
     assert!(matches!(bad, Reply::Error(e) if e.code == ErrorCode::BadRequest));
 
-    // 4. FiveRingsSummary returns all 5 canonical rings with live counts.
+    // 4. FiveRingsSummary returns all 5 canonical rings with live non-zero counts from SQLite.
     let Reply::Ok {
         result: QueryResult::FiveRingsSummary(rings),
     } = c.query(Query::FiveRingsSummary).await
@@ -2688,7 +2712,21 @@ async fn s3_owner_chart_five_rings_and_browser_mcp_queries() {
     };
     let names: Vec<&str> = rings.rings.iter().map(|r| r.name.as_str()).collect();
     assert_eq!(names, vec!["办", "读", "参", "觉", "改"]);
+    assert!(
+        rings.rings[0].summary.contains("1 个活跃项目"),
+        "expected active project count in do ring: {}",
+        rings.rings[0].summary
+    );
+    assert!(
+        rings.rings[0]
+            .highlights
+            .iter()
+            .any(|h| h.title == "五环测试项目"),
+        "expected seeded project highlight in do ring"
+    );
+    assert_eq!(rings.rings[2].metric_value, 1, "expected 1 recent 7d event");
     assert_eq!(rings.rings[3].metric_value, 1);
+    assert!(rings.rings[3].summary.contains("1 项定时节律"));
 
     // 5. BrowserMcpStatus returns cleanly without leaking secrets.
     let Reply::Ok {

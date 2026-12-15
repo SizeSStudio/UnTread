@@ -7,7 +7,9 @@
 use std::collections::HashSet;
 
 use ut_protocol::api::types::{LaneId, OutboxId, ProjectId, TsMs};
-use ut_protocol::api::views::{OutboxStatus, ReviewStatus, RunStatus, ThreadKind, ThreadStatus};
+use ut_protocol::api::views::{
+    OutboxStatus, ReviewStatus, RunStatus, ThreadKind, ThreadStatus, WaitingKind,
+};
 
 use super::DesktopAppState;
 
@@ -117,6 +119,10 @@ impl DesktopAppState {
             pid.and_then(|p| store.projects.get(p).map(|proj| proj.name.clone()))
         };
 
+        // Track lanes claimed by higher-priority columns BEFORE applying search/project filters so
+        // filtering never causes a claimed lane to reappear in a lower-priority column.
+        let mut claimed_lanes: HashSet<LaneId> = HashSet::new();
+
         // 1. Decide: pending outbox drafts
         for ob in store.outbox.values() {
             if !matches!(
@@ -157,8 +163,17 @@ impl DesktopAppState {
             });
         }
 
-        // 2. Decide: waiting items
+        // 2. Decide: waiting items (skip kinds already projected from `outbox` or `reviews`).
         for w in store.waiting.values() {
+            if matches!(
+                w.kind,
+                WaitingKind::OutboxConfirm | WaitingKind::AwaitingAuth | WaitingKind::ReviewVerdict
+            ) {
+                continue;
+            }
+            if let Some(lane) = &w.lane {
+                claimed_lanes.insert(lane.clone());
+            }
             let pid = w.project_id.clone().or_else(|| {
                 w.lane
                     .as_ref()
@@ -193,7 +208,6 @@ impl DesktopAppState {
         }
 
         // 3. Review: active / pending reviews
-        let mut review_lanes = HashSet::new();
         for rev in store.reviews.values() {
             if !matches!(
                 rev.status,
@@ -201,6 +215,7 @@ impl DesktopAppState {
             ) {
                 continue;
             }
+            claimed_lanes.insert(rev.lane.clone());
             let pid = store
                 .threads
                 .get(&rev.lane)
@@ -221,7 +236,6 @@ impl DesktopAppState {
             if !matches_filters(pid.as_ref(), &title, &subtitle, pname.as_deref()) {
                 continue;
             }
-            review_lanes.insert(rev.lane.clone());
             buckets[3].push(BoardCard {
                 id: format!("review:{}", rev.id.0),
                 column: BoardColumnKind::Review,
@@ -242,7 +256,17 @@ impl DesktopAppState {
             {
                 continue;
             }
-            if review_lanes.contains(&th.id) {
+            if claimed_lanes.contains(&th.id) {
+                continue;
+            }
+            let active_run = store.runs.values().find(|r| {
+                r.lane == th.id && matches!(r.status, RunStatus::Starting | RunStatus::Running)
+            });
+            // Never-run empty Idle threads should not clutter "近期完成".
+            if active_run.is_none()
+                && th.status == ThreadStatus::Idle
+                && th.last_item_at.is_none()
+            {
                 continue;
             }
             let pname = project_name_of(th.project_id.as_ref());
@@ -253,9 +277,6 @@ impl DesktopAppState {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("未命名线程")
                 .to_owned();
-            let active_run = store.runs.values().find(|r| {
-                r.lane == th.id && matches!(r.status, RunStatus::Starting | RunStatus::Running)
-            });
             let subtitle = if let Some(run) = active_run {
                 format!("{} 执行中", run.agent.agent.0)
             } else if let Some(prog) = store.progress_by_lane.get(&th.id)

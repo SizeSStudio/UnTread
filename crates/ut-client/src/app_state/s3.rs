@@ -41,6 +41,7 @@ impl DesktopAppState {
     }
 
     /// Saves the owner's birth profile to `agent-home/self.yaml` and recomputes the chart.
+    /// Requires an active connection so birth info is never queued offline into `cache.json`.
     pub fn save_owner_self_profile(
         &mut self,
         birth_date: String,
@@ -50,6 +51,12 @@ impl DesktopAppState {
         place: Option<String>,
     ) -> bool {
         if !self.require_paired_for_write() {
+            return false;
+        }
+        if !self.session.connection.state().is_connected() {
+            let msg = "当前离线，请在连接主端后再保存出生信息".to_owned();
+            self.owner_chart_error = Some(msg.clone());
+            self.push_toast(msg, ToastTone::Danger);
             return false;
         }
         match self.session.send_command(Command::OwnerSelfProfileSave {
