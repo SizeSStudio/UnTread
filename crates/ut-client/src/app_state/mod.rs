@@ -982,6 +982,11 @@ pub struct DesktopAppState {
     pub owner_chart_loading: bool,
     pub owner_chart_saving: bool,
     pub owner_chart_error: Option<String>,
+    /// Incremented only on a confirmed `SaveOwnerSelfProfile` ack (never on error / `OutcomeUnknown`).
+    pub owner_chart_save_seq: u64,
+    /// Explicit tab intent for `chart_view` (`"bazi"` or `"self"`), updated atomically by `open_chart*`.
+    pub chart_tab_target: &'static str,
+    pub chart_tab_seq: u64,
     /// S3 currently opened `self/*.md` page (`Query::OwnerSelfPage`).
     pub owner_self_page: Option<SelfPageContentView>,
     pub owner_self_page_loading: bool,

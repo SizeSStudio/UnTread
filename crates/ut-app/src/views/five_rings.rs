@@ -39,18 +39,16 @@ fn open_highlight(store: AppStore, ring: &str, target: &str) {
     match target.split_once(':') {
         Some(("project", pid)) => store.open_project(pid.into(), ProjectMode::Dossier),
         Some(("thread", lane)) => store.select_thread(lane.into()),
-        Some(("self", path)) => {
-            store.open_chart();
-            store.open_self_page(path.to_owned());
-        }
+        Some(("self", path)) => store.open_chart_self_page(path.to_owned()),
         _ => match target {
             "board" => store.open_board(),
             "knowledge" => store.open_knowledge(),
             "chart" => store.open_chart(),
             "settings" => store.open_settings(SettingsSection::General),
             "today" => store.open_today(),
-            _ if matches!(ring, "read" | "du") => store.open_knowledge(),
-            _ if matches!(ring, "do" | "ban") => store.open_board(),
+            _ if ring == "read" => store.open_knowledge(),
+            _ if ring == "do" => store.open_board(),
+            _ if ring == "aware" => store.open_chart(),
             _ => store.open_today(),
         },
     }
@@ -238,16 +236,34 @@ pub(crate) fn five_rings_view(store: AppStore) -> AnyElement {
     let visible = computed(move || {
         rings.with(|all| {
             let selected = focus.get();
-            all.iter()
+            let matched: Vec<_> = all
+                .iter()
                 .filter(|r| selected.as_ref().is_none_or(|id| id == &r.id))
                 .cloned()
-                .collect::<Vec<_>>()
+                .collect();
+            if matched.is_empty() && !all.is_empty() {
+                all.clone()
+            } else {
+                matched
+            }
         })
     });
     let loading = computed(move || store.read(|app| app.five_rings_loading));
     let connected =
         computed(move || store.read(|app| app.session.connection.state().is_connected()));
     let failed = computed(move || store.read(|app| app.five_rings_error.is_some()));
+    // Auto-refresh once a live connection settles if the user opened Five Rings while offline.
+    effect(move || {
+        if connected.get()
+            && store.read_untracked(|app| {
+                app.five_rings.is_none()
+                    && !app.five_rings_loading
+                    && app.five_rings_error.is_none()
+            })
+        {
+            store.refresh_five_rings();
+        }
+    });
     view()
         .test_id("five-rings-view")
         .flex_1()
@@ -281,23 +297,18 @@ pub(crate) fn five_rings_view(store: AppStore) -> AnyElement {
                 )
                 .child(
                     text(move || {
+                        let generated_at =
+                            snapshot.with(|summary| summary.as_ref().map(|v| v.generated_at));
+                        let Some(ts) = generated_at else {
+                            return SharedString::default();
+                        };
                         store.read(|app| {
                             let offset = app.timeline_utc_offset_minutes;
-                            SharedString::from(
-                                app.five_rings
-                                    .as_ref()
-                                    .map(|v| {
-                                        format!(
-                                            "{} {} 更新",
-                                            format_day_label(
-                                                local_day(v.generated_at, offset),
-                                                app.timeline_today()
-                                            ),
-                                            format_clock(v.generated_at, offset)
-                                        )
-                                    })
-                                    .unwrap_or_default(),
-                            )
+                            SharedString::from(format!(
+                                "{} {} 更新",
+                                format_day_label(local_day(ts, offset), app.timeline_today()),
+                                format_clock(ts, offset)
+                            ))
                         })
                     })
                     .text_xs()
@@ -329,7 +340,7 @@ pub(crate) fn five_rings_view(store: AppStore) -> AnyElement {
                         || empty_state("正在更新五环…"),
                     ))
                     .child(when(
-                        move || failed.get(),
+                        move || connected.get() && failed.get(),
                         || {
                             text("五环更新失败，请重试。")
                                 .test_id("five-rings-error")
