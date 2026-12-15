@@ -1,5 +1,7 @@
 //! `agent-home` memory git repository (`gix`) and §4.3 single-source-of-truth managed rules.
 
+pub mod anchors;
+pub mod dream;
 pub mod repo;
 pub mod rules;
 
