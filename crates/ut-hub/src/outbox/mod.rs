@@ -1219,6 +1219,32 @@ impl Outbox {
         Ok(ed)
     }
 
+    /// Restores a prior revision from `outbox_revisions` as a new `draft_version`, superseding
+    /// any existing approval card and recomputing the hash lock.
+    pub async fn restore_revision(
+        &self,
+        outbox_id: &str,
+        current_draft_version: u32,
+        restore_version: u32,
+        by_ref: Option<String>,
+    ) -> Result<Edited, OutboxError> {
+        let id = outbox_id.to_owned();
+        let res = self
+            .store
+            .write(move |tx| {
+                restore_revision_in_tx(
+                    tx,
+                    &id,
+                    current_draft_version,
+                    restore_version,
+                    by_ref.as_deref(),
+                )
+            })
+            .await?;
+        self.cards_changed();
+        Ok(res)
+    }
+
     /// `OutboxRetry`: a row in a [`outbox_retryable`] state goes back to the queue with its lock and
     /// idempotency key unchanged (the channel dedups on the key, so a retry after an ambiguous failure
     /// cannot double-send).
