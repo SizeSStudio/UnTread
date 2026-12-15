@@ -747,6 +747,18 @@ fn rules_section_edits_role_bindings_and_keeps_self_roles_on_the_hub() -> Result
     app.press("role:option[与产出方不同（交叉复核）]")?;
     app.press("id:rule-save-review")?;
     app.wait_for("id:rule-current-review >> text:/^与产出方不同：/")?;
+
+    // Saving a custom agent clears local drafts and collapses the custom input once committed.
+    app.press("id:rule-agent-title")?;
+    app.wait_for("role:option[自定义…]")?;
+    app.press("role:option[自定义…]")?;
+    app.wait_for("id:rule-agent-custom-title")?;
+    app.type_text("id:rule-agent-custom-title", "demo-custom-agent")?;
+    app.press("id:rule-save-title")?;
+    app.wait_for("id:rule-current-title >> text:demo-custom-agent")?;
+    assert!(!app.screen().matches("id:rule-agent-custom-title")?);
+    app.wait_for("id:rule-agent-title >> text:demo-custom-agent")?;
+    assert!(!app.screen().enabled("id:rule-save-title")?);
     assert!(!app.screen().matches("id:hub-settings-error")?);
     Ok(())
 }

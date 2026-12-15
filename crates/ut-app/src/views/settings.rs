@@ -980,12 +980,31 @@ const NODE_CHOICES: [(&str, &str); 4] = [
     ("any", "any"),
     ("hub", "hub"),
 ];
+/// Session-mode roles (`main`, `fallback`, `review`, `patrol`) never run on the hub account.
+const SESSION_NODE_CHOICES: [(&str, &str); 3] =
+    [("default", "默认"), ("seat", "seat"), ("any", "any")];
 /// A named node: the API can't write one back, so the UI only shows it.
 const NODE_NAMED: &str = "named";
 
 /// Roles that read `self/` run on the hub only (hard privacy line, also enforced by the hub).
 const fn role_is_hub_only(role: RoleName) -> bool {
     matches!(role, RoleName::LensRead | RoleName::Dream)
+}
+
+/// Roles that run a tool-enabled session never run on the hub node (`ut-hub/src/config/roles.rs`).
+const fn role_forbids_hub(role: RoleName) -> bool {
+    matches!(
+        role,
+        RoleName::Main | RoleName::Fallback | RoleName::Review | RoleName::Patrol
+    )
+}
+
+fn node_choices_for(role: RoleName) -> Vec<(&'static str, &'static str)> {
+    if role_forbids_hub(role) {
+        SESSION_NODE_CHOICES.to_vec()
+    } else {
+        NODE_CHOICES.to_vec()
+    }
 }
 
 const fn role_purpose(role: RoleName) -> &'static str {
@@ -1183,12 +1202,30 @@ fn role_row(store: AppStore, row: ReadSignal<RoleRow>) -> impl IntoElement {
     let model_draft: Signal<Option<String>> = signal(None);
     let node_draft: Signal<Option<&'static str>> = signal(None);
     let custom_agent = signal(false);
+    // Tracks the tuple last submitted to the hub so drafts clear once the live binding catches up
+    // (preserving typed input if the hub rejects the save, while preventing stale shadowed drafts).
+    let last_submitted: Signal<Option<(String, String, &'static str)>> = signal(None);
 
     let current_agent =
         move || row.with(|r| r.1.as_ref().map(binding_agent_value).unwrap_or_default());
     let current_model =
         move || row.with(|r| r.1.as_ref().and_then(|b| b.model.clone()).unwrap_or_default());
     let current_node = move || row.with(|r| binding_node_value(r.1.as_ref()));
+    effect(move || {
+        let live = (current_agent(), current_model(), current_node());
+        let matched = last_submitted.with(|s| {
+            s.as_ref().is_some_and(|(a, m, n)| {
+                live.0 == *a && live.1 == *m && (hub_only || live.2 == *n)
+            })
+        });
+        if matched {
+            agent_draft.set(None);
+            model_draft.set(None);
+            node_draft.set(None);
+            custom_agent.set(false);
+            last_submitted.set(None);
+        }
+    });
     let agent = move || agent_draft.get().unwrap_or_else(current_agent);
     let model = move || model_draft.get().unwrap_or_else(current_model);
     let node = move || {
@@ -1215,15 +1252,18 @@ fn role_row(store: AppStore, row: ReadSignal<RoleRow>) -> impl IntoElement {
         if !can_save() {
             return;
         }
-        let model = model().trim().to_owned();
-        let node = match node() {
+        let agent_val = agent().trim().to_owned();
+        let model_val = model().trim().to_owned();
+        let node_sel = node();
+        let node = match node_sel {
             "default" => None,
             n => Some(n.to_owned()),
         };
+        last_submitted.set(Some((agent_val.clone(), model_val.clone(), node_sel)));
         store.update_role_binding(
             role,
-            agent().trim().to_owned(),
-            (!model.is_empty()).then_some(model),
+            agent_val,
+            (!model_val.is_empty()).then_some(model_val),
             node,
         );
     };
@@ -1384,7 +1424,7 @@ fn role_row(store: AppStore, row: ReadSignal<RoleRow>) -> impl IntoElement {
                     move || {
                         segmented_control(
                             &format!("rule-node-{name}"),
-                            NODE_CHOICES.to_vec(),
+                            node_choices_for(role),
                             node,
                             move |id| node_draft.set(Some(id)),
                         )
@@ -1400,10 +1440,14 @@ fn role_row(store: AppStore, row: ReadSignal<RoleRow>) -> impl IntoElement {
         )
         .child(when(
             move || !hub_only && node() == NODE_NAMED,
-            || {
-                text("这个角色绑定了指定节点；这里可改成 默认 / seat / any / hub，指定节点请在 roles.yaml 里维护。")
-                    .text_xs()
-                    .text_color(ui::muted_fg)
+            move || {
+                text(if role_forbids_hub(role) {
+                    "这个角色绑定了指定节点；这里可改成 默认 / seat / any，指定节点请在 roles.yaml 里维护。"
+                } else {
+                    "这个角色绑定了指定节点；这里可改成 默认 / seat / any / hub，指定节点请在 roles.yaml 里维护。"
+                })
+                .text_xs()
+                .text_color(ui::muted_fg)
             },
         ))
 }
@@ -1911,12 +1955,20 @@ fn mail_kind_label(kind: &str) -> String {
     }
 }
 
-/// `owner/repo` (GitHub) or `group/sub/repo` (GitLab): plain path segments, no spaces or schemes.
+/// `owner/repo` (GitHub) or `group/sub/repo` (GitLab): plain path segments, no spaces, schemes,
+/// dot segments, or leading dashes (mirrors hub `runtime_settings` CLI-flag / path guards).
 fn valid_repo_path(raw: &str, max_segments: usize) -> bool {
-    let parts: Vec<&str> = raw.trim().split('/').collect();
+    let trimmed = raw.trim();
+    if trimmed.starts_with('-') {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split('/').collect();
     (2..=max_segments).contains(&parts.len())
         && parts.iter().all(|p| {
             !p.is_empty()
+                && *p != "."
+                && *p != ".."
+                && !p.starts_with('-')
                 && p
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
@@ -1927,6 +1979,9 @@ fn valid_repo_host(raw: &str) -> bool {
     let t = raw.trim();
     t.is_empty()
         || (t.contains('.')
+            && !t.starts_with('-')
+            && !t.starts_with('.')
+            && !t.ends_with('.')
             && t
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':')))
@@ -3389,7 +3444,9 @@ fn mute_card(store: AppStore) -> impl IntoElement {
                                 false,
                                 move || {
                                     draft.with(|d| d.trim().is_empty())
-                                        || store.read(|app| app.hub_settings_saving)
+                                        || store.read(|app| {
+                                            app.hub_settings_saving || app.is_unpaired()
+                                        })
                                 },
                                 add,
                             )),
@@ -3466,7 +3523,7 @@ fn mute_chip(store: AppStore, entry: ReadSignal<String>) -> impl IntoElement {
                 ))
             })
         },
-        move || store.read(|app| app.hub_settings_saving),
+        move || store.read(|app| app.hub_settings_saving || app.is_unpaired()),
         move || {
             let e = entry.with_untracked(Clone::clone);
             let list = current_mute_list(store);
@@ -3479,15 +3536,28 @@ fn bot_group(store: AppStore) -> impl IntoElement {
     // `None` = untouched: the input shows the hub's value until the user types.
     let ack_draft: Signal<Option<String>> = signal(None);
     let done_draft: Signal<Option<String>> = signal(None);
+    let last_submitted: Signal<Option<(String, String)>> = signal(None);
     let current_ack = move || hub_read(store, |h| h.feishu.ack_emoji.clone()).unwrap_or_default();
     let current_done = move || {
         hub_read(store, |h| h.feishu.ack_done_emoji.clone().unwrap_or_default()).unwrap_or_default()
     };
+    effect(move || {
+        let live = (current_ack(), current_done());
+        let matched = last_submitted.with(|s| s.as_ref().is_some_and(|v| *v == live));
+        if matched {
+            ack_draft.set(None);
+            done_draft.set(None);
+            last_submitted.set(None);
+        }
+    });
     let ack_value = move || ack_draft.get().unwrap_or_else(current_ack);
     let done_value = move || done_draft.get().unwrap_or_else(current_done);
     let dirty =
         move || ack_value().trim() != current_ack() || done_value().trim() != current_done();
     let save = move || {
+        if store.read_untracked(|app| app.hub_settings_saving || app.is_unpaired()) {
+            return;
+        }
         let ack = ack_value().trim().to_owned();
         let done = done_value().trim().to_owned();
         if ack.is_empty() {
@@ -3495,17 +3565,16 @@ fn bot_group(store: AppStore) -> impl IntoElement {
         }
         let mut patch = HubSettingsPatch::default();
         if ack != current_ack() {
-            patch.feishu_ack_emoji = Some(ack);
+            patch.feishu_ack_emoji = Some(ack.clone());
         }
         if done != current_done() {
             // `Some("")` clears the done emoji on the hub.
-            patch.feishu_ack_done_emoji = Some(done);
+            patch.feishu_ack_done_emoji = Some(done.clone());
         }
         if patch == HubSettingsPatch::default() {
             return;
         }
-        ack_draft.set(None);
-        done_draft.set(None);
+        last_submitted.set(Some((ack, done)));
         save_hub(store, patch);
     };
     settings_group(
@@ -3584,7 +3653,11 @@ fn bot_group(store: AppStore) -> impl IntoElement {
                         "feishu-ack-save-btn",
                         "保存表情",
                         false,
-                        move || !dirty() || ack_value().trim().is_empty(),
+                        move || {
+                            !dirty()
+                                || ack_value().trim().is_empty()
+                                || store.read(|app| app.hub_settings_saving || app.is_unpaired())
+                        },
                         save,
                     )),
             ),
@@ -4410,9 +4483,16 @@ mod tests {
         assert!(valid_repo_path("infra/sub/berth-plan", 8));
         assert!(!valid_repo_path("not a repo", 2));
         assert!(!valid_repo_path("https://example.com/a", 8));
+        assert!(!valid_repo_path("-flag/repo", 2));
+        assert!(!valid_repo_path("org/-repo", 2));
+        assert!(!valid_repo_path("org/..", 2));
+        assert!(!valid_repo_path("./repo", 2));
         assert!(valid_repo_host(""));
         assert!(valid_repo_host("gitlab.example.com"));
         assert!(!valid_repo_host("gitlab example"));
+        assert!(!valid_repo_host("-evil.example.com"));
+        assert!(!valid_repo_host(".example.com"));
+        assert!(!valid_repo_host("example.com."));
         let repo = GitlabRepoView {
             host: Some("gitlab.example.com".into()),
             project: "infra/berth-plan".into(),
@@ -4425,6 +4505,9 @@ mod tests {
         assert!(role_is_hub_only(RoleName::LensRead));
         assert!(role_is_hub_only(RoleName::Dream));
         assert!(!role_is_hub_only(RoleName::Main));
+        assert!(!node_choices_for(RoleName::Main).iter().any(|(id, _)| *id == "hub"));
+        assert!(!node_choices_for(RoleName::Patrol).iter().any(|(id, _)| *id == "hub"));
+        assert!(node_choices_for(RoleName::Triage).iter().any(|(id, _)| *id == "hub"));
         let has_cross = |role| {
             role_agent_options(role, "agy")
                 .iter()
