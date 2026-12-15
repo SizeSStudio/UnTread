@@ -172,6 +172,9 @@ impl DesktopAppState {
             owner_chart_loading: false,
             owner_chart_saving: false,
             owner_chart_error: None,
+            owner_chart_save_seq: 0,
+            chart_tab_target: "bazi",
+            chart_tab_seq: 0,
             owner_self_page: None,
             owner_self_page_loading: false,
             owner_self_page_error: None,
@@ -491,6 +494,11 @@ impl DesktopAppState {
         self.sync_unread_state();
         if self.session.connection.state().is_connected() {
             self.ensure_skills_loaded();
+            match self.route {
+                DesktopRoute::Chart => self.refresh_owner_chart(),
+                DesktopRoute::FiveRings => self.refresh_five_rings(),
+                _ => {}
+            }
         }
     }
 
@@ -553,6 +561,11 @@ impl DesktopAppState {
         self.assist.skills.clear();
         self.assist.skills_loading = false;
         self.ensure_skills_loaded();
+        match self.route {
+            DesktopRoute::Chart => self.refresh_owner_chart(),
+            DesktopRoute::FiveRings => self.refresh_five_rings(),
+            _ => {}
+        }
         self.sync_unread_state();
     }
 
@@ -658,6 +671,11 @@ impl DesktopAppState {
             None => self.session.drive_to_idle().unwrap_or(0),
         };
         if frames > 0 {
+            progressed = true;
+        }
+        if !self.session.connection.state().is_connected()
+            && self.clear_disconnected_loading_flags()
+        {
             progressed = true;
         }
         if self.session.take_cache_error().is_some_and(|error| {
@@ -2563,6 +2581,45 @@ impl DesktopAppState {
         self.pending_ai_revise_syncs.clear();
         self.active_uploads.clear();
         self.assist = ComposerAssistState::default();
+        // Clear owner-only & S3 per-hub snapshots so switching hubs / unpairing never leaks
+        // prior personal birth data, `self/*.md` pages, five-ring metrics or MCP status.
+        self.owner_chart = None;
+        self.owner_chart_loading = false;
+        self.owner_chart_saving = false;
+        self.owner_chart_error = None;
+        self.owner_chart_save_seq = 0;
+        self.chart_tab_target = "bazi";
+        self.chart_tab_seq = self.chart_tab_seq.wrapping_add(1);
+        self.owner_self_page = None;
+        self.owner_self_page_loading = false;
+        self.owner_self_page_error = None;
+        self.five_rings = None;
+        self.five_rings_loading = false;
+        self.five_rings_error = None;
+        self.browser_mcp_status = None;
+        self.browser_mcp_loading = false;
+    }
+
+    /// Clears transient query `*_loading` flags while disconnected so refresh controls never stay
+    /// stuck disabled if a link drops while a query was in flight.
+    pub(crate) fn clear_disconnected_loading_flags(&mut self) -> bool {
+        let mut changed = false;
+        for flag in [
+            &mut self.owner_chart_loading,
+            &mut self.owner_self_page_loading,
+            &mut self.five_rings_loading,
+            &mut self.browser_mcp_loading,
+            &mut self.kb_explorer_loading,
+            &mut self.sources_loading,
+            &mut self.diagnostics_loading,
+            &mut self.archived_loading,
+        ] {
+            if *flag {
+                *flag = false;
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Creates a new thread inside the currently active project and focuses it once confirmed.

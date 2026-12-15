@@ -101,6 +101,21 @@ fn five_rings_view_shows_all_five_rings_metrics_and_focus_filter() -> Result<(),
     app.press("id:nav-five-rings")?;
     app.press("id:ring-highlight-do-0")?;
     app.wait_for("id:board-view")?;
+
+    // Clicking a `self:<path>` highlight on 觉 must land directly on the `self` reader tab,
+    // and later clicking `chart` (`nav-chart`) must return cleanly to `bazi` (no sticky `self` hijack).
+    app.press("id:nav-five-rings")?;
+    app.wait_for("id:ring-highlight-aware-0")?;
+    app.press("id:ring-highlight-aware-0")?;
+    app.wait_for("id:chart-view")?;
+    assert!(app.screen().selected("id:chart-tab-self")?);
+    app.wait_for("id:self-page-reader")?;
+
+    app.press("id:nav-five-rings")?;
+    app.wait_for("id:five-rings-view")?;
+    app.press("id:nav-chart")?;
+    app.wait_for("id:chart-view")?;
+    assert!(app.screen().selected("id:chart-tab-bazi")?);
     Ok(())
 }
 
@@ -149,6 +164,16 @@ fn chart_view_shows_privacy_badge_bazi_palaces_self_page_and_profile_save() -> R
     app.clear("id:chart-input-date")?;
     assert!(!app.screen().enabled("id:chart-save-profile-btn")?);
     app.wait_for("text:请填写出生日期和出生时间。")?;
+
+    // A rejected save (malformed date) must keep the profile form mounted with the user's edits
+    // and display the error instead of unmounting the form or switching tabs.
+    app.type_text("id:chart-input-date", "1992/06/15")?;
+    app.press("id:chart-save-profile-btn")?;
+    app.wait_for("id:chart-error")?;
+    app.wait_for("id:chart-profile-form")?;
+    assert!(app.screen().selected("id:chart-tab-profile")?);
+
+    app.clear("id:chart-input-date")?;
     app.type_text("id:chart-input-date", "1992-06-15")?;
     app.clear("id:chart-input-time")?;
     assert!(!app.screen().enabled("id:chart-save-profile-btn")?);

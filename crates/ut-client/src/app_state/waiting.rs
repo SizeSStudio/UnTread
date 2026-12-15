@@ -376,6 +376,7 @@ impl DesktopAppState {
                         WriteResult::OwnerChart(view),
                     ) => {
                         self.apply_owner_chart_reply(*view);
+                        self.owner_chart_save_seq = self.owner_chart_save_seq.wrapping_add(1);
                         self.push_toast("出生信息已保存并完成命盘重算", ToastTone::Positive);
                     }
                     (Some(PendingWriteAction::ArchiveThread { lane, archived }), _) => {
@@ -898,6 +899,7 @@ impl DesktopAppState {
                     self.sources_syncing = false;
                 } else if matches!(action, Some(PendingWriteAction::SaveOwnerSelfProfile)) {
                     self.owner_chart_saving = false;
+                    self.owner_chart_error = Some(message.clone());
                 } else if matches!(action, Some(PendingWriteAction::RefreshBriefing)) {
                     self.briefing_refreshing = false;
                 } else if matches!(action, Some(PendingWriteAction::CompactThread)) {

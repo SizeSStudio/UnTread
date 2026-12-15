@@ -4356,4 +4356,28 @@
             .as_ref()
             .expect("browser mcp status loaded");
         assert!(!bmcp.entries.is_empty());
+
+        // Switching hubs / unpairing (`reset_per_hub_ui_state`) must wipe ALL owner-only
+        // personal data, five-ring snapshots, and MCP status so nothing leaks across hubs.
+        app.open_chart_self_page("self/reviews/2026-12.md");
+        assert_eq!(app.chart_tab_target, "self");
+        assert!(app.owner_self_page.is_some());
+        app.owner_chart_loading = true;
+        app.owner_self_page_loading = true;
+        app.five_rings_loading = true;
+        app.browser_mcp_loading = true;
+        app.session.on_disconnected("temporary drop");
+        assert!(app.poll_events());
+        assert!(!app.owner_chart_loading);
+        assert!(!app.owner_self_page_loading);
+        assert!(!app.five_rings_loading);
+        assert!(!app.browser_mcp_loading);
+
+        app.reset_per_hub_ui_state();
+        assert!(app.owner_chart.is_none());
+        assert!(app.owner_self_page.is_none());
+        assert!(app.five_rings.is_none());
+        assert!(app.browser_mcp_status.is_none());
+        assert_eq!(app.owner_chart_save_seq, 0);
+        assert_eq!(app.chart_tab_target, "bazi");
     }

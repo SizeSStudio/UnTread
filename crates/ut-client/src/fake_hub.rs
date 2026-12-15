@@ -3720,6 +3720,36 @@ impl FakeHub {
                 gender,
                 ..
             } => {
+                let d_parts: Vec<&str> = birth_date.trim().split('-').collect();
+                let valid_date = d_parts.len() == 3
+                    && d_parts[0].len() == 4
+                    && d_parts[1].len() == 2
+                    && d_parts[2].len() == 2
+                    && d_parts[0].parse::<i32>().is_ok_and(|y| (1900..=2100).contains(&y))
+                    && d_parts[1].parse::<u32>().is_ok_and(|m| (1..=12).contains(&m))
+                    && d_parts[2].parse::<u32>().is_ok_and(|d| (1..=31).contains(&d));
+                let t_parts: Vec<&str> = birth_time.trim().split(':').collect();
+                let valid_time = (t_parts.len() == 2 || t_parts.len() == 3)
+                    && t_parts[0].parse::<u32>().is_ok_and(|h| h <= 23)
+                    && t_parts[1].parse::<u32>().is_ok_and(|m| m <= 59);
+                if !valid_date {
+                    return Err(api_err(
+                        ErrorCode::BadRequest,
+                        "出生日期格式应为 YYYY-MM-DD（如 1990-05-18）",
+                    ));
+                }
+                if !valid_time {
+                    return Err(api_err(
+                        ErrorCode::BadRequest,
+                        "出生时间格式应为 HH:MM（如 08:30）",
+                    ));
+                }
+                if !matches!(gender.trim(), "male" | "female") {
+                    return Err(api_err(
+                        ErrorCode::BadRequest,
+                        "性别仅支持 male 或 female",
+                    ));
+                }
                 self.tick();
                 let view = self.demo_owner_chart(&birth_date, &birth_time, &gender);
                 Ok((WriteResult::OwnerChart(Box::new(view)), None))

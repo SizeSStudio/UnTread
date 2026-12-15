@@ -29,13 +29,28 @@ impl DesktopAppState {
         self.refresh_five_rings();
     }
 
-    /// Opens the S3 owner-only chart & `self/` workspace and refreshes live chart data.
+    /// Opens the S3 owner-only chart & `self/` workspace on the Bazi tab and refreshes live chart data.
     pub fn open_chart(&mut self) {
         self.save_active_draft();
         self.confirming_action = None;
         self.route = DesktopRoute::Chart;
+        self.chart_tab_target = "bazi";
+        self.chart_tab_seq = self.chart_tab_seq.wrapping_add(1);
         self.user_navigated_since_startup = true;
         self.refresh_owner_chart();
+    }
+
+    /// Atomically opens the S3 owner-only chart workspace directly on the `self/` reader tab and
+    /// loads the requested `self/*.md` page without a race against synchronous route mounting.
+    pub fn open_chart_self_page(&mut self, path: impl Into<String>) {
+        self.save_active_draft();
+        self.confirming_action = None;
+        self.route = DesktopRoute::Chart;
+        self.chart_tab_target = "self";
+        self.chart_tab_seq = self.chart_tab_seq.wrapping_add(1);
+        self.user_navigated_since_startup = true;
+        self.refresh_owner_chart();
+        self.open_self_page(path);
     }
 
     /// Toggles the S3 collapsible bottom embedded PTY terminal drawer (`⌘J`).

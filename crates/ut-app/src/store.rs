@@ -640,6 +640,10 @@ impl AppStore {
         self.mutate(DesktopAppState::open_chart);
     }
 
+    pub(crate) fn open_chart_self_page(self, path: String) {
+        self.mutate(|app| app.open_chart_self_page(path));
+    }
+
     #[allow(dead_code)]
     pub(crate) fn refresh_owner_chart(self) {
         self.mutate(DesktopAppState::refresh_owner_chart);

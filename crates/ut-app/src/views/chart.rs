@@ -16,77 +16,113 @@ use crate::ui::{
     markdown::streaming_markdown_view,
 };
 
-// Keep only the latest source per tab. Cloning ImageSrc shares the pixel buffer.
-type DiagramCache = Stored<Option<(String, Option<ImageSrc>)>>;
+// Keep only the latest rasterized buffer per tab, keyed by `(hub_id, svg_source)` so switching
+// hubs can never reuse a prior hub's personal diagram buffer.
+type DiagramCache = Stored<Option<(String, String, Option<ImageSrc>)>>;
 
-fn diagram(markup: Memo<String>, cache: DiagramCache) -> impl IntoElement {
+fn diagram(hub_id: Memo<String>, markup: Memo<String>, cache: DiagramCache) -> impl IntoElement {
+    let rendered = signal(cache.with(|last| last.clone()));
+    let ticket = stored(0u64);
+    effect(move || {
+        let hid = hub_id.get();
+        let source = markup.get();
+        if source.trim().is_empty() {
+            rendered.set(None);
+            return;
+        }
+        if let Some(cached) = cache.with(|last| {
+            last.as_ref()
+                .filter(|(h, s, _)| h == &hid && s == &source)
+                .cloned()
+        }) {
+            rendered.set(Some(cached));
+            return;
+        }
+        let my_ticket = ticket.with(|g| {
+            *g = g.wrapping_add(1);
+            *g
+        });
+        let source_bg = source.clone();
+        spawn(async move {
+            let raw = blocking(move || rasterize_svg_to_rgba(&source_bg, 1120).ok())
+                .await
+                .ok()
+                .flatten();
+            let img = raw.map(|(w, h, rgba)| {
+                ImageSrc::rgba(w, h, rgba)
+                    .size(Size::new(px(w as f32 / 2.0), px(h as f32 / 2.0)))
+            });
+            let is_current = ticket.try_with(|g| *g == my_ticket).unwrap_or(false);
+            if !is_current {
+                return;
+            }
+            let entry = (hid, source, img);
+            let _ = cache.try_with(|last| *last = Some(entry.clone()));
+            rendered.try_set(Some(entry));
+        });
+    });
     view().items_center().child(dynamic(move || {
+        let hid = hub_id.get();
         markup.with(|source| {
             if source.trim().is_empty() {
                 return empty_state("暂无图像，可在下方查看明细。").into_element();
             }
-            let raster = cache.with(|last| {
-                if let Some((key, src)) = last
-                    && key == source
-                {
-                    return src.clone();
-                }
-                let src = rasterize_svg_to_rgba(source, 1120)
-                    .ok()
-                    .map(|(w, h, rgba)| {
-                        ImageSrc::rgba(w, h, rgba)
-                            .size(Size::new(px(w as f32 / 2.0), px(h as f32 / 2.0)))
-                    });
-                *last = Some((source.clone(), src.clone()));
-                src
-            });
-            match raster {
-                Some(src) => image(src)
+            match rendered.get() {
+                Some((h, s, Some(src))) if h == hid && s == *source => image(src)
                     .test_id("chart-diagram")
                     .max_w(relative(1.0))
                     .object_fit(ResizeMode::Contain)
                     .into_element(),
-                None => svg(ImageSrc::svg_markup(source))
+                Some((h, s, None)) if h == hid && s == *source => svg(ImageSrc::svg_markup(source))
+                    .test_id("chart-diagram")
                     .w_full()
                     .h(px(340.0))
                     .object_fit(ResizeMode::Contain)
                     .into_element(),
+                _ => empty_state("正在绘制命盘图像…").into_element(),
             }
         })
     }))
 }
 
-fn write_png(dir: &Path, name: &str, markup: &str) -> &'static str {
+fn write_png(dir: &Path, stem: &str, markup: &str) -> Result<String, &'static str> {
     let Ok(bytes) = rasterize_svg_to_png(markup, 1520) else {
-        return "无法生成图片，请刷新命盘后重试。";
+        return Err("无法生成图片，请刷新命盘后重试。");
     };
-    let path = dir.join(name);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = match options.open(&path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            return "已有同名图片，请另选文件夹。";
+    for idx in 1u32..=99 {
+        let file_name = if idx == 1 {
+            format!("{stem}.png")
+        } else {
+            format!("{stem}-{idx}.png")
+        };
+        let path = dir.join(&file_name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        match options.open(&path) {
+            Ok(mut file) => {
+                if file.write_all(&bytes).is_err() {
+                    drop(file);
+                    let _ = std::fs::remove_file(path);
+                    return Err("图片未保存，请检查磁盘空间。");
+                }
+                return Ok(file_name);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err("无法保存，请选择可写入的文件夹。"),
         }
-        Err(_) => return "无法保存，请选择可写入的文件夹。",
-    };
-    if file.write_all(&bytes).is_err() {
-        drop(file);
-        let _ = std::fs::remove_file(path);
-        return "图片未保存，请检查磁盘空间。";
     }
-    "图片已保存"
+    Err("该文件夹已有过多同名图片，请另选文件夹。")
 }
 
 fn export_button(kind: &'static str, markup: Memo<String>) -> impl IntoElement {
     let status = signal(String::new());
     let busy = signal(false);
-    let name = if kind == "bazi" {
-        "untread-bazi.png"
+    let stem = if kind == "bazi" {
+        "untread-bazi"
     } else {
-        "untread-palace.png"
+        "untread-palace"
     };
     view()
         .flex_row()
@@ -113,12 +149,12 @@ fn export_button(kind: &'static str, markup: Memo<String>) -> impl IntoElement {
                     })
                     .await;
                     let message = match folder {
-                        Ok(Some(dir)) => {
-                            let result = blocking(move || write_png(&dir, name, &source))
-                                .await
-                                .unwrap_or("图片导出失败，请重试。");
-                            format!("{result} · {name}")
-                        }
+                        Ok(Some(dir)) => match blocking(move || write_png(&dir, stem, &source)).await
+                        {
+                            Ok(Ok(saved_name)) => format!("图片已保存 · {saved_name}"),
+                            Ok(Err(msg)) => msg.to_owned(),
+                            Err(_) => "图片导出失败，请重试。".to_owned(),
+                        },
                         Ok(None) => "已取消导出".to_owned(),
                         Err(_) => "无法打开文件夹选择窗口。".to_owned(),
                     };
@@ -211,7 +247,12 @@ fn palaces(chart: &BaziChartView) -> AnyElement {
 
 type Chart = Memo<Option<OwnerChartView>>;
 
-fn chart_tab(chart: Chart, kind: &'static str, cache: DiagramCache) -> impl IntoElement {
+fn chart_tab(
+    hub_id: Memo<String>,
+    chart: Chart,
+    kind: &'static str,
+    cache: DiagramCache,
+) -> impl IntoElement {
     let bazi = computed(move || chart.with(|c| c.as_ref().and_then(|c| c.bazi.clone())));
     let markup = computed(move || {
         bazi.with(|b| {
@@ -263,7 +304,7 @@ fn chart_tab(chart: Chart, kind: &'static str, cache: DiagramCache) -> impl Into
                 )
                 .child(export_button(kind, markup)),
         )
-        .child(diagram(markup, cache))
+        .child(diagram(hub_id, markup, cache))
         .child(dynamic(move || {
             bazi.with(|b| match b {
                 Some(b) if kind == "bazi" => pillars(b),
@@ -446,43 +487,104 @@ fn optional(value: Signal<String>) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-fn profile_form(store: AppStore, chart: Chart, tab: Signal<&'static str>) -> impl IntoElement {
+fn profile_form(
+    store: AppStore,
+    hub_id: Memo<String>,
+    chart: Chart,
+    tab: Signal<&'static str>,
+) -> impl IntoElement {
     let date = signal(String::new());
     let time = signal(String::new());
     let timezone = signal(String::new());
     let place = signal(String::new());
-    let gender = signal("male");
-    // Subscribe only to the server snapshot. Clearing a field must not repopulate it.
+    let gender = signal("");
+    let hydrated_snapshot = stored(
+        None::<(
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )>,
+    );
+    // Hydrate from server snapshot only when the hub or stored birth fields actually change,
+    // so save rejections or transient disconnects never wipe the user's in-progress edits.
     effect(move || {
-        chart.with(|c| {
-            if let Some(c) = c {
-                date.set(c.birth_date.clone().unwrap_or_default());
-                time.set(c.birth_time.clone().unwrap_or_default());
-                timezone.set(c.timezone.clone().unwrap_or_default());
-                place.set(c.place.clone().unwrap_or_default());
-                gender.set(if c.gender.as_deref() == Some("female") {
-                    "female"
-                } else {
-                    "male"
+        let hid = hub_id.get();
+        chart.with(|c| match c {
+            Some(c) => {
+                let key = (
+                    hid,
+                    c.birth_date.clone(),
+                    c.birth_time.clone(),
+                    c.timezone.clone(),
+                    c.place.clone(),
+                    c.gender.clone(),
+                );
+                let changed = hydrated_snapshot.with(|prev| {
+                    if prev.as_ref() == Some(&key) {
+                        false
+                    } else {
+                        *prev = Some(key);
+                        true
+                    }
                 });
+                if changed {
+                    date.set(c.birth_date.clone().unwrap_or_default());
+                    time.set(c.birth_time.clone().unwrap_or_default());
+                    timezone.set(c.timezone.clone().unwrap_or_default());
+                    place.set(c.place.clone().unwrap_or_default());
+                    gender.set(match c.gender.as_deref() {
+                        Some("female") => "female",
+                        Some("male") => "male",
+                        _ => "",
+                    });
+                }
+            }
+            None => {
+                // Only clear fields when switching to a different hub (never on transient offline).
+                let switched = hydrated_snapshot.with(|prev| {
+                    if let Some((prev_hid, ..)) = prev
+                        && *prev_hid != hid
+                    {
+                        *prev = None;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if switched {
+                    date.set(String::new());
+                    time.set(String::new());
+                    timezone.set(String::new());
+                    place.set(String::new());
+                    gender.set("");
+                }
             }
         })
     });
     let submitted = signal(false);
+    let save_seq_before = signal(0u64);
     let saving = computed(move || store.read(|a| a.owner_chart_saving));
     effect(move || {
         if submitted.get() && !saving.get() {
             submitted.set(false);
+            let before = save_seq_before.get_untracked();
             if store.read(|a| {
-                a.owner_chart_error.is_none()
+                a.owner_chart_save_seq != before
+                    && a.owner_chart_error.is_none()
+                    && a.session.connection.state().is_connected()
                     && a.owner_chart.as_ref().is_some_and(|c| c.configured)
             }) {
                 tab.set("bazi");
             }
         }
     });
-    let incomplete =
+    let missing_datetime =
         move || date.with(|s| s.trim().is_empty()) || time.with(|s| s.trim().is_empty());
+    let missing_gender = move || gender.with(|g| g.is_empty());
+    let incomplete = move || missing_datetime() || missing_gender();
     view()
         .test_id("chart-profile-form")
         .max_w(px(580.0))
@@ -519,10 +621,16 @@ fn profile_form(store: AppStore, chart: Chart, tab: Signal<&'static str>) -> imp
             "选填，例如 虚构城市",
             place,
         ))
-        .child(when(incomplete, || {
-            text("请填写出生日期和出生时间。")
-                .text_xs()
-                .text_color(ui::status_pending_color)
+        .child(when(incomplete, move || {
+            text(move || {
+                if missing_datetime() {
+                    "请填写出生日期和出生时间。"
+                } else {
+                    "请选择性别。"
+                }
+            })
+            .text_xs()
+            .text_color(ui::status_pending_color)
         }))
         .child(view().flex_row().child(action_button(
             "chart-save-profile-btn",
@@ -536,6 +644,7 @@ fn profile_form(store: AppStore, chart: Chart, tab: Signal<&'static str>) -> imp
                     })
             },
             move || {
+                save_seq_before.set(store.read_untracked(|a| a.owner_chart_save_seq));
                 let sent = store.save_owner_self_profile(
                     date.get().trim().to_owned(),
                     time.get().trim().to_owned(),
@@ -547,31 +656,36 @@ fn profile_form(store: AppStore, chart: Chart, tab: Signal<&'static str>) -> imp
             },
         )))
         .child(
-            text("出生信息仅保存在主端个人档案，离线不落盘客户端缓存。")
+            text("出生信息仅保存在主端个人档案，离线时不会写入本机缓存。")
                 .text_xs()
                 .text_color(ui::muted_fg),
         )
 }
 
 pub(crate) fn chart_view(store: AppStore) -> AnyElement {
-    let tab = signal(
-        if store.read_untracked(|a| {
-            a.owner_self_page_loading
-                || a.owner_self_page.is_some()
-                || a.owner_self_page_error.is_some()
-        }) {
-            "self"
-        } else {
-            "bazi"
-        },
-    );
+    let tab = signal(store.read_untracked(|a| a.chart_tab_target));
+    let tab_intent = computed(move || store.read(|a| (a.chart_tab_seq, a.chart_tab_target)));
+    let last_tab_seq = stored(store.read_untracked(|a| a.chart_tab_seq));
+    effect(move || {
+        let (seq, target) = tab_intent.get();
+        let changed = last_tab_seq.with(|prev| {
+            if *prev == seq {
+                false
+            } else {
+                *prev = seq;
+                true
+            }
+        });
+        if changed {
+            tab.set(target);
+        }
+    });
+    let hub_id = computed(move || store.read(|a| a.session.store.hub_id.0.clone()));
     let chart = computed(move || {
         store.read(|a| {
-            // Do not expose a prior hub's personal snapshot while this hub is loading.
-            if a.session.connection.state().is_connected()
-                && !a.owner_chart_loading
-                && a.owner_chart_error.is_none()
-            {
+            // `reset_per_hub_ui_state` clears `owner_chart` on hub switches/unpair; keeping the
+            // valid snapshot across save errors preserves charts while showing the error banner.
+            if a.session.connection.state().is_connected() && !a.owner_chart_loading {
                 a.owner_chart.clone()
             } else {
                 None
@@ -579,7 +693,22 @@ pub(crate) fn chart_view(store: AppStore) -> AnyElement {
         })
     });
     let busy = computed(move || store.read(|a| a.owner_chart_loading || a.owner_chart_saving));
-    let offline = computed(move || store.read(|a| !a.session.connection.state().is_connected()));
+    let connected = computed(move || store.read(|a| a.session.connection.state().is_connected()));
+    let offline = computed(move || !connected.get());
+    let unpaired = computed(move || store.read(|a| a.is_unpaired()));
+    // Auto-refresh once a live connection settles if Chart was opened while offline.
+    effect(move || {
+        if connected.get()
+            && store.read_untracked(|a| {
+                a.owner_chart.is_none()
+                    && !a.owner_chart_loading
+                    && !a.owner_chart_saving
+                    && a.owner_chart_error.is_none()
+            })
+        {
+            store.refresh_owner_chart();
+        }
+    });
     let bazi_cache = stored(None);
     let palace_cache = stored(None);
     let header = view()
@@ -688,7 +817,12 @@ pub(crate) fn chart_view(store: AppStore) -> AnyElement {
             move || {
                 text(move || {
                     store.read(|a| {
-                        SharedString::from(a.owner_chart_error.clone().unwrap_or_default())
+                        SharedString::from(
+                            a.owner_chart_error
+                                .clone()
+                                .unwrap_or_default()
+                                .replace("self.yaml", "个人档案"),
+                        )
                     })
                 })
                 .test_id("chart-error")
@@ -742,15 +876,25 @@ pub(crate) fn chart_view(store: AppStore) -> AnyElement {
         ))
         .child(when(
             move || {
+                !offline.get()
+                    && !busy.get()
+                    && store.read(|a| a.owner_chart_error.is_none())
+                    && chart.with(Option::is_none)
+                    && tab.get() != "profile"
+            },
+            || empty_state("暂时没有个人档案数据，可点击右上角「刷新」重新获取。"),
+        ))
+        .child(when(
+            move || {
                 chart.with(|c| c.as_ref().is_some_and(|c| c.configured))
                     && matches!(tab.get(), "bazi" | "palace")
             },
             move || {
                 when(
                     move || tab.get() == "bazi",
-                    move || chart_tab(chart, "bazi", bazi_cache),
+                    move || chart_tab(hub_id, chart, "bazi", bazi_cache),
                 )
-                .otherwise(move || chart_tab(chart, "palace", palace_cache))
+                .otherwise(move || chart_tab(hub_id, chart, "palace", palace_cache))
             },
         ))
         .child(when(
@@ -758,8 +902,8 @@ pub(crate) fn chart_view(store: AppStore) -> AnyElement {
             move || self_pages(store, chart),
         ))
         .child(when(
-            move || tab.get() == "profile" && chart.with(Option::is_some),
-            move || profile_form(store, chart, tab),
+            move || tab.get() == "profile" && !unpaired.get(),
+            move || profile_form(store, hub_id, chart, tab),
         ));
     view()
         .test_id("chart-view")
