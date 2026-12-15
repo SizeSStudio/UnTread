@@ -175,8 +175,17 @@ async fn probe_inner(
     }
     .await;
     if let Err(e) = setup {
+        let is_agy = lane.patch.kind == AgentKind::Agy;
+        let agent_home = lane.patch.agent_home();
+        let listed_commands = !lane.commands.is_empty();
         lane.shutdown().await;
-        return fail(version, capabilities, format!("session/new failed: {e}"));
+        let mut reason = format!("session/new failed: {e}");
+        if is_agy && e.is_timeout {
+            reason.push_str(
+                &crate::agy_profile::stall_hint(agent_home.as_deref(), listed_commands).await,
+            );
+        }
+        return fail(version, capabilities, reason);
     }
     // What the owner can pick in the composer (model + thinking strength), as this agent reports it.
     let models = lane.model_options();

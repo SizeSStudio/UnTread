@@ -4276,3 +4276,84 @@
                 .contains_key(&format!("outbox:{}", auth_ob.id.0))
         );
     }
+
+    #[test]
+    fn s3_board_projection_five_rings_owner_chart_and_browser_mcp_work_in_demo() {
+        let cache_dir = tempfile::TempDir::new().unwrap();
+        let cache_store = HubCacheStore::new(cache_dir.path().to_path_buf());
+        let mut app = DesktopAppState::new_connected_demo_with_cache(cache_store.clone());
+
+        // Cross-project board always emits all 5 canonical columns with zero duplicate entities.
+        let cols = app.board_columns(None, "");
+        assert_eq!(cols.len(), 5);
+        assert_eq!(cols[0].kind, BoardColumnKind::Decide);
+        assert!(!cols[0].cards.is_empty(), "demo should have pending decide cards");
+        let decide_ids: Vec<&str> = cols[0].cards.iter().map(|c| c.id.as_str()).collect();
+        for ob in app.session.store.outbox.values() {
+            assert!(
+                !decide_ids.contains(&format!("waiting:outbox:{}", ob.id.0).as_str()),
+                "outbox item must not appear twice in Decide column: {decide_ids:?}"
+            );
+        }
+
+        // Owner chart (fictitious demo profile) + self/ page read + profile save round-trip.
+        app.refresh_owner_chart();
+        let chart = app.owner_chart.as_ref().expect("owner chart loaded");
+        assert!(chart.configured);
+        assert!(chart.bazi.as_ref().is_some_and(|b| b.pillars.len() == 4));
+        assert!(!chart.self_pages.is_empty());
+
+        app.open_self_page("self/reviews/2026-12.md");
+        assert!(app
+            .owner_self_page
+            .as_ref()
+            .is_some_and(|p| p.path == "self/reviews/2026-12.md" && p.content.contains("复盘")));
+
+        assert!(app.save_owner_self_profile(
+            "1994-05-20".into(),
+            "09:15".into(),
+            "female".into(),
+            Some("Asia/Shanghai".into()),
+            Some("示例城".into()),
+        ));
+        assert_eq!(
+            app.owner_chart.as_ref().and_then(|c| c.birth_date.as_deref()),
+            Some("1994-05-20")
+        );
+
+        // Verify birth info NEVER persists into disk cache.json (even when queue is explicitly saved).
+        app.session.write_queue.enqueue(
+            Command::OwnerSelfProfileSave {
+                birth_date: "1994-05-20".into(),
+                birth_time: "09:15".into(),
+                gender: "female".into(),
+                timezone: Some("Asia/Shanghai".into()),
+                place: Some("示例城".into()),
+            },
+            1_000,
+        );
+        app.session.persist_cache();
+        let cache_path = cache_store
+            .cache_path(&HubId::from(DEMO_HUB_ID))
+            .expect("valid demo hub id");
+        let cache_raw = std::fs::read_to_string(&cache_path).expect("cache.json written");
+        assert!(
+            !cache_raw.contains("1994-05-20") && !cache_raw.contains("示例城"),
+            "birth info must never be persisted into cache.json"
+        );
+
+        // Five-ring summary loads all 5 rings (办/读/参/觉/改).
+        app.refresh_five_rings();
+        let rings = app.five_rings.as_ref().expect("five rings loaded");
+        assert_eq!(rings.rings.len(), 5);
+        let names: Vec<&str> = rings.rings.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["办", "读", "参", "觉", "改"]);
+
+        // Browser MCP status loads cleanly.
+        app.refresh_browser_mcp_status();
+        let bmcp = app
+            .browser_mcp_status
+            .as_ref()
+            .expect("browser mcp status loaded");
+        assert!(!bmcp.entries.is_empty());
+    }

@@ -281,6 +281,10 @@ pub const fn is_view_query(query: &Query) -> bool {
             | Query::ProjectList { .. }
             | Query::SourcesStatus
             | Query::HubDiagnostics
+            | Query::OwnerChart
+            | Query::OwnerSelfPage { .. }
+            | Query::FiveRingsSummary
+            | Query::BrowserMcpStatus
     )
 }
 
@@ -556,6 +560,26 @@ impl<T: HubTransport> ClientSession<T> {
     /// Loads non-secret hub diagnostics (`Query::HubDiagnostics`).
     pub fn load_hub_diagnostics(&mut self) -> Result<(), SessionError> {
         self.query(Query::HubDiagnostics)
+    }
+
+    /// Loads owner-only chart and `self/` page index (`Query::OwnerChart`).
+    pub fn load_owner_chart(&mut self) -> Result<(), SessionError> {
+        self.query(Query::OwnerChart)
+    }
+
+    /// Loads a single `self/*.md` page (`Query::OwnerSelfPage`).
+    pub fn load_owner_self_page(&mut self, path: String) -> Result<(), SessionError> {
+        self.query(Query::OwnerSelfPage { path })
+    }
+
+    /// Loads live five-ring overview (`Query::FiveRingsSummary`).
+    pub fn load_five_rings_summary(&mut self) -> Result<(), SessionError> {
+        self.query(Query::FiveRingsSummary)
+    }
+
+    /// Loads browser MCP discovery & availability status (`Query::BrowserMcpStatus`).
+    pub fn load_browser_mcp_status(&mut self) -> Result<(), SessionError> {
+        self.query(Query::BrowserMcpStatus)
     }
 
     /// Takes the `(active_project_id, active_thread_id)` restored from `cache.json` once.
@@ -877,7 +901,7 @@ impl<T: HubTransport> ClientSession<T> {
             let snap = self.store.export_cache_with_pending_actions(
                 self.cached_active_project_id.clone(),
                 self.cached_active_thread_id.clone(),
-                self.write_queue.clone(),
+                self.write_queue.without_sensitive_commands(),
                 self.restored_pending_actions.clone(),
             );
             if let Err(err) = cache.save(&snap) {

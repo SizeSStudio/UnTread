@@ -361,6 +361,13 @@ impl DesktopAppState {
                             self.push_toast("外部数据源已是最新", ToastTone::Positive);
                         }
                     }
+                    (
+                        Some(PendingWriteAction::SaveOwnerSelfProfile),
+                        WriteResult::OwnerChart(view),
+                    ) => {
+                        self.apply_owner_chart_reply(*view);
+                        self.push_toast("出生信息已保存并完成命盘重算", ToastTone::Positive);
+                    }
                     (Some(PendingWriteAction::ArchiveThread { lane, archived }), _) => {
                         if archived {
                             self.open_threads.retain(|id| id != &lane);
@@ -844,6 +851,14 @@ impl DesktopAppState {
                         ToastTone::Danger,
                     );
                 }
+                Some(PendingWriteAction::SaveOwnerSelfProfile) => {
+                    self.owner_chart_saving = false;
+                    self.owner_chart_error = Some(error.message.clone());
+                    self.push_toast(
+                        format!("保存出生信息失败：{}", error.message),
+                        ToastTone::Danger,
+                    );
+                }
                 Some(PendingWriteAction::ArchiveThread { archived, .. }) => {
                     self.push_toast(
                         format!(
@@ -871,6 +886,8 @@ impl DesktopAppState {
                     self.outbox_ai_pending.remove(&outbox_id);
                 } else if matches!(action, Some(PendingWriteAction::SyncSources)) {
                     self.sources_syncing = false;
+                } else if matches!(action, Some(PendingWriteAction::SaveOwnerSelfProfile)) {
+                    self.owner_chart_saving = false;
                 } else if matches!(action, Some(PendingWriteAction::RefreshBriefing)) {
                     self.briefing_refreshing = false;
                 } else if matches!(action, Some(PendingWriteAction::CompactThread)) {

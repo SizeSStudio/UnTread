@@ -164,6 +164,27 @@ pub(crate) async fn write(api: &Api, ctx: WriteCtx, session_id: u64, cmd: Comman
         return write_sources_sync(api, &ctx, only.clone()).await;
     }
 
+    // Owner birth profile save writes strictly to `agent-home/self.yaml` (never logged, never in KB).
+    if let Command::OwnerSelfProfileSave {
+        birth_date,
+        birth_time,
+        gender,
+        timezone,
+        place,
+    } = &cmd
+    {
+        return write_owner_self_profile_save(
+            api,
+            &ctx,
+            birth_date,
+            birth_time,
+            gender,
+            timezone.as_deref(),
+            place.as_deref(),
+        )
+        .await;
+    }
+
     let hash = request_hash(&cmd);
     let committed_cmd = cmd.clone();
     let api2 = api.clone();
@@ -739,7 +760,8 @@ fn apply(
         }
         Command::BlobPut { .. }
         | Command::OutboxAiRevise { .. }
-        | Command::SourcesSync { .. } => {
+        | Command::SourcesSync { .. }
+        | Command::OwnerSelfProfileSave { .. } => {
             return Err(err(ErrorCode::BadRequest, "unexpected"));
         }
         // Approvals and outbox, projects and actions: owned by their packages (CommandHooks).
@@ -1304,5 +1326,55 @@ async fn write_sources_sync(api: &Api, ctx: &WriteCtx, only: Option<String>) -> 
     Reply::Written(WriteAck {
         seq: api.store().current_seq(),
         result: WriteResult::SourcesSynced(reply),
+    })
+}
+
+async fn write_owner_self_profile_save(
+    api: &Api,
+    ctx: &WriteCtx,
+    birth_date: &str,
+    birth_time: &str,
+    gender: &str,
+    timezone: Option<&str>,
+    place: Option<&str>,
+) -> Reply {
+    if !api.device_active(&ctx.device).await {
+        return Reply::Error(api_error(
+            ErrorCode::Forbidden,
+            "this device was removed; pair again",
+        ));
+    }
+    let profile = match crate::chart::validate_birth_input(
+        birth_date, birth_time, gender, timezone, place,
+    ) {
+        Ok(p) => p,
+        Err(msg) => return Reply::Error(api_error(ErrorCode::BadRequest, msg)),
+    };
+    let Some(mem) = api.memory() else {
+        return Reply::Error(api_error(
+            ErrorCode::Unavailable,
+            "记忆仓库尚未挂载，无法保存 self.yaml",
+        ));
+    };
+    let existing = mem.read_self_profile().await.ok().flatten();
+    let target_path = existing
+        .as_ref()
+        .map(|d| d.path.as_str())
+        .unwrap_or("self.yaml");
+    let yaml = crate::chart::merge_self_yaml(
+        existing.as_ref().map(|d| d.raw_yaml.as_str()),
+        &profile,
+    );
+    // Commit message intentionally omits birth details (DESIGN §读5.1).
+    if let Err(e) = mem
+        .write_page(target_path, &yaml, "update self profile")
+        .await
+    {
+        return Reply::Error(internal(e));
+    }
+    let view = super::query::owner_chart_reply(api).await;
+    Reply::Written(WriteAck {
+        seq: api.store().current_seq(),
+        result: WriteResult::OwnerChart(Box::new(view)),
     })
 }

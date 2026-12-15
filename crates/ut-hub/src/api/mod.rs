@@ -263,6 +263,7 @@ struct Inner {
     nodes: Arc<dyn NodeEntry>,
     hooks: Arc<dyn CommandHooks>,
     kb: Option<Arc<KbRouter>>,
+    memory: Option<Arc<crate::memory::MemoryRepo>>,
     deltas: broadcast::Sender<Delta>,
     kicks: broadcast::Sender<DeviceId>,
     relay: AtomicU8,
@@ -296,6 +297,7 @@ pub struct ApiBuilder {
     nodes: Arc<dyn NodeEntry>,
     hooks: Arc<dyn CommandHooks>,
     kb: Option<Arc<KbRouter>>,
+    memory: Option<Arc<crate::memory::MemoryRepo>>,
 }
 
 impl ApiBuilder {
@@ -311,6 +313,11 @@ impl ApiBuilder {
 
     pub fn with_kb(mut self, kb: Arc<KbRouter>) -> Self {
         self.kb = Some(kb);
+        self
+    }
+
+    pub fn with_memory(mut self, memory: Arc<crate::memory::MemoryRepo>) -> Self {
+        self.memory = Some(memory);
         self
     }
 
@@ -333,6 +340,7 @@ impl ApiBuilder {
                 nodes: self.nodes,
                 hooks: self.hooks,
                 kb: self.kb,
+                memory: self.memory,
                 deltas,
                 kicks,
                 relay: AtomicU8::new(LinkState::Off as u8),
@@ -378,6 +386,7 @@ impl Api {
             nodes: Arc::new(NoNodes),
             hooks: Arc::new(NoHooks),
             kb: None,
+            memory: None,
         }
     }
 
@@ -471,6 +480,10 @@ impl Api {
 
     pub(crate) fn kb(&self) -> Option<&Arc<KbRouter>> {
         self.inner.kb.as_ref()
+    }
+
+    pub(crate) fn memory(&self) -> Option<&Arc<crate::memory::MemoryRepo>> {
+        self.inner.memory.as_ref()
     }
 
     pub(crate) fn set_relay_state(&self, s: LinkState, detail: Option<String>) {

@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use serde_json::Value;
-use ut_protocol::api::views::{McpServerSummary, SkillEntry, SkillsListReply};
+use ut_protocol::api::views::{
+    BrowserMcpEntryView, BrowserMcpStatusView, McpServerSummary, SkillEntry, SkillsListReply,
+};
 
 /// macOS TCC-protected directories under `$HOME` whose symlinks must not be followed by a
 /// background `launchd` service unless explicitly opted in (`UT_ALLOW_TCC_SKILLS=1`), because
@@ -397,6 +399,90 @@ fn mcp_servers(home: Option<&Path>, project: Option<&Path>) -> Vec<McpServerSumm
     out
 }
 
+fn is_browser_mcp_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("browser")
+        || lower.contains("playwright")
+        || lower.contains("puppeteer")
+        || lower.contains("chrome")
+        || lower == "ego"
+        || lower.starts_with("ego-")
+        || lower.starts_with("ego_")
+        || lower == "cua"
+        || lower.starts_with("cua-")
+        || lower.starts_with("cua_")
+}
+
+fn binary_on_path(bin: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Discovers browser MCP servers configured in agent profiles plus safe local browser automation
+/// CLIs (`ego-browser`, `playwright-mcp`, `chrome-devtools-mcp`) without exposing commands/URLs/tokens.
+pub fn discover_browser_mcp(home: Option<&Path>, project: Option<&Path>) -> BrowserMcpStatusView {
+    let mut entries: Vec<BrowserMcpEntryView> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for srv in mcp_servers(home, project) {
+        if srv.name.eq_ignore_ascii_case("untread") || !is_browser_mcp_name(&srv.name) {
+            continue;
+        }
+        seen.insert(srv.name.to_ascii_lowercase());
+        entries.push(BrowserMcpEntryView {
+            name: srv.name,
+            kind: "mcp".into(),
+            transport: srv.transport,
+            installed: true,
+            enabled: srv.enabled,
+            status_label: if srv.enabled {
+                "已配置".into()
+            } else {
+                "已禁用".into()
+            },
+        });
+    }
+
+    for (bin, kind, transport, ready_label) in [
+        ("ego-browser", "cli", "cli", "本机已安装（可由 Agent 直接调用）"),
+        ("playwright-mcp", "node_opt_in", "stdio", "本机已安装（节点默认关闭，可用 --browser-mcp-cmd 启用）"),
+        ("chrome-devtools-mcp", "node_opt_in", "stdio", "本机已安装（节点默认关闭，可用 --browser-mcp-cmd 启用）"),
+    ] {
+        if seen.contains(bin) {
+            continue;
+        }
+        let installed = binary_on_path(bin);
+        let enabled = installed && kind == "cli";
+        entries.push(BrowserMcpEntryView {
+            name: bin.into(),
+            kind: kind.into(),
+            transport: transport.into(),
+            installed,
+            enabled,
+            status_label: if installed {
+                ready_label.into()
+            } else {
+                "未安装".into()
+            },
+        });
+    }
+
+    let ready_count = entries.iter().filter(|e| e.installed && e.enabled).count() as u32;
+    BrowserMcpStatusView {
+        ready_count,
+        opt_in_note: "节点浏览器 MCP 注入遵循最小权限默认关闭；如需让执行节点注入额外 stdio 浏览器 MCP，启动节点时显式传入 --browser-mcp-cmd（只读巡检与轻量角色始终不注入）。".into(),
+        entries,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,5 +678,38 @@ mod tests {
             PathBuf::from("../../Documents/skills/my-skill"),
         );
         assert!(is_tcc_protected_target(&rel, Some(home)));
+    }
+
+    #[test]
+    fn discover_browser_mcp_detects_configured_servers_without_leaking_secrets() {
+        let home = TempDir::new().unwrap();
+        let canary = "SECRET_BROWSER_TOKEN_DO_NOT_LEAK";
+        std::fs::write(
+            home.path().join(".claude.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "playwright-browser": {
+                        "command": "/usr/local/bin/playwright-mcp",
+                        "args": ["--secret", canary],
+                        "env": { "TOKEN": canary }
+                    },
+                    "unrelated-db": {
+                        "command": "db-mcp"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let status = discover_browser_mcp(Some(home.path()), None);
+        let wire = serde_json::to_string(&status).unwrap();
+        assert!(!wire.contains(canary), "secret leaked into browser MCP status: {wire}");
+        assert!(!wire.contains("/usr/local/bin/playwright-mcp"));
+        assert!(status
+            .entries
+            .iter()
+            .any(|e| e.name == "playwright-browser" && e.kind == "mcp" && e.enabled));
+        assert!(!status.entries.iter().any(|e| e.name == "unrelated-db"));
     }
 }

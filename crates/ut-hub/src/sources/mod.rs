@@ -336,6 +336,22 @@ fn units(cfg: &SourcesConfig) -> Vec<Unit> {
     units
 }
 
+/// Initial retry delay after a transient source failure (e.g. laptop wake before Wi-Fi/VPN comes up).
+/// Doubles on consecutive failures (`90s -> 180s -> 360s -> 720s`) and returns to the source's
+/// configured interval once failures persist beyond the transient window so permanent faults
+/// (e.g. expired credentials) do not spin faster than the normal schedule.
+const FAILURE_RETRY_BASE: Duration = Duration::from_secs(90);
+const FAILURE_FAST_RETRY_STEPS: u32 = 4;
+
+fn next_run_delay(interval: Duration, consecutive_failures: u32) -> Duration {
+    if consecutive_failures == 0 || consecutive_failures > FAILURE_FAST_RETRY_STEPS {
+        return interval;
+    }
+    let shift = consecutive_failures - 1;
+    let backoff = FAILURE_RETRY_BASE.saturating_mul(1u32 << shift);
+    backoff.min(interval).max(MIN_INTERVAL)
+}
+
 fn spawn_loop_with(
     ctx: SourcesContext,
     cfg: SourcesConfig,
@@ -345,10 +361,10 @@ fn spawn_loop_with(
     tokio::spawn(async move {
         let start = Instant::now() + initial_delay;
         // Staggered so the first passes do not all start together.
-        let mut due: Vec<(Unit, Instant)> = units(&cfg)
+        let mut due: Vec<(Unit, Instant, u32)> = units(&cfg)
             .into_iter()
             .enumerate()
-            .map(|(i, u)| (u, start + Duration::from_secs(5 * i as u64)))
+            .map(|(i, u)| (u, start + Duration::from_secs(5 * i as u64), 0))
             .collect();
         if due.is_empty() {
             return;
@@ -360,8 +376,8 @@ fn spawn_loop_with(
             let Some((idx, at)) = due
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, (_, at))| *at)
-                .map(|(i, (_, at))| (i, *at))
+                .min_by_key(|(_, (_, at, _))| *at)
+                .map(|(i, (_, at, _))| (i, *at))
             else {
                 return;
             };
@@ -375,17 +391,29 @@ fn spawn_loop_with(
                 _ = shutdown.changed() => return,
             };
             if let Some(err) = &line.status.error {
-                tracing::warn!(source = %line.source, error = %err, "source sync failed; will retry next interval");
-            } else if line.status.added + line.status.updated > 0 {
-                tracing::info!(
+                due[idx].2 = due[idx].2.saturating_add(1);
+                let retry_in = next_run_delay(unit.interval(), due[idx].2);
+                tracing::warn!(
                     source = %line.source,
-                    added = line.status.added,
-                    updated = line.status.updated,
-                    project_events = line.status.project_events,
-                    "source sync"
+                    error = %err,
+                    consecutive_failures = due[idx].2,
+                    retry_secs = retry_in.as_secs(),
+                    "source sync failed; scheduling retry"
                 );
+                due[idx].1 = Instant::now() + retry_in;
+            } else {
+                due[idx].2 = 0;
+                if line.status.added + line.status.updated > 0 {
+                    tracing::info!(
+                        source = %line.source,
+                        added = line.status.added,
+                        updated = line.status.updated,
+                        project_events = line.status.project_events,
+                        "source sync"
+                    );
+                }
+                due[idx].1 = Instant::now() + unit.interval();
             }
-            due[idx].1 = Instant::now() + unit.interval();
         }
     })
 }
@@ -494,6 +522,26 @@ mod tests {
         ));
         assert!(!e.contains(addr), "{e}");
         assert!(e.chars().count() <= ERROR_KEEP + 1);
+    }
+
+    #[test]
+    fn failure_retry_backoff_heals_fast_and_returns_to_interval() {
+        let long_interval = Duration::from_secs(1800);
+        assert_eq!(next_run_delay(long_interval, 0), long_interval);
+        assert_eq!(next_run_delay(long_interval, 1), Duration::from_secs(90));
+        assert_eq!(next_run_delay(long_interval, 2), Duration::from_secs(180));
+        assert_eq!(next_run_delay(long_interval, 3), Duration::from_secs(360));
+        assert_eq!(next_run_delay(long_interval, 4), Duration::from_secs(720));
+        // After transient fast-retry window, fall back to the configured interval.
+        assert_eq!(next_run_delay(long_interval, 5), long_interval);
+        assert_eq!(next_run_delay(long_interval, 10), long_interval);
+
+        let daily = Duration::from_secs(86_400);
+        assert_eq!(next_run_delay(daily, 1), Duration::from_secs(90));
+        assert_eq!(next_run_delay(daily, 5), daily);
+
+        let short_interval = Duration::from_secs(60);
+        assert_eq!(next_run_delay(short_interval, 1), Duration::from_secs(60));
     }
 
     #[tokio::test]

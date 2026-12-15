@@ -2577,3 +2577,163 @@ async fn project_archive_roundtrip_and_resolved_risks_never_stick_as_blocker() {
     assert_eq!(diag.active_tz, "Asia/Shanghai");
     assert!(diag.db_size_bytes > 0);
 }
+
+#[tokio::test]
+async fn s3_owner_chart_five_rings_and_browser_mcp_queries() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap();
+    let lanes = Lanes::new(store.clone());
+    lanes.ensure(LaneSpec::main()).await.unwrap();
+    let secrets = Arc::new(crate::mcp::redact::SecretRegistry::default());
+    let mem = Arc::new(
+        crate::memory::MemoryRepo::open(dir.path().join("agent-home"), store.clone(), secrets)
+            .await
+            .unwrap(),
+    );
+    mem.write_page(
+        "self/reviews/2026-12.md",
+        "# 2026-12 复盘\n\n虚构复盘正文。\n",
+        "add demo review",
+    )
+    .await
+    .unwrap();
+
+    // Seed real active project, timer, and project_event so FiveRingsSummary verifies exact SQL.
+    let now = crate::store::now_ms();
+    store
+        .write(move |tx| -> Result<(), crate::store::StoreError> {
+            tx.execute(
+                "INSERT INTO projects(id, slug, name, root_path, default_role, created_at, updated_at)
+                 VALUES ('pj_ring_demo', 'ring-demo', '五环测试项目', '/tmp/ring-demo', 'main', ?1, ?1)",
+                rusqlite::params![now],
+            )?;
+            tx.execute(
+                "INSERT INTO timers(id, kind, due_at, status, created_by)
+                 VALUES ('job:ring-patrol', 'schedule', ?1, 'active', 'owner')",
+                rusqlite::params![now + 60_000],
+            )?;
+            tx.execute(
+                "INSERT INTO project_events(id, project_id, category, title, summary, source, occurred_at, created_at)
+                 VALUES ('pe_ring_1', 'pj_ring_demo', 'progress', '阶段进展', '完成里程碑', 'git', ?1, ?1)",
+                rusqlite::params![now],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let mut opts = ApiOptions::new(dir.path().join("blobs"));
+    opts.home_dir = Some(dir.path().to_path_buf());
+    opts.invite_url = Some("ws://127.0.0.1:7840/v1/api".into());
+    let api = Api::builder(
+        store,
+        lanes,
+        RolesHandle::fixed(RoleTable::defaults()),
+        HubKeys::generate().unwrap(),
+        opts,
+    )
+    .with_memory(mem)
+    .build();
+    let (addr, _task) = loopback::serve(api.clone(), "127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let h = Hub {
+        _dir: dir,
+        api,
+        addr,
+    };
+    let (mut c, _, _) = ready(&h).await;
+
+    // 1. Before birth profile is saved: unconfigured chart, but self/ reviews still appear.
+    let Reply::Ok {
+        result: QueryResult::OwnerChart(initial),
+    } = c.query(Query::OwnerChart).await
+    else {
+        panic!("expected OwnerChart");
+    };
+    assert!(!initial.configured);
+    assert!(initial.bazi.is_none());
+    assert!(
+        initial
+            .self_pages
+            .iter()
+            .any(|p| p.path == "self/reviews/2026-12.md" && p.category == "review")
+    );
+
+    // 2. Save fictitious birth profile via OwnerSelfProfileSave and verify computed chart.
+    let WriteResult::OwnerChart(saved) = written(
+        c.write(
+            "save-self-profile",
+            Command::OwnerSelfProfileSave {
+                birth_date: "1992-08-15".into(),
+                birth_time: "10:30".into(),
+                gender: "male".into(),
+                timezone: Some("Asia/Shanghai".into()),
+                place: Some("示例城".into()),
+            },
+        )
+        .await,
+    )
+    .result
+    else {
+        panic!("expected WriteResult::OwnerChart");
+    };
+    assert!(saved.configured);
+    let bazi = saved.bazi.as_ref().expect("bazi computed");
+    assert_eq!(bazi.pillars.len(), 4);
+    assert_eq!(bazi.palaces.len(), 12);
+    assert!(bazi.svg_markup.starts_with("<svg "));
+
+    // 3. OwnerSelfPage reads self/reviews/*.md and rejects path traversal or non-self/ paths.
+    let Reply::Ok {
+        result: QueryResult::OwnerSelfPage(page),
+    } = c
+        .query(Query::OwnerSelfPage {
+            path: "self/reviews/2026-12.md".into(),
+        })
+        .await
+    else {
+        panic!("expected OwnerSelfPage");
+    };
+    assert!(page.content.contains("虚构复盘正文"));
+    let bad = c
+        .query(Query::OwnerSelfPage {
+            path: "../secrets.env".into(),
+        })
+        .await;
+    assert!(matches!(bad, Reply::Error(e) if e.code == ErrorCode::BadRequest));
+
+    // 4. FiveRingsSummary returns all 5 canonical rings with live non-zero counts from SQLite.
+    let Reply::Ok {
+        result: QueryResult::FiveRingsSummary(rings),
+    } = c.query(Query::FiveRingsSummary).await
+    else {
+        panic!("expected FiveRingsSummary");
+    };
+    let names: Vec<&str> = rings.rings.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, vec!["办", "读", "参", "觉", "改"]);
+    assert!(
+        rings.rings[0].summary.contains("1 个活跃项目"),
+        "expected active project count in do ring: {}",
+        rings.rings[0].summary
+    );
+    assert!(
+        rings.rings[0]
+            .highlights
+            .iter()
+            .any(|h| h.title == "五环测试项目"),
+        "expected seeded project highlight in do ring"
+    );
+    assert_eq!(rings.rings[2].metric_value, 1, "expected 1 recent 7d event");
+    assert_eq!(rings.rings[3].metric_value, 1);
+    assert!(rings.rings[3].summary.contains("1 项定时节律"));
+
+    // 5. BrowserMcpStatus returns cleanly without leaking secrets.
+    let Reply::Ok {
+        result: QueryResult::BrowserMcpStatus(bmcp),
+    } = c.query(Query::BrowserMcpStatus).await
+    else {
+        panic!("expected BrowserMcpStatus");
+    };
+    assert!(!bmcp.opt_in_note.is_empty());
+}

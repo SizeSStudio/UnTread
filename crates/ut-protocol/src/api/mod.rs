@@ -221,6 +221,16 @@ pub enum Query {
     SourcesStatus,
     /// 非敏感主端诊断摘要（版本、运行时长、库体积、时区、数据源概览）。
     HubDiagnostics,
+    /// S3 命盘与 `self/` 复盘索引（仅本人客户端会话可见，不进知识库或工作台）。
+    OwnerChart,
+    /// S3 读取 `self/` 下单篇复盘/前瞻/记录（仅本人客户端会话可见）。
+    OwnerSelfPage {
+        path: String,
+    },
+    /// S3 五环视图实时聚合（办 / 读 / 参 / 觉 / 改，DESIGN §0.8）。
+    FiveRingsSummary,
+    /// S3 浏览器 MCP 接入与可用性摘要（不含密钥与原始命令参数）。
+    BrowserMcpStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -251,6 +261,10 @@ pub enum QueryResult {
     ProjectList(ProjectsPage),
     SourcesStatus(SourcesStatusReply),
     HubDiagnostics(HubDiagnosticsView),
+    OwnerChart(Box<OwnerChartView>),
+    OwnerSelfPage(SelfPageContentView),
+    FiveRingsSummary(FiveRingsView),
+    BrowserMcpStatus(BrowserMcpStatusView),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -525,6 +539,19 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         only: Option<String>,
     },
+    /// 保存本人出生信息到 `agent-home/self.yaml` 并重算命盘（仅本人客户端，不进日志/KB/工作台）。
+    OwnerSelfProfileSave {
+        /// 公历出生日期 `YYYY-MM-DD`。
+        birth_date: String,
+        /// 出生时间 `HH:MM`。
+        birth_time: String,
+        /// 性别（`male` | `female`）。
+        gender: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timezone: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        place: Option<String>,
+    },
 }
 
 /// 对一张卡的回答。卡上给了哪些选项，就只能答哪些。
@@ -596,6 +623,8 @@ pub enum WriteResult {
     },
     /// `Command::SourcesSync` 完成后的最新数据源状态快照。
     SourcesSynced(SourcesStatusReply),
+    /// `Command::OwnerSelfProfileSave` 保存并重算后的命盘结果。
+    OwnerChart(Box<OwnerChartView>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

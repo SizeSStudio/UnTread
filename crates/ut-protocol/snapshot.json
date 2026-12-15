@@ -1135,6 +1135,88 @@
       ],
       "type": "object"
     },
+    "BaziChartView": {
+      "description": "四柱八字与十二宫结构化排盘（纯 Rust `tyme4rs` 计算 + SVG 图）。",
+      "properties": {
+        "body_palace": {
+          "type": "string"
+        },
+        "day_master": {
+          "type": "string"
+        },
+        "day_master_element": {
+          "type": "string"
+        },
+        "decades": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/DecadeLuckView"
+          },
+          "type": "array"
+        },
+        "elements": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ElementCountView"
+          },
+          "type": "array"
+        },
+        "fetal_origin": {
+          "type": "string"
+        },
+        "life_palace": {
+          "type": "string"
+        },
+        "lunar_text": {
+          "type": "string"
+        },
+        "palace_svg_markup": {
+          "description": "十二宫方盘 SVG 矢量图。",
+          "type": "string"
+        },
+        "palaces": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/PalaceSummaryView"
+          },
+          "type": "array"
+        },
+        "pillars": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ChartPillarView"
+          },
+          "type": "array"
+        },
+        "solar_term": {
+          "type": "string"
+        },
+        "solar_text": {
+          "type": "string"
+        },
+        "svg_markup": {
+          "description": "四柱与五行 SVG 矢量图（单色克制语义，可由 `resvg` 栅格化或导出）。",
+          "type": "string"
+        },
+        "zodiac": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "solar_text",
+        "lunar_text",
+        "zodiac",
+        "solar_term",
+        "day_master",
+        "day_master_element",
+        "life_palace",
+        "body_palace",
+        "fetal_origin",
+        "svg_markup",
+        "palace_svg_markup"
+      ],
+      "type": "object"
+    },
     "Beat": {
       "description": "20 秒一次；带最新 `seq`，被权限滤掉的事件也让游标前进。",
       "properties": {
@@ -1425,6 +1507,64 @@
       ],
       "type": "object"
     },
+    "BrowserMcpEntryView": {
+      "description": "单个浏览器 MCP / 浏览器自动化工具的可用性摘要（绝不含命令参数、地址、令牌或环境变量）。",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "installed": {
+          "type": "boolean"
+        },
+        "kind": {
+          "description": "`mcp` / `cli` / `node_opt_in`。",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "status_label": {
+          "type": "string"
+        },
+        "transport": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "kind",
+        "transport",
+        "installed",
+        "enabled",
+        "status_label"
+      ],
+      "type": "object"
+    },
+    "BrowserMcpStatusView": {
+      "description": "`Query::BrowserMcpStatus` 返回：浏览器 MCP 接入与检测状态。",
+      "properties": {
+        "entries": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/BrowserMcpEntryView"
+          },
+          "type": "array"
+        },
+        "opt_in_note": {
+          "type": "string"
+        },
+        "ready_count": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ready_count",
+        "opt_in_note"
+      ],
+      "type": "object"
+    },
     "Change": {
       "oneOf": [
         {
@@ -1608,6 +1748,58 @@
           "type": "object"
         }
       ]
+    },
+    "ChartPillarView": {
+      "description": "八字四柱中的单柱（年/月/日/时）。",
+      "properties": {
+        "branch": {
+          "type": "string"
+        },
+        "branch_element": {
+          "description": "地支五行。",
+          "type": "string"
+        },
+        "gan_zhi": {
+          "type": "string"
+        },
+        "hidden_stems": {
+          "default": [],
+          "description": "地支藏干。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "label": {
+          "description": "柱名（年柱 / 月柱 / 日柱 / 时柱）。",
+          "type": "string"
+        },
+        "nayin": {
+          "type": "string"
+        },
+        "stem": {
+          "type": "string"
+        },
+        "stem_element": {
+          "description": "天干五行。",
+          "type": "string"
+        },
+        "ten_god": {
+          "description": "相对日主的十神（日柱为「日主」）。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "stem",
+        "branch",
+        "gan_zhi",
+        "nayin",
+        "ten_god",
+        "stem_element",
+        "branch_element"
+      ],
+      "type": "object"
     },
     "ClientFrame": {
       "description": "客户端 → 主。",
@@ -2627,6 +2819,46 @@
             "cmd"
           ],
           "type": "object"
+        },
+        {
+          "description": "保存本人出生信息到 `agent-home/self.yaml` 并重算命盘（仅本人客户端，不进日志/KB/工作台）。",
+          "properties": {
+            "birth_date": {
+              "description": "公历出生日期 `YYYY-MM-DD`。",
+              "type": "string"
+            },
+            "birth_time": {
+              "description": "出生时间 `HH:MM`。",
+              "type": "string"
+            },
+            "cmd": {
+              "const": "owner_self_profile_save",
+              "type": "string"
+            },
+            "gender": {
+              "description": "性别（`male` | `female`）。",
+              "type": "string"
+            },
+            "place": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "timezone": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "cmd",
+            "birth_date",
+            "birth_time",
+            "gender"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -2955,6 +3187,39 @@
       "required": [
         "name",
         "state"
+      ],
+      "type": "object"
+    },
+    "DecadeLuckView": {
+      "description": "大运单步。",
+      "properties": {
+        "end_age": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "gan_zhi": {
+          "type": "string"
+        },
+        "start_age": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "start_year": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "ten_god": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "start_age",
+        "end_age",
+        "start_year",
+        "gan_zhi",
+        "ten_god"
       ],
       "type": "object"
     },
@@ -3295,6 +3560,30 @@
         "seq",
         "ts",
         "change"
+      ],
+      "type": "object"
+    },
+    "ElementCountView": {
+      "description": "五行计数与占比（木 / 火 / 土 / 金 / 水）。",
+      "properties": {
+        "count": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "element": {
+          "type": "string"
+        },
+        "percent": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "element",
+        "count",
+        "percent"
       ],
       "type": "object"
     },
@@ -3925,6 +4214,67 @@
       },
       "required": [
         "path"
+      ],
+      "type": "object"
+    },
+    "FiveRingSlotView": {
+      "description": "五环视图中的单环（办 / 读 / 参 / 觉 / 改）。",
+      "properties": {
+        "highlights": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RingHighlightView"
+          },
+          "type": "array"
+        },
+        "id": {
+          "description": "环标识（`do` / `read` / `cross` / `aware` / `change`）。",
+          "type": "string"
+        },
+        "metric_label": {
+          "description": "核心计数指标（如「待定夺 2」「知识库 2154 篇」）。",
+          "type": "string"
+        },
+        "metric_value": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "description": "中文名（办 / 读 / 参 / 觉 / 改）。",
+          "type": "string"
+        },
+        "summary": {
+          "description": "一句话状态摘要。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "summary",
+        "metric_label",
+        "metric_value"
+      ],
+      "type": "object"
+    },
+    "FiveRingsView": {
+      "description": "`Query::FiveRingsSummary` 返回：按 DESIGN §0.8 五环组织的全局实时视图。",
+      "properties": {
+        "generated_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "rings": {
+          "items": {
+            "$ref": "#/$defs/FiveRingSlotView"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "generated_at",
+        "rings"
       ],
       "type": "object"
     },
@@ -6048,6 +6398,77 @@
       ],
       "type": "object"
     },
+    "OwnerChartView": {
+      "description": "`Query::OwnerChart` / `Command::OwnerSelfProfileSave` 返回：仅本人客户端可见的命盘与 `self/` 复盘索引。",
+      "properties": {
+        "bazi": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BaziChartView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "birth_date": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "birth_time": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "configured": {
+          "type": "boolean"
+        },
+        "gender": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "notice": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "place": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile_summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "self_pages": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/SelfPageSummaryView"
+          },
+          "type": "array"
+        },
+        "timezone": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "configured"
+      ],
+      "type": "object"
+    },
     "PairRequest": {
       "description": "用配对码配一台新设备。\n\n不带 `role`：角色以邀请记录（`device_invites.role`）为准，设备自己说了不算，\n免得拿一张客户端邀请配成节点、或反过来提权。",
       "properties": {
@@ -6120,6 +6541,42 @@
           "type": "object"
         }
       ]
+    },
+    "PalaceSummaryView": {
+      "description": "十二宫单宫摘要（基于农历与命宫/身宫排布）。",
+      "properties": {
+        "branch": {
+          "type": "string"
+        },
+        "gan_zhi": {
+          "description": "该宫地支与天干（五虎遁月起宫干）。",
+          "type": "string"
+        },
+        "is_body_palace": {
+          "default": false,
+          "type": "boolean"
+        },
+        "is_life_palace": {
+          "default": false,
+          "type": "boolean"
+        },
+        "name": {
+          "description": "宫名（命宫 / 兄弟 / 夫妻 / 子女 / 财帛 / 疾厄 / 迁移 / 交友 / 官禄 / 田宅 / 福德 / 父母）。",
+          "type": "string"
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "gan_zhi",
+        "branch"
+      ],
+      "type": "object"
     },
     "PatrolSpec": {
       "additionalProperties": false,
@@ -7495,6 +7952,62 @@
             "q"
           ],
           "type": "object"
+        },
+        {
+          "description": "S3 命盘与 `self/` 复盘索引（仅本人客户端会话可见，不进知识库或工作台）。",
+          "properties": {
+            "q": {
+              "const": "owner_chart",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "S3 读取 `self/` 下单篇复盘/前瞻/记录（仅本人客户端会话可见）。",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "q": {
+              "const": "owner_self_page",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "S3 五环视图实时聚合（办 / 读 / 参 / 觉 / 改，DESIGN §0.8）。",
+          "properties": {
+            "q": {
+              "const": "five_rings_summary",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "S3 浏览器 MCP 接入与可用性摘要（不含密钥与原始命令参数）。",
+          "properties": {
+            "q": {
+              "const": "browser_mcp_status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -7824,6 +8337,58 @@
             "q"
           ],
           "type": "object"
+        },
+        {
+          "$ref": "#/$defs/OwnerChartView",
+          "properties": {
+            "q": {
+              "const": "owner_chart",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/SelfPageContentView",
+          "properties": {
+            "q": {
+              "const": "owner_self_page",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/FiveRingsView",
+          "properties": {
+            "q": {
+              "const": "five_rings_summary",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/BrowserMcpStatusView",
+          "properties": {
+            "q": {
+              "const": "browser_mcp_status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -8078,6 +8643,31 @@
       },
       "required": [
         "reviews"
+      ],
+      "type": "object"
+    },
+    "RingHighlightView": {
+      "description": "五环视图中单环内的一条真实高亮项。",
+      "properties": {
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "description": "点击跳往的视图提示（`today` / `board` / `knowledge` / `chart` / `settings` / `project:<id>` / `thread:<lane>` / `self:<path>`）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "title"
       ],
       "type": "object"
     },
@@ -8582,6 +9172,60 @@
     "SecretToken": {
       "description": "只写不读的口令（桥令牌、配对一次性密钥）。`Debug` 打码，防止误入日志；\n丢弃时清零内存（底线「密钥只写不读」：不留在堆上等别人读）。",
       "type": "string"
+    },
+    "SelfPageContentView": {
+      "description": "`Query::OwnerSelfPage` 返回：`self/` 下单篇文档全文（仅本人客户端可见）。",
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "title",
+        "content"
+      ],
+      "type": "object"
+    },
+    "SelfPageSummaryView": {
+      "description": "`self/` 目录下单篇复盘/前瞻/卦象页面索引（仅客户端本人会话可见）。",
+      "properties": {
+        "category": {
+          "description": "分类（`review` / `outlook` / `chart` / `note`）。",
+          "type": "string"
+        },
+        "path": {
+          "description": "相对路径（如 `self/reviews/2026-12.md`）。",
+          "type": "string"
+        },
+        "size_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "category",
+        "title",
+        "size_bytes"
+      ],
+      "type": "object"
     },
     "SessionMode": {
       "description": "权限模式：按角色写死在主的代码里，不来自任何配置文件。",
@@ -10164,6 +10808,20 @@
           "properties": {
             "kind": {
               "const": "sources_synced",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/OwnerChartView",
+          "description": "`Command::OwnerSelfProfileSave` 保存并重算后的命盘结果。",
+          "properties": {
+            "kind": {
+              "const": "owner_chart",
               "type": "string"
             }
           },

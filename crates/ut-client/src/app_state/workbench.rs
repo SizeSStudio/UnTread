@@ -164,6 +164,18 @@ impl DesktopAppState {
             archived_projects: Vec::new(),
             archived_loading: false,
             kb_domain_filter: None,
+            owner_chart: None,
+            owner_chart_loading: false,
+            owner_chart_saving: false,
+            owner_chart_error: None,
+            owner_self_page: None,
+            owner_self_page_loading: false,
+            owner_self_page_error: None,
+            five_rings: None,
+            five_rings_loading: false,
+            five_rings_error: None,
+            browser_mcp_status: None,
+            browser_mcp_loading: false,
             user_navigated_since_startup: false,
         };
         app.hydrate_initial_views_from_session();

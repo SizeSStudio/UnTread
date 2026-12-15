@@ -540,7 +540,11 @@ impl ClientStore {
             | QueryResult::SkillsList(_)
             | QueryResult::ProjectList(_)
             | QueryResult::SourcesStatus(_)
-            | QueryResult::HubDiagnostics(_) => {}
+            | QueryResult::HubDiagnostics(_)
+            | QueryResult::OwnerChart(_)
+            | QueryResult::OwnerSelfPage(_)
+            | QueryResult::FiveRingsSummary(_)
+            | QueryResult::BrowserMcpStatus(_) => {}
         }
         Ok(())
     }

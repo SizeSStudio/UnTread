@@ -115,6 +115,17 @@ impl WriteQueue {
         &self.entries
     }
 
+    /// Returns a copy of this queue safe for disk persistence (`cache.json`): strips owner-only
+    /// personal commands (such as `OwnerSelfProfileSave`) so birth info never lands on disk
+    /// (DESIGN §触6.4 / §读5.1).
+    pub fn without_sensitive_commands(&self) -> Self {
+        let mut filtered = self.clone();
+        filtered
+            .entries
+            .retain(|e| !matches!(e.command, Command::OwnerSelfProfileSave { .. }));
+        filtered
+    }
+
     /// Returns the minimum safe starting wire request id so `req_id` is never reused across restarts.
     pub fn next_safe_req_id(&self) -> u64 {
         let max_entry_req = self

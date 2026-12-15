@@ -25,7 +25,8 @@ use tokio::sync::{oneshot, watch};
 use ut_node::acp::patch::AgentPatch;
 use ut_node::acp::provider_env::ProviderEnvSource;
 use ut_node::daemon::{
-    DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES, DEFAULT_RUN_COMMAND_TIMEOUT, NodeConfig, NodeRuntime,
+    BrowserMcpConfig, DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES, DEFAULT_RUN_COMMAND_TIMEOUT,
+    NodeConfig, NodeRuntime,
 };
 use ut_node::progress::RolloverConfig;
 use ut_node::relay_link::{LinkError, NodeIdentity, RelayLink};
@@ -112,6 +113,7 @@ fn main() {
                  \x20     [--claude-env-file <0600 file> | --no-claude-env]  (also for run)\n  \
                  ut-node pair --relay <url> --hub-key <b64> (--invite-file <path> | --invite-stdin) --name <name> --identity <path>\n  \
                  ut-node run --relay <url> --hub-key <b64> --device-id <id> --identity <path> [--expect-hub <id>]\n  \
+                 \x20     [--browser-mcp-cmd=<path> --browser-mcp-args=<args> --browser-mcp-name=<name>]  (opt-in, off by default)\n  \
                  ut-node mcp-bridge serve|connect --socket <path>",
                 env!("CARGO_PKG_VERSION"),
                 ut_protocol::PROTOCOL_VERSION
@@ -238,6 +240,35 @@ fn build_node_config(opts: &HashMap<String, String>) -> NodeConfig {
     }
 }
 
+/// Parses optional `--browser-mcp-cmd=<path> [--browser-mcp-args=<space-separated>] [--browser-mcp-name=<name>]`.
+/// Strictly `None` (disabled) unless `--browser-mcp-cmd` is explicitly provided with a real path.
+fn build_browser_mcp_config(opts: &HashMap<String, String>) -> Option<BrowserMcpConfig> {
+    let cmd = opts
+        .get("browser-mcp-cmd")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "true")?;
+    let name = opts
+        .get("browser-mcp-name")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "true")
+        .unwrap_or("browser")
+        .to_owned();
+    let args = opts
+        .get("browser-mcp-args")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "true")
+        .map(|s| s.split_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default();
+    Some(BrowserMcpConfig {
+        name,
+        command: PathBuf::from(cmd),
+        args,
+    })
+}
+
 /// Read the pairing invite secret from `--invite-file <path>` or `--invite-stdin`, refusing
 /// `--invite <secret>` on argv where it would be visible in `ps`.
 fn read_invite_secret(opts: &HashMap<String, String>) -> Result<SecretToken, String> {
@@ -280,6 +311,13 @@ async fn cmd_pair(opts: &HashMap<String, String>) -> Result<(), String> {
     let identity = NodeIdentity::load_or_create(&identity_path).map_err(|e| e.to_string())?;
     let cfg = build_node_config(opts);
     let mut runtime = NodeRuntime::new(cfg);
+    if let Some(browser_mcp) = build_browser_mcp_config(opts) {
+        tracing::info!(
+            name = %browser_mcp.name,
+            "opt-in browser MCP enabled for writable sessions"
+        );
+        runtime = runtime.with_browser_mcp(browser_mcp);
+    }
     let hello = runtime.build_hello(false).await;
 
     let mut link = RelayLink::connect_peer(relay, &hub_key)
@@ -360,6 +398,13 @@ async fn cmd_run(opts: &HashMap<String, String>) -> Result<(), String> {
     let identity = NodeIdentity::load_or_create(&identity_path).map_err(|e| e.to_string())?;
     let cfg = build_node_config(opts);
     let mut runtime = NodeRuntime::new(cfg);
+    if let Some(browser_mcp) = build_browser_mcp_config(opts) {
+        tracing::info!(
+            name = %browser_mcp.name,
+            "opt-in browser MCP enabled for writable sessions"
+        );
+        runtime = runtime.with_browser_mcp(browser_mcp);
+    }
 
     let (stop_tx, mut stop_rx) = watch::channel(false);
     {

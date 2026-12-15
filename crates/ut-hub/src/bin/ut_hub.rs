@@ -184,6 +184,7 @@ async fn main() -> ExitCode {
     // Approvals, outbox, and project commands from clients go through the hub's one outbox and lanes.
     .hooks(core.api_hooks_with_lanes_and_capture(lanes.clone(), capture))
     .with_kb(Arc::new(ut_hub::kb::router_from_home(home.root())))
+    .with_memory(core.memory.clone())
     .build();
     nodes.attach(api.clone());
 
