@@ -2691,6 +2691,25 @@
           "type": "object"
         },
         {
+          "description": "本设备登记或清除手机推送令牌（FCM，12 §5.2；`token: None` 兼作探测 `fcm_enabled` 与清除令牌）。\n令牌仅用于当前已认证设备，绝不进 `client_ops`、数据库明文或日志。",
+          "properties": {
+            "cmd": {
+              "const": "device_push_token_set",
+              "type": "string"
+            },
+            "token": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "cmd"
+          ],
+          "type": "object"
+        },
+        {
           "description": "生成配对邀请。明文链接只在这一次回执里出现，不持久化：`client_ops` 只存\n`invite_already_issued`，同一个 `client_op_id` 重试拿到的是它（请重新生成），不是原链接。",
           "properties": {
             "cmd": {
@@ -14349,6 +14368,27 @@
           "required": [
             "kind",
             "entry"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`Command::DevicePushTokenSet` 回执（不回显令牌原文）。",
+          "properties": {
+            "fcm_enabled": {
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "device_push_token_updated",
+              "type": "string"
+            },
+            "registered": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "fcm_enabled",
+            "registered"
           ],
           "type": "object"
         }

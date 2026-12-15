@@ -778,6 +778,9 @@ enum PendingWriteAction {
     UpdateNodeSettings {
         device: DeviceId,
     },
+    SetDevicePushToken {
+        clearing: bool,
+    },
 }
 
 /// Tracks an acknowledged `OutboxEdit` whose `Durable` event has not arrived yet (N4 split batch).
@@ -1076,6 +1079,12 @@ pub struct DesktopAppState {
     pub life_workbench: Option<ut_protocol::api::views::LifeWorkbenchView>,
     pub life_workbench_loading: bool,
     pub last_liuyao_cast: Option<ut_protocol::api::views::LiuyaoCastView>,
+    /// Wave 4 Android S2: hub-reported FCM enablement & this device's push token registration state.
+    pub fcm_server_enabled: Option<bool>,
+    pub fcm_token_registered: bool,
+    pub fcm_token_updating: bool,
+    /// Wave 4 Android S2: in-memory draft received via system share (`ACTION_SEND`, never cached on disk).
+    pub shared_ingress_draft: Option<String>,
     /// Set once the user navigates explicitly after startup so late Bootstrap does not jump them.
     pub(crate) user_navigated_since_startup: bool,
 }

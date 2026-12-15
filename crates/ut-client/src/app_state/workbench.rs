@@ -205,6 +205,10 @@ impl DesktopAppState {
             life_workbench: None,
             life_workbench_loading: false,
             last_liuyao_cast: None,
+            fcm_server_enabled: None,
+            fcm_token_registered: false,
+            fcm_token_updating: false,
+            shared_ingress_draft: None,
             user_navigated_since_startup: false,
         };
         app.hydrate_initial_views_from_session();
@@ -2642,6 +2646,10 @@ impl DesktopAppState {
         self.life_workbench = None;
         self.life_workbench_loading = false;
         self.last_liuyao_cast = None;
+        self.fcm_server_enabled = None;
+        self.fcm_token_registered = false;
+        self.fcm_token_updating = false;
+        self.shared_ingress_draft = None;
     }
 
     /// Clears transient query `*_loading` flags while disconnected so refresh controls never stay
@@ -2663,6 +2671,7 @@ impl DesktopAppState {
             &mut self.learned_loading,
             &mut self.dream_loading,
             &mut self.life_workbench_loading,
+            &mut self.fcm_token_updating,
         ] {
             if *flag {
                 *flag = false;
@@ -3179,6 +3188,104 @@ impl DesktopAppState {
             },
             PendingWriteAction::LifeBodyEntryAdd,
         )
+    }
+
+    // ---------------------------------------------------------------- Wave 4 Android S2 Push & Share Ingress
+
+    /// Registers or clears this device's FCM push token (`Command::DevicePushTokenSet`).
+    /// Never persists raw tokens to `cache.json` (`WriteQueue::without_sensitive_commands` strips it).
+    /// Passing `None` both clears any stored token and probes the hub's `fcm_enabled` status.
+    pub fn set_device_push_token(&mut self, token: Option<String>) -> bool {
+        if !self.require_paired_for_write() {
+            return false;
+        }
+        let normalized = match token {
+            None => None,
+            Some(raw) => {
+                let t = raw.trim().to_owned();
+                if t.is_empty() {
+                    self.push_toast("推送令牌不能为空", ToastTone::Danger);
+                    return false;
+                }
+                Some(t)
+            }
+        };
+        let clearing = normalized.is_none();
+        self.fcm_token_updating = true;
+        match self
+            .session
+            .send_command(Command::DevicePushTokenSet { token: normalized })
+        {
+            Ok(op_id) => {
+                self.pending_actions
+                    .insert(op_id, PendingWriteAction::SetDevicePushToken { clearing });
+                self.poll_events();
+                true
+            }
+            Err(err) => {
+                self.fcm_token_updating = false;
+                self.push_toast(err.to_string(), ToastTone::Danger);
+                false
+            }
+        }
+    }
+
+    /// Captures a text/URL payload delivered by Android `ACTION_SEND` into an in-memory ingress draft.
+    pub fn ingest_shared_payload(&mut self, text: String) {
+        let trimmed: String = text.trim().chars().take(8192).collect();
+        if !trimmed.is_empty() {
+            self.shared_ingress_draft = Some(trimmed);
+        }
+    }
+
+    /// Clears the pending Android `ACTION_SEND` share ingress draft without sending.
+    pub fn dismiss_shared_ingress(&mut self) {
+        self.shared_ingress_draft = None;
+    }
+
+    /// Saves the pending Android `ACTION_SEND` draft directly as a personal 3-second `随手记`.
+    pub fn submit_shared_to_life_note(&mut self) -> bool {
+        let Some(text) = self.shared_ingress_draft.take() else {
+            return false;
+        };
+        let ok = self.add_life_note(
+            text.clone(),
+            Some(ut_protocol::api::views::LearningDomainView::Personal),
+            Some("android".to_owned()),
+            None,
+        );
+        if !ok {
+            self.shared_ingress_draft = Some(text);
+        }
+        ok
+    }
+
+    /// Sends explicit text straight to the owner's `console:main` thread (used by mobile share ingress).
+    pub fn send_text_to_main_chat(&mut self, text: String) -> bool {
+        let trimmed = text.trim().to_owned();
+        if trimmed.is_empty() || !self.require_paired_for_write() {
+            return false;
+        }
+        let main_lane = self
+            .session
+            .store
+            .main_thread()
+            .map(|t| t.id.clone())
+            .unwrap_or_else(|| LaneId::from("console:main"));
+        self.open_main_chat();
+        self.send_thread_message(main_lane, trimmed, Vec::new(), Vec::new(), 0)
+    }
+
+    /// Sends the pending Android `ACTION_SEND` draft to the owner's `console:main` thread.
+    pub fn submit_shared_to_main_chat(&mut self) -> bool {
+        let Some(text) = self.shared_ingress_draft.take() else {
+            return false;
+        };
+        let ok = self.send_text_to_main_chat(text.clone());
+        if !ok {
+            self.shared_ingress_draft = Some(text);
+        }
+        ok
     }
 
     /// Creates a new thread inside the currently active project and focuses it once confirmed.

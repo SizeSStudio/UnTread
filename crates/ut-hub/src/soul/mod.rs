@@ -177,6 +177,125 @@ pub fn buffered_morning_count(conn: &Connection) -> u32 {
         .max(0) as u32
 }
 
+/// Returns `true` when FCM is not explicitly disabled via `kv['runtime.fcm_enabled']` AND at
+/// least one active (non-removed) device holds a registered `push_token_ref` (12 §5.2).
+pub fn has_active_fcm_token(conn: &Connection) -> bool {
+    let disabled = conn
+        .prepare_cached("SELECT value_json FROM kv WHERE key = 'runtime.fcm_enabled'")
+        .ok()
+        .and_then(|mut st| st.query_row([], |r| r.get::<_, String>(0)).ok())
+        .is_some_and(|v| v.trim() == "false");
+    if disabled {
+        return false;
+    }
+    conn.prepare_cached(
+        "SELECT 1 FROM devices
+         WHERE removed_at IS NULL
+           AND push_token_ref IS NOT NULL
+           AND TRIM(push_token_ref) <> ''
+         LIMIT 1",
+    )
+    .ok()
+    .and_then(|mut st| st.query_row([], |_| Ok(())).optional().ok())
+    .flatten()
+    .is_some()
+}
+
+/// Redacted Android FCM notification payload (DESIGN §触1.1, D1, D15, 07-clients.md §FCM).
+///
+/// Four Android channels: `wait` | `approval` | `task` | `fyi`.
+/// Personal proactive notifications NEVER carry raw content or personal item refs — only
+/// `title = "UnTread"` and `body = "有一条私人的"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedactedPushPayload {
+    pub channel: &'static str,
+    pub title: String,
+    pub body: String,
+    pub deep_link: Option<String>,
+    pub redacted_personal: bool,
+}
+
+fn scrub_external_push_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for token in raw.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let cleaned = token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | '"' | '\''));
+        let looks_like_feishu_id = (cleaned.starts_with("oc_")
+            || cleaned.starts_with("ou_")
+            || cleaned.starts_with("om_"))
+            && cleaned.len() >= 8;
+        if looks_like_feishu_id {
+            out.push_str("[已脱敏]");
+        } else {
+            out.push_str(token);
+        }
+    }
+    out
+}
+
+/// Builds an FCM-safe notification payload honoring channel mapping and D1/D15 personal redaction.
+pub fn build_redacted_fcm_payload(
+    category: PushCategory,
+    title: &str,
+    body: &str,
+    ref_id: Option<&str>,
+) -> RedactedPushPayload {
+    let channel = match category {
+        PushCategory::WaitReplyDue | PushCategory::OwnerFollowup | PushCategory::AgentFollowup => {
+            "wait"
+        }
+        PushCategory::DraftApprovalDue | PushCategory::Approval => "approval",
+        PushCategory::OwnerTaskTerminal
+        | PushCategory::AlertSecurity
+        | PushCategory::AlertOps => "task",
+        PushCategory::MorningBriefing
+        | PushCategory::TidyCard
+        | PushCategory::Suggestion
+        | PushCategory::Notice
+        | PushCategory::ReviewOpening
+        | PushCategory::PersonalProactive => "fyi",
+    };
+
+    if category == PushCategory::PersonalProactive {
+        return RedactedPushPayload {
+            channel,
+            title: "UnTread".to_owned(),
+            body: "有一条私人的".to_owned(),
+            deep_link: Some("untread://item/personal".to_owned()),
+            redacted_personal: true,
+        };
+    }
+
+    let safe_title = {
+        let s = scrub_external_push_text(title);
+        if s.is_empty() {
+            "UnTread".to_owned()
+        } else {
+            crate::push::truncate_chars(&s, 64)
+        }
+    };
+    let safe_body = crate::push::truncate_chars(&scrub_external_push_text(body), 140);
+    let deep_link = ref_id
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_' | b'.'))
+        })
+        .map(|s| format!("untread://item/{s}"));
+
+    RedactedPushPayload {
+        channel,
+        title: safe_title,
+        body: safe_body,
+        deep_link,
+        redacted_personal: false,
+    }
+}
+
 /// Evaluates an outgoing push through the unified `push::evaluate_push` gate and persists its
 /// audit/queue row into `push_queue` (and increments today's cap counter when delivered).
 #[allow(clippy::too_many_arguments)]
@@ -518,6 +637,7 @@ pub fn drain_due_soul_events_in_tx(tx: &WriteTx<'_>, tz: &TimeZone) -> Result<us
     let cfg = PushConfig::default();
     let wl = get_water_level(tx);
     let presence = read_presence(tx);
+    let fcm_active = has_active_fcm_token(tx);
     let mut sent_today = proactive_sent_today(tx, now, tz);
     for (pq_id, cat_str, entity_ref, send_by) in due_pushes {
         let category = serde_json::from_value::<PushCategory>(serde_json::Value::String(cat_str))
@@ -525,6 +645,7 @@ pub fn drain_due_soul_events_in_tx(tx: &WriteTx<'_>, tz: &TimeZone) -> Result<us
         let mut ctx = PushContext::new(now, tz.clone());
         ctx.send_by_ms = send_by;
         ctx.water_level = wl;
+        ctx.has_fcm_token = fcm_active;
         ctx.proactive_sent_today = sent_today;
         if let Some(pres) = presence.as_ref() {
             ctx.foreground_last_active_ms = Some(pres.last_active_ms);
@@ -1217,5 +1338,124 @@ pub fn soul_status_view(conn: &Connection, now: i64, tz: &TimeZone) -> SoulStatu
         proactive_sent_today: proactive_sent_today(conn, now, tz),
         daily_cap: PushConfig::default().daily_cap,
         rest_nourish_titles,
+    }
+}
+
+#[cfg(test)]
+mod fcm_tests {
+    use super::*;
+    use crate::store::{Store, StoreOptions};
+
+    #[test]
+    fn redacted_fcm_payload_hides_personal_content_and_maps_channels() {
+        let personal = build_redacted_fcm_payload(
+            PushCategory::PersonalProactive,
+            "命盘与睡眠复盘",
+            "连续三天凌晨三点睡，附出生信息",
+            Some("self_review_2026_12"),
+        );
+        assert_eq!(personal.channel, "fyi");
+        assert_eq!(personal.title, "UnTread");
+        assert_eq!(personal.body, "有一条私人的");
+        assert_eq!(personal.deep_link.as_deref(), Some("untread://item/personal"));
+        assert!(personal.redacted_personal);
+
+        let appr = build_redacted_fcm_payload(
+            PushCategory::Approval,
+            "待审批：以我名义发出",
+            "发给 ou_fake_contact_9999 在 oc_fake_chat_8888",
+            Some("approval:ap_001"),
+        );
+        assert_eq!(appr.channel, "approval");
+        assert!(!appr.redacted_personal);
+        assert!(!appr.body.contains("ou_fake_contact_9999"));
+        assert!(!appr.body.contains("oc_fake_chat_8888"));
+        assert!(appr.body.contains("[已脱敏]"));
+        assert_eq!(appr.deep_link.as_deref(), Some("untread://item/approval:ap_001"));
+
+        let wait = build_redacted_fcm_payload(
+            PushCategory::WaitReplyDue,
+            "等我回",
+            "排班方案待回复",
+            Some("event:42"),
+        );
+        assert_eq!(wait.channel, "wait");
+        assert_eq!(wait.deep_link.as_deref(), Some("untread://item/event:42"));
+
+        let task = build_redacted_fcm_payload(
+            PushCategory::OwnerTaskTerminal,
+            "任务完成",
+            "构建结束",
+            Some("task:t_1"),
+        );
+        assert_eq!(task.channel, "task");
+    }
+
+    #[tokio::test]
+    async fn has_active_fcm_token_respects_removed_devices_and_runtime_flag() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap();
+        let active = store
+            .read(|c| Ok::<bool, StoreError>(has_active_fcm_token(c)))
+            .await
+            .unwrap();
+        assert!(!active);
+
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO devices(id, role, name, platform, public_key, created_at, push_token_ref)
+                     VALUES ('dev_android_1', 'client', 'Android', 'android', 'pk1', 1000, 'fcm_0123456789abcdef')",
+                    [],
+                )?;
+                Ok::<_, StoreError>(())
+            })
+            .await
+            .unwrap();
+        assert!(
+            store
+                .read(|c| Ok::<bool, StoreError>(has_active_fcm_token(c)))
+                .await
+                .unwrap()
+        );
+
+        // Hub startup setting `runtime.fcm_enabled = false` disables FCM routing even for legacy rows.
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO kv(key, value_json, updated_at) VALUES ('runtime.fcm_enabled', 'false', 2000)",
+                    [],
+                )?;
+                Ok::<_, StoreError>(())
+            })
+            .await
+            .unwrap();
+        assert!(
+            !store
+                .read(|c| Ok::<bool, StoreError>(has_active_fcm_token(c)))
+                .await
+                .unwrap()
+        );
+
+        store
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE kv SET value_json = 'true' WHERE key = 'runtime.fcm_enabled'",
+                    [],
+                )?;
+                tx.execute(
+                    "UPDATE devices SET removed_at = 3000, push_token_ref = NULL WHERE id = 'dev_android_1'",
+                    [],
+                )?;
+                Ok::<_, StoreError>(())
+            })
+            .await
+            .unwrap();
+        assert!(
+            !store
+                .read(|c| Ok::<bool, StoreError>(has_active_fcm_token(c)))
+                .await
+                .unwrap()
+        );
     }
 }

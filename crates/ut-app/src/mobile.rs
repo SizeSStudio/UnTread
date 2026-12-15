@@ -8,12 +8,14 @@
 use nsh_base::button;
 use nsh_core::prelude::*;
 use ut_client::app_state::{
-    DesktopRoute, ProjectMode, ToastTone, format_seat_badge, format_thread_status,
+    DesktopRoute, ProjectMode, ToastTone, WaitingFilter, format_deadline_countdown,
+    format_seat_badge, format_thread_status, format_waiting_kind,
 };
 use ut_client::preferences::{SendShortcut, ThemeMode};
-use ut_protocol::api::types::{AgentSlot, LaneId};
+use ut_protocol::api::types::{AgentSlot, ApprovalId, LaneId, OutboxId};
 use ut_protocol::api::views::{
-    OutboxStatus, PatrolStatus, ProjectView, SeatPhase, ThreadStatus, ThreadView,
+    EntityKind, LearningDomainView, OutboxStatus, PatrolStatus, ProjectView, SeatPhase,
+    ThreadStatus, ThreadView, WaitingView,
 };
 
 use crate::store::AppStore;
@@ -22,6 +24,7 @@ use crate::ui::{
     controls::{
         action_button, clickable_row, empty_state, filter_pill, icon_button, ime_input_field,
         pill_badge, quiet_button, segmented_control, settings_group, settings_row, status_dot,
+        text_field, toggle_switch,
     },
     icons::{Icon, logo},
     probe::{attach_probe_hooks, note_first_layout},
@@ -34,6 +37,7 @@ use crate::views::{
     project::project_workbench_view,
     seat::seat_panel,
     today::today_view,
+    waiting::{SnoozeHost, snooze_row},
 };
 
 /// How often the mobile UI drains inbound hub frames and write receipts.
@@ -46,6 +50,7 @@ const MOBILE_THREAD_PREVIEW_LIMIT: usize = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MobileTab {
     Today,
+    Waiting,
     Projects,
     MainChat,
     Connect,
@@ -146,7 +151,11 @@ fn project_dot_color(
 }
 
 /// Mobile top navigation header with `safe_area().top` clearance.
-fn mobile_top_bar(store: AppStore, active_tab: Signal<MobileTab>) -> impl IntoElement {
+fn mobile_top_bar(
+    store: AppStore,
+    active_tab: Signal<MobileTab>,
+    quick_note_open: Signal<bool>,
+) -> impl IntoElement {
     let route = computed(move || store.read(|app| app.route.clone()));
     let is_project_dossier = computed(move || {
         matches!(
@@ -267,6 +276,7 @@ fn mobile_top_bar(store: AppStore, active_tab: Signal<MobileTab>) -> impl IntoEl
                             .child(
                                 text(move || match active_tab.get() {
                                     MobileTab::Today => SharedString::from("今日"),
+                                    MobileTab::Waiting => SharedString::from("等你"),
                                     MobileTab::Projects => SharedString::from("项目"),
                                     MobileTab::MainChat => SharedString::from("主对话"),
                                     MobileTab::Connect => SharedString::from("连接与席位"),
@@ -309,6 +319,18 @@ fn mobile_top_bar(store: AppStore, active_tab: Signal<MobileTab>) -> impl IntoEl
                                     move || store.read(|app| app.inspector.is_some()),
                                     || false,
                                     move || store.toggle_inspector_shortcut(),
+                                )
+                            },
+                        ))
+                        .child(when(
+                            move || !is_project_dossier.get() && !is_project_thread.get(),
+                            move || {
+                                quiet_button(
+                                    "mobile-quick-note-btn",
+                                    "+ 记",
+                                    move || quick_note_open.get(),
+                                    move || store.read(|app| app.is_unpaired()),
+                                    move || quick_note_open.set(true),
                                 )
                             },
                         ))
@@ -896,8 +918,370 @@ fn mobile_connect_view(store: AppStore) -> impl IntoElement {
         ))
 }
 
-/// Mobile `连接 · 偏好`: the device preferences worth having on a phone (theme, send key) and a
-/// one-tap external sources sync; the full workspace stays on desktop Settings.
+/// Single-column touch-friendly mobile `等你 N` inbox (approvals, outbox, asks, 3-tier snooze).
+fn mobile_waiting_view(store: AppStore, active_tab: Signal<MobileTab>) -> impl IntoElement {
+    let filter = computed(move || store.read(|app| app.waiting_filter));
+    let items = computed(move || {
+        store.read(|app| {
+            app.filtered_waiting()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+
+    view()
+        .test_id("mobile-waiting-view")
+        .flex_1()
+        .min_h(px(0.0))
+        .bg(ui::surface_bg)
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(ui::border_color)
+                .child(filter_pill(
+                    "mobile-waiting-filter-all",
+                    WaitingFilter::All.label(),
+                    move || filter.get() == WaitingFilter::All,
+                    move || store.set_waiting_filter(WaitingFilter::All),
+                ))
+                .child(filter_pill(
+                    "mobile-waiting-filter-approvals",
+                    WaitingFilter::ApprovalsAndOutbox.label(),
+                    move || filter.get() == WaitingFilter::ApprovalsAndOutbox,
+                    move || store.set_waiting_filter(WaitingFilter::ApprovalsAndOutbox),
+                ))
+                .child(filter_pill(
+                    "mobile-waiting-filter-asks",
+                    WaitingFilter::AsksAndGlances.label(),
+                    move || filter.get() == WaitingFilter::AsksAndGlances,
+                    move || store.set_waiting_filter(WaitingFilter::AsksAndGlances),
+                ))
+                .child(filter_pill(
+                    "mobile-waiting-filter-reviews",
+                    WaitingFilter::ReviewsAndDeliveries.label(),
+                    move || filter.get() == WaitingFilter::ReviewsAndDeliveries,
+                    move || store.set_waiting_filter(WaitingFilter::ReviewsAndDeliveries),
+                )),
+        )
+        .child(
+            scroll()
+                .test_id("mobile-waiting-list")
+                .flex_1()
+                .child(
+                    view()
+                        .px_3()
+                        .py_3()
+                        .gap_2p5()
+                        .child(when(
+                            move || items.with(Vec::is_empty),
+                            || empty_state("当前分类暂无等你处理的事项"),
+                        ))
+                        .child(each(
+                            items,
+                            |w: &WaitingView| w.id.clone(),
+                            move |w, _| {
+                                let w_id = w.get_untracked().id;
+                                let card_tid = format!("mobile-waiting-card-{}", sanitize_mobile_id(&w_id));
+                                let open_tid = format!("mobile-waiting-open-{}", sanitize_mobile_id(&w_id));
+                                let approval_id = w.with_untracked(|x| {
+                                    (x.target.entity == EntityKind::Approval)
+                                        .then(|| ApprovalId(x.target.id.clone()))
+                                });
+                                let w_open = w;
+                                let open_item = move || {
+                                    let snap = w_open.get_untracked();
+                                    store.select_waiting_item(snap.id.clone());
+                                    match snap.target.entity {
+                                        EntityKind::Outbox => {
+                                            store.open_outbox_inspector(OutboxId(snap.target.id));
+                                        }
+                                        EntityKind::Approval => {
+                                            let aid = ApprovalId(snap.target.id);
+                                            let linked_outbox = store.read_untracked(|app| {
+                                                app.session
+                                                    .store
+                                                    .approvals
+                                                    .get(&aid)
+                                                    .and_then(|a| a.outbox_id.clone())
+                                            });
+                                            if let Some(ob) = linked_outbox {
+                                                store.open_outbox_inspector(ob);
+                                            } else {
+                                                store.open_approval_inspector(aid);
+                                            }
+                                        }
+                                        EntityKind::Seat => {
+                                            active_tab.set(MobileTab::Connect);
+                                        }
+                                        _ => {
+                                            if let Some(lane) = snap.lane {
+                                                store.select_thread(lane);
+                                            }
+                                        }
+                                    }
+                                };
+
+                                view()
+                                    .test_id(&card_tid)
+                                    .p_3()
+                                    .gap_2()
+                                    .rounded(ui::radius)
+                                    .border_1()
+                                    .border_color(ui::border_color)
+                                    .bg(ui::card_bg)
+                                    .child(clickable_row(
+                                        &open_tid,
+                                        || false,
+                                        open_item,
+                                        view()
+                                            .w_full()
+                                            .gap_1p5()
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(pill_badge(
+                                                        move || {
+                                                            w.with(|x| {
+                                                                SharedString::from(format_waiting_kind(
+                                                                    x.kind,
+                                                                ))
+                                                            })
+                                                        },
+                                                        true,
+                                                    ))
+                                                    .child(when(
+                                                        move || w.with(|x| x.due_at.is_some()),
+                                                        move || {
+                                                            pill_badge(
+                                                                move || {
+                                                                    w.with(|x| {
+                                                                        let now = std::time::SystemTime::now()
+                                                                            .duration_since(
+                                                                                std::time::UNIX_EPOCH,
+                                                                            )
+                                                                            .map_or(0, |d| {
+                                                                                d.as_millis() as i64
+                                                                            });
+                                                                        SharedString::from(
+                                                                            x.due_at
+                                                                                .map(|due| {
+                                                                                    format_deadline_countdown(
+                                                                                        due,
+                                                                                        now,
+                                                                                        x.silent_consent,
+                                                                                    )
+                                                                                })
+                                                                                .unwrap_or_default(),
+                                                                        )
+                                                                    })
+                                                                },
+                                                                false,
+                                                            )
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                text(move || {
+                                                    w.with(|x| SharedString::from(x.title.clone()))
+                                                })
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(ui::fg),
+                                            )
+                                            .child(when(
+                                                move || {
+                                                    w.with(|x| {
+                                                        x.detail
+                                                            .as_deref()
+                                                            .is_some_and(|d| !d.trim().is_empty())
+                                                    })
+                                                },
+                                                move || {
+                                                    text(move || {
+                                                        w.with(|x| {
+                                                            SharedString::from(
+                                                                x.detail
+                                                                    .clone()
+                                                                    .unwrap_or_default(),
+                                                            )
+                                                        })
+                                                    })
+                                                    .text_xs()
+                                                    .text_color(ui::muted_fg)
+                                                },
+                                            )),
+                                    ))
+                                    .child(when(
+                                        {
+                                            let has_appr = approval_id.is_some();
+                                            move || has_appr
+                                        },
+                                        {
+                                            let aid_opt = approval_id.clone();
+                                            move || {
+                                                snooze_row(
+                                                    store,
+                                                    aid_opt.clone().unwrap(),
+                                                    SnoozeHost::Waiting,
+                                                )
+                                            }
+                                        },
+                                    ))
+                            },
+                        )),
+                ),
+        )
+}
+
+/// 3-second `随手记` & Android `ACTION_SEND` share-ingress sheet (`12 §5.2`, `DESIGN §读5.3`).
+fn mobile_quick_note_sheet(
+    store: AppStore,
+    active_tab: Signal<MobileTab>,
+    quick_note_open: Signal<bool>,
+    quick_note_draft: Signal<String>,
+) -> impl IntoElement {
+    let is_share_ingress = computed(move || store.read(|app| app.shared_ingress_draft.is_some()));
+    let can_submit = computed(move || {
+        !quick_note_draft.with(|s| s.trim().is_empty()) && !store.read(|app| app.is_unpaired())
+    });
+
+    view()
+        .test_id("mobile-quick-note-sheet")
+        .absolute()
+        .inset_0()
+        .z_index(40)
+        .bg(ui::surface_bg)
+        .pt(move || safe_area().top)
+        .pb(move || safe_area().bottom)
+        .child(
+            view()
+                .h(px(48.0))
+                .px_3()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .border_b_1()
+                .border_color(ui::border_color)
+                .child(
+                    text(move || {
+                        if is_share_ingress.get() {
+                            SharedString::from("系统分享入站")
+                        } else {
+                            SharedString::from("3 秒随手记")
+                        }
+                    })
+                    .test_id("mobile-quick-note-title")
+                    .text_base()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(ui::fg),
+                )
+                .child(quiet_button(
+                    "mobile-quick-note-close-btn",
+                    "取消",
+                    || false,
+                    || false,
+                    move || {
+                        store.mutate(|app| app.dismiss_shared_ingress());
+                        quick_note_draft.set(String::new());
+                        quick_note_open.set(false);
+                    },
+                )),
+        )
+        .child(
+            view()
+                .flex_1()
+                .p_4()
+                .gap_3()
+                .child(
+                    text(move || {
+                        if is_share_ingress.get() {
+                            SharedString::from(
+                                "从其他应用分享的内容（不落本机缓存盘）；可存为私人随手记，或直接发到主对话。",
+                            )
+                        } else {
+                            SharedString::from(
+                                "记一句想法、体感或灵感（仅本人可见，不进工作台与知识库）。",
+                            )
+                        }
+                    })
+                    .text_xs()
+                    .text_color(ui::muted_fg),
+                )
+                .child(text_field(
+                    "mobile-quick-note-input",
+                    "此刻想记下什么…",
+                    true,
+                    move || quick_note_draft.get(),
+                    move |v| quick_note_draft.set(v.to_owned()),
+                ))
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(action_button(
+                            "mobile-quick-note-save-btn",
+                            "存为随手记",
+                            true,
+                            move || !can_submit.get(),
+                            move || {
+                                let body = quick_note_draft.get_untracked().trim().to_owned();
+                                if body.is_empty() {
+                                    return;
+                                }
+                                let ok = store.mutate(|app| {
+                                    app.dismiss_shared_ingress();
+                                    app.add_life_note(
+                                        body,
+                                        Some(LearningDomainView::Personal),
+                                        Some("android".to_owned()),
+                                        None,
+                                    )
+                                });
+                                if ok {
+                                    quick_note_draft.set(String::new());
+                                    quick_note_open.set(false);
+                                }
+                            },
+                        ))
+                        .child(action_button(
+                            "mobile-share-to-main-btn",
+                            "发到主对话",
+                            false,
+                            move || !can_submit.get(),
+                            move || {
+                                let body = quick_note_draft.get_untracked().trim().to_owned();
+                                if body.is_empty() {
+                                    return;
+                                }
+                                let ok = store.mutate(|app| {
+                                    app.dismiss_shared_ingress();
+                                    app.send_text_to_main_chat(body)
+                                });
+                                if ok {
+                                    quick_note_draft.set(String::new());
+                                    quick_note_open.set(false);
+                                    active_tab.set(MobileTab::MainChat);
+                                }
+                            },
+                        )),
+                ),
+        )
+}
+
+/// Mobile `连接 · 偏好`: the device preferences worth having on a phone (theme, send key, FCM push)
+/// and a one-tap external sources sync; the full workspace stays on desktop Settings.
 fn mobile_preferences_panel(store: AppStore) -> impl IntoElement {
     let syncing = computed(move || store.read(|app| app.sources_syncing));
     scroll().test_id("mobile-prefs-panel").flex_1().child(
@@ -949,6 +1333,37 @@ fn mobile_preferences_panel(store: AppStore) -> impl IntoElement {
                         ),
                     ),
                 ],
+            ))
+            .child(settings_group(
+                "mobile-prefs-push",
+                "手机通知（FCM）",
+                vec![settings_row(
+                    "mobile-prefs-push-row",
+                    "接收手机推送",
+                    move || {
+                        store.read(|app| {
+                            SharedString::from(if !app.preferences.mobile_push_enabled {
+                                "默认关闭；开启后先探测主端 FCM 状态，私人内容仅提示「有一条私人的」"
+                                    .to_owned()
+                            } else if app.fcm_token_updating {
+                                "正在与主端同步推送状态…".to_owned()
+                            } else if app.fcm_server_enabled == Some(false) {
+                                "主端未开启 FCM（将保持飞书与应用内「等你」提醒，不申请系统推送权限）"
+                                    .to_owned()
+                            } else if app.fcm_token_registered {
+                                "已启用并注册本机令牌（私人推送仅提示「有一条私人的」）".to_owned()
+                            } else {
+                                "已开启，等待主端确认 FCM 可用性".to_owned()
+                            })
+                        })
+                    },
+                    toggle_switch(
+                        "mobile-prefs-push-toggle",
+                        "切换手机推送通知",
+                        move || store.read(|app| app.preferences.mobile_push_enabled),
+                        move |next| store.mutate(|app| app.set_mobile_push_enabled(next)),
+                    ),
+                )],
             ))
             .child(settings_group(
                 "mobile-prefs-sources",
@@ -1080,7 +1495,7 @@ fn bottom_tab_item(
         )
 }
 
-/// Persistent mobile bottom navigation bar (`今日` · `项目` · `主对话` · `连接`).
+/// Persistent mobile bottom navigation bar (`今日` · `等你` · `项目` · `主对话` · `连接`).
 fn mobile_bottom_bar(store: AppStore, active_tab: Signal<MobileTab>) -> impl IntoElement {
     let waiting_count = computed(move || store.read(|app| app.waiting_count()));
     let project_unread = computed(move || {
@@ -1116,14 +1531,25 @@ fn mobile_bottom_bar(store: AppStore, active_tab: Signal<MobileTab>) -> impl Int
                     "mobile-tab-today",
                     "今日",
                     move || active_tab.get() == MobileTab::Today,
+                    || None,
+                    || None,
+                    move || {
+                        active_tab.set(MobileTab::Today);
+                        store.open_today();
+                    },
+                ))
+                .child(bottom_tab_item(
+                    "mobile-tab-waiting",
+                    "等你",
+                    move || active_tab.get() == MobileTab::Waiting,
                     move || {
                         let n = waiting_count.get();
                         (n > 0).then(|| n.to_string())
                     },
                     || None,
                     move || {
-                        active_tab.set(MobileTab::Today);
-                        store.open_today();
+                        active_tab.set(MobileTab::Waiting);
+                        store.open_waiting();
                     },
                 ))
                 .child(bottom_tab_item(
@@ -1169,7 +1595,7 @@ fn mobile_toast_overlay(store: AppStore) -> impl IntoElement {
     view()
         .test_id("toast-banner")
         .absolute()
-        .top(move || safe_area().top + px(54.0))
+        .bottom(move || safe_area().bottom + px(62.0))
         .left_3()
         .right_3()
         .z_index(50)
@@ -1245,8 +1671,18 @@ pub(crate) fn mobile_shell_with_store(store: AppStore) -> impl IntoElement {
         }
     });
     let active_tab = signal(initial_tab);
+    let quick_note_open = signal(false);
+    let quick_note_draft = signal(String::new());
 
-    // Sync `active_tab` if an inner view navigates to Project / MainChat / Pairing / Seat.
+    // Open the quick-note / share-ingress sheet automatically when Android `ACTION_SEND` delivers text.
+    effect(move || {
+        if let Some(shared) = store.read(|app| app.shared_ingress_draft.clone()) {
+            quick_note_draft.set(shared);
+            quick_note_open.set(true);
+        }
+    });
+
+    // Sync `active_tab` if an inner view navigates to Project / MainChat / Waiting / Pairing / Seat.
     effect(move || {
         let route = store.read(|app| app.route.clone());
         match route {
@@ -1260,13 +1696,17 @@ pub(crate) fn mobile_shell_with_store(store: AppStore) -> impl IntoElement {
                     active_tab.set(MobileTab::MainChat);
                 }
             }
+            DesktopRoute::Waiting => {
+                if active_tab.get_untracked() != MobileTab::Waiting {
+                    active_tab.set(MobileTab::Waiting);
+                }
+            }
             DesktopRoute::Pairing | DesktopRoute::Seat | DesktopRoute::Settings(_) => {
                 if active_tab.get_untracked() != MobileTab::Connect {
                     active_tab.set(MobileTab::Connect);
                 }
             }
             DesktopRoute::Today
-            | DesktopRoute::Waiting
             | DesktopRoute::Knowledge
             | DesktopRoute::Board
             | DesktopRoute::FiveRings
@@ -1276,6 +1716,14 @@ pub(crate) fn mobile_shell_with_store(store: AppStore) -> impl IntoElement {
 
     // Android hardware / gesture back button handler.
     on_back_press(move || {
+        if quick_note_open.get_untracked()
+            || store.read_untracked(|app| app.shared_ingress_draft.is_some())
+        {
+            store.mutate(|app| app.dismiss_shared_ingress());
+            quick_note_draft.set(String::new());
+            quick_note_open.set(false);
+            return true;
+        }
         if store.dismiss_assist_popovers() {
             return true;
         }
@@ -1340,7 +1788,7 @@ pub(crate) fn mobile_shell_with_store(store: AppStore) -> impl IntoElement {
         .bg(ui::surface_bg)
         .text_color(ui::fg)
         .on_layout(|_: &Bounds<Points>| note_first_layout())
-        .child(mobile_top_bar(store, active_tab))
+        .child(mobile_top_bar(store, active_tab, quick_note_open))
         .child(
             view()
                 .test_id("mobile-stage")
@@ -1359,6 +1807,10 @@ pub(crate) fn mobile_shell_with_store(store: AppStore) -> impl IntoElement {
                 .child(when(
                     move || !in_project_route.get() && active_tab.get() == MobileTab::Today,
                     move || today_view(store),
+                ))
+                .child(when(
+                    move || !in_project_route.get() && active_tab.get() == MobileTab::Waiting,
+                    move || mobile_waiting_view(store, active_tab),
                 ))
                 .child(when(
                     move || !in_project_route.get() && active_tab.get() == MobileTab::Projects,
@@ -1390,6 +1842,10 @@ pub(crate) fn mobile_shell_with_store(store: AppStore) -> impl IntoElement {
                     .bg(ui::surface_bg)
                     .child(inspector_panel_mobile(store))
             },
+        ))
+        .child(when(
+            move || quick_note_open.get(),
+            move || mobile_quick_note_sheet(store, active_tab, quick_note_open, quick_note_draft),
         ))
         .child(when(
             move || store.read(|app| app.toast.is_some()),
@@ -1484,6 +1940,75 @@ mod tests {
         app.wait_for("id:mobile-connect-pairing")?;
         app.press("id:mobile-connect-seat")?;
         app.wait_for("席位与节点")?;
+
+        Ok(())
+    }
+
+    #[component]
+    fn MobileShareTestApp() -> impl IntoElement {
+        let mut state = ut_client::app_state::DesktopAppState::new_connected_demo();
+        state.open_today();
+        state.ingest_shared_payload("Android 分享测试：排班规则链接 https://example.test/doc".into());
+        let store = AppStore::from_state(state);
+        mobile_shell_with_store(store)
+    }
+
+    #[test]
+    fn mobile_s2_waiting_quick_note_and_fcm_toggle() -> Result<(), String> {
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(Points(390.0), Points(844.0)),
+            ..EngineConfig::new(Root::of::<MobileTestApp>())
+        })
+        .expect("mobile s2 headless start");
+
+        app.wait_for("id:mobile-shell")?;
+
+        // 1. Dedicated `等你` tab with single-column cards + 3-tier snooze + full-screen inspector.
+        app.press("id:mobile-tab-waiting")?;
+        app.wait_for("id:mobile-waiting-view")?;
+        app.wait_for("id:mobile-waiting-list")?;
+        app.wait_for("id:waiting-snooze-row")?;
+        app.press("id:mobile-waiting-open-approval-ap_send_vendor")?;
+        app.wait_for("id:mobile-inspector-overlay")?;
+        app.press("id:mobile-inspector-back-btn")?;
+        assert!(!app.screen().matches("id:mobile-inspector-overlay")?);
+
+        // 2. 3-second `+ 记` quick capture sheet.
+        app.press("id:mobile-quick-note-btn")?;
+        app.wait_for("id:mobile-quick-note-sheet")?;
+        app.wait_for("3 秒随手记")?;
+        app.type_text("id:mobile-quick-note-input", "路上想到：周五复盘留半小时")?;
+        app.press("id:mobile-quick-note-save-btn")?;
+        app.wait_for("已随手记下")?;
+        assert!(!app.screen().matches("id:mobile-quick-note-sheet")?);
+
+        // 3. Mobile FCM push toggle inside `连接 · 偏好`: starts OFF, toggling ON probes server.
+        app.press("id:mobile-tab-connect")?;
+        app.press("id:mobile-connect-prefs")?;
+        app.wait_for("id:mobile-prefs-push-toggle")?;
+        app.wait_for("默认关闭；开启后先探测主端 FCM 状态，私人内容仅提示「有一条私人的」")?;
+        app.press("id:mobile-prefs-push-toggle")?;
+        app.wait_for("主端未开启 FCM（将保持飞书与应用内「等你」提醒，不申请系统推送权限）")?;
+        app.press("id:mobile-prefs-push-toggle")?;
+        app.wait_for("默认关闭；开启后先探测主端 FCM 状态，私人内容仅提示「有一条私人的」")?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn mobile_s2_action_send_share_ingress_routes_to_main_chat() -> Result<(), String> {
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(Points(390.0), Points(844.0)),
+            ..EngineConfig::new(Root::of::<MobileShareTestApp>())
+        })
+        .expect("mobile share ingress start");
+
+        app.wait_for("id:mobile-quick-note-sheet")?;
+        app.wait_for("系统分享入站")?;
+        app.press("id:mobile-share-to-main-btn")?;
+        assert!(!app.screen().matches("id:mobile-quick-note-sheet")?);
+        app.wait_for("主对话")?;
+        app.wait_for("Android 分享测试：排班规则链接 https://example.test/doc")?;
 
         Ok(())
     }
