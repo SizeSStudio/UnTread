@@ -13,8 +13,9 @@ use ut_client::app_state::{
 };
 use ut_protocol::api::types::{ApprovalId, OutboxId, ProjectId};
 use ut_protocol::api::views::{
-    ComponentState, EntityKind, OutboxStatus, OutboxView, ProjectEventView, ProjectView,
-    ThreadStatus, ThreadView, WaitingKind, WaitingView,
+    ComponentState, DreamFileDiffSummary, DreamRunView, EntityKind, LearnedItemView,
+    LearnedStatusView, OutboxStatus, OutboxView, ProjectEventView, ProjectView, ThreadStatus,
+    ThreadView, WaitingKind, WaitingView, WaterLevelMode, WaterLevelView,
 };
 
 use crate::store::AppStore;
@@ -23,7 +24,7 @@ use crate::ui::{
     controls::{
         ButtonTone, MenuOption, accent_row, action_button, activity_strip, clickable_row,
         danger_button, eyebrow_text, filter_pill, icon_label_button, menu_select, quiet_button,
-        section_heading, status_dot,
+        quiet_button_with_tooltip, section_heading, status_dot,
     },
     icons::Icon,
 };
@@ -936,6 +937,7 @@ fn briefing_band(store: AppStore) -> impl IntoElement {
 
     let body = view()
         .gap_2()
+        .child(water_level_strip(store))
         .child(when(
             move || has_briefing.get(),
             move || {
@@ -1013,9 +1015,298 @@ fn briefing_band(store: AppStore) -> impl IntoElement {
                         move || store.refresh_briefing(),
                     ))
             },
-        ));
+        ))
+        .child(dream_diff_card(store))
+        .child(learned_strip(store));
 
     band("today-band-briefing", head, body)
+}
+
+// ---------------------------------------------------------------- 早报 · 魂层（水位、昨晚记忆、学到的）
+
+/// Water level as the hub last reported it: the soul status if loaded, else the briefing's copy.
+fn current_water_level(app: &DesktopAppState) -> Option<WaterLevelView> {
+    app.soul_status
+        .as_ref()
+        .map(|s| s.water_level.clone())
+        .or_else(|| app.today_briefing.as_ref().and_then(|b| b.water_level.clone()))
+}
+
+/// Last night's `dream` diff, unless it has been rolled back (by any copy the client holds).
+fn pending_dream_diff(app: &DesktopAppState) -> Option<DreamRunView> {
+    let run = app
+        .today_briefing
+        .as_ref()
+        .and_then(|b| b.dream_diff.clone())
+        .or_else(|| app.soul_status.as_ref().and_then(|s| s.latest_dream.clone()))?;
+    let rolled_back = run.rolled_back_at.is_some()
+        || app
+            .dream_history
+            .iter()
+            .any(|r| r.run_id == run.run_id && r.rolled_back_at.is_some());
+    (!rolled_back).then_some(run)
+}
+
+fn soft_pill(test_id: &str, label: impl IntoReactive<SharedString>) -> impl IntoElement {
+    view()
+        .test_id(test_id)
+        .px_2()
+        .py_0p5()
+        .rounded_full()
+        .bg(ui::muted_bg)
+        .child(
+            text(label)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .tabular_nums()
+                .text_color(ui::muted_fg),
+        )
+}
+
+/// `省心中 · 第 N 天` / `夜里暂存 N 条` pills and the quiet `切至省心` ⇄ `恢复常态` switch.
+fn water_level_strip(store: AppStore) -> impl IntoElement {
+    let level = computed(move || store.read(current_water_level));
+    let is_rest = move || level.with(|l| l.as_ref().is_some_and(|l| l.mode == WaterLevelMode::Rest));
+    let buffered = computed(move || {
+        store.read(|app| app.today_briefing.as_ref().map_or(0, |b| b.buffered_night_count))
+    });
+    when(
+        move || level.with(Option::is_some) || buffered.get() > 0,
+        move || {
+            view()
+                .test_id("today-soul-strip")
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(when(is_rest, move || {
+                    soft_pill("today-water-level-badge", move || {
+                        level.with(|l| {
+                            SharedString::from(format!(
+                                "省心中 · 第 {} 天",
+                                l.as_ref().map_or(1, |l| l.days_in_rest.max(1))
+                            ))
+                        })
+                    })
+                }))
+                .child(when(
+                    move || buffered.get() > 0,
+                    move || {
+                        soft_pill("today-buffered-night-badge", move || {
+                            SharedString::from(format!("夜里暂存 {} 条", buffered.get()))
+                        })
+                    },
+                ))
+                .child(view().flex_1())
+                .child(when(
+                    move || level.with(Option::is_some),
+                    move || {
+                        quiet_button_with_tooltip(
+                            "today-water-level-toggle",
+                            move || SharedString::from(if is_rest() { "恢复常态" } else { "切至省心" }),
+                            move || {
+                                SharedString::from(if is_rest() {
+                                    "恢复平常的推送节奏"
+                                } else {
+                                    "仅保留待回复与告警，非紧急推迟至次日晨报"
+                                })
+                            },
+                            || false,
+                            move || store.read(DesktopAppState::is_unpaired),
+                            move || store.set_water_level(!is_rest()),
+                        )
+                    },
+                ))
+        },
+    )
+}
+
+fn dream_file_row(file: ReadSignal<DreamFileDiffSummary>, expanded: Signal<bool>) -> impl IntoElement {
+    view()
+        .gap_1()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    text(move || file.with(|f| SharedString::from(f.path.clone())))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .number_of_lines(1)
+                        .text_sm()
+                        .text_color(ui::fg),
+                )
+                .child(eyebrow_text(move || {
+                    file.with(|f| {
+                        SharedString::from(format!("+{} / -{}", f.added_count, f.removed_count))
+                    })
+                })),
+        )
+        .child(when(
+            move || expanded.get(),
+            move || {
+                text(move || {
+                    file.with(|f| {
+                        let lines: Vec<String> = f
+                            .added_lines
+                            .iter()
+                            .map(|l| format!("+ {l}"))
+                            .chain(f.removed_lines.iter().map(|l| format!("- {l}")))
+                            .collect();
+                        SharedString::from(lines.join("\n"))
+                    })
+                })
+                .text_xs()
+                .line_height(px(18.0))
+                .text_color(ui::muted_fg)
+            },
+        ))
+}
+
+/// `昨晚记忆变动`: what the nightly `dream` changed, with a one-click rollback (DESIGN §读1.3).
+fn dream_diff_card(store: AppStore) -> impl IntoElement {
+    let run = computed(move || store.read(pending_dream_diff));
+    when(
+        move || run.with(Option::is_some),
+        move || {
+            let expanded = signal(false);
+            let files = computed(move || {
+                run.with(|r| r.as_ref().map(|r| r.files.clone()).unwrap_or_default())
+            });
+            let has_lines = move || {
+                files.with(|fs| {
+                    fs.iter()
+                        .any(|f| !f.added_lines.is_empty() || !f.removed_lines.is_empty())
+                })
+            };
+            view()
+                .test_id("today-dream-diff")
+                .mt_2()
+                .p_4()
+                .gap_2()
+                .rounded(ui::radius)
+                .border_1()
+                .border_color(ui::border_color)
+                .bg(ui::card_bg)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(eyebrow_text("昨晚记忆变动"))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(when(has_lines, move || {
+                                    quiet_button(
+                                        "today-dream-expand-btn",
+                                        move || {
+                                            SharedString::from(if expanded.get() {
+                                                "收起明细"
+                                            } else {
+                                                "看明细"
+                                            })
+                                        },
+                                        move || expanded.get(),
+                                        || false,
+                                        move || expanded.update(|v| *v = !*v),
+                                    )
+                                }))
+                                .child(quiet_button(
+                                    "today-dream-rollback-btn",
+                                    "撤销昨晚改动",
+                                    || false,
+                                    move || store.read(DesktopAppState::is_unpaired),
+                                    move || {
+                                        if let Some(id) =
+                                            run.with_untracked(|r| r.as_ref().map(|r| r.run_id.clone()))
+                                        {
+                                            store.rollback_dream_run(id);
+                                        }
+                                    },
+                                )),
+                        ),
+                )
+                .child(
+                    text(move || {
+                        run.with(|r| {
+                            SharedString::from(
+                                r.as_ref().map(|r| r.summary_line.clone()).unwrap_or_default(),
+                            )
+                        })
+                    })
+                    .test_id("today-dream-summary")
+                    .text_sm()
+                    .text_color(ui::fg),
+                )
+                .child(view().gap_1p5().child(each(
+                    files,
+                    |f: &DreamFileDiffSummary| f.path.clone(),
+                    move |file, _| dream_file_row(file, expanded),
+                )))
+        },
+    )
+}
+
+/// `最近学到的`: active style notes from the briefing, each with a quiet inline `否决`.
+fn learned_strip(store: AppStore) -> impl IntoElement {
+    let items = computed(move || {
+        store.read(|app| {
+            app.today_briefing
+                .as_ref()
+                .map(|b| {
+                    b.learned_recent
+                        .iter()
+                        .filter(|i| i.status == LearnedStatusView::Active)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+    });
+    when(
+        move || items.with(|l| !l.is_empty()),
+        move || {
+            view()
+                .test_id("today-learned-strip")
+                .mt_2()
+                .gap_1()
+                .child(eyebrow_text("最近学到的"))
+                .child(each(
+                    items,
+                    |i: &LearnedItemView| i.id.clone(),
+                    move |item, _| {
+                        // Rows are keyed by id, which never changes for the row.
+                        let id = item.with_untracked(|i| i.id.clone());
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                text(move || item.with(|i| SharedString::from(i.summary.clone())))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .number_of_lines(2)
+                                    .text_sm()
+                                    .text_color(ui::fg),
+                            )
+                            .child(quiet_button(
+                                &format!("today-learned-veto-{}", sanitize_id(&id)),
+                                "否决",
+                                || false,
+                                move || store.read(DesktopAppState::is_unpaired),
+                                move || store.veto_learned_item(id.clone(), None),
+                            ))
+                    },
+                ))
+        },
+    )
 }
 
 // ---------------------------------------------------------------- Band 3 · 项目

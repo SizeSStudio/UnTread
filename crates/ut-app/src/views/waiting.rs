@@ -2,25 +2,150 @@
 
 use nsh_core::{platform::Os, prelude::*};
 use ut_client::app_state::{
-    WaitingFilter, format_approval_status, format_deadline_countdown, format_identity,
-    format_review_verdict, format_waiting_kind,
+    DesktopAppState, WaitingFilter, civil_from_days, format_approval_status, format_clock,
+    format_deadline_countdown, format_identity, format_review_verdict, format_waiting_kind,
+    local_day,
 };
 use ut_protocol::api::Decision;
-use ut_protocol::api::types::{ApprovalId, OutboxId};
+use ut_protocol::api::types::{ApprovalId, OutboxId, TsMs};
 use ut_protocol::api::views::{
-    ApprovalKind, ApprovalOption, ApprovalView, EntityKind, WaitingKind, WaitingView,
+    ApprovalKind, ApprovalOption, ApprovalStatus, ApprovalView, EntityKind, SnoozeOptionView,
+    SnoozePresetKind, WaitingKind, WaitingView,
 };
 
 use crate::store::AppStore;
 use crate::ui::{
     self,
     controls::{
-        action_button, danger_button, empty_state, icon_button, pill_badge, sidebar_row,
-        tab_button, text_field,
+        action_button, chip_button, danger_button, empty_state, eyebrow_text, icon_button,
+        pill_badge, sidebar_row, tab_button, text_field,
     },
     icons::Icon,
     markdown::streaming_markdown_view,
 };
+
+// ---------------------------------------------------------------- 3-tier snooze (DESIGN §触1.1)
+
+/// Where a snooze row renders; the queue and the `活页` carry different test ids.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SnoozeHost {
+    Waiting,
+    Inspector,
+}
+
+/// Wire name of a preset (`tonight` / `tomorrow_morning` / `next_monday`), used in test ids.
+const fn snooze_preset_key(preset: SnoozePresetKind) -> &'static str {
+    match preset {
+        SnoozePresetKind::Tonight => "tonight",
+        SnoozePresetKind::TomorrowMorning => "tomorrow_morning",
+        SnoozePresetKind::NextMonday => "next_monday",
+    }
+}
+
+/// `HH:MM` today, `明天 HH:MM`, else `M 月 D 日 HH:MM`, in the timeline time zone.
+fn format_snooze_until(until: TsMs, app: &DesktopAppState) -> String {
+    let offset = app.timeline_utc_offset_minutes;
+    let clock = format_clock(until, offset);
+    let day = local_day(until, offset);
+    match day - app.timeline_today() {
+        0 => clock,
+        1 => format!("明天 {clock}"),
+        _ => {
+            let (_, m, d) = civil_from_days(day);
+            format!("{m} 月 {d} 日 {clock}")
+        }
+    }
+}
+
+/// The pending approval's `等你` entry, which carries the snooze state and presets.
+fn approval_waiting(app: &DesktopAppState, approval_id: &ApprovalId) -> Option<WaitingView> {
+    app.session
+        .store
+        .waiting
+        .get(&format!("approval:{approval_id}"))
+        .cloned()
+}
+
+/// `已暂缓至 …` pill plus quiet `今晚 20:00` / `明早 08:30` / `下周一 08:30` chips for a pending card.
+pub(crate) fn snooze_row(
+    store: AppStore,
+    approval_id: ApprovalId,
+    host: SnoozeHost,
+) -> impl IntoElement {
+    let aid = approval_id.clone();
+    let item = computed(move || store.read(|app| approval_waiting(app, &aid)));
+    let aid = approval_id.clone();
+    let is_pending = computed(move || {
+        store.read(|app| {
+            app.session
+                .store
+                .approvals
+                .get(&aid)
+                .is_some_and(|a| a.status == ApprovalStatus::Pending)
+        })
+    });
+    let options = computed(move || {
+        item.with(|w| w.as_ref().map(|w| w.snooze_options.clone()).unwrap_or_default())
+    });
+    let snoozed_id = match host {
+        SnoozeHost::Waiting => format!("waiting-snoozed-{approval_id}"),
+        SnoozeHost::Inspector => "inspector-snoozed".to_owned(),
+    };
+    when(
+        move || is_pending.get() && options.with(|o| !o.is_empty()),
+        move || {
+            let snoozed_id = snoozed_id.clone();
+            let aid = approval_id.clone();
+            view()
+                .test_id(match host {
+                    SnoozeHost::Waiting => "waiting-snooze-row",
+                    SnoozeHost::Inspector => "inspector-snooze-row",
+                })
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(eyebrow_text("暂缓提醒"))
+                .child(when(
+                    move || item.with(|w| w.as_ref().is_some_and(|w| w.snoozed_until.is_some())),
+                    move || {
+                        view().test_id(&snoozed_id).child(pill_badge(
+                            move || {
+                                store.read(|app| {
+                                    let until =
+                                        item.with(|w| w.as_ref().and_then(|w| w.snoozed_until));
+                                    SharedString::from(until.map_or_else(String::new, |t| {
+                                        format!("已暂缓至 {}", format_snooze_until(t, app))
+                                    }))
+                                })
+                            },
+                            false,
+                        ))
+                    },
+                ))
+                .child(each(
+                    options,
+                    |o: &SnoozeOptionView| snooze_preset_key(o.preset).to_owned(),
+                    move |opt, _| {
+                        // Rows are keyed by preset, which never changes for the row.
+                        let preset = opt.with_untracked(|o| o.preset);
+                        let key = snooze_preset_key(preset);
+                        let test_id = match host {
+                            SnoozeHost::Waiting => format!("waiting-snooze-{aid}-{key}"),
+                            SnoozeHost::Inspector => format!("inspector-snooze-{key}"),
+                        };
+                        let aid = aid.clone();
+                        chip_button(
+                            &test_id,
+                            move || opt.with(|o| SharedString::from(o.label.clone())),
+                            move || store.read(DesktopAppState::is_unpaired),
+                            move || store.snooze_waiting_item(aid.clone(), preset),
+                        )
+                    },
+                ))
+        },
+    )
+}
 
 /// Renders an interactive approval / ask / glance / review card with optimistic-lock conflict and
 /// stale-banner guards (reused by both the `等你 N` queue and the right-hand `活页` inspector).
@@ -806,7 +931,13 @@ fn match_selected_waiting(
                 each(
                     single,
                     |id: &ApprovalId| id.0.clone(),
-                    move |id_sig, _| approval_detail_card(store, id_sig.get_untracked()),
+                    move |id_sig, _| {
+                        let id = id_sig.get_untracked();
+                        view()
+                            .gap_3()
+                            .child(approval_detail_card(store, id.clone()))
+                            .child(snooze_row(store, id, SnoozeHost::Waiting))
+                    },
                 )
             },
         ))

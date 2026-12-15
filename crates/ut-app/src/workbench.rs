@@ -3,9 +3,10 @@
 
 use nsh_core::{element::desktop::current_window, keymap::When, prelude::*};
 use ut_client::app_state::{
-    DesktopRoute, KB_SEARCH_MIN_CHARS, PaletteItem, PaletteTarget, SeatModalTab, ToastTone,
-    UNGROUPED_PROJECT_LABEL, format_kb_engine, format_kb_freshness, format_role_binding,
-    format_role_name, format_seat_badge,
+    DesktopAppState, DesktopRoute, InspectorState, KB_SEARCH_MIN_CHARS, PaletteItem,
+    PaletteTarget, ProjectMode, SeatModalTab, ToastTone, UNGROUPED_PROJECT_LABEL,
+    format_kb_engine, format_kb_freshness, format_role_binding, format_role_name,
+    format_seat_badge,
 };
 use ut_protocol::api::types::RoleName;
 use ut_protocol::api::views::KbHitView;
@@ -1210,6 +1211,72 @@ pub(crate) const TOAST_TOP: f32 = 56.0;
 /// How often the UI drains the hub link.
 const EVENT_PUMP_PERIOD: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// How often the workbench checks whether a presence heartbeat is due.
+const PRESENCE_CHECK_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+/// Re-send the same `viewing_ref` at most this often (DESIGN §触1.1).
+const PRESENCE_REFRESH_MS: i64 = 30_000;
+
+/// What the owner is looking at, named the way the hub's push gate names items
+/// (`approval:<id>`, `outbox:<id>`, `thread:<lane>`), so it can hold a push for the open item.
+fn viewing_ref(app: &DesktopAppState) -> Option<String> {
+    match &app.inspector {
+        Some(InspectorState::Approval(id)) => return Some(format!("approval:{id}")),
+        Some(InspectorState::Outbox(id)) => return Some(format!("outbox:{id}")),
+        _ => {}
+    }
+    match &app.route {
+        DesktopRoute::MainChat
+        | DesktopRoute::Project {
+            mode: ProjectMode::Thread,
+            ..
+        } => Some(format!("thread:{}", app.active_lane)),
+        DesktopRoute::Waiting => app
+            .selected_waiting_id
+            .as_ref()
+            .filter(|id| id.starts_with("approval:") || id.starts_with("outbox:"))
+            .cloned(),
+        _ => None,
+    }
+}
+
+/// Last heartbeat that went out: a new one is due when the view changes or the old one ages out.
+#[derive(Default)]
+struct PresenceThrottle {
+    last: Option<(Option<String>, i64)>,
+}
+
+impl PresenceThrottle {
+    fn due(&self, viewing: &Option<String>, now_ms: i64) -> bool {
+        self.last.as_ref().is_none_or(|(prev, at)| {
+            prev != viewing || now_ms.saturating_sub(*at) >= PRESENCE_REFRESH_MS
+        })
+    }
+
+    fn record(&mut self, viewing: Option<String>, now_ms: i64) {
+        self.last = Some((viewing, now_ms));
+    }
+}
+
+fn epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Throttled presence heartbeat: only reads state each check, sends on a view change or every 30 s.
+fn install_presence_heartbeat(store: AppStore) {
+    let throttle = stored(PresenceThrottle::default());
+    set_interval(PRESENCE_CHECK_PERIOD, move || {
+        let viewing = store.read_untracked(viewing_ref);
+        let now = epoch_ms();
+        if throttle.with(|t| t.due(&viewing, now))
+            && store.send_presence_heartbeat(viewing.clone())
+        {
+            throttle.with(|t| t.record(viewing, now));
+        }
+    });
+}
+
 /// Root workbench view mounted inside the desktop window.
 pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
     let store = AppStore::startup(show_demo_controls);
@@ -1218,6 +1285,7 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
     // Each run only drains channels, so it never blocks the UI thread. nsh tasks are detached: this
     // runs until the workbench (its owner) goes away.
     set_interval(EVENT_PUMP_PERIOD, move || store.poll_events());
+    install_presence_heartbeat(store);
 
     // Global workbench keyboard shortcuts (`⌘K` / `Ctrl+K` command palette, `Esc` dismiss).
     on_key_with(
@@ -1480,5 +1548,25 @@ mod unread_ui_tests {
         assert!(!app.screen().matches("id:nav-main-chat-unread")?);
         app.wait_for("● 待复核 1")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod presence_tests {
+    use super::{PRESENCE_REFRESH_MS, PresenceThrottle};
+
+    #[test]
+    fn heartbeat_is_due_on_first_view_change_or_after_the_refresh_window() {
+        let mut t = PresenceThrottle::default();
+        let thread = Some("thread:lane_a".to_owned());
+        assert!(t.due(&thread, 0));
+        t.record(thread.clone(), 0);
+        // Same view inside the window: quiet.
+        assert!(!t.due(&thread, 1_000));
+        assert!(!t.due(&thread, PRESENCE_REFRESH_MS - 1));
+        // A new view goes out at once, the same one again after the window.
+        assert!(t.due(&Some("approval:ap_1".to_owned()), 1_000));
+        assert!(t.due(&None, 1_000));
+        assert!(t.due(&thread, PRESENCE_REFRESH_MS));
     }
 }

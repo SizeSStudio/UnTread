@@ -21,7 +21,9 @@ use ut_protocol::api::Decision;
 use ut_protocol::api::types::{
     ActionId, ApprovalId, ClientOpId, DeviceId, ItemId, LaneId, OutboxId, ProjectId, RoleName,
 };
-use ut_protocol::api::views::{HubSettingsPatch, ProjectEventCategory, ProjectEventView};
+use ut_protocol::api::views::{
+    HubSettingsPatch, LearningDomainView, ProjectEventCategory, ProjectEventView, SnoozePresetKind,
+};
 
 use crate::ui::controls::{pick_directory_async, pick_files_async};
 
@@ -42,6 +44,9 @@ impl Future for YieldOnce {
         }
     }
 }
+
+/// The settings section hosting the soul groups (水位、学到的、夜间记忆沉淀).
+pub(crate) const SOUL_SETTINGS_SECTION: SettingsSection = SettingsSection::General;
 
 /// Pending "dispatch prompt into newly created project thread" payload for async live hubs.
 struct PendingProjectDispatch {
@@ -505,6 +510,9 @@ impl AppStore {
             app.inspector = None;
             app.open_settings(section);
         });
+        if section == SOUL_SETTINGS_SECTION {
+            self.refresh_soul_panel(None);
+        }
     }
 
     pub(crate) fn close_settings(self) {
@@ -526,6 +534,9 @@ impl AppStore {
 
     pub(crate) fn set_settings_section(self, section: SettingsSection) {
         self.mutate(|app| app.set_settings_section(section));
+        if section == SOUL_SETTINGS_SECTION {
+            self.refresh_soul_panel(None);
+        }
     }
 
     pub(crate) fn set_settings_search(self, query: String) {
@@ -875,6 +886,77 @@ impl AppStore {
         self.mutate(|app| {
             let _ = app.save_reviewed_ai_hunks(id);
         });
+    }
+
+    // ---------------------------------------------------------------- Wave 2 soul layer
+
+    pub(crate) fn refresh_soul_status(self) {
+        self.mutate(|app| {
+            let _ = app.refresh_soul_status();
+        });
+    }
+
+    pub(crate) fn refresh_learned_items(self, domain: Option<LearningDomainView>, include_vetoed: bool) {
+        self.mutate(|app| {
+            let _ = app.refresh_learned_items(domain, include_vetoed);
+        });
+    }
+
+    pub(crate) fn refresh_dream_history(self, limit: Option<u32>) {
+        self.mutate(|app| {
+            let _ = app.refresh_dream_history(limit);
+        });
+    }
+
+    /// Everything the settings soul groups show (water level, learned list, dream history).
+    pub(crate) fn refresh_soul_panel(self, domain: Option<LearningDomainView>) {
+        if self.read_untracked(DesktopAppState::is_unpaired) {
+            return;
+        }
+        self.refresh_soul_status();
+        self.refresh_learned_items(domain, false);
+        self.refresh_dream_history(Some(10));
+    }
+
+    pub(crate) fn set_water_level(self, rest: bool) {
+        self.mutate(|app| {
+            let _ = app.set_water_level(rest);
+        });
+    }
+
+    pub(crate) fn snooze_waiting_item(self, approval: ApprovalId, preset: SnoozePresetKind) {
+        self.mutate(|app| {
+            let _ = app.snooze_waiting_item(approval, preset);
+        });
+    }
+
+    pub(crate) fn rollback_dream_run(self, run_id: String) {
+        self.mutate(|app| {
+            let _ = app.rollback_dream_run(run_id);
+        });
+    }
+
+    pub(crate) fn forget_memory_entry(self, path: String, line: String, reason: String) {
+        self.mutate(|app| {
+            let _ = app.forget_memory_entry(path, line, reason);
+        });
+    }
+
+    pub(crate) fn veto_learned_item(self, id: String, reason: Option<String>) {
+        self.mutate(|app| {
+            let _ = app.veto_learned_item(id, reason);
+        });
+    }
+
+    /// Bumps `rev` only when a heartbeat actually went out, so an offline retry never re-renders.
+    pub(crate) fn send_presence_heartbeat(self, viewing_ref: Option<String>) -> bool {
+        let sent = self
+            .inner
+            .with(|app| app.send_presence_heartbeat(viewing_ref));
+        if sent {
+            self.rev.update(|v| *v = v.wrapping_add(1));
+        }
+        sent
     }
 
     // ---------------------------------------------------------------- ⌘K command palette & toast

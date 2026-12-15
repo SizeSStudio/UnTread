@@ -13,19 +13,21 @@ use ut_protocol::api::project::{NodeKeyword, NodeSel};
 use ut_protocol::api::roles::{AgentChoice, RoleBinding};
 use ut_protocol::api::types::{LaneId, ProjectId, RoleName};
 use ut_protocol::api::views::{
-    BrowserMcpEntryView, BrowserMcpStatusView, ExternalSourceStatusView, FeishuObserverStatusView,
-    FeishuSettingsView, GitSourcePatch, GitSourceSettingView, GitlabRepoView, HubSettingsPatch,
-    HubSettingsView, KnownFeishuChatView, MailAccountPatch, MailSourceSettingView,
-    PluginSourcePatch, PluginSourceSettingView, ScheduledJobView,
+    BrowserMcpEntryView, BrowserMcpStatusView, DreamRunView, ExternalSourceStatusView,
+    FeishuObserverStatusView, FeishuSettingsView, GitSourcePatch, GitSourceSettingView,
+    GitlabRepoView, HubSettingsPatch, HubSettingsView, KnownFeishuChatView, LearnedItemView,
+    LearnedKindView, LearnedStatusView, LearningDomainView, MailAccountPatch,
+    MailSourceSettingView, PluginSourcePatch, PluginSourceSettingView, ScheduledJobView,
+    WaterLevelMode, WaterLevelView,
 };
 
-use crate::store::AppStore;
+use crate::store::{AppStore, SOUL_SETTINGS_SECTION};
 use crate::ui::{
     self,
     controls::{
-        MenuOption, action_button, empty_state, ime_input_field, kbd_badge, menu_select,
-        pill_badge, quiet_button, segmented_control, settings_group, settings_row, status_dot,
-        toggle_switch,
+        MenuOption, action_button, empty_state, eyebrow_text, filter_pill, ime_input_field,
+        kbd_badge, menu_select, pill_badge, quiet_button, segmented_control, settings_group,
+        settings_row, status_dot, toggle_switch,
     },
     icons::{Icon, icon},
 };
@@ -62,19 +64,28 @@ const BROWSER_SEARCH_TERMS: [&str; 8] = [
     "自动化",
 ];
 
-/// [`SettingsSection::search`] plus the browser words, which land on 技能与 MCP.
+/// Extra search words for the soul groups (水位、学到的、夜间记忆沉淀), which live in 通用.
+const SOUL_SEARCH_TERMS: [&str; 9] = [
+    "水位", "省心", "提醒节奏", "学到的", "风格", "记忆", "遗忘", "沉淀", "dream",
+];
+
+/// [`SettingsSection::search`] plus the browser words (技能与 MCP) and the soul words (通用).
 fn settings_matches(query: &str) -> Vec<SettingsSection> {
     let mut found = SettingsSection::search(query);
     let q = query.trim().to_lowercase();
-    if !q.is_empty()
-        && !found.contains(&SettingsSection::Skills)
-        && BROWSER_SEARCH_TERMS
-            .iter()
-            .any(|t| t.to_lowercase().contains(&q))
-    {
-        found.push(SettingsSection::Skills);
-        found.sort_by_key(|s| SettingsSection::ALL.iter().position(|a| a == s));
+    if q.is_empty() {
+        return found;
     }
+    let extra = [
+        (SettingsSection::Skills, &BROWSER_SEARCH_TERMS[..]),
+        (SOUL_SETTINGS_SECTION, &SOUL_SEARCH_TERMS[..]),
+    ];
+    for (section, terms) in extra {
+        if !found.contains(&section) && terms.iter().any(|t| t.to_lowercase().contains(&q)) {
+            found.push(section);
+        }
+    }
+    found.sort_by_key(|s| SettingsSection::ALL.iter().position(|a| a == s));
     found
 }
 
@@ -509,6 +520,491 @@ fn general_section(store: AppStore) -> impl IntoElement {
             )],
         ))
         .child(hub_runtime_group(store))
+        .child(soul_groups(store))
+}
+
+// ---------------------------------------------------------------- 通用 · 工作方式与偏好（魂层）
+
+fn learned_kind_label(kind: LearnedKindView) -> &'static str {
+    match kind {
+        LearnedKindView::StyleNote => "风格要点",
+        LearnedKindView::FewShotExample => "定稿示例",
+        LearnedKindView::Memory => "记忆",
+        LearnedKindView::Insight => "洞察",
+        LearnedKindView::ReminderPref => "提醒偏好",
+        LearnedKindView::Other => "其他",
+    }
+}
+
+fn learning_domain_label(domain: LearningDomainView) -> &'static str {
+    match domain {
+        LearningDomainView::Work => "工作",
+        LearningDomainView::Personal => "私人",
+    }
+}
+
+/// Where a learned item came from, in words; internal ids never reach the screen.
+fn learned_provenance(item: &LearnedItemView) -> String {
+    let p = item.provenance.trim();
+    let source = if p.starts_with("ob_") {
+        "来自外发定稿".to_owned()
+    } else if p.is_empty() || p.starts_with("lane_") || p.starts_with("th_") {
+        "来自对话".to_owned()
+    } else {
+        redact_ids(p)
+    };
+    match item.recipient_key.as_deref().map(str::trim) {
+        Some(r) if !r.is_empty() => format!("{source} · 对 {}", redact_ids(r)),
+        _ => source,
+    }
+}
+
+fn water_level_of(app: &ut_client::app_state::DesktopAppState) -> Option<WaterLevelView> {
+    app.soul_status
+        .as_ref()
+        .map(|s| s.water_level.clone())
+        .or_else(|| app.today_briefing.as_ref().and_then(|b| b.water_level.clone()))
+}
+
+fn water_level_label(level: Option<&WaterLevelView>) -> String {
+    match level {
+        Some(l) if l.mode == WaterLevelMode::Rest => {
+            format!("省心中 · 第 {} 天", l.days_in_rest.max(1))
+        }
+        Some(_) => "常态".to_owned(),
+        None => "未读取".to_owned(),
+    }
+}
+
+fn dream_files_line(run: &DreamRunView) -> String {
+    run.files
+        .iter()
+        .map(|f| format!("{} +{} / -{}", f.path, f.added_count, f.removed_count))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// Water level, learned style and nightly memory: one scroll with the rest of 通用.
+fn soul_groups(store: AppStore) -> impl IntoElement {
+    view()
+        .test_id("settings-soul")
+        .gap_6()
+        .child(water_level_group(store))
+        .child(learned_group(store))
+        .child(dream_group(store))
+}
+
+fn water_level_group(store: AppStore) -> impl IntoElement {
+    let level = computed(move || store.read(water_level_of));
+    let is_rest = move || level.with(|l| l.as_ref().is_some_and(|l| l.mode == WaterLevelMode::Rest));
+    settings_group(
+        "settings-water-level-section",
+        "水位与提醒节奏",
+        vec![
+            settings_row(
+                "settings-row-water-level",
+                move || level.with(|l| SharedString::from(water_level_label(l.as_ref()))),
+                "省心时只推待回复与告警，其余攒到次日晨报",
+                action_button(
+                    "settings-water-level-toggle",
+                    move || SharedString::from(if is_rest() { "恢复常态" } else { "切至省心" }),
+                    false,
+                    move || level.with(Option::is_none) || store.read(|app| app.is_unpaired()),
+                    move || store.set_water_level(!is_rest()),
+                ),
+            ),
+            settings_row(
+                "settings-row-proactive-cap",
+                "今日主动提醒",
+                move || {
+                    store.read(|app| {
+                        SharedString::from(app.soul_status.as_ref().map_or_else(
+                            || "连接主端后显示今天已推送的条数".to_owned(),
+                            |s| {
+                                format!(
+                                    "今天已主动推送 {} 条，上限 {} 条；攒到明早 {} 条",
+                                    s.proactive_sent_today, s.daily_cap, s.buffered_morning_count
+                                )
+                            },
+                        ))
+                    })
+                },
+                view().test_id("settings-proactive-cap").child(pill_badge(
+                    move || {
+                        store.read(|app| {
+                            SharedString::from(app.soul_status.as_ref().map_or_else(
+                                || "—".to_owned(),
+                                |s| format!("{} / {}", s.proactive_sent_today, s.daily_cap),
+                            ))
+                        })
+                    },
+                    false,
+                )),
+            ),
+        ],
+    )
+}
+
+fn learned_group(store: AppStore) -> impl IntoElement {
+    let domain = signal(None::<LearningDomainView>);
+    let items = computed(move || {
+        let d = domain.get();
+        store.read(|app| {
+            app.learned_items
+                .iter()
+                .filter(|i| i.status == LearnedStatusView::Active)
+                .filter(|i| d.is_none_or(|d| i.domain == d))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+    let pick = move |d: Option<LearningDomainView>| {
+        domain.set(d);
+        store.refresh_learned_items(d, false);
+    };
+    view()
+        .test_id("settings-learned-section")
+        .w_full()
+        .gap_2()
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    text("学到的（风格与记忆）")
+                        .px_1()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ui::muted_fg),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(filter_pill(
+                            "settings-learned-filter-all",
+                            "全部",
+                            move || domain.get().is_none(),
+                            move || pick(None),
+                        ))
+                        .child(filter_pill(
+                            "settings-learned-filter-work",
+                            "工作",
+                            move || domain.get() == Some(LearningDomainView::Work),
+                            move || pick(Some(LearningDomainView::Work)),
+                        ))
+                        .child(filter_pill(
+                            "settings-learned-filter-personal",
+                            "私人",
+                            move || domain.get() == Some(LearningDomainView::Personal),
+                            move || pick(Some(LearningDomainView::Personal)),
+                        ))
+                        .child(quiet_button(
+                            "settings-soul-refresh",
+                            "刷新",
+                            || false,
+                            move || store.read(|app| app.is_unpaired()),
+                            move || store.refresh_soul_panel(domain.get_untracked()),
+                        )),
+                ),
+        )
+        .child(when(
+            move || items.with(Vec::is_empty),
+            move || {
+                text(move || {
+                    store.read(|app| {
+                        SharedString::from(if app.learned_loading {
+                            "正在读取学到的条目…"
+                        } else {
+                            "还没有学到的条目。你改定外发稿后，这里会记下可复用的写法，随时可否决。"
+                        })
+                    })
+                })
+                .test_id("settings-learned-empty")
+                .px_4()
+                .py_3()
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(ui::border_color)
+                .text_xs()
+                .text_color(ui::muted_fg)
+            },
+        ))
+        .child(when(
+            move || items.with(|l| !l.is_empty()),
+            move || {
+                list_card(
+                    "settings-learned-list",
+                    each(
+                        items,
+                        |i: &LearnedItemView| i.id.clone(),
+                        move |item, _| learned_row(store, item),
+                    ),
+                )
+            },
+        ))
+}
+
+fn learned_row(store: AppStore, item: ReadSignal<LearnedItemView>) -> impl IntoElement {
+    // Rows are keyed by id, which never changes for the row.
+    let id = item.with_untracked(|i| i.id.clone());
+    let slug = sanitize_id(&id);
+    view()
+        .test_id(&format!("settings-learned-{slug}"))
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .px_4()
+        .py_3()
+        .border_t_1()
+        .border_color(ui::border_color)
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap_1()
+                .child(
+                    text(move || item.with(|i| SharedString::from(i.summary.clone())))
+                        .text_sm()
+                        .number_of_lines(2)
+                        .text_color(ui::fg),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .child(pill_badge(
+                            move || item.with(|i| SharedString::from(learned_kind_label(i.kind))),
+                            false,
+                        ))
+                        .child(pill_badge(
+                            move || {
+                                item.with(|i| SharedString::from(learning_domain_label(i.domain)))
+                            },
+                            false,
+                        ))
+                        .child(eyebrow_text(move || {
+                            item.with(|i| SharedString::from(learned_provenance(i)))
+                        })),
+                ),
+        )
+        .child(quiet_button(
+            &format!("settings-learned-veto-{slug}"),
+            "否决",
+            || false,
+            move || store.read(|app| app.is_unpaired()),
+            move || store.veto_learned_item(id.clone(), None),
+        ))
+}
+
+fn dream_group(store: AppStore) -> impl IntoElement {
+    let runs = computed(move || store.read(|app| app.dream_history.clone()));
+    view()
+        .test_id("settings-dream-section")
+        .w_full()
+        .gap_2()
+        .child(
+            text("夜间记忆沉淀与遗忘")
+                .px_1()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ui::muted_fg),
+        )
+        .child(when(
+            move || runs.with(Vec::is_empty),
+            move || {
+                text(move || {
+                    store.read(|app| {
+                        SharedString::from(if app.dream_loading {
+                            "正在读取夜间沉淀记录…"
+                        } else {
+                            "还没有夜间记忆沉淀记录。"
+                        })
+                    })
+                })
+                .test_id("settings-dream-empty")
+                .px_4()
+                .py_3()
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(ui::border_color)
+                .text_xs()
+                .text_color(ui::muted_fg)
+            },
+        ))
+        .child(when(
+            move || runs.with(|r| !r.is_empty()),
+            move || {
+                list_card(
+                    "settings-dream-list",
+                    each(
+                        runs,
+                        |r: &DreamRunView| r.run_id.clone(),
+                        move |run, _| dream_row(store, run),
+                    ),
+                )
+            },
+        ))
+        .child(forget_form(store))
+}
+
+fn dream_row(store: AppStore, run: ReadSignal<DreamRunView>) -> impl IntoElement {
+    // Rows are keyed by run id, which never changes for the row.
+    let run_id = run.with_untracked(|r| r.run_id.clone());
+    let slug = sanitize_id(&run_id);
+    let rolled_back = move || run.with(|r| r.rolled_back_at.is_some());
+    view()
+        .test_id(&format!("settings-dream-{slug}"))
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .px_4()
+        .py_3()
+        .border_t_1()
+        .border_color(ui::border_color)
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap_1()
+                .child(
+                    text(move || run.with(|r| SharedString::from(r.summary_line.clone())))
+                        .text_sm()
+                        .number_of_lines(2)
+                        .text_color(ui::fg),
+                )
+                .child(eyebrow_text(move || {
+                    store.read(|app| {
+                        run.with(|r| {
+                            let when = format_when(
+                                r.ts_ms,
+                                app.timeline_utc_offset_minutes,
+                                app.timeline_today(),
+                            );
+                            let files = dream_files_line(r);
+                            SharedString::from(if files.is_empty() {
+                                when
+                            } else {
+                                format!("{when} · {files}")
+                            })
+                        })
+                    })
+                })),
+        )
+        .child(when(rolled_back, move || {
+            view()
+                .test_id(&format!("settings-dream-rolled-{slug}"))
+                .child(pill_badge("已回滚", false))
+        }))
+        .child(when(
+            move || !rolled_back(),
+            move || {
+                let run_id = run_id.clone();
+                quiet_button(
+                    &format!("settings-dream-rollback-{}", sanitize_id(&run_id)),
+                    "撤销此次变动",
+                    || false,
+                    move || store.read(|app| app.is_unpaired()),
+                    move || store.rollback_dream_run(run_id.clone()),
+                )
+            },
+        ))
+}
+
+/// `显式遗忘条目`: the fields clear on submit so memory text never lingers in form state.
+fn forget_form(store: AppStore) -> impl IntoElement {
+    let path = signal(String::new());
+    let line = signal(String::new());
+    let reason = signal(String::new());
+    let blocked = move || {
+        path.with(|p| p.trim().is_empty())
+            || line.with(|l| l.trim().is_empty())
+            || store.read(|app| app.is_unpaired())
+    };
+    let submit = move || {
+        let p = path.get_untracked().trim().to_owned();
+        let l = line.get_untracked().trim().to_owned();
+        if p.is_empty() || l.is_empty() {
+            return;
+        }
+        let r = reason.get_untracked().trim().to_owned();
+        let r = if r.is_empty() { "主动遗忘".to_owned() } else { r };
+        path.set(String::new());
+        line.set(String::new());
+        reason.set(String::new());
+        store.forget_memory_entry(p, l, r);
+    };
+    view()
+        .test_id("settings-forget-form")
+        .w_full()
+        .gap_2()
+        .p_4()
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(ui::border_color)
+        .bg(ui::card_bg)
+        .child(
+            text("显式遗忘条目")
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ui::fg),
+        )
+        .child(
+            text("写下文件和那一行原文，主端会把它从记忆里移除，原文归档备查。")
+                .text_xs()
+                .text_color(ui::muted_fg),
+        )
+        .child(
+            view()
+                .flex_row()
+                .gap_2()
+                .child(inline_input(
+                    180.0,
+                    ime_input_field(
+                        "settings-forget-path",
+                        "文件，如 USER.md",
+                        || false,
+                        move || path.get(),
+                        move |v| path.set(v.to_owned()),
+                        move |_| submit(),
+                    ),
+                ))
+                .child(view().flex_1().min_w(px(0.0)).child(ime_input_field(
+                    "settings-forget-line",
+                    "要遗忘的那一行原文",
+                    || false,
+                    move || line.get(),
+                    move |v| line.set(v.to_owned()),
+                    move |_| submit(),
+                ))),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(view().flex_1().min_w(px(0.0)).child(ime_input_field(
+                    "settings-forget-reason",
+                    "原因（可留空）",
+                    || false,
+                    move || reason.get(),
+                    move |v| reason.set(v.to_owned()),
+                    move |_| submit(),
+                )))
+                .child(action_button(
+                    "settings-forget-submit",
+                    "遗忘这一条",
+                    false,
+                    blocked,
+                    submit,
+                )),
+        )
 }
 
 /// IANA presets for the hub's scheduling time zone (`hub.yaml` `tz`).

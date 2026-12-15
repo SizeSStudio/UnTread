@@ -46,7 +46,7 @@ use crate::ui::{
     webview::html_artifact_webview_for_path,
 };
 use crate::views::files::files_tab_body;
-use crate::views::waiting::approval_detail_card;
+use crate::views::waiting::{SnoozeHost, approval_detail_card, snooze_row};
 
 // ---------------------------------------------------------------- Mode 1: Outbox letter inspector
 
@@ -1423,6 +1423,19 @@ fn outbox_revisions_section(
                     },
                 ))
         },
+    )
+}
+
+// ---------------------------------------------------------------- Mode 2: Approval inspector
+
+/// The approval card plus its 3-tier snooze chips while it is still pending (DESIGN §触1.1).
+fn approval_inspector_body(store: AppStore, approval_id: ApprovalId) -> impl IntoElement {
+    scroll().flex_1().child(
+        view()
+            .p_4()
+            .gap_3()
+            .child(approval_detail_card(store, approval_id.clone()))
+            .child(snooze_row(store, approval_id, SnoozeHost::Inspector)),
     )
 }
 
@@ -3101,13 +3114,7 @@ fn inspector_panel_inner(store: AppStore, mobile: bool) -> impl IntoElement {
         .child(each(
             approval_slot,
             |id: &ApprovalId| id.0.clone(),
-            move |id_sig, _| {
-                scroll().flex_1().child(
-                    view()
-                        .p_4()
-                        .child(approval_detail_card(store, id_sig.get_untracked())),
-                )
-            },
+            move |id_sig, _| approval_inspector_body(store, id_sig.get_untracked()),
         ))
         // Mode 3: ThreadArtifact (HTML / Diff / Progress)
         .child(when(
