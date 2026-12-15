@@ -217,6 +217,7 @@ mod desktop {
             });
             let next = offset.saturating_add_signed(delta).min(max.max(offset));
             self.with_session(|s| s.set_scrollback(next));
+            self.poll();
         }
 
         fn running(self) -> bool {
@@ -387,7 +388,10 @@ mod desktop {
                                             "回到最新",
                                             || false,
                                             || false,
-                                            move || term.with_session(|s| s.set_scrollback(0)),
+                                            move || {
+                                                term.with_session(|s| s.set_scrollback(0));
+                                                term.poll();
+                                            },
                                         )
                                     },
                                 ))
@@ -582,33 +586,92 @@ mod desktop {
         el
     }
 
-    /// Splits `spans` into cells and marks column `col` as the (inverse) cursor cell, padding the
-    /// row with blanks when the cursor sits past its trimmed end.
+    /// Approximates terminal display column width (2 for East Asian Wide / Fullwidth / Emoji,
+    /// 0 for combining diacritics / joiners, 1 otherwise) to align `vt100` cursor grid columns.
+    fn char_display_width(ch: char) -> usize {
+        let u = ch as u32;
+        if ch.is_control()
+            || matches!(
+                u,
+                0x0300..=0x036F
+                    | 0x1AB0..=0x1AFF
+                    | 0x1DC0..=0x1DFF
+                    | 0x200B..=0x200F
+                    | 0x20D0..=0x20FF
+                    | 0xFE00..=0xFE0F
+                    | 0xFE20..=0xFE2F
+            )
+        {
+            return 0;
+        }
+        if matches!(
+            u,
+            0x1100..=0x115F
+                | 0x2329..=0x232A
+                | 0x2E80..=0x303E
+                | 0x3040..=0x33FF
+                | 0x3400..=0x4DBF
+                | 0x4E00..=0xA4CF
+                | 0xA960..=0xA97F
+                | 0xAC00..=0xD7A3
+                | 0xF900..=0xFAFF
+                | 0xFE10..=0xFE19
+                | 0xFE30..=0xFE6F
+                | 0xFF00..=0xFF60
+                | 0xFFE0..=0xFFE6
+                | 0x1F300..=0x1FAFF
+                | 0x20000..=0x3FFFD
+        ) {
+            return 2;
+        }
+        1
+    }
+
+    /// Splits `spans` into display-column cells and marks grid column `col` as the (inverse)
+    /// cursor cell, padding only the missing columns past the row's trimmed display width.
     fn with_cursor(spans: &[TerminalSpan], col: usize) -> Vec<TerminalSpan> {
-        let mut cells: Vec<TerminalSpan> = Vec::new();
+        let mut cells: Vec<(TerminalSpan, usize)> = Vec::new();
+        let mut width: usize = 0;
         for span in spans {
             for ch in span.text.chars() {
-                cells.push(TerminalSpan {
-                    text: ch.to_string(),
-                    ..span.clone()
-                });
+                let w = char_display_width(ch);
+                cells.push((
+                    TerminalSpan {
+                        text: ch.to_string(),
+                        ..span.clone()
+                    },
+                    w,
+                ));
+                width += w;
             }
         }
-        while cells.len() <= col {
-            cells.push(TerminalSpan {
-                text: " ".to_owned(),
-                fg: TermColor::Default,
-                bg: TermColor::Default,
-                bold: false,
-                dim: false,
-                underline: false,
-                inverse: false,
-            });
+        while width <= col {
+            cells.push((
+                TerminalSpan {
+                    text: " ".to_owned(),
+                    fg: TermColor::Default,
+                    bg: TermColor::Default,
+                    bold: false,
+                    dim: false,
+                    underline: false,
+                    inverse: false,
+                },
+                1,
+            ));
+            width += 1;
         }
-        cells[col].inverse = !cells[col].inverse;
+        let mut cursor_x = 0;
+        for (cell, w) in &mut cells {
+            let cell_w = (*w).max(1);
+            if col >= cursor_x && col < cursor_x + cell_w {
+                cell.inverse = !cell.inverse;
+                break;
+            }
+            cursor_x += *w;
+        }
         // Merge identically styled neighbours back into runs.
         let mut out: Vec<TerminalSpan> = Vec::new();
-        for cell in cells {
+        for (cell, _) in cells {
             if let Some(last) = out.last_mut()
                 && same_style(last, &cell)
             {
@@ -687,10 +750,13 @@ mod desktop {
     /// `/Users/me/dev/x` → `~/dev/x` (only for display).
     fn abbreviate_home(path: &Path) -> String {
         let full = path.display().to_string();
-        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()));
+        if let Some(home) = home {
             let home = Path::new(&home);
             if let Ok(rest) = path.strip_prefix(home) {
-                let rest = rest.display().to_string();
+                let rest = rest.display().to_string().replace('\\', "/");
                 return if rest.is_empty() {
                     "~".to_owned()
                 } else {
@@ -741,6 +807,27 @@ mod desktop {
             let joined: String = out.iter().map(|s| s.text.as_str()).collect();
             assert_eq!(joined, "ab   ");
             assert!(out.last().is_some_and(|s| s.inverse && s.text == " "));
+        }
+
+        #[test]
+        fn cursor_cell_tracks_wide_cjk_display_columns() {
+            let span = TerminalSpan {
+                text: "港口 $ ".to_owned(),
+                fg: TermColor::Default,
+                bg: TermColor::Default,
+                bold: false,
+                dim: false,
+                underline: false,
+                inverse: false,
+            };
+            // "港"(2) + "口"(2) + " "(1) + "$"(1) + " "(1) = 7 display columns; cursor at col 7
+            // sits immediately after the trailing space without extra padding.
+            let out = with_cursor(&[span], 7);
+            assert_eq!(out.len(), 2);
+            assert_eq!(out[0].text, "港口 $ ");
+            assert!(!out[0].inverse);
+            assert_eq!(out[1].text, " ");
+            assert!(out[1].inverse);
         }
 
         #[test]

@@ -24,7 +24,9 @@ use crate::ui::{
     },
     icons::{Icon, icon},
 };
-use crate::views::{assist::skills_panel, pairing::pairing_panel, seat::seat_panel};
+use crate::views::{
+    assist::skills_panel_with_footer, pairing::pairing_panel, seat::seat_panel,
+};
 
 /// Width of the settings rail (T3 Code's settings sidebar is ~220 pt).
 const RAIL_WIDTH: f32 = 220.0;
@@ -44,8 +46,16 @@ const TIMEZONE_CHOICES: [(Option<i32>, &str); 7] = [
 const TIMEZONE_DEFAULT_VALUE: &str = "default";
 
 /// Extra search words for 技能与 MCP: the browser collaboration group lives there.
-const BROWSER_SEARCH_TERMS: [&str; 6] =
-    ["浏览器", "browser", "mcp", "playwright", "chrome", "自动化"];
+const BROWSER_SEARCH_TERMS: [&str; 8] = [
+    "浏览器协作",
+    "browser mcp",
+    "浏览器",
+    "browser",
+    "mcp",
+    "playwright",
+    "chrome",
+    "自动化",
+];
 
 /// [`SettingsSection::search`] plus the browser words, which land on 技能与 MCP.
 fn settings_matches(query: &str) -> Vec<SettingsSection> {
@@ -330,11 +340,10 @@ fn settings_body(store: AppStore, section: Memo<SettingsSection>) -> impl IntoEl
             pairing_panel(store, true)
         }))
         .child(when(is(SettingsSection::Skills), move || {
-            view()
-                .flex_1()
-                .min_h(px(0.0))
-                .child(skills_panel(store))
-                .child(view().px_5().pt_2().pb_4().child(browser_mcp_group(store)))
+            skills_panel_with_footer(
+                store,
+                Some(view().pt_3().pb_4().child(browser_mcp_group(store)).into_element()),
+            )
         }))
         .child(when(
             move || !is_panel(),
@@ -1044,9 +1053,9 @@ fn browser_mcp_summary(status: Option<&BrowserMcpStatusView>, loading: bool) -> 
                 .filter(|e| e.kind == "mcp" && e.enabled)
                 .map(|e| e.name.as_str())
                 .collect();
-            format!("已接入 {}", names.join("、"))
+            format!("代理配置已接入 {}（节点端主动注入单独控制）", names.join("、"))
         }
-        Some(_) => "默认不让执行节点操作浏览器，需要时再显式开启".to_owned(),
+        Some(_) => "代理配置未接入浏览器 MCP；节点端主动注入默认关闭".to_owned(),
     }
 }
 
@@ -1088,9 +1097,9 @@ fn browser_mcp_group(store: AppStore) -> impl IntoElement {
                     .child(pill_badge(
                         move || {
                             SharedString::from(if configured.get() {
-                                "已启用"
+                                "代理配置已接入"
                             } else {
-                                "默认关闭"
+                                "未接入代理"
                             })
                         },
                         false,
@@ -1186,7 +1195,7 @@ fn browser_mcp_group(store: AppStore) -> impl IntoElement {
                 .text_color(ui::fg),
         )
         .child(
-            text("默认关闭，只在你明确开启后才生效；只读巡检、群聊和非你本人的会话会自动拒绝浏览器操作。")
+            text("节点端浏览器主动注入默认关闭，仅在你显式开启后生效，且只读巡检、群聊和非你本人的会话会自动拒绝；代理配置里手动启用的服务请自行控制作用范围。")
                 .text_xs()
                 .text_color(ui::muted_fg),
         )
@@ -2015,7 +2024,7 @@ mod tests {
 
     #[test]
     fn browser_words_find_the_skills_section() {
-        for q in ["浏览器", "Browser", "playwright"] {
+        for q in ["浏览器", "浏览器协作", "Browser", "browser mcp", "playwright"] {
             assert!(
                 settings_matches(q).contains(&SettingsSection::Skills),
                 "{q}"
@@ -2046,7 +2055,7 @@ mod tests {
         assert!(browser_mcp_configured(&status));
         assert_eq!(
             browser_mcp_summary(Some(&status), false),
-            "已接入 demo-browser"
+            "代理配置已接入 demo-browser（节点端主动注入单独控制）"
         );
     }
 }

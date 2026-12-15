@@ -87,6 +87,16 @@ fn header(
                 .collect::<Vec<_>>()
         })
     });
+    // Reset stale filter if the selected project is archived or removed while on the board.
+    effect(move || {
+        let stale = selected_project.with_untracked(|sel| {
+            sel.as_ref()
+                .is_some_and(|id| projects.with(|ps| !ps.iter().any(|(pid, _)| pid == id)))
+        });
+        if stale {
+            selected_project.set(None);
+        }
+    });
     let filter_label = computed(move || {
         selected_project.with(|sel| {
             sel.as_ref()
