@@ -10,6 +10,7 @@ use nsh_core::prelude::*;
 use ut_client::app_state::{
     DesktopRoute, ProjectMode, ToastTone, format_seat_badge, format_thread_status,
 };
+use ut_client::preferences::{SendShortcut, ThemeMode};
 use ut_protocol::api::types::{AgentSlot, LaneId};
 use ut_protocol::api::views::{
     OutboxStatus, PatrolStatus, ProjectView, SeatPhase, ThreadStatus, ThreadView,
@@ -19,8 +20,8 @@ use crate::store::AppStore;
 use crate::ui::{
     self,
     controls::{
-        clickable_row, empty_state, filter_pill, icon_button, ime_input_field, pill_badge,
-        quiet_button, status_dot,
+        action_button, clickable_row, empty_state, filter_pill, icon_button, ime_input_field,
+        pill_badge, quiet_button, segmented_control, settings_group, settings_row, status_dot,
     },
     icons::{Icon, logo},
     probe::{attach_probe_hooks, note_first_layout},
@@ -56,6 +57,7 @@ enum ConnectSubTab {
     Pairing,
     Seat,
     Skills,
+    Preferences,
 }
 
 fn thread_title_or_id(t: &ThreadView) -> String {
@@ -841,6 +843,7 @@ fn mobile_connect_view(store: AppStore) -> impl IntoElement {
         .child(
             view()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .px_3()
@@ -864,6 +867,15 @@ fn mobile_connect_view(store: AppStore) -> impl IntoElement {
                     "技能",
                     move || sub.get() == ConnectSubTab::Skills,
                     move || sub.set(ConnectSubTab::Skills),
+                ))
+                .child(filter_pill(
+                    "mobile-connect-prefs",
+                    "偏好",
+                    move || sub.get() == ConnectSubTab::Preferences,
+                    move || {
+                        sub.set(ConnectSubTab::Preferences);
+                        store.refresh_sources_status();
+                    },
                 )),
         )
         .child(when(
@@ -878,6 +890,108 @@ fn mobile_connect_view(store: AppStore) -> impl IntoElement {
             move || sub.get() == ConnectSubTab::Skills,
             move || skills_panel(store),
         ))
+        .child(when(
+            move || sub.get() == ConnectSubTab::Preferences,
+            move || mobile_preferences_panel(store),
+        ))
+}
+
+/// Mobile `连接 · 偏好`: the device preferences worth having on a phone (theme, send key) and a
+/// one-tap external sources sync; the full workspace stays on desktop Settings.
+fn mobile_preferences_panel(store: AppStore) -> impl IntoElement {
+    let syncing = computed(move || store.read(|app| app.sources_syncing));
+    scroll().test_id("mobile-prefs-panel").flex_1().child(
+        view()
+            .px_3()
+            .py_3()
+            .gap_4()
+            .child(settings_group(
+                "mobile-prefs-appearance",
+                "外观与输入",
+                vec![
+                    settings_row(
+                        "mobile-prefs-theme-row",
+                        "主题",
+                        "跟随系统，或固定浅色 / 深色",
+                        segmented_control(
+                            "mobile-prefs-theme",
+                            ThemeMode::ALL.iter().map(|m| (m.id(), m.label())).collect(),
+                            move || store.read(|app| app.preferences.theme_mode.id()),
+                            move |id| {
+                                if let Some(m) = ThemeMode::ALL.into_iter().find(|m| m.id() == id) {
+                                    store.set_theme_mode(m);
+                                }
+                            },
+                        ),
+                    ),
+                    settings_row(
+                        "mobile-prefs-send-row",
+                        "发送键",
+                        move || {
+                            SharedString::from(
+                                store.read(|app| app.preferences.send_shortcut.hint()),
+                            )
+                        },
+                        segmented_control(
+                            "mobile-prefs-send",
+                            SendShortcut::ALL
+                                .iter()
+                                .map(|m| (m.id(), m.label()))
+                                .collect(),
+                            move || store.read(|app| app.preferences.send_shortcut.id()),
+                            move |id| {
+                                if let Some(m) =
+                                    SendShortcut::ALL.into_iter().find(|m| m.id() == id)
+                                {
+                                    store.set_send_shortcut(m);
+                                }
+                            },
+                        ),
+                    ),
+                ],
+            ))
+            .child(settings_group(
+                "mobile-prefs-sources",
+                "外部数据源",
+                vec![settings_row(
+                    "mobile-prefs-sources-row",
+                    "邮件、Git 与插件",
+                    move || {
+                        store.read(|app| {
+                            SharedString::from(match &app.sources_status {
+                                None => "还没有读取到同步状态".to_owned(),
+                                Some(r) if !r.configured => "未配置外部数据源".to_owned(),
+                                Some(r) => {
+                                    let failing = r
+                                        .sources
+                                        .iter()
+                                        .filter(|s| s.enabled && s.last_run_at.is_some() && !s.ok)
+                                        .count();
+                                    if failing > 0 {
+                                        format!("{} 个数据源 · {failing} 项异常", r.sources.len())
+                                    } else {
+                                        format!("{} 个数据源 · 全部正常", r.sources.len())
+                                    }
+                                }
+                            })
+                        })
+                    },
+                    action_button(
+                        "mobile-prefs-sync-btn",
+                        move || {
+                            SharedString::from(if syncing.get() {
+                                "同步中…"
+                            } else {
+                                "立即同步"
+                            })
+                        },
+                        true,
+                        move || syncing.get() || store.read(|app| app.is_unpaired()),
+                        move || store.sync_sources_now(None),
+                    ),
+                )],
+            )),
+    )
 }
 
 /// Single bottom tab button with >= 48pt touch height.

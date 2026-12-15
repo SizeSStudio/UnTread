@@ -143,6 +143,17 @@ pub fn apply_color_scheme(dark: bool) {
     crate::ffi::sync_native_appearance(dark);
 }
 
+/// Applies a saved [`ThemeMode`](ut_client::preferences::ThemeMode): `System` hands the surface
+/// back to the OS appearance, `Light` / `Dark` pin it (content and native frame).
+pub fn apply_theme_mode(mode: ut_client::preferences::ThemeMode) {
+    use ut_client::preferences::ThemeMode;
+    match mode {
+        ThemeMode::System => set_color_scheme(Appearance::System),
+        ThemeMode::Light => apply_color_scheme(false),
+        ThemeMode::Dark => apply_color_scheme(true),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

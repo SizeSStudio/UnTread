@@ -102,7 +102,7 @@ pub(crate) fn pairing_panel(store: AppStore, embedded: bool) -> impl IntoElement
                         .border_color(ui::border_color)
                         .bg(ui::card_bg)
                         .child(
-                            text("连接已被拒绝（G5 防脑裂：绝不静默改连别的主）")
+                            text("连接已拦截：目标主端与本机已配对主端不一致")
                                 .test_id("g5-refusal-title")
                                 .text_base()
                                 .font_weight(FontWeight::BOLD)
@@ -151,7 +151,7 @@ pub(crate) fn pairing_panel(store: AppStore, embedded: bool) -> impl IntoElement
                     .border_1()
                     .border_color(ui::border_color)
                     .bg(ui::card_bg)
-                    .child(section_label("本机身份与连接（G5 按 hub_id 隔离）"))
+                    .child(section_label("本机身份与主端连接"))
                     .child(
                         text(move || {
                             store.read(|app| {
@@ -204,7 +204,7 @@ pub(crate) fn pairing_panel(store: AppStore, embedded: bool) -> impl IntoElement
                                 move || {
                                     action_button(
                                         "sim-wrong-hub-btn",
-                                        "模拟连错主（G5）",
+                                        "模拟主端不匹配",
                                         false,
                                         || false,
                                         move || store.simulate_wrong_hub_refusal(),

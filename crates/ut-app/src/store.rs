@@ -80,6 +80,12 @@ impl AppStore {
         } else {
             state.open_today();
         }
+        // A pinned Light / Dark choice from `preferences.json` paints the very first frame; `System`
+        // is already what the surface starts in.
+        let theme_mode = state.preferences.theme_mode;
+        if theme_mode != ThemeMode::System {
+            crate::ui::apply_theme_mode(theme_mode);
+        }
         Self {
             owner: Owner::current(),
             inner: stored(state),
@@ -477,126 +483,100 @@ impl AppStore {
 
     // ---------------------------------------------------------------- Settings, Preferences, Archive & Knowledge
 
-    #[allow(dead_code)]
     pub(crate) fn open_settings(self, section: SettingsSection) {
         self.mutate(|app| app.open_settings(section));
     }
 
-    #[allow(dead_code)]
     pub(crate) fn close_settings(self) {
         self.mutate(DesktopAppState::close_settings);
     }
 
-    #[allow(dead_code)]
     pub(crate) fn toggle_settings(self) {
         self.mutate(DesktopAppState::toggle_settings);
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_settings_section(self, section: SettingsSection) {
         self.mutate(|app| app.set_settings_section(section));
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_settings_search(self, query: String) {
         self.mutate(|app| app.set_settings_search(query));
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_theme_mode(self, mode: ThemeMode) {
-        let dark_opt = self.mutate(|app| {
-            app.set_theme_mode(mode);
-            match mode {
-                ThemeMode::Dark => Some(true),
-                ThemeMode::Light => Some(false),
-                ThemeMode::System => None,
-            }
-        });
-        if let Some(dark) = dark_opt {
-            crate::ui::apply_color_scheme(dark);
+        self.mutate(|app| app.set_theme_mode(mode));
+        crate::ui::apply_theme_mode(mode);
+        if mode == ThemeMode::System {
+            // Keep the sun / moon toggle in step with what the OS shows now.
+            let dark = dark();
+            self.mutate(|app| app.theme_dark = dark);
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_font_scale(self, scale: FontScale) {
         self.mutate(|app| app.set_font_scale(scale));
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_send_shortcut(self, shortcut: SendShortcut) {
         self.mutate(|app| app.set_send_shortcut(shortcut));
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_notification_mode(self, mode: NotificationMode) {
         self.mutate(|app| app.set_notification_mode(mode));
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_restore_last_route(self, enabled: bool) {
         self.mutate(|app| app.set_restore_last_route(enabled));
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_auto_open_inspector(self, enabled: bool) {
         self.mutate(|app| app.set_auto_open_inspector(enabled));
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_show_code_files_default(self, enabled: bool) {
         self.mutate(|app| app.set_show_code_files_default(enabled));
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_default_agent_preference(self, value: Option<String>) {
         self.mutate(|app| app.set_default_agent_preference(value));
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_default_thinking_preference(self, value: Option<String>) {
         self.mutate(|app| app.set_default_thinking_preference(value));
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_timeline_utc_offset_preference(self, offset_minutes: Option<i32>) {
         self.mutate(|app| app.set_timeline_utc_offset_preference(offset_minutes));
     }
 
-    #[allow(dead_code)]
     pub(crate) fn restore_default_preferences(self) {
         self.mutate(DesktopAppState::restore_default_preferences);
     }
 
-    #[allow(dead_code)]
     pub(crate) fn refresh_sources_status(self) {
         self.mutate(DesktopAppState::refresh_sources_status);
     }
 
-    #[allow(dead_code)]
     pub(crate) fn sync_sources_now(self, only: Option<String>) {
         self.mutate(|app| {
             let _ = app.sync_sources_now(only);
         });
     }
 
-    #[allow(dead_code)]
     pub(crate) fn refresh_hub_diagnostics(self) {
         self.mutate(DesktopAppState::refresh_hub_diagnostics);
     }
 
-    #[allow(dead_code)]
     pub(crate) fn refresh_archived_items(self) {
         self.mutate(DesktopAppState::refresh_archived_items);
     }
 
-    #[allow(dead_code)]
     pub(crate) fn archive_project(self, project: ProjectId, archived: bool) {
         self.mutate(|app| {
             let _ = app.archive_project(project, archived);
         });
     }
 
-    #[allow(dead_code)]
     pub(crate) fn open_knowledge(self) {
         self.mutate(DesktopAppState::open_knowledge);
     }
@@ -1155,7 +1135,11 @@ impl AppStore {
 
     /// `使用`: `/<name> ` into the visible composer, which takes the focus.
     pub(crate) fn use_skill(self, name: String) {
-        self.mutate(|app| app.use_skill(&name));
+        self.mutate(|app| {
+            // From Settings -> 技能与 MCP, go back to the page whose composer takes the skill.
+            app.close_settings();
+            app.use_skill(&name);
+        });
         self.refocus_composer();
     }
 

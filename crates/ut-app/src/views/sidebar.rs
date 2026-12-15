@@ -3,14 +3,17 @@
 //! Layout:
 //! - E3 mark + `UnTread`, sun / moon appearance toggle
 //! - `搜索 ⌘K` command palette trigger
-//! - Top-level nav (`今日` with pending count badge, `主对话`)
+//! - Top-level nav (`今日` with pending count badge, `主对话`, `知识库`)
 //! - `项目 N` header + `● 运行中 M` quick-jump popover + `+` native folder picker
 //! - IME-safe keyword filter + `仅看活跃` toggle
 //! - Collapsible project groups with independently expandable 4-thread-capped project trees
-//! - Persistent bottom seat & connection capsule, opening the `席位 · 配对 · 规则` modal
+//! - Persistent bottom seat & connection capsule (opens Settings → 席位与健康), `配对` (the
+//!   `席位 · 配对 · 规则` modal) and `设置` (`⌘,`)
 
 use nsh_core::prelude::*;
-use ut_client::app_state::{DesktopRoute, ProjectMode, SeatModalTab, format_seat_badge};
+use ut_client::app_state::{
+    DesktopRoute, ProjectMode, SeatModalTab, SettingsSection, format_seat_badge,
+};
 use ut_protocol::api::types::AgentSlot;
 use ut_protocol::api::views::{
     OutboxStatus, PatrolStatus, ProjectView, SeatPhase, ThreadStatus, ThreadView,
@@ -767,7 +770,7 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                                 .text_color(ui::muted_fg),
                         ),
                 ))
-                // 3. Top-level nav: only 2 primary entries (`今日`, `主对话`)
+                // 3. Top-level nav: `今日`, `主对话`, `知识库`
                 .child(
                     view()
                         .gap_1()
@@ -866,6 +869,24 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                                     },
                                     || status_dot(ui::status_online_color),
                                 )),
+                        ))
+                        .child(clickable_row(
+                            "nav-knowledge",
+                            move || store.read(|app| matches!(app.route, DesktopRoute::Knowledge)),
+                            move || store.open_knowledge(),
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .px_2p5()
+                                .py_1p5()
+                                .child(icon(Icon::Folder, 15.0, ui::muted_fg))
+                                .child(
+                                    text("知识库")
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ui::fg),
+                                ),
                         )),
                 )
                 // 4. `项目 N` header + `● 运行中 M` quick-jump + `+` add directory
@@ -1159,10 +1180,10 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                         "nav-seat",
                         move || {
                             store.read(|app| {
-                                app.seat_modal_open && app.seat_modal_tab == SeatModalTab::Seat
+                                matches!(app.route, DesktopRoute::Settings(SettingsSection::Seat))
                             })
                         },
-                        move || store.open_seat_modal(SeatModalTab::Seat),
+                        move || store.open_settings(SettingsSection::Seat),
                         view()
                             .flex_row()
                             .items_center()
@@ -1200,9 +1221,10 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                             ),
                     )),
                 )
-                .child(quiet_button(
+                .child(quiet_button_with_tooltip(
                     "nav-pairing",
                     "配对",
+                    "配对、规则与技能",
                     move || {
                         store.read(|app| {
                             app.seat_modal_open && app.seat_modal_tab == SeatModalTab::Pairing
@@ -1210,6 +1232,14 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                     },
                     || false,
                     move || store.open_seat_modal(SeatModalTab::Pairing),
+                ))
+                .child(quiet_button_with_tooltip(
+                    "nav-settings",
+                    "设置",
+                    "设置（⌘,）",
+                    move || store.read(|app| matches!(app.route, DesktopRoute::Settings(_))),
+                    || false,
+                    move || store.open_settings(SettingsSection::General),
                 )),
         )
         .into_element()

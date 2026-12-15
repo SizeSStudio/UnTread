@@ -2,15 +2,20 @@
 //! (never `RichEditor`, 12 §5.3): an auto-growing multiline field above a bottom bar whose left and
 //! right slots the caller fills (attach, agent picker, thread actions / stop, send).
 //!
-//! Enter submits (Shift+Enter inserts a newline), CJK IME `composing` blocks submit, and `⌘V`
-//! pasted screenshots / files arrive through `on_paste`.
+//! The send key follows `UserPreferences.send_shortcut`: Enter sends (Shift+Enter inserts a
+//! newline), or ⌘Enter / Ctrl+Enter sends and Enter inserts a newline. Either way CJK IME
+//! `composing` blocks submit, and `⌘V` pasted screenshots / files arrive through `on_paste`.
 
 use nsh_base::{input, theme};
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use nsh_core::{
     element::{Composition, PasteBehavior, PasteEvent, SubmitBehavior},
     platform::Os,
     prelude::*,
 };
+use ut_client::preferences::SendShortcut;
 use ut_client::workbench::AttachmentMeta;
 
 use super::controls::pill_badge;
@@ -24,6 +29,31 @@ pub struct ComposerCallbacks<FChange, FCompose, FSubmit, FPaste, FRemove> {
     pub on_submit: FSubmit,
     pub on_paste_file: FPaste,
     pub on_remove_attachment: FRemove,
+}
+
+/// The focused composer field's submit (`⌘Enter` / `Ctrl+Enter`): one window-level binding
+/// ([`submit_focused_field`]) reaches whichever field has the focus, so two mounted composers never
+/// shadow each other's chord the way per-field bindings would (the newest binding wins).
+struct FocusedSubmit {
+    token: u64,
+    submit: Rc<dyn Fn()>,
+}
+
+thread_local! {
+    static FOCUSED_SUBMIT: RefCell<Option<FocusedSubmit>> = const { RefCell::new(None) };
+    static NEXT_FIELD_TOKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+/// Runs the focused composer field's submit; `false` when no composer field has the focus.
+pub fn submit_focused_field() -> bool {
+    let submit = FOCUSED_SUBMIT.with(|slot| slot.borrow().as_ref().map(|f| f.submit.clone()));
+    match submit {
+        Some(f) => {
+            f();
+            true
+        }
+        None => false,
+    }
 }
 
 /// Minimum single-line text height for the multiline composer field.
@@ -67,13 +97,51 @@ where
     let value = std::rc::Rc::new(value);
     let value_for_input = value.clone();
     let is_empty = computed(move || value().is_empty());
+    let on_submit = Rc::new(on_submit);
+    let on_submit_chord = on_submit.clone();
+    // The device preference, when the app shell provides its store (tests mounting the bare
+    // composer keep Enter-to-send).
+    let store = use_context::<crate::store::AppStore>();
+    let cmd_enter = computed(move || {
+        store.is_some_and(|s| s.read(|app| app.preferences.send_shortcut == SendShortcut::CmdEnter))
+    });
+    let token = NEXT_FIELD_TOKEN.with(|n| {
+        let t = n.get();
+        n.set(t.wrapping_add(1));
+        t
+    });
+    let release_focus = move || {
+        FOCUSED_SUBMIT.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.as_ref().is_some_and(|f| f.token == token) {
+                *slot = None;
+            }
+        });
+    };
+    cleanup(release_focus);
 
     input()
         .test_id(test_id)
         .element_ref(&input_ref)
         .disabled(disabled)
         .multiline(true)
-        .submit_behavior(SubmitBehavior::Submit)
+        .submit_behavior(move || {
+            if cmd_enter.get() {
+                SubmitBehavior::Newline
+            } else {
+                SubmitBehavior::Submit
+            }
+        })
+        .on_focus(move || {
+            let submit = on_submit_chord.clone();
+            let submit: Rc<dyn Fn()> = Rc::new(move || {
+                if !composing.get_untracked() {
+                    submit();
+                }
+            });
+            FOCUSED_SUBMIT.with(|slot| *slot.borrow_mut() = Some(FocusedSubmit { token, submit }));
+        })
+        .on_blur(release_focus)
         .paste_behavior(PasteBehavior::Insert)
         .value(move || value_for_input())
         .placeholder(placeholder)

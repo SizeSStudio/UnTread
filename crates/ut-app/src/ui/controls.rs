@@ -944,6 +944,255 @@ pub fn empty_state(label: &'static str) -> impl IntoElement {
     )
 }
 
+// ---------------------------------------------------------------- Settings primitives
+
+/// Settings card (T3 Code `SettingsSection`): an optional quiet group title over a rounded hairline
+/// card whose rows are separated by hairlines.
+pub fn settings_group(
+    test_id: &str,
+    title: &'static str,
+    rows: Vec<AnyElement>,
+) -> impl IntoElement + use<> {
+    let mut card = view()
+        .test_id(test_id)
+        .w_full()
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().card)
+        .overflow_hidden();
+    for (idx, row) in rows.into_iter().enumerate() {
+        if idx > 0 {
+            card = card.child(view().h(px(1.0)).bg(move || theme().border));
+        }
+        card = card.child(row);
+    }
+    view()
+        .w_full()
+        .gap_2()
+        .when(!title.is_empty(), |v| {
+            v.child(
+                text(title)
+                    .px_1()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || theme().muted_foreground),
+            )
+        })
+        .child(card)
+}
+
+/// One settings row: title and a calm one-line description on the left, the control on the right.
+pub fn settings_row<T, D>(
+    test_id: &str,
+    title: T,
+    description: D,
+    control: impl IntoElement,
+) -> AnyElement
+where
+    T: IntoReactive<SharedString>,
+    D: IntoReactive<SharedString>,
+{
+    view()
+        .test_id(test_id)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .px_4()
+        .py_3()
+        .min_h(px(56.0))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap_0p5()
+                .child(
+                    text(title)
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground),
+                )
+                .child(
+                    text(description)
+                        .text_xs()
+                        .number_of_lines(2)
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .flex_shrink_0()
+                .child(control),
+        )
+        .into_element()
+}
+
+/// Pill switch (T3 Code `Switch`): a 48×32 pt hit target around a 36×20 track; ink track and a
+/// knob on the right when on, hairline muted track with the knob on the left when off.
+pub fn toggle_switch<C, T>(
+    test_id: &str,
+    a11y_label: &'static str,
+    checked: C,
+    on_toggle: T,
+) -> impl IntoElement + use<C, T>
+where
+    C: Fn() -> bool + 'static,
+    T: Fn(bool) + 'static,
+{
+    let checked = computed(checked);
+    button()
+        .test_id(test_id)
+        .accessibility_label(a11y_label)
+        .selected(checked)
+        .on_press(move || on_toggle(!checked.get_untracked()))
+        .w(px(48.0))
+        .h(px(32.0))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded(px(8.0))
+        .active(|s| s.opacity(0.85))
+        .disabled_style(|s| s.opacity(0.42))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+        .child(
+            view()
+                .w(px(36.0))
+                .h(px(20.0))
+                .px(px(2.0))
+                .flex_row()
+                .items_center()
+                .rounded_full()
+                .border_1()
+                .border_color(move || {
+                    if checked.get() {
+                        theme().primary
+                    } else {
+                        theme().border
+                    }
+                })
+                .bg(move || {
+                    if checked.get() {
+                        theme().primary
+                    } else {
+                        theme().muted
+                    }
+                })
+                .style_when(checked, |s| s.justify_end())
+                .child(
+                    view()
+                        .size(px(14.0))
+                        .rounded_full()
+                        .bg(move || {
+                            if checked.get() {
+                                theme().primary_foreground
+                            } else {
+                                theme().background
+                            }
+                        })
+                        .shadow_sm(),
+                ),
+        )
+}
+
+/// Segmented control (T3 Code settings selects with few choices): a muted hairline tray whose
+/// chosen segment lifts onto the page background. Each segment's id is `{test_id}-{value}`.
+pub fn segmented_control<S, C>(
+    test_id: &str,
+    options: Vec<(&'static str, &'static str)>,
+    selected: S,
+    on_select: C,
+) -> impl IntoElement + use<S, C>
+where
+    S: Fn() -> &'static str + 'static,
+    C: Fn(&'static str) + Copy + 'static,
+{
+    let selected = computed(selected);
+    let base = test_id.to_owned();
+    view()
+        .test_id(test_id)
+        .flex_row()
+        .items_center()
+        .gap_0p5()
+        .p(px(2.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().muted)
+        .children(options.into_iter().map(move |(value, label)| {
+            let is_on = computed(move || selected.get() == value);
+            button()
+                .test_id(&format!("{base}-{value}"))
+                .selected(is_on)
+                .on_press(move || on_select(value))
+                .h(px(26.0))
+                .px_2p5()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .hover(|s| s.opacity(0.9))
+                .style_when(is_on, |s| s.bg(move || theme().background).shadow_sm())
+                .active(|s| s.opacity(0.78))
+                .child(
+                    text(label)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .number_of_lines(1)
+                        .text_color(move || {
+                            if is_on.get() {
+                                theme().foreground
+                            } else {
+                                theme().muted_foreground
+                            }
+                        }),
+                )
+        }))
+}
+
+/// One crisp keycap (`⌘`, `K`, `Esc`).
+fn keycap(key: String) -> impl IntoElement {
+    view()
+        .min_w(px(20.0))
+        .h(px(20.0))
+        .px_1p5()
+        .items_center()
+        .justify_center()
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().muted)
+        .child(
+            text(key)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .font_family("ui-monospace")
+                .text_color(move || theme().foreground),
+        )
+}
+
+/// Keyboard shortcut badge: `"⌘ K"` → two keycaps; `" / "` separates alternative chords
+/// (`"Enter / ⌘ ↵"`).
+pub fn kbd_badge(keys: &str) -> impl IntoElement {
+    let mut row = view().flex_row().items_center().gap_1().flex_shrink_0();
+    for (idx, chord) in keys.split(" / ").enumerate() {
+        if idx > 0 {
+            row = row.child(
+                text("/")
+                    .text_xs()
+                    .text_color(move || theme().muted_foreground),
+            );
+        }
+        for key in chord.split_whitespace() {
+            row = row.child(keycap(key.to_owned()));
+        }
+    }
+    row
+}
+
 /// Invokes `rfd` folder picker on the platform main thread (required by AppKit `NSOpenPanel` on macOS)
 /// and delivers the chosen path back on the engine thread.
 pub fn pick_directory_async(title: &'static str, on_picked: impl FnOnce(String) + 'static) {
