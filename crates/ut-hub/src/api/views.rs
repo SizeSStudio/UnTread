@@ -1807,13 +1807,68 @@ pub(crate) fn synthesize_briefing(
             facts.unassigned_events
         ));
     }
+    let tz = crate::soul::owner_timezone();
+    let wl = crate::soul::get_water_level(c);
+    let water_level = crate::soul::water_level_view(&wl, generated_at, &tz);
+    let dream_diff = crate::soul::list_dream_runs(c, 1)
+        .ok()
+        .and_then(|mut v| v.pop())
+        .filter(|d| d.rolled_back_at.is_none());
+    let buffered_night_count = crate::soul::buffered_morning_count(c);
+    let learned_recent = crate::soul::list_learned_items(c, None, false, 5).unwrap_or_default();
+
+    let (verdict, whisper) = if wl.is_rest() {
+        // DESIGN §寸6: in 省心 mode, keep the morning briefing calm & short (only must-reply + blockers).
+        let mut slim = Vec::new();
+        slim.push(format!("省心中 · 第 {} 天", water_level.days_in_rest));
+        if facts.must_reply > 0 {
+            slim.push(format!(
+                "待你处理 {} 项，涉及{}",
+                facts.must_reply,
+                quoted_names(&facts.waiting_projects, 3)
+            ));
+        } else {
+            slim.push("暂无待你处理的事项".into());
+        }
+        if !facts.blockers.is_empty() {
+            slim.push(format!(
+                "告警：{}",
+                facts
+                    .blockers
+                    .iter()
+                    .take(2)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("；")
+            ));
+        }
+        let hint = if water_level.days_in_rest >= 3 {
+            Some("省心已满 3 天，随时可回常态；不回复则继续保持。".to_owned())
+        } else if buffered_night_count > 0 {
+            Some(format!("夜间暂存了 {buffered_night_count} 条非紧急提醒。"))
+        } else {
+            None
+        };
+        (slim.join("；"), hint)
+    } else {
+        if buffered_night_count > 0 {
+            clauses.push(format!("夜里暂存了 {buffered_night_count} 条提醒"));
+        }
+        let hint = dream_diff.as_ref().map(|d| d.summary_line.clone());
+        (clauses.join("；"), hint)
+    };
+
     Ok(BriefingView {
         date_label: cn_date_label(generated_at),
         generated_at,
-        verdict: clauses.join("；"),
+        verdict,
         must_reply_count: facts.must_reply,
         source_label: BRIEFING_LIVE_SOURCE.into(),
-        whisper: None,
+        whisper,
+        water_level: Some(water_level),
+        dream_diff,
+        buffered_night_count,
+        learned_recent,
     })
 }
 
@@ -2136,9 +2191,14 @@ pub fn nodes(
 /// its outbox row count once (the card); `awaiting_auth` is its own entry.
 pub fn waiting(c: &Connection) -> rusqlite::Result<Vec<WaitingView>> {
     let mut out = Vec::new();
+    let now = crate::store::now_ms();
+    let tz = crate::soul::owner_timezone();
     let mut stmt = c.prepare_cached(
-        "SELECT a.id, a.kind, a.title, a.origin_lane, a.created_at, l.project_id FROM approvals a
+        "SELECT a.id, a.kind, a.title, a.origin_lane, a.created_at, l.project_id,
+                a.snoozed_until, o.send_by
+         FROM approvals a
          LEFT JOIN lanes l ON l.id = a.origin_lane
+         LEFT JOIN outbox o ON o.id = a.outbox_id
          WHERE a.status = 'pending' ORDER BY a.created_at",
     )?;
     for row in stmt.query_map([], |r| {
@@ -2149,9 +2209,11 @@ pub fn waiting(c: &Connection) -> rusqlite::Result<Vec<WaitingView>> {
             r.get::<_, String>(3)?,
             r.get::<_, i64>(4)?,
             r.get::<_, Option<String>>(5)?,
+            r.get::<_, Option<i64>>(6)?,
+            r.get::<_, Option<i64>>(7)?,
         ))
     })? {
-        let (id, kind, title, lane, since, project) = row?;
+        let (id, kind, title, lane, since, project, snoozed_until, send_by) = row?;
         let (kind, rank) = match wire_parse::<ApprovalKind>(&kind) {
             Some(ApprovalKind::Send) => (WaitingKind::OutboxConfirm, 10),
             Some(ApprovalKind::Ask) => (WaitingKind::Ask, 20),
@@ -2159,6 +2221,7 @@ pub fn waiting(c: &Connection) -> rusqlite::Result<Vec<WaitingView>> {
             Some(ApprovalKind::Review) => (WaitingKind::ReviewVerdict, 40),
             _ => (WaitingKind::Approval, 30),
         };
+        let snooze_options = crate::soul::snooze_options_for(now, &tz, send_by);
         out.push(WaitingView {
             id: format!("approval:{id}"),
             kind,
@@ -2171,11 +2234,13 @@ pub fn waiting(c: &Connection) -> rusqlite::Result<Vec<WaitingView>> {
             project_id: project.map(ProjectId),
             since,
             rank,
-            due_at: None,
+            due_at: send_by,
             silent_consent: false,
             suggested_project: None,
             detail: None,
             source_path: None,
+            snoozed_until,
+            snooze_options,
         });
     }
     let mut stmt = c.prepare_cached(
@@ -2209,6 +2274,8 @@ pub fn waiting(c: &Connection) -> rusqlite::Result<Vec<WaitingView>> {
             suggested_project: None,
             detail: None,
             source_path: None,
+            snoozed_until: None,
+            snooze_options: Vec::new(),
         });
     }
     let mut stmt = c.prepare_cached(
@@ -2242,6 +2309,8 @@ pub fn waiting(c: &Connection) -> rusqlite::Result<Vec<WaitingView>> {
             suggested_project: None,
             detail: None,
             source_path: None,
+            snoozed_until: None,
+            snooze_options: Vec::new(),
         });
     }
     let mut stmt = c.prepare_cached(
@@ -2275,10 +2344,11 @@ pub fn waiting(c: &Connection) -> rusqlite::Result<Vec<WaitingView>> {
             suggested_project: None,
             detail: None,
             source_path: None,
+            snoozed_until: None,
+            snooze_options: Vec::new(),
         });
         let _ = task;
     }
-    let now = crate::store::now_ms();
     let mut stmt = c.prepare_cached(
         "SELECT id, summary, project_id, created_at, due_at, silent_consent, meta_json
          FROM events
@@ -2352,6 +2422,8 @@ pub fn waiting(c: &Connection) -> rusqlite::Result<Vec<WaitingView>> {
             },
             detail,
             source_path: meta.source_path,
+            snoozed_until: None,
+            snooze_options: Vec::new(),
         });
     }
     let blocked: Option<i64> = c
@@ -2376,6 +2448,8 @@ pub fn waiting(c: &Connection) -> rusqlite::Result<Vec<WaitingView>> {
             suggested_project: None,
             detail: None,
             source_path: None,
+            snoozed_until: None,
+            snooze_options: Vec::new(),
         });
     }
     out.sort_by(|a, b| a.rank.cmp(&b.rank).then(a.since.cmp(&b.since)));
@@ -2469,6 +2543,10 @@ mod folio_label_tests {
             must_reply_count: 0,
             source_label: "hub live state".into(),
             whisper: None,
+            water_level: None,
+            dream_diff: None,
+            buffered_night_count: 0,
+            learned_recent: Vec::new(),
         });
         assert_eq!(v.date_label, "1 月 1 日 · 周四");
         assert_eq!(v.source_label, BRIEFING_LIVE_SOURCE);

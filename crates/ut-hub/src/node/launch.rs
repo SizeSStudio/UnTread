@@ -240,11 +240,23 @@ pub(super) async fn start(hub: NodeHub, run: RunStart) {
         });
     let ttl = hub.inner.opts.bridge_ttl_ms;
     let tokens = hub.mcp().map(|m| m.tokens().clone());
+    let turn_prefix = build_turn_context_prefix(&hub, &run).await;
     let r = run.clone();
     let n = node.clone();
     let prepared = hub
         .store()
-        .write(move |tx| prepare(tx, &r, &n, live, ttl, tokens.as_ref()).map_err(store_err))
+        .write(move |tx| {
+            prepare(
+                tx,
+                &r,
+                &n,
+                live,
+                ttl,
+                tokens.as_ref(),
+                turn_prefix.as_deref(),
+            )
+            .map_err(store_err)
+        })
         .await;
     let (fence, cmd, last_seq) = match prepared {
         Ok(Some(x)) => x,
@@ -292,6 +304,70 @@ pub(super) async fn start(hub: NodeHub, run: RunStart) {
     );
 }
 
+/// Builds optional Wave 2 per-turn user-message context (never `system`, DESIGN §读1.2 / §读1.3):
+/// 1. Owner dynamic anchors (`self/practice.md`, `VOICE.md`, outlooks, rest-day line, last night's
+///    `USER.md`/`MEMORY.md` dream diff) — STRICTLY when `self_scope == Full` AND `Domain::Personal`
+///    (never for work lanes, timers, tasks, approvals, or other people).
+/// 2. Draft style notes & few-shot examples when `role == Draft` (strictly keeping work drafts
+///    isolated from personal lessons).
+async fn build_turn_context_prefix(hub: &NodeHub, run: &RunStart) -> Option<String> {
+    use ut_protocol::api::types::{Domain, RoleName, SelfScope};
+
+    let mut blocks: Vec<String> = Vec::new();
+    let scope = self_scope(run.origin.kind, run.venue);
+    if scope == SelfScope::Full
+        && run.lane.domain == Domain::Personal
+        && let Some(memory) = hub.mcp().and_then(|m| m.memory().cloned())
+    {
+        let tz = crate::soul::owner_timezone();
+        let (water_level, latest_dream) = hub
+            .store()
+            .read(|c| {
+                Ok::<_, crate::store::StoreError>((
+                    crate::soul::get_water_level(c),
+                    crate::soul::latest_active_dream_diff(c),
+                ))
+            })
+            .await
+            .unwrap_or((crate::push::WaterLevel::Normal, None));
+        match crate::memory::anchors::build_owner_anchors(
+            &memory,
+            crate::memory::anchors::AnchorScope::OwnerPersonal,
+            &water_level,
+            latest_dream.as_ref(),
+            now_ms(),
+            &tz,
+        )
+        .await
+        {
+            Ok(Some(block)) if !block.trim().is_empty() => blocks.push(block),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(run = %run.run, error = %e, "building owner anchors failed"),
+        }
+    }
+
+    if run.lane.role == RoleName::Draft {
+        let target_domain = if run.lane.domain == Domain::Personal && scope == SelfScope::Full {
+            crate::learn::LearningDomain::Personal
+        } else {
+            crate::learn::LearningDomain::Work
+        };
+        if let Ok(Some(style_block)) = hub
+            .store()
+            .read(move |c| {
+                crate::soul::draft_style_context_for(c, "", target_domain)
+                    .map_err(crate::store::StoreError::from)
+            })
+            .await
+            && !style_block.trim().is_empty()
+        {
+            blocks.push(style_block);
+        }
+    }
+
+    (!blocks.is_empty()).then(|| blocks.join("\n\n"))
+}
+
 /// In one transaction: session (new or reused), bridge token, exec segment, and the command to send.
 /// Also returns the run's `last_event_seq` (the resend cursor).
 fn prepare(
@@ -301,6 +377,7 @@ fn prepare(
     reuse: bool,
     ttl: i64,
     tokens: Option<&crate::mcp::TokenAuthority>,
+    turn_prefix: Option<&str>,
 ) -> Result<Option<(Fence, NodeCmd, u64)>, LaneError> {
     let last_seq: Option<i64> = tx
         .query_row(
@@ -370,7 +447,14 @@ fn prepare(
         },
         ttl,
     )?;
-    let input = joined(&run.inputs);
+    let mut input = joined(&run.inputs);
+    if let Some(prefix) = turn_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+        if input.text.trim().is_empty() {
+            input.text = prefix.to_owned();
+        } else {
+            input.text = format!("{prefix}\n\n---\n\n{}", input.text);
+        }
+    }
     if reuse {
         // A warm session's list-only token ends here: from now on the bridge carries this run's.
         tx.execute(

@@ -254,6 +254,10 @@ fn every_folio_query_result_roundtrips_through_internal_tags() {
         must_reply_count: 2,
         source_label: "巡检".into(),
         whisper: Some("留意卡点".into()),
+        water_level: None,
+        dream_diff: None,
+        buffered_night_count: 0,
+        learned_recent: vec![],
     };
     let results = [
         QueryResult::ProjectEvents(ProjectEventsReply {

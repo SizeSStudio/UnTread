@@ -243,6 +243,20 @@ pub enum Query {
         project: ProjectId,
         view_id: String,
     },
+    /// Wave 2 魂层总览（水位、最近 dream 变动、学到的数量、今日主动推送配额）。
+    SoulStatus,
+    /// 读取「学到的」清单（可按域过滤与决定是否包含已否决条目，DESIGN §进3.2）。
+    LearnedList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        domain: Option<LearningDomainView>,
+        #[serde(default)]
+        include_vetoed: bool,
+    },
+    /// 读取夜间 `dream` 历史沉淀记录（DESIGN §读1.3）。
+    DreamHistory {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -280,6 +294,9 @@ pub enum QueryResult {
     HubSettings(Box<HubSettingsView>),
     ProjectViewContent(ProjectViewContentView),
     ProjectViewHealth(ProjectViewHealthView),
+    SoulStatus(Box<SoulStatusView>),
+    LearnedList(Vec<LearnedItemView>),
+    DreamHistory(Vec<DreamRunView>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -597,6 +614,37 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         node: Option<String>,
     },
+    /// 本人切换常态 / 省心水位（仅本人客户端或私聊可切，DESIGN §寸6）。
+    WaterLevelSet {
+        rest: bool,
+    },
+    /// 暂缓一张「等你」审批卡（今晚 / 明早 / 下周一，DESIGN §触1.1）。
+    WaitingSnooze {
+        approval: ApprovalId,
+        preset: SnoozePresetKind,
+    },
+    /// 上报前台在场心跳与正在查看的实体引用（用于分寸总闸门在场抑制，DESIGN §触1.1）。
+    PresenceHeartbeat {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        viewing_ref: Option<String>,
+    },
+    /// 按编号回滚一次夜间 `dream` 记忆改动（若本人之后手改过文件则拒绝覆盖，DESIGN §读1.3）。
+    DreamRollback {
+        run_id: String,
+    },
+    /// 本人显式遗忘一条记忆（无 20% 上限，原文归档至 `.archive/` 或 `self/.archive/`，DESIGN §读1.3）。
+    MemoryForget {
+        path: String,
+        line: String,
+        #[serde(default)]
+        reason: String,
+    },
+    /// 本人否决一条「学到的」偏好/示例（立即停用并永久记入 `dismissals`，DESIGN §进3.2）。
+    LearnedVeto {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
 }
 
 /// 对一张卡的回答。卡上给了哪些选项，就只能答哪些。
@@ -674,6 +722,29 @@ pub enum WriteResult {
     HubSettings(Box<HubSettingsView>),
     /// `Command::RoleBindingUpdate` 后的最新角色映射快照。
     Roles(Box<RolesView>),
+    /// `Command::WaterLevelSet` 后的最新水位。
+    WaterLevelUpdated(WaterLevelView),
+    /// `Command::WaitingSnooze` 后的恢复提醒时间。
+    WaitingSnoozed {
+        approval: ApprovalId,
+        until_ms: TsMs,
+    },
+    /// `Command::PresenceHeartbeat` 确认。
+    PresenceAck,
+    /// `Command::DreamRollback` 产生的回滚提交哈希。
+    DreamRolledBack {
+        run_id: String,
+        commits: Vec<String>,
+    },
+    /// `Command::MemoryForget` 产生的归档路径。
+    MemoryForgotten {
+        path: String,
+        archive_path: String,
+    },
+    /// `Command::LearnedVeto` 确认。
+    LearnedVetoed {
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

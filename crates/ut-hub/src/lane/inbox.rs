@@ -200,6 +200,8 @@ pub fn interrupted_waiting(conn: &Connection) -> Result<Vec<WaitingView>, LaneEr
             suggested_project: None,
             detail: None,
             source_path: None,
+            snoozed_until: None,
+            snooze_options: Vec::new(),
         });
     }
     Ok(out)

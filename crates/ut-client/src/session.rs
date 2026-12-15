@@ -288,6 +288,9 @@ pub const fn is_view_query(query: &Query) -> bool {
             | Query::HubSettings
             | Query::ProjectViewContent { .. }
             | Query::ProjectViewHealth { .. }
+            | Query::SoulStatus
+            | Query::LearnedList { .. }
+            | Query::DreamHistory { .. }
     )
 }
 
@@ -606,6 +609,28 @@ impl<T: HubTransport> ClientSession<T> {
         view_id: String,
     ) -> Result<(), SessionError> {
         self.query(Query::ProjectViewHealth { project, view_id })
+    }
+
+    /// Queries Wave 2 soul status (`Query::SoulStatus`).
+    pub fn load_soul_status(&mut self) -> Result<(), SessionError> {
+        self.query(Query::SoulStatus)
+    }
+
+    /// Queries learned style notes & examples (`Query::LearnedList`).
+    pub fn load_learned_list(
+        &mut self,
+        domain: Option<ut_protocol::api::views::LearningDomainView>,
+        include_vetoed: bool,
+    ) -> Result<(), SessionError> {
+        self.query(Query::LearnedList {
+            domain,
+            include_vetoed,
+        })
+    }
+
+    /// Queries nightly `dream` run history (`Query::DreamHistory`).
+    pub fn load_dream_history(&mut self, limit: Option<u32>) -> Result<(), SessionError> {
+        self.query(Query::DreamHistory { limit })
     }
 
     /// Takes the `(active_project_id, active_thread_id)` restored from `cache.json` once.

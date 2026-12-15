@@ -3049,6 +3049,8 @@
                 suggested_project: None,
                 detail: None,
                 source_path: None,
+                snoozed_until: None,
+                snooze_options: Vec::new(),
             },
         );
         app.session.store.waiting.insert(
@@ -3070,6 +3072,8 @@
                 suggested_project: None,
                 detail: None,
                 source_path: None,
+                snoozed_until: None,
+                snooze_options: Vec::new(),
             },
         );
         assert_eq!(app.waiting_count(), 2);
@@ -4560,4 +4564,67 @@
         app.reset_per_hub_ui_state();
         assert!(app.project_view_content.is_none());
         assert!(app.project_view_health.is_empty());
+    }
+
+    #[test]
+    fn wave2_soul_water_level_snooze_dream_rollback_and_learned_veto_roundtrip() {
+        let mut app = DesktopAppState::new_connected_demo();
+
+        // 1. Soul status, learned list, and dream history load cleanly.
+        assert!(app.refresh_soul_status());
+        assert!(app.refresh_learned_items(None, false));
+        assert!(app.refresh_dream_history(Some(10)));
+        assert_eq!(
+            app.soul_status.as_ref().unwrap().water_level.mode,
+            ut_protocol::api::views::WaterLevelMode::Normal
+        );
+        assert_eq!(app.learned_items.len(), 1);
+        assert_eq!(app.dream_history.len(), 1);
+
+        // 2. Toggle 省心水位 -> updates soul_status & briefing.
+        assert!(app.set_water_level(true));
+        assert_eq!(
+            app.soul_status.as_ref().unwrap().water_level.mode,
+            ut_protocol::api::views::WaterLevelMode::Rest
+        );
+        assert_eq!(
+            app.soul_status.as_ref().unwrap().water_level.days_in_rest,
+            1
+        );
+
+        // 3. Snooze a pending approval card -> updates WaitingView.snoozed_until.
+        let ap_id = app
+            .session
+            .store
+            .approvals
+            .values()
+            .find(|a| a.status == ApprovalStatus::Pending)
+            .expect("pending approval")
+            .id
+            .clone();
+        assert!(app.snooze_waiting_item(
+            ap_id.clone(),
+            ut_protocol::api::views::SnoozePresetKind::TomorrowMorning,
+        ));
+        let w = app
+            .session
+            .store
+            .waiting
+            .get(&format!("approval:{ap_id}"))
+            .expect("waiting item");
+        assert!(w.snoozed_until.is_some());
+
+        // 4. Rollback latest dream run & veto learned item.
+        assert!(app.rollback_dream_run("dream_demo_1".to_owned()));
+        assert!(app.dream_history[0].rolled_back_at.is_some());
+
+        assert!(app.veto_learned_item("ln_demo_style_1".to_owned(), Some("不需要".to_owned())));
+        assert!(app.learned_items.is_empty());
+
+        // 5. Presence heartbeat succeeds & per-hub reset wipes soul state.
+        assert!(app.send_presence_heartbeat(Some("approval:ap_send_vendor".to_owned())));
+        app.reset_per_hub_ui_state();
+        assert!(app.soul_status.is_none());
+        assert!(app.learned_items.is_empty());
+        assert!(app.dream_history.is_empty());
     }

@@ -387,6 +387,14 @@ fn store_message(
 
     let mut lane = None;
     if let Some(target) = route.lane {
+        // DESIGN §寸6: only the owner's own typed DM turn may flip water level (`/rest` / `/normal`
+        // or short Chinese phrase). Never triggered from groups, others, or agent runs.
+        if let Some(rest) = crate::soul::detect_owner_dm_water_level_command(&text) {
+            let tz = crate::soul::owner_timezone();
+            if let Err(e) = crate::soul::set_water_level_in_tx(tx, rest, &tz) {
+                warn!(error = %e, rest, "owner DM water-level switch failed");
+            }
+        }
         // The main lane is created on demand so the message is never lost to a missing lane row.
         if cfg.main_lane == MAIN_LANE {
             ensure_main_lane(tx)?;

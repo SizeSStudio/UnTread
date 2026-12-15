@@ -904,6 +904,27 @@ fn run(
         Query::ProjectList { archived } => QueryResult::ProjectList(ProjectsPage {
             projects: views::projects_by_archived(c, archived)?,
         }),
+        Query::SoulStatus => {
+            let tz = crate::soul::owner_timezone();
+            QueryResult::SoulStatus(Box::new(crate::soul::soul_status_view(
+                c,
+                crate::store::now_ms(),
+                &tz,
+            )))
+        }
+        Query::LearnedList {
+            domain,
+            include_vetoed,
+        } => QueryResult::LearnedList(crate::soul::list_learned_items(
+            c,
+            domain,
+            include_vetoed,
+            200,
+        )?),
+        Query::DreamHistory { limit: l } => {
+            let cap = l.unwrap_or(20).clamp(1, 100) as usize;
+            QueryResult::DreamHistory(crate::soul::list_dream_runs(c, cap)?)
+        }
         // Handled before the read transaction.
         Query::BlobRead { .. }
         | Query::SkillsList { .. }

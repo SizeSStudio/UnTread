@@ -547,7 +547,10 @@ impl ClientStore {
             | QueryResult::BrowserMcpStatus(_)
             | QueryResult::HubSettings(_)
             | QueryResult::ProjectViewContent(_)
-            | QueryResult::ProjectViewHealth(_) => {}
+            | QueryResult::ProjectViewHealth(_)
+            | QueryResult::SoulStatus(_)
+            | QueryResult::LearnedList(_)
+            | QueryResult::DreamHistory(_) => {}
         }
         Ok(())
     }
@@ -1332,6 +1335,8 @@ mod tests {
             suggested_project: None,
             detail: None,
             source_path: None,
+            snoozed_until: None,
+            snooze_options: Vec::new(),
         }
     }
 

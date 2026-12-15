@@ -141,6 +141,11 @@ pub struct FakeHub {
     durable_log: Vec<Durable>,
     /// Idempotency table per `client_op_id`.
     client_ops: HashMap<ClientOpId, RecordedOp>,
+    /// Wave 2 soul demo state.
+    pub water_level: ut_protocol::api::views::WaterLevelView,
+    pub dream_runs: Vec<ut_protocol::api::views::DreamRunView>,
+    pub learned_items: Vec<ut_protocol::api::views::LearnedItemView>,
+    pub snoozed_approvals: HashMap<ApprovalId, TsMs>,
     next_id: u64,
 }
 
@@ -1576,6 +1581,37 @@ impl FakeHub {
             blob_uploads: HashMap::new(),
             durable_log: Vec::new(),
             client_ops: HashMap::new(),
+            water_level: ut_protocol::api::views::WaterLevelView {
+                mode: ut_protocol::api::views::WaterLevelMode::Normal,
+                since_ms: None,
+                days_in_rest: 0,
+            },
+            dream_runs: vec![ut_protocol::api::views::DreamRunView {
+                run_id: "dream_demo_1".to_owned(),
+                ts_ms: base_ts - 5 * 3_600_000,
+                summary_line: "昨晚记忆改了 1 处：USER.md +1".to_owned(),
+                files: vec![ut_protocol::api::views::DreamFileDiffSummary {
+                    path: "USER.md".to_owned(),
+                    added_count: 1,
+                    removed_count: 0,
+                    added_lines: vec!["- 2026-12-06 给外部供应商发邮件倾向先给结论再列要点".to_owned()],
+                    removed_lines: vec![],
+                }],
+                archive_paths: vec![],
+                rolled_back_at: None,
+            }],
+            learned_items: vec![ut_protocol::api::views::LearnedItemView {
+                id: "ln_demo_style_1".to_owned(),
+                kind: ut_protocol::api::views::LearnedKindView::StyleNote,
+                domain: ut_protocol::api::views::LearningDomainView::Work,
+                recipient_key: Some("供应商接口人".to_owned()),
+                summary: "对外邮件先亮结论，少用客套铺垫".to_owned(),
+                content: "对外邮件先亮结论，少用客套铺垫".to_owned(),
+                provenance: "ob_harbor_vendor_2".to_owned(),
+                created_at: base_ts - 2 * 3_600_000,
+                status: ut_protocol::api::views::LearnedStatusView::Active,
+            }],
+            snoozed_approvals: HashMap::new(),
             next_id: 100,
         };
         hub.rebuild_waiting();
@@ -2425,6 +2461,51 @@ impl FakeHub {
                             detail: Some("本地服务在线（HTTP 200 · 演示）".to_owned()),
                             checked_at: self.now_ms,
                         },
+                    ),
+                }
+            }
+            Query::SoulStatus => {
+                let active_learned_count = self
+                    .learned_items
+                    .iter()
+                    .filter(|i| i.status == ut_protocol::api::views::LearnedStatusView::Active)
+                    .count() as u32;
+                Reply::Ok {
+                    result: QueryResult::SoulStatus(Box::new(
+                        ut_protocol::api::views::SoulStatusView {
+                            water_level: self.water_level.clone(),
+                            latest_dream: self.dream_runs.first().cloned(),
+                            active_learned_count,
+                            buffered_morning_count: 1,
+                            proactive_sent_today: 2,
+                            daily_cap: 6,
+                        },
+                    )),
+                }
+            }
+            Query::LearnedList {
+                domain,
+                include_vetoed,
+            } => {
+                let items = self
+                    .learned_items
+                    .iter()
+                    .filter(|i| {
+                        include_vetoed
+                            || i.status == ut_protocol::api::views::LearnedStatusView::Active
+                    })
+                    .filter(|i| domain.is_none_or(|d| i.domain == d))
+                    .cloned()
+                    .collect();
+                Reply::Ok {
+                    result: QueryResult::LearnedList(items),
+                }
+            }
+            Query::DreamHistory { limit } => {
+                let cap = limit.unwrap_or(20).clamp(1, 100) as usize;
+                Reply::Ok {
+                    result: QueryResult::DreamHistory(
+                        self.dream_runs.iter().take(cap).cloned().collect(),
                     ),
                 }
             }
@@ -4478,6 +4559,90 @@ impl FakeHub {
                     None,
                 ))
             }
+            Command::WaterLevelSet { rest } => {
+                let ts = self.tick();
+                self.water_level = if rest {
+                    ut_protocol::api::views::WaterLevelView {
+                        mode: ut_protocol::api::views::WaterLevelMode::Rest,
+                        since_ms: Some(ts),
+                        days_in_rest: 1,
+                    }
+                } else {
+                    ut_protocol::api::views::WaterLevelView {
+                        mode: ut_protocol::api::views::WaterLevelMode::Normal,
+                        since_ms: None,
+                        days_in_rest: 0,
+                    }
+                };
+                if let Some(b) = self.briefing.as_mut() {
+                    b.water_level = Some(self.water_level.clone());
+                }
+                self.seq += 1;
+                Ok((WriteResult::WaterLevelUpdated(self.water_level.clone()), None))
+            }
+            Command::WaitingSnooze { approval, preset } => {
+                let Some(appr) = self.approvals.get(&approval) else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该审批卡片"));
+                };
+                if appr.status != ApprovalStatus::Pending {
+                    return Err(api_err(ErrorCode::BadRequest, "该审批已处理，无需暂缓"));
+                }
+                let offset_ms = match preset {
+                    ut_protocol::api::views::SnoozePresetKind::Tonight => 4 * 3_600_000,
+                    ut_protocol::api::views::SnoozePresetKind::TomorrowMorning => 18 * 3_600_000,
+                    ut_protocol::api::views::SnoozePresetKind::NextMonday => 3 * 86_400_000,
+                };
+                let until_ms = self.tick() + offset_ms;
+                self.snoozed_approvals.insert(approval.clone(), until_ms);
+                events.extend(self.sync_waiting_events());
+                self.seq += 1;
+                Ok((WriteResult::WaitingSnoozed { approval, until_ms }, None))
+            }
+            Command::PresenceHeartbeat { .. } => Ok((WriteResult::PresenceAck, None)),
+            Command::DreamRollback { run_id } => {
+                let ts = self.tick();
+                let Some(run) = self.dream_runs.iter_mut().find(|r| r.run_id == run_id) else {
+                    return Err(api_err(ErrorCode::BadRequest, "找不到该记忆沉淀记录"));
+                };
+                if run.rolled_back_at.is_some() {
+                    return Err(api_err(ErrorCode::BadRequest, "该记忆沉淀已回滚"));
+                }
+                run.rolled_back_at = Some(ts);
+                if let Some(b) = self.briefing.as_mut()
+                    && b.dream_diff.as_ref().is_some_and(|d| d.run_id == run_id)
+                {
+                    b.dream_diff = None;
+                }
+                self.seq += 1;
+                Ok((
+                    WriteResult::DreamRolledBack {
+                        run_id,
+                        commits: vec!["demo_rollback_sha".to_owned()],
+                    },
+                    None,
+                ))
+            }
+            Command::MemoryForget { path, .. } => {
+                self.seq += 1;
+                Ok((
+                    WriteResult::MemoryForgotten {
+                        archive_path: format!(".archive/2026-12-06/{}", path.replace('/', "-")),
+                        path,
+                    },
+                    None,
+                ))
+            }
+            Command::LearnedVeto { id, .. } => {
+                let Some(item) = self.learned_items.iter_mut().find(|i| i.id == id) else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该条已学习记录"));
+                };
+                item.status = ut_protocol::api::views::LearnedStatusView::Vetoed;
+                if let Some(b) = self.briefing.as_mut() {
+                    b.learned_recent.retain(|i| i.id != id);
+                }
+                self.seq += 1;
+                Ok((WriteResult::LearnedVetoed { id }, None))
+            }
         }
     }
 
@@ -4548,6 +4713,24 @@ impl FakeHub {
                     suggested_project: None,
                     detail: None,
                     source_path: None,
+                    snoozed_until: self.snoozed_approvals.get(&appr.id).copied(),
+                    snooze_options: vec![
+                        ut_protocol::api::views::SnoozeOptionView {
+                            preset: ut_protocol::api::views::SnoozePresetKind::Tonight,
+                            label: "今晚 20:00".to_owned(),
+                            until_ms: self.now_ms + 4 * 3_600_000,
+                        },
+                        ut_protocol::api::views::SnoozeOptionView {
+                            preset: ut_protocol::api::views::SnoozePresetKind::TomorrowMorning,
+                            label: "明早 08:30".to_owned(),
+                            until_ms: self.now_ms + 18 * 3_600_000,
+                        },
+                        ut_protocol::api::views::SnoozeOptionView {
+                            preset: ut_protocol::api::views::SnoozePresetKind::NextMonday,
+                            label: "下周一 08:30".to_owned(),
+                            until_ms: self.now_ms + 3 * 86_400_000,
+                        },
+                    ],
                 },
             );
         }
@@ -4576,6 +4759,8 @@ impl FakeHub {
                     suggested_project: None,
                     detail: None,
                     source_path: None,
+                    snoozed_until: None,
+                    snooze_options: Vec::new(),
                 },
             );
         }
@@ -4604,6 +4789,8 @@ impl FakeHub {
                     suggested_project: None,
                     detail: None,
                     source_path: None,
+                    snoozed_until: None,
+                    snooze_options: Vec::new(),
                 },
             );
         }

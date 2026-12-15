@@ -208,6 +208,37 @@ pub(crate) fn demo_briefing(base_ts: TsMs) -> BriefingView {
         must_reply_count: 2,
         source_label: "巡检 · 邮件 · 飞书群".to_owned(),
         whisper: Some("今日宜先回信，后推进。".to_owned()),
+        water_level: Some(ut_protocol::api::views::WaterLevelView {
+            mode: ut_protocol::api::views::WaterLevelMode::Normal,
+            since_ms: None,
+            days_in_rest: 0,
+        }),
+        dream_diff: Some(ut_protocol::api::views::DreamRunView {
+            run_id: "dream_demo_1".to_owned(),
+            ts_ms: base_ts - 5 * HOUR_MS,
+            summary_line: "昨晚记忆改了 1 处：USER.md +1".to_owned(),
+            files: vec![ut_protocol::api::views::DreamFileDiffSummary {
+                path: "USER.md".to_owned(),
+                added_count: 1,
+                removed_count: 0,
+                added_lines: vec!["- 2026-12-06 给外部供应商发邮件倾向先给结论再列要点".to_owned()],
+                removed_lines: vec![],
+            }],
+            archive_paths: vec![],
+            rolled_back_at: None,
+        }),
+        buffered_night_count: 1,
+        learned_recent: vec![ut_protocol::api::views::LearnedItemView {
+            id: "ln_demo_style_1".to_owned(),
+            kind: ut_protocol::api::views::LearnedKindView::StyleNote,
+            domain: ut_protocol::api::views::LearningDomainView::Work,
+            recipient_key: Some("供应商接口人".to_owned()),
+            summary: "对外邮件先亮结论，少用客套铺垫".to_owned(),
+            content: "对外邮件先亮结论，少用客套铺垫".to_owned(),
+            provenance: "ob_harbor_vendor_2".to_owned(),
+            created_at: base_ts - 2 * HOUR_MS,
+            status: ut_protocol::api::views::LearnedStatusView::Active,
+        }],
     }
 }
 
@@ -228,6 +259,10 @@ pub(crate) fn refreshed_briefing(
         must_reply_count: must_reply,
         source_label: "巡检 · 邮件 · 飞书群".to_owned(),
         whisper: Some("今日宜先回信，后推进。".to_owned()),
+        water_level: None,
+        dream_diff: None,
+        buffered_night_count: 0,
+        learned_recent: vec![],
     }
 }
 

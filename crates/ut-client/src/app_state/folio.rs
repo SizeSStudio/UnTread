@@ -426,6 +426,18 @@ impl DesktopAppState {
                 self.project_view_health_loading.remove(&key);
                 self.project_view_health.insert(key, health);
             }
+            (Query::SoulStatus, QueryResult::SoulStatus(status)) => {
+                self.soul_loading = false;
+                self.soul_status = Some(*status);
+            }
+            (Query::LearnedList { .. }, QueryResult::LearnedList(items)) => {
+                self.learned_loading = false;
+                self.learned_items = items;
+            }
+            (Query::DreamHistory { .. }, QueryResult::DreamHistory(runs)) => {
+                self.dream_loading = false;
+                self.dream_history = runs;
+            }
             _ => {}
         }
     }
@@ -514,6 +526,15 @@ impl DesktopAppState {
             Query::ProjectViewHealth { project, view_id } => {
                 self.project_view_health_loading
                     .remove(&(project.clone(), view_id.clone()));
+            }
+            Query::SoulStatus => {
+                self.soul_loading = false;
+            }
+            Query::LearnedList { .. } => {
+                self.learned_loading = false;
+            }
+            Query::DreamHistory { .. } => {
+                self.dream_loading = false;
             }
             _ => {}
         }
