@@ -17,8 +17,7 @@ fn cached_fontdb() -> Arc<usvg::fontdb::Database> {
     }))
 }
 
-/// Rasterizes an SVG document to PNG bytes scaled to `target_width` (capped to 4096 px).
-pub fn rasterize_svg_to_png(svg_markup: &str, target_width: u32) -> Result<Vec<u8>, String> {
+fn render_svg_to_pixmap(svg_markup: &str, target_width: u32) -> Result<tiny_skia::Pixmap, String> {
     if svg_markup.trim().is_empty() {
         return Err("SVG 内容为空".into());
     }
@@ -42,9 +41,41 @@ pub fn rasterize_svg_to_png(svg_markup: &str, target_width: u32) -> Result<Vec<u
         .ok_or_else(|| format!("无法分配 {out_w}x{out_h} 图像缓冲"))?;
     let transform = tiny_skia::Transform::from_scale(scale, scale);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
+    Ok(pixmap)
+}
+
+/// Rasterizes an SVG document to PNG bytes scaled to `target_width` (capped to 4096 px).
+pub fn rasterize_svg_to_png(svg_markup: &str, target_width: u32) -> Result<Vec<u8>, String> {
+    let pixmap = render_svg_to_pixmap(svg_markup, target_width)?;
     pixmap
         .encode_png()
         .map_err(|e| format!("PNG 编码失败：{e}"))
+}
+
+/// Rasterizes an SVG document to straight (non-premultiplied) 8-bit RGBA pixels (`(width, height, rgba)`)
+/// suitable for direct display via `nsh_core::element::ImageSrc::rgba` with guaranteed system CJK fonts.
+pub fn rasterize_svg_to_rgba(
+    svg_markup: &str,
+    target_width: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let pixmap = render_svg_to_pixmap(svg_markup, target_width)?;
+    let w = pixmap.width();
+    let h = pixmap.height();
+    let src = pixmap.data();
+    let mut out = Vec::with_capacity(src.len());
+    for px in src.as_chunks::<4>().0 {
+        let a = px[3];
+        if a == 0 {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        } else if a == 255 {
+            out.extend_from_slice(px);
+        } else {
+            let a16 = u16::from(a);
+            let unpremul = |c: u8| -> u8 { ((u16::from(c) * 255 + a16 / 2) / a16).min(255) as u8 };
+            out.extend_from_slice(&[unpremul(px[0]), unpremul(px[1]), unpremul(px[2]), a]);
+        }
+    }
+    Ok((w, h, out))
 }
 
 #[cfg(test)]
@@ -62,6 +93,12 @@ mod tests {
         let tall = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="2000" viewBox="0 0 100 2000"><rect x="0" y="0" width="100" height="2000" fill="#FAF9F7"/></svg>"##;
         let tall_png = rasterize_svg_to_png(tall, 1000).expect("tall SVG renders proportionally");
         assert_eq!(&tall_png[..8], b"\x89PNG\r\n\x1a\n");
+
+        // Straight RGBA output dimensions & buffer length match.
+        let (w, h, rgba) = rasterize_svg_to_rgba(svg, 380).expect("resvg renders RGBA");
+        assert_eq!(w, 380);
+        assert!(h > 100);
+        assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
     }
 
     #[test]

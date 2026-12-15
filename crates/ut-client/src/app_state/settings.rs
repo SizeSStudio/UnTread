@@ -333,6 +333,7 @@ impl DesktopAppState {
         match section {
             SettingsSection::Skills => {
                 self.refresh_skills();
+                self.refresh_browser_mcp_status();
             }
             SettingsSection::Sources => {
                 self.refresh_sources_status();

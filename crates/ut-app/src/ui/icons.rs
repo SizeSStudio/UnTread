@@ -27,10 +27,14 @@ pub enum Icon {
     Folder,
     Arrow,
     Pulse,
+    Board,
+    Rings,
+    Chart,
+    Terminal,
 }
 
 impl Icon {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 24] = [
         Self::Sun,
         Self::Moon,
         Self::Search,
@@ -51,6 +55,10 @@ impl Icon {
         Self::Folder,
         Self::Arrow,
         Self::Pulse,
+        Self::Board,
+        Self::Rings,
+        Self::Chart,
+        Self::Terminal,
     ];
 
     /// The icon's shapes, copied from the prototype's `ICON_PATHS`.
@@ -94,6 +102,18 @@ impl Icon {
             }
             Self::Arrow => r#"<path d="M3.5 8h9M9 4.5 12.5 8 9 11.5"/>"#,
             Self::Pulse => r#"<path d="M2 8.25h2.5l1.5-3.5 2.5 6.75 1.5-3.25H14"/>"#,
+            Self::Board => {
+                r#"<rect x="2.25" y="2.75" width="11.5" height="10.5" rx="1.75"/><path d="M6 2.75v10.5M10 2.75v10.5"/>"#
+            }
+            Self::Rings => {
+                r#"<circle cx="8" cy="8" r="5.5"/><circle cx="8" cy="8" r="2.25"/><path d="M8 2.5v3.25M13.2 6.3l-3.1 1M11.2 12.4l-1.9-2.6M4.8 12.4l1.9-2.6M2.8 6.3l3.1 1"/>"#
+            }
+            Self::Chart => {
+                r#"<rect x="2.5" y="2.5" width="11" height="11" rx="1.75"/><path d="M2.5 8h11M8 2.5v11"/><circle cx="8" cy="8" r="2"/>"#
+            }
+            Self::Terminal => {
+                r#"<rect x="2.25" y="2.75" width="11.5" height="10.5" rx="1.75"/><path d="m4.75 6.25 2.25 1.75-2.25 1.75M8.25 10h3"/>"#
+            }
         }
     }
 }

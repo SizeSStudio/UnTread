@@ -887,6 +887,60 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(ui::fg),
                                 ),
+                        ))
+                        .child(clickable_row(
+                            "nav-board",
+                            move || store.read(|app| matches!(app.route, DesktopRoute::Board)),
+                            move || store.open_board(),
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .px_2p5()
+                                .py_1p5()
+                                .child(icon(Icon::Board, 15.0, ui::muted_fg))
+                                .child(
+                                    text("看板")
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ui::fg),
+                                ),
+                        ))
+                        .child(clickable_row(
+                            "nav-five-rings",
+                            move || store.read(|app| matches!(app.route, DesktopRoute::FiveRings)),
+                            move || store.open_five_rings(),
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .px_2p5()
+                                .py_1p5()
+                                .child(icon(Icon::Rings, 15.0, ui::muted_fg))
+                                .child(
+                                    text("五环")
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ui::fg),
+                                ),
+                        ))
+                        .child(clickable_row(
+                            "nav-chart",
+                            move || store.read(|app| matches!(app.route, DesktopRoute::Chart)),
+                            move || store.open_chart(),
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .px_2p5()
+                                .py_1p5()
+                                .child(icon(Icon::Chart, 15.0, ui::muted_fg))
+                                .child(
+                                    text("命盘")
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ui::fg),
+                                ),
                         )),
                 )
                 // 4. `项目 N` header + `● 运行中 M` quick-jump + `+` add directory
@@ -1221,6 +1275,14 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                             ),
                     )),
                 )
+                .child(icon_button(
+                    "nav-terminal",
+                    Icon::Terminal,
+                    "内置终端（⌘J）",
+                    move || store.read(|app| app.terminal_open),
+                    || false,
+                    move || store.toggle_terminal(),
+                ))
                 .child(quiet_button_with_tooltip(
                     "nav-pairing",
                     "配对",

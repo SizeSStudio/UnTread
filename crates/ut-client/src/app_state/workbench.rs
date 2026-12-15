@@ -176,6 +176,7 @@ impl DesktopAppState {
             five_rings_error: None,
             browser_mcp_status: None,
             browser_mcp_loading: false,
+            terminal_open: false,
             user_navigated_since_startup: false,
         };
         app.hydrate_initial_views_from_session();
@@ -1243,6 +1244,11 @@ impl DesktopAppState {
             PaletteTarget::Today => self.open_today(),
             PaletteTarget::MainChat => self.open_main_chat(),
             PaletteTarget::Seat => self.open_seat(),
+            PaletteTarget::Knowledge => self.open_knowledge(),
+            PaletteTarget::Board => self.open_board(),
+            PaletteTarget::FiveRings => self.open_five_rings(),
+            PaletteTarget::Chart => self.open_chart(),
+            PaletteTarget::Terminal => self.toggle_terminal(),
             PaletteTarget::Project(project_id) => {
                 self.open_project(project_id, ProjectMode::Dossier);
             }
@@ -1393,6 +1399,9 @@ impl DesktopAppState {
             | DesktopRoute::Pairing
             | DesktopRoute::Settings(_)
             | DesktopRoute::Knowledge
+            | DesktopRoute::Board
+            | DesktopRoute::FiveRings
+            | DesktopRoute::Chart
             | DesktopRoute::Project {
                 mode: ProjectMode::Dossier,
                 ..
@@ -1644,6 +1653,41 @@ impl DesktopAppState {
                 ),
                 PaletteTarget::Seat,
                 "席位与连接 席位 节点 连接 配对 seat pairing",
+            ),
+            (
+                "route:knowledge",
+                "知识库",
+                "检索与浏览个人与工作知识文档".to_owned(),
+                PaletteTarget::Knowledge,
+                "知识库 knowledge kb 文档 检索",
+            ),
+            (
+                "route:board",
+                "跨项目看板",
+                "待定夺 · 进行中 · 等待中 · 待复核 · 近期完成".to_owned(),
+                PaletteTarget::Board,
+                "看板 board kanban 跨项目 进度",
+            ),
+            (
+                "route:five_rings",
+                "五环视图",
+                "办 · 读 · 参 · 觉 · 改 五环态势总览".to_owned(),
+                PaletteTarget::FiveRings,
+                "五环 five rings 态势 总览",
+            ),
+            (
+                "route:chart",
+                "命盘与自我档案",
+                "仅本人可见 · 四柱八字 · 十二宫盘 · 复盘前瞻".to_owned(),
+                PaletteTarget::Chart,
+                "命盘 八字 十二宫 self chart 个人档案",
+            ),
+            (
+                "route:terminal",
+                "内置终端（⌘J）",
+                "打开或收起底部交互式命令行抽屉".to_owned(),
+                PaletteTarget::Terminal,
+                "终端 terminal shell pty 命令行 cmdj",
             ),
         ];
         for (id, title, subtitle, target, extra) in fixed {

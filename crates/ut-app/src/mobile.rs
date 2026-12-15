@@ -1265,7 +1265,12 @@ pub(crate) fn mobile_shell_with_store(store: AppStore) -> impl IntoElement {
                     active_tab.set(MobileTab::Connect);
                 }
             }
-            DesktopRoute::Today | DesktopRoute::Waiting | DesktopRoute::Knowledge => {}
+            DesktopRoute::Today
+            | DesktopRoute::Waiting
+            | DesktopRoute::Knowledge
+            | DesktopRoute::Board
+            | DesktopRoute::FiveRings
+            | DesktopRoute::Chart => {}
         }
     });
 
