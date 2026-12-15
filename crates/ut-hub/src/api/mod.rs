@@ -548,7 +548,8 @@ impl Api {
     }
 
     pub fn set_direct_url(&self, url: Option<String>) {
-        let _ = self.inner.direct_url.send(url);
+        // `send_replace` stores the value even when no `watch::Receiver` is currently subscribed.
+        let _ = self.inner.direct_url.send_replace(url);
     }
 
     pub fn subscribe_direct_url(&self) -> tokio::sync::watch::Receiver<Option<String>> {

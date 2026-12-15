@@ -33,7 +33,14 @@ pub(crate) fn list_active_non_loopback_ifaddrs() -> Vec<IfAddrRecord> {
 
     let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: `addrs` is a valid aligned out-pointer for `libc::getifaddrs`.
-    if unsafe { libc::getifaddrs(&mut addrs) } != 0 || addrs.is_null() {
+    if unsafe { libc::getifaddrs(&mut addrs) } != 0 {
+        tracing::warn!(
+            error = %std::io::Error::last_os_error(),
+            "getifaddrs failed; Tailscale interface auto-detection unavailable (on Linux systemd, ensure RestrictAddressFamilies allows AF_NETLINK)"
+        );
+        return Vec::new();
+    }
+    if addrs.is_null() {
         return Vec::new();
     }
     let _guard = FreeGuard(addrs);

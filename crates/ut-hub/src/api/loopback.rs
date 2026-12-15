@@ -8,10 +8,12 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::protocol::frame::CloseFrame;
@@ -25,6 +27,10 @@ use crate::ffi::IfAddrRecord;
 
 /// Inbound envelopes buffered per connection before the socket read pauses (TCP backpressure).
 const QUEUE: usize = 64;
+/// Bound pre-auth WebSocket HTTP upgrade time so slowloris peers cannot hold FDs open indefinitely.
+const WS_UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Cap concurrent direct WebSocket connections per listener to prevent FD exhaustion.
+const MAX_DIRECT_CONNS: usize = 64;
 
 #[derive(Debug, thiserror::Error)]
 pub enum LoopbackError {
@@ -107,17 +113,36 @@ struct IfaceBucket {
     v6: Vec<IpAddr>,
 }
 
+/// Returns `true` when an interface name belongs to a cellular modem or dial-up PPP link rather
+/// than a local Tailscale/TUN overlay.
+fn is_cellular_or_ppp(lower_name: &str) -> bool {
+    lower_name.starts_with("pdp_ip")
+        || lower_name.starts_with("rmnet")
+        || lower_name.starts_with("wwan")
+        || lower_name.starts_with("wwp")
+        || lower_name.starts_with("ppp")
+}
+
 /// Selects the best local Tailscale bind IP from interface snapshots without falling for ISP CGNAT
-/// on Ethernet/Wi-Fi/cellular interfaces:
-/// 1. Interface carrying BOTH a Tailscale IPv6 ULA (`fd7a:115c:a1e0::/48`) and a Tailscale IPv4
-///    (`100.64.0.0/10`) -> prefer its IPv4 (highest confidence; native Tailscale & FlClash).
-/// 2. Interface carrying a Tailscale IPv6 ULA (`fd7a:115c:a1e0::/48`) -> use its IPv6.
-/// 3. Point-to-point tunnel (or `tailscale*`-named) interface carrying a Tailscale IPv4, excluding
-///    cellular/PPP prefixes (`pdp_ip`, `rmnet`, `wwan`, `ppp`).
+/// or spoofed LAN/Wi-Fi Router Advertisements:
+/// - **All tiers** require a non-cellular point-to-point tunnel (`is_p2p`) or a `tailscale*`-named
+///   interface, so broadcast Ethernet/Wi-Fi (`en0`/`eth0`/`wlan0`) can never be auto-selected even
+///   if a hostile LAN advertises `fd7a:115c:a1e0::/48` and DHCP `100.64.0.0/10`.
+/// 1. Eligible tunnel carrying BOTH a Tailscale IPv6 ULA (`fd7a:115c:a1e0::/48`) and a Tailscale
+///    IPv4 (`100.64.0.0/10`) -> prefer its IPv4 (highest confidence; native Tailscale & FlClash).
+/// 2. Eligible tunnel carrying a Tailscale IPv6 ULA (`fd7a:115c:a1e0::/48`) -> use its IPv6.
+/// 3. IPv4-only fallback: restricted to `tailscale*`, `utun*`, or `tun*` tunnel interfaces (so
+///    other `100.64/10` overlays like `wg*`/`wt0` or cellular interfaces are skipped).
 pub(crate) fn select_tailscale_ip(records: &[IfAddrRecord]) -> Option<IpAddr> {
     let mut by_iface: BTreeMap<&str, IfaceBucket> = BTreeMap::new();
     for rec in records {
         if !is_tailscale_bind_ip(rec.ip) {
+            continue;
+        }
+        let lower = rec.name.to_ascii_lowercase();
+        let eligible_tunnel =
+            (rec.is_p2p && !is_cellular_or_ppp(&lower)) || lower.starts_with("tailscale");
+        if !eligible_tunnel {
             continue;
         }
         let bucket = by_iface.entry(rec.name.as_str()).or_default();
@@ -134,7 +159,7 @@ pub(crate) fn select_tailscale_ip(records: &[IfAddrRecord]) -> Option<IpAddr> {
         bucket.v6.dedup();
     }
 
-    // Tier 1: dual-stack Tailscale interface (ULA fd7a:115c:a1e0::/48 proves it is Tailscale, not ISP CGNAT).
+    // Tier 1: dual-stack Tailscale tunnel (ULA fd7a:115c:a1e0::/48 + 100.64/10 on a p2p/tailscale iface).
     for bucket in by_iface.values() {
         if !bucket.v6.is_empty()
             && let Some(&ip) = bucket.v4.first()
@@ -142,21 +167,18 @@ pub(crate) fn select_tailscale_ip(records: &[IfAddrRecord]) -> Option<IpAddr> {
             return Some(ip);
         }
     }
-    // Tier 2: Tailscale IPv6-only ULA.
+    // Tier 2: Tailscale IPv6-only ULA on an eligible tunnel interface.
     for bucket in by_iface.values() {
         if let Some(&ip) = bucket.v6.first() {
             return Some(ip);
         }
     }
-    // Tier 3: IPv4-only Tailscale tunnel (p2p non-cellular, or explicitly `tailscale*`-named).
+    // Tier 3: IPv4-only fallback, narrowed to `tailscale*` / `utun*` / `tun*` names.
     for (name, bucket) in &by_iface {
         let lower = name.to_ascii_lowercase();
-        let is_cellular_or_ppp = lower.starts_with("pdp_ip")
-            || lower.starts_with("rmnet")
-            || lower.starts_with("wwan")
-            || lower.starts_with("ppp");
-        let is_tunnel = (bucket.is_p2p && !is_cellular_or_ppp) || lower.starts_with("tailscale");
-        if is_tunnel && let Some(&ip) = bucket.v4.first() {
+        let is_named_ts_tun = lower.starts_with("tailscale")
+            || (bucket.is_p2p && (lower.starts_with("utun") || lower.starts_with("tun")));
+        if is_named_ts_tun && let Some(&ip) = bucket.v4.first() {
             return Some(ip);
         }
     }
@@ -210,6 +232,7 @@ fn serve_listener(
     label: &'static str,
     allow_peer: fn(SocketAddr) -> bool,
 ) -> tokio::task::JoinHandle<()> {
+    let conn_slots = Arc::new(Semaphore::new(MAX_DIRECT_CONNS));
     tokio::spawn(async move {
         loop {
             let (tcp, peer) = match listener.accept().await {
@@ -220,18 +243,32 @@ fn serve_listener(
                 }
             };
             if !allow_peer(peer) {
-                tracing::warn!(entry = label, "dropped direct connection from disallowed peer");
+                tracing::debug!(entry = label, "dropped direct connection from disallowed peer");
                 continue;
             }
+            let Ok(permit) = conn_slots.clone().try_acquire_owned() else {
+                tracing::debug!(entry = label, "direct connection cap reached; dropping incoming socket");
+                continue;
+            };
             let api = api.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 let mut cfg = WebSocketConfig::default();
                 cfg.max_message_size = Some(MAX_ENVELOPE_BYTES);
                 cfg.max_frame_size = Some(MAX_ENVELOPE_BYTES);
-                let ws = match tokio_tungstenite::accept_async_with_config(tcp, Some(cfg)).await {
-                    Ok(ws) => ws,
-                    Err(e) => {
+                let ws = match tokio::time::timeout(
+                    WS_UPGRADE_TIMEOUT,
+                    tokio_tungstenite::accept_async_with_config(tcp, Some(cfg)),
+                )
+                .await
+                {
+                    Ok(Ok(ws)) => ws,
+                    Ok(Err(e)) => {
                         tracing::debug!(entry = label, error = %e, "direct websocket upgrade failed");
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::debug!(entry = label, "direct websocket upgrade timed out");
                         return;
                     }
                 };
@@ -376,19 +413,27 @@ mod tests {
             ip: ip.parse().unwrap(),
         };
 
-        // 1. ISP CGNAT on Ethernet/Wi-Fi or cellular must NEVER be auto-selected.
-        let cgnat_only = vec![
+        // 1. ISP CGNAT, cellular modems, other overlays (wg*/wt*), or a hostile LAN advertising
+        //    both Tailscale ULA (via RA) and 100.64/10 (via DHCP) on en0/eth0 must NEVER match.
+        let hostile_and_non_ts = vec![
             rec("en0", false, "100.64.5.10"),
+            rec("en0", false, "fd7a:115c:a1e0::10"),
             rec("eth0", false, "100.65.1.2"),
+            rec("eth0", false, "fd7a:115c:a1e0::2"),
             rec("pdp_ip0", true, "100.70.1.2"),
             rec("rmnet0", true, "100.71.1.2"),
+            rec("wwp0s20f0u1", true, "100.72.1.2"),
+            rec("wg0", true, "100.73.1.2"),
+            rec("wt0", true, "100.74.1.2"),
             rec("utun1", true, "100.100.100.100"), // Quad100 VIP ignored
+            rec("utun1", true, "fd7a:115c:a1e0::53"), // IPv6 MagicDNS VIP ignored
         ];
-        assert_eq!(select_tailscale_ip(&cgnat_only), None);
+        assert_eq!(select_tailscale_ip(&hostile_and_non_ts), None);
 
-        // 2. Dual-stack Tailscale interface (FlClash / native macOS utun) beats IPv4-only tunnel.
+        // 2. Hostile dual-stack en0 sorting before utun4 must NOT beat real Tailscale utun4.
         let mixed = vec![
             rec("en0", false, "100.64.1.1"),
+            rec("en0", false, "fd7a:115c:a1e0::1"),
             rec("utun2", true, "100.64.2.2"),
             rec("utun4", true, "100.64.9.9"),
             rec("utun4", true, "fd7a:115c:a1e0::9"),
@@ -398,9 +443,9 @@ mod tests {
             Some("100.64.9.9".parse().unwrap())
         );
 
-        // 3. IPv6-only Tailscale ULA works when IPv4 is absent.
+        // 3. IPv6-only Tailscale ULA works when IPv4 is absent (still requires tunnel interface).
         let v6_only = vec![
-            rec("en0", false, "100.64.1.1"),
+            rec("en0", false, "fd7a:115c:a1e0::1"),
             rec("utun5", true, "fd7a:115c:a1e0::42"),
         ];
         assert_eq!(

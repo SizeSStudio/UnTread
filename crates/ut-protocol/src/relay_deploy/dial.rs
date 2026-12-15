@@ -93,7 +93,8 @@ pub fn backoff(attempt: u32, floor: Duration, jitter: f64) -> Duration {
 /// `true` when `ip` is a Tailscale node address:
 /// - IPv4 `100.64.0.0/10` (RFC 6598 CGNAT space used by Tailscale), excluding the network address
 ///   `100.64.0.0`, broadcast `100.127.255.255`, and Tailscale's Quad100 MagicDNS VIP `100.100.100.100`.
-/// - IPv6 `fd7a:115c:a1e0::/48` (Tailscale's ULA prefix), excluding the all-zero subnet router anycast.
+/// - IPv6 `fd7a:115c:a1e0::/48` (Tailscale's ULA prefix), excluding the all-zero subnet router anycast
+///   and the MagicDNS IPv6 resolver VIP `fd7a:115c:a1e0::53`.
 ///
 /// IPv4-mapped IPv6 addresses (`::ffff:100.64.x.y`) return `false`; callers checking accepted socket
 /// peers should use [`is_loopback_or_tailscale_ip`] which canonicalizes first.
@@ -109,7 +110,10 @@ pub fn is_tailscale_ip(ip: IpAddr) -> bool {
         }
         IpAddr::V6(v6) => {
             let s = v6.segments();
-            s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0 && s[3..].iter().any(|&seg| seg != 0)
+            let in_ula = s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0;
+            let all_zero_host = s[3..] == [0, 0, 0, 0, 0];
+            let magic_dns_vip = s[3..] == [0, 0, 0, 0, 0x0053];
+            in_ula && !all_zero_host && !magic_dns_vip
         }
     }
 }
@@ -141,6 +145,10 @@ pub fn is_loopback_host(host: Option<&str>) -> bool {
 /// `true` when `host` (from a URL authority) is a Tailscale node IP (`100.64.0.0/10`,
 /// `fd7a:115c:a1e0::/48`, bracketed `[fd7a:115c:a1e0::...]`) or a valid Tailscale MagicDNS FQDN
 /// (`<node>.<tailnet>.ts.net`, at least 4 valid DNS labels).
+///
+/// Note: `*.ts.net` validation is syntactic (it does not pre-resolve DNS). Transport confidentiality
+/// and hub identity remain unconditionally protected by Noise NK pinned to `hub_static_pub` and G5
+/// `hub_id` verification before any device signature or plaintext frame is sent.
 #[must_use]
 pub fn is_tailscale_host(host: Option<&str>) -> bool {
     let Some(raw) = host else {
@@ -317,6 +325,7 @@ mod tests {
             "::",
             "::1",
             "fd7a:115c:a1e0::",
+            "fd7a:115c:a1e0::53",
             "fd7a:115c:a1e1::1",
             "fe80::1",
             "::ffff:100.64.0.10",

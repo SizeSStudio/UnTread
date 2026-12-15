@@ -1088,6 +1088,22 @@ async fn tailscale_serve_refuses_non_tailscale_addresses() {
             "expected NotTailscale for {bad}, got {e:?}"
         );
     }
+    // `set_direct_url` must persist via `send_replace` even when no watch receiver is subscribed,
+    // and surface the `tailscale` health component.
+    assert_eq!(h.api.direct_url(), None);
+    h.api
+        .set_direct_url(Some("ws://100.64.0.10:17860/v1/api".into()));
+    assert_eq!(
+        h.api.direct_url().as_deref(),
+        Some("ws://100.64.0.10:17860/v1/api")
+    );
+    assert!(
+        h.api
+            .status(0)
+            .components
+            .iter()
+            .any(|c| c.name == "tailscale" && c.state == ut_protocol::api::views::ComponentState::Ok)
+    );
 }
 
 #[tokio::test]
