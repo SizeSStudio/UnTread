@@ -139,6 +139,20 @@ pub(crate) async fn query(api: &Api, q: Query) -> Reply {
             result: QueryResult::BrowserMcpStatus(browser_mcp_status_reply().await),
         };
     }
+    if matches!(q, Query::HubSettings) {
+        return match api.runtime_settings_handle() {
+            Some(rt) => match rt.view().await {
+                Ok(v) => Reply::Ok {
+                    result: QueryResult::HubSettings(Box::new(v)),
+                },
+                Err(e) => Reply::Error(*e),
+            },
+            None => Reply::Error(api_error(
+                ErrorCode::Unavailable,
+                "hub home directory is not configured for hub settings",
+            )),
+        };
+    }
     let roles = api.roles().current();
     let nodes = api.nodes().clone();
     let api2 = api.clone();
@@ -327,9 +341,9 @@ async fn hub_diagnostics_reply(api: &Api) -> HubDiagnosticsView {
         .filter(|s| s.enabled && s.last_run_at.is_some() && !s.ok)
         .count() as u32;
     let active_tz = api
-        .opts()
-        .active_tz
-        .clone()
+        .attached_runtime_settings()
+        .map(|rt| rt.current().tz_name())
+        .or_else(|| api.opts().active_tz.clone())
         .unwrap_or_else(|| crate::timers::TimerClock::from_env().zone_name());
     HubDiagnosticsView {
         hub_version: api.info().version.version.clone(),
@@ -891,7 +905,8 @@ fn run(
         | Query::OwnerChart
         | Query::OwnerSelfPage { .. }
         | Query::FiveRingsSummary
-        | Query::BrowserMcpStatus => {
+        | Query::BrowserMcpStatus
+        | Query::HubSettings => {
             return Err(QErr::Api(Box::new(api_error(
                 ErrorCode::BadRequest,
                 "unexpected",

@@ -379,6 +379,59 @@ impl DesktopAppState {
                         self.owner_chart_save_seq = self.owner_chart_save_seq.wrapping_add(1);
                         self.push_toast("出生信息已保存并完成命盘重算", ToastTone::Positive);
                     }
+                    (Some(PendingWriteAction::UpdateHubSettings), result) => {
+                        self.hub_settings_saving = self.has_pending_hub_settings_write();
+                        if let WriteResult::HubSettings(view) = result {
+                            let new_tz = view.tz.clone();
+                            self.apply_hub_settings_reply(*view);
+                            if let Some(diag) = self.hub_diagnostics.as_mut() {
+                                diag.active_tz = new_tz;
+                            }
+                        } else {
+                            self.refresh_hub_settings();
+                        }
+                        if self.sources_status.is_some() {
+                            self.refresh_sources_status();
+                        }
+                        self.push_toast("设置已保存并立即生效", ToastTone::Positive);
+                    }
+                    (Some(PendingWriteAction::ToggleJob { name, enabled }), result) => {
+                        self.hub_settings_saving = self.has_pending_hub_settings_write();
+                        if let WriteResult::HubSettings(view) = result {
+                            self.apply_hub_settings_reply(*view);
+                        } else {
+                            self.refresh_hub_settings();
+                        }
+                        self.push_toast(
+                            if enabled {
+                                format!("定时任务「{name}」已启用")
+                            } else {
+                                format!("定时任务「{name}」已暂停")
+                            },
+                            ToastTone::Positive,
+                        );
+                    }
+                    (Some(PendingWriteAction::RunJobNow { name }), _) => {
+                        self.job_running.remove(&name);
+                        self.refresh_hub_settings();
+                        self.push_toast(
+                            format!("已触发定时任务「{name}」立即运行"),
+                            ToastTone::Positive,
+                        );
+                    }
+                    (Some(PendingWriteAction::UpdateRoleBinding { role }), result) => {
+                        if self.role_saving == Some(role) {
+                            self.role_saving = None;
+                        }
+                        if let WriteResult::Roles(view) = result {
+                            self.session.store.roles = Some(*view);
+                        }
+                        self.push_toast("角色映射已保存并立即生效", ToastTone::Positive);
+                    }
+                    (Some(PendingWriteAction::UpdateNodeSettings { device }), _) => {
+                        self.node_settings_saving.remove(&device);
+                        self.push_toast("节点并发与席位设置已保存", ToastTone::Positive);
+                    }
                     (Some(PendingWriteAction::ArchiveThread { lane, archived }), _) => {
                         if archived {
                             self.open_threads.retain(|id| id != &lane);
@@ -870,6 +923,46 @@ impl DesktopAppState {
                         ToastTone::Danger,
                     );
                 }
+                Some(PendingWriteAction::UpdateHubSettings) => {
+                    self.hub_settings_saving = self.has_pending_hub_settings_write();
+                    self.hub_settings_error = Some(error.message.clone());
+                    self.push_toast(
+                        format!("保存主端设置失败：{}", error.message),
+                        ToastTone::Danger,
+                    );
+                }
+                Some(PendingWriteAction::ToggleJob { .. }) => {
+                    self.hub_settings_saving = self.has_pending_hub_settings_write();
+                    self.hub_settings_error = Some(error.message.clone());
+                    self.push_toast(
+                        format!("切换定时任务失败：{}", error.message),
+                        ToastTone::Danger,
+                    );
+                }
+                Some(PendingWriteAction::RunJobNow { name }) => {
+                    self.job_running.remove(&name);
+                    self.push_toast(
+                        format!("触发定时任务失败：{}", error.message),
+                        ToastTone::Danger,
+                    );
+                }
+                Some(PendingWriteAction::UpdateRoleBinding { role }) => {
+                    if self.role_saving == Some(role) {
+                        self.role_saving = None;
+                    }
+                    self.hub_settings_error = Some(error.message.clone());
+                    self.push_toast(
+                        format!("保存角色映射失败：{}", error.message),
+                        ToastTone::Danger,
+                    );
+                }
+                Some(PendingWriteAction::UpdateNodeSettings { device }) => {
+                    self.node_settings_saving.remove(&device);
+                    self.push_toast(
+                        format!("保存节点设置失败：{}", error.message),
+                        ToastTone::Danger,
+                    );
+                }
                 Some(PendingWriteAction::ArchiveThread { archived, .. }) => {
                     self.push_toast(
                         format!(
@@ -900,6 +993,21 @@ impl DesktopAppState {
                 } else if matches!(action, Some(PendingWriteAction::SaveOwnerSelfProfile)) {
                     self.owner_chart_saving = false;
                     self.owner_chart_error = Some(message.clone());
+                } else if matches!(
+                    action,
+                    Some(PendingWriteAction::UpdateHubSettings | PendingWriteAction::ToggleJob { .. })
+                ) {
+                    self.hub_settings_saving = self.has_pending_hub_settings_write();
+                    self.hub_settings_error = Some(message.clone());
+                } else if let Some(PendingWriteAction::RunJobNow { name }) = action {
+                    self.job_running.remove(&name);
+                } else if let Some(PendingWriteAction::UpdateRoleBinding { role }) = action {
+                    if self.role_saving == Some(role) {
+                        self.role_saving = None;
+                    }
+                    self.hub_settings_error = Some(message.clone());
+                } else if let Some(PendingWriteAction::UpdateNodeSettings { device }) = action {
+                    self.node_settings_saving.remove(&device);
                 } else if matches!(action, Some(PendingWriteAction::RefreshBriefing)) {
                     self.briefing_refreshing = false;
                 } else if matches!(action, Some(PendingWriteAction::CompactThread)) {
@@ -914,6 +1022,15 @@ impl DesktopAppState {
         if refresh_pending_intents {
             self.persist_pending_action_intents();
         }
+    }
+
+    fn has_pending_hub_settings_write(&self) -> bool {
+        self.pending_actions.values().any(|a| {
+            matches!(
+                a,
+                PendingWriteAction::UpdateHubSettings | PendingWriteAction::ToggleJob { .. }
+            )
+        })
     }
 
     /// Reconciles an acknowledged `OutboxEdit` reply against `self.session.store` (N1 + N4):

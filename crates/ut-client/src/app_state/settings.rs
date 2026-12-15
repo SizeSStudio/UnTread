@@ -2,8 +2,10 @@
 //! hub diagnostics, archived projects/threads management, and S3 Knowledge Base Explorer state.
 
 use ut_protocol::api::Command;
-use ut_protocol::api::types::ProjectId;
-use ut_protocol::api::views::{HubDiagnosticsView, SourcesStatusReply, ThreadStatus};
+use ut_protocol::api::types::{DeviceId, ProjectId, RoleName};
+use ut_protocol::api::views::{
+    HubDiagnosticsView, HubSettingsPatch, HubSettingsView, SourcesStatusReply, ThreadStatus,
+};
 
 use crate::preferences::{
     FontScale, NotificationMode, SendShortcut, ThemeMode, UserPreferences,
@@ -334,15 +336,20 @@ impl DesktopAppState {
 
     fn hydrate_settings_section(&mut self, section: SettingsSection) {
         match section {
+            SettingsSection::General | SettingsSection::Seat | SettingsSection::Rules => {
+                self.refresh_hub_settings();
+            }
             SettingsSection::Skills => {
                 self.refresh_skills();
                 self.refresh_browser_mcp_status();
             }
             SettingsSection::Sources => {
                 self.refresh_sources_status();
+                self.refresh_hub_settings();
             }
             SettingsSection::Diagnostics => {
                 self.refresh_hub_diagnostics();
+                self.refresh_hub_settings();
                 if self.kb_overview.is_none() {
                     let _ = self.session.query(ut_protocol::api::Query::KbOverview);
                 }
@@ -491,6 +498,161 @@ impl DesktopAppState {
             self.diagnostics_loading = false;
         } else {
             self.poll_events();
+        }
+    }
+
+    /// Requests live hot-reloadable hub operational settings (`Query::HubSettings`).
+    pub fn refresh_hub_settings(&mut self) {
+        if !self.session.connection.state().is_connected() {
+            return;
+        }
+        self.hub_settings_loading = true;
+        self.hub_settings_error = None;
+        if let Err(err) = self.session.load_hub_settings() {
+            self.hub_settings_loading = false;
+            self.hub_settings_error = Some(err.to_string());
+        } else {
+            self.poll_events();
+        }
+    }
+
+    /// Persists safe operational hub settings (`Command::HubSettingsUpdate`) with zero-restart hot reload.
+    pub fn update_hub_settings(&mut self, patch: HubSettingsPatch) -> bool {
+        if !self.require_paired_for_write() {
+            return false;
+        }
+        match self.session.send_command(Command::HubSettingsUpdate {
+            patch: Box::new(patch),
+        }) {
+            Ok(op_id) => {
+                self.hub_settings_saving = true;
+                self.hub_settings_error = None;
+                self.pending_actions
+                    .insert(op_id, PendingWriteAction::UpdateHubSettings);
+                self.poll_events();
+                true
+            }
+            Err(err) => {
+                self.hub_settings_error = Some(err.to_string());
+                self.push_toast(format!("保存主端设置失败：{err}"), ToastTone::Danger);
+                false
+            }
+        }
+    }
+
+    /// Enables or pauses one global scheduled job (`Command::JobToggle`).
+    pub fn toggle_scheduled_job(&mut self, name: impl Into<String>, enabled: bool) -> bool {
+        if !self.require_paired_for_write() {
+            return false;
+        }
+        let name = name.into();
+        match self.session.send_command(Command::JobToggle {
+            name: name.clone(),
+            enabled,
+        }) {
+            Ok(op_id) => {
+                self.hub_settings_saving = true;
+                self.hub_settings_error = None;
+                self.pending_actions
+                    .insert(op_id, PendingWriteAction::ToggleJob { name, enabled });
+                self.poll_events();
+                true
+            }
+            Err(err) => {
+                self.hub_settings_error = Some(err.to_string());
+                self.push_toast(format!("切换定时任务失败：{err}"), ToastTone::Danger);
+                false
+            }
+        }
+    }
+
+    /// Triggers one global scheduled job immediately (`Command::JobRunNow`).
+    pub fn run_scheduled_job_now(&mut self, name: impl Into<String>) -> bool {
+        if !self.require_paired_for_write() {
+            return false;
+        }
+        let name = name.into();
+        if self.job_running.contains(&name) {
+            self.push_toast("该定时任务正在触发中，请稍候", ToastTone::Pending);
+            return false;
+        }
+        match self.session.send_command(Command::JobRunNow {
+            name: name.clone(),
+        }) {
+            Ok(op_id) => {
+                self.job_running.insert(name.clone());
+                self.pending_actions
+                    .insert(op_id, PendingWriteAction::RunJobNow { name });
+                self.push_toast("正在触发定时任务…", ToastTone::Pending);
+                self.poll_events();
+                true
+            }
+            Err(err) => {
+                self.push_toast(format!("立即运行定时任务失败：{err}"), ToastTone::Danger);
+                false
+            }
+        }
+    }
+
+    /// Updates a role's default agent / model / node policy (`Command::RoleBindingUpdate`).
+    pub fn update_role_binding(
+        &mut self,
+        role: RoleName,
+        agent: impl Into<String>,
+        model: Option<String>,
+        node: Option<String>,
+    ) -> bool {
+        if !self.require_paired_for_write() {
+            return false;
+        }
+        match self.session.send_command(Command::RoleBindingUpdate {
+            role,
+            agent: agent.into(),
+            model,
+            node,
+        }) {
+            Ok(op_id) => {
+                self.role_saving = Some(role);
+                self.hub_settings_error = None;
+                self.pending_actions
+                    .insert(op_id, PendingWriteAction::UpdateRoleBinding { role });
+                self.poll_events();
+                true
+            }
+            Err(err) => {
+                self.hub_settings_error = Some(err.to_string());
+                self.push_toast(format!("保存角色映射失败：{err}"), ToastTone::Danger);
+                false
+            }
+        }
+    }
+
+    /// Updates a paired node's `max_parallel` and `seat_rank` (`Command::NodeSettings`).
+    pub fn update_node_settings(
+        &mut self,
+        device: DeviceId,
+        max_parallel: Option<u32>,
+        seat_rank: Option<u32>,
+    ) -> bool {
+        if !self.require_paired_for_write() {
+            return false;
+        }
+        match self.session.send_command(Command::NodeSettings {
+            device: device.clone(),
+            max_parallel,
+            seat_rank,
+        }) {
+            Ok(op_id) => {
+                self.node_settings_saving.insert(device.clone());
+                self.pending_actions
+                    .insert(op_id, PendingWriteAction::UpdateNodeSettings { device });
+                self.poll_events();
+                true
+            }
+            Err(err) => {
+                self.push_toast(format!("保存节点设置失败：{err}"), ToastTone::Danger);
+                false
+            }
         }
     }
 
@@ -665,6 +827,12 @@ impl DesktopAppState {
     pub(crate) fn apply_hub_diagnostics_reply(&mut self, diag: HubDiagnosticsView) {
         self.hub_diagnostics = Some(diag);
         self.diagnostics_loading = false;
+    }
+
+    pub(crate) fn apply_hub_settings_reply(&mut self, view: HubSettingsView) {
+        self.hub_settings = Some(view);
+        self.hub_settings_loading = false;
+        self.hub_settings_error = None;
     }
 
     pub(crate) fn apply_archived_projects_reply(

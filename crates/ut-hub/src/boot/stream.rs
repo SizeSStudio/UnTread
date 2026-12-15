@@ -220,6 +220,30 @@ pub fn spawn(
     kit: Arc<dyn CardKitApi>,
     cfg: StreamConfig,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_inner(api, store, kit, cfg, None, None)
+}
+
+/// Hot-reloading variant of [`spawn`]: reads `RuntimeSettings::feishu_stream_replies` live so
+/// toggling CardKit streaming on/off takes effect immediately without restarting `ut-hub`.
+pub fn spawn_with_settings(
+    api: Api,
+    store: Store,
+    kit: Arc<dyn CardKitApi>,
+    cfg: StreamConfig,
+    rt_rx: tokio::sync::watch::Receiver<crate::boot::runtime_settings::RuntimeSettings>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_inner(api, store, kit, cfg, Some(rt_rx), Some(shutdown))
+}
+
+fn spawn_inner(
+    api: Api,
+    store: Store,
+    kit: Arc<dyn CardKitApi>,
+    cfg: StreamConfig,
+    rt_rx: Option<tokio::sync::watch::Receiver<crate::boot::runtime_settings::RuntimeSettings>>,
+    mut shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+) -> tokio::task::JoinHandle<()> {
     let mut deltas = api.subscribe_deltas();
     let mut seq = store.subscribe_seq();
     // Runs that ended before this process started were answered (or not) by the one before.
@@ -248,7 +272,18 @@ pub fn spawn(
                 .clone()
         };
         loop {
+            if shutdown.as_ref().is_some_and(|s| *s.borrow()) {
+                return;
+            }
+            let shutdown_fut = async {
+                if let Some(s) = shutdown.as_mut() {
+                    let _ = s.changed().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
             tokio::select! {
+                () = shutdown_fut => return,
                 d = deltas.recv() => {
                     let d = match d {
                         Ok(d) => d,
@@ -258,6 +293,11 @@ pub fn spawn(
                         Err(broadcast::error::RecvError::Closed) => return,
                     };
                     if ended.contains_key(&d.run.0) && !runs.contains_key(&d.run.0) {
+                        continue;
+                    }
+                    let enabled = rt_rx.as_ref().is_none_or(|r| r.borrow().feishu_stream_replies);
+                    if !enabled && !runs.contains_key(&d.run.0) {
+                        runs.insert(d.run.0.clone(), None);
                         continue;
                     }
                     let run = d.run.clone();
@@ -279,9 +319,13 @@ pub fn spawn(
                             continue;
                         }
                     };
+                    let enabled = rt_rx.as_ref().is_none_or(|r| r.borrow().feishu_stream_replies);
                     for (id, ended_at) in found {
                         since = since.max(ended_at);
-                        if ended.insert(id.clone(), ended_at).is_none() && !runs.contains_key(&id) {
+                        if ended.insert(id.clone(), ended_at).is_none()
+                            && !runs.contains_key(&id)
+                            && enabled
+                        {
                             // No delta ever came: `follow_run` finds it ended and sends one finished card.
                             drop(follow(&mut runs, &RunId(id.clone())));
                         }

@@ -17,7 +17,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::private_file::{Strictness, read_checked};
 use crate::feishu::cardkit::{StreamConfig, StreamConfigFile};
@@ -88,10 +88,11 @@ struct ChannelsFeishu {
 
 // ---- hub.yaml ----
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HubFile {
     /// IANA zone for cron timers and triage clock text, when `UT_TZ` is not set (default: the system zone).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tz: Option<String>,
     pub feishu: FeishuFile,
     pub outbox: OutboxFile,
@@ -99,83 +100,112 @@ pub struct HubFile {
     pub lark_cli: LarkCliFile,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FeishuFile {
     /// Open platform base URL. Production default; tests point it at a local fake.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
     /// The owner↔bot DM `chat_id`, when known: only that chat reaches the main lane.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_dm_chat: Option<String>,
     /// Startup catch-up never reaches further back than this (default 24 h, `feishu::ingest`).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub backfill_max_lookback_s: Option<u64>,
     /// Re-read this much before a drop (default 30 s).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub backfill_slack_s: Option<u64>,
     /// CardKit throttle (`feishu::cardkit`).
     pub cardkit: StreamConfigFile,
     /// Stream main-lane replies to the owner's DM as CardKit cards (default on).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_replies: Option<bool>,
     /// WS timing unit in ms (tests shrink the server's seconds); default 1000.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub timing_unit_ms: Option<u64>,
     /// Emoji reaction on the owner's DM while a run handles it (`feishu::reaction`).
     pub ack_reaction: AckReactionFile,
     /// Observe groups where the owner is present via `lark-cli --as user` (default on).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub observe: Option<bool>,
     /// Observe 1-on-1 Feishu DMs with others via `lark-cli --as user` (default off per DESIGN §读2.2; bot DM always excluded).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dm: Option<bool>,
-    /// Chat IDs or names silenced for the user observer.
-    #[serde(default)]
-    pub mute_chats: Vec<String>,
+    /// Chat IDs or names silenced for the user observer (`Some(v)` overrides `channels.yaml`, `None` inherits it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mute_chats: Option<Vec<String>>,
     /// User observer poll interval in seconds (default 120).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub observer_interval_s: Option<u64>,
     /// Initial lookback window in seconds when no observer cursor exists yet (default 3600).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub observer_lookback_s: Option<u64>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AckReactionFile {
     /// Default on.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     /// Feishu `emoji_type` while handled (default `OnIt`).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub emoji: Option<String>,
     /// Put on when done, after the working one comes off (default: none, just take it off).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub done_emoji: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OutboxFile {
     /// Sender safety-net period (it also runs on every approval).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tick_ms: Option<u64>,
     /// Approval-card sync safety-net period (it also runs on every outbox change).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub card_tick_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_attempts: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub backoff_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_backoff_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_recheck_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_auth_waits: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub batch: Option<usize>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TriageFile {
     /// Off: messages are stored but nobody sorts them. Default on when Feishu is.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     /// How often a pass runs (it also runs soon after new messages land).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub interval_s: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub batch: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tz_offset_min: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_timeout_s: Option<u64>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LarkCliFile {
     /// Binary (default `lark-cli` on `PATH`).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bin: Option<PathBuf>,
     /// `HOME` for the CLI, where the owner's user login lives (default `$UT_HOME/lark`).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub home: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_s: Option<u64>,
 }
 
@@ -237,7 +267,7 @@ impl Settings {
         let feishu_mute_chats: std::collections::BTreeSet<String> = ch_feishu
             .mute_chats
             .into_iter()
-            .chain(hub.feishu.mute_chats.iter().cloned())
+            .chain(hub.feishu.mute_chats.iter().flatten().cloned())
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .collect();
@@ -346,23 +376,23 @@ impl Settings {
             .unwrap_or_else(|| self.ut_home.join("lark"))
     }
 
-    /// Owner-identity Feishu observer config (`None` in shadow mode, when disabled, when Feishu
-    /// is not configured on this hub, or when `lark-cli` is not installed).
-    pub fn feishu_observer(
-        &self,
-        clock: &crate::timers::TimerClock,
-        feishu_bot_on: bool,
-    ) -> Option<crate::feishu::observer::ObserverConfig> {
-        if self.feishu_mode == FeishuMode::Shadow || (!self.feishu_observe && !self.feishu_dm) {
-            return None;
+    /// Whether the Feishu user observer is eligible to run on this hub (even if both `observe`
+    /// and `dm` start off, so hot-enabling via Settings wakes it immediately).
+    pub fn feishu_observer_available(&self, feishu_bot_on: bool) -> bool {
+        if self.feishu_mode == FeishuMode::Shadow {
+            return false;
         }
         if !feishu_bot_on && !self.feishu_configured {
-            return None;
+            return false;
         }
-        let bin = self.lark_cli_bin();
-        if !cli_bin_available(&bin) {
-            return None;
-        }
+        cli_bin_available(&self.lark_cli_bin())
+    }
+
+    /// Base config for [`FeishuUserObserver`] regardless of initial `observe`/`dm` toggle state.
+    pub fn feishu_observer_base(
+        &self,
+        clock: &crate::timers::TimerClock,
+    ) -> crate::feishu::observer::ObserverConfig {
         let d = crate::feishu::observer::ObserverConfig::default();
         let tz_offset_min = self
             .hub
@@ -375,8 +405,8 @@ impl Settings {
             .tz_offset_min
             .is_none()
             .then(|| clock.tz.clone());
-        Some(crate::feishu::observer::ObserverConfig {
-            bin,
+        crate::feishu::observer::ObserverConfig {
+            bin: self.lark_cli_bin(),
             home: self.lark_cli_home(),
             timeout: self
                 .hub
@@ -401,7 +431,21 @@ impl Settings {
             overlap: d.overlap,
             tz_offset_min,
             tz,
-        })
+        }
+    }
+
+    /// Owner-identity Feishu observer config (`None` in shadow mode, when disabled, when Feishu
+    /// is not configured on this hub, or when `lark-cli` is not installed).
+    pub fn feishu_observer(
+        &self,
+        clock: &crate::timers::TimerClock,
+        feishu_bot_on: bool,
+    ) -> Option<crate::feishu::observer::ObserverConfig> {
+        if !self.feishu_observer_available(feishu_bot_on) || (!self.feishu_observe && !self.feishu_dm)
+        {
+            return None;
+        }
+        Some(self.feishu_observer_base(clock))
     }
 }
 
@@ -455,7 +499,7 @@ fn check_domain(raw: &str) -> Result<(), String> {
     }
 }
 
-fn cli_bin_available(bin: &Path) -> bool {
+pub(crate) fn cli_bin_available(bin: &Path) -> bool {
     if bin.as_os_str().is_empty() {
         return false;
     }

@@ -226,6 +226,77 @@ pub fn spawn_loop(
     })
 }
 
+/// Hot-reloading triage loop driven by [`crate::boot::runtime_settings::RuntimeSettings`].
+pub fn spawn_loop_with_settings(
+    store: Store,
+    lanes: Lanes,
+    port: Arc<dyn OneShotPort>,
+    roles: RolesHandle,
+    cfg: TriageConfig,
+    mut rt_rx: tokio::sync::watch::Receiver<crate::boot::runtime_settings::RuntimeSettings>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let agent = Arc::new(NodeTriageAgent::new(lanes, port, cfg.agent_timeout));
+    let triage = Triage::new(store.clone(), agent, roles, cfg);
+    tokio::spawn(async move {
+        let mut last = tokio::time::Instant::now();
+        loop {
+            if *shutdown.borrow() {
+                return;
+            }
+            let rt = rt_rx.borrow_and_update().clone();
+            if !rt.triage_enabled {
+                tokio::select! {
+                    res = rt_rx.changed() => {
+                        if res.is_err() {
+                            return;
+                        }
+                    }
+                    _ = shutdown.changed() => return,
+                }
+                continue;
+            }
+            let interval = rt.triage_interval.max(Duration::from_secs(10));
+            let check_every = interval.min(Duration::from_secs(5));
+            tokio::select! {
+                () = tokio::time::sleep(check_every) => {}
+                res = rt_rx.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                _ = shutdown.changed() => return,
+            }
+            let rt = rt_rx.borrow().clone();
+            if !rt.triage_enabled {
+                continue;
+            }
+            let due = last.elapsed() >= rt.triage_interval.max(Duration::from_secs(10));
+            let waiting = store.read(pending).await.unwrap_or(0) > 0;
+            if !due && !waiting {
+                continue;
+            }
+            last = tokio::time::Instant::now();
+            match triage
+                .run_once_with_overrides(rt.triage_batch, rt.effective_tz_offset_min())
+                .await
+            {
+                Ok(r) if r.messages > 0 || r.events_done > 0 => tracing::info!(
+                    messages = r.messages,
+                    open = r.events_open,
+                    done = r.events_done,
+                    floor = r.events_floor,
+                    gave_up = r.gave_up,
+                    "triage pass"
+                ),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "triage pass failed; backing off"),
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;

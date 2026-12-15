@@ -285,6 +285,7 @@ pub const fn is_view_query(query: &Query) -> bool {
             | Query::OwnerSelfPage { .. }
             | Query::FiveRingsSummary
             | Query::BrowserMcpStatus
+            | Query::HubSettings
     )
 }
 
@@ -580,6 +581,11 @@ impl<T: HubTransport> ClientSession<T> {
     /// Loads browser MCP discovery & availability status (`Query::BrowserMcpStatus`).
     pub fn load_browser_mcp_status(&mut self) -> Result<(), SessionError> {
         self.query(Query::BrowserMcpStatus)
+    }
+
+    /// Loads hot-reloading hub operational settings (`Query::HubSettings`).
+    pub fn load_hub_settings(&mut self) -> Result<(), SessionError> {
+        self.query(Query::HubSettings)
     }
 
     /// Takes the `(active_project_id, active_thread_id)` restored from `cache.json` once.

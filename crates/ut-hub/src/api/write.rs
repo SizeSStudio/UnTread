@@ -185,6 +185,34 @@ pub(crate) async fn write(api: &Api, ctx: WriteCtx, session_id: u64, cmd: Comman
         .await;
     }
 
+    // Hot-reloading hub operational settings (`hub.yaml`, `sources.yaml`, `jobs.yaml`, `roles.yaml`).
+    if let Command::HubSettingsUpdate { patch } = &cmd {
+        return write_hub_settings_update(api, &ctx, patch).await;
+    }
+    if let Command::JobToggle { name, enabled } = &cmd {
+        return write_job_toggle(api, &ctx, name, *enabled).await;
+    }
+    if let Command::JobRunNow { name } = &cmd {
+        return write_job_run_now(api, &ctx, name).await;
+    }
+    if let Command::RoleBindingUpdate {
+        role,
+        agent,
+        model,
+        node,
+    } = &cmd
+    {
+        return write_role_binding_update(
+            api,
+            &ctx,
+            *role,
+            agent,
+            model.as_deref(),
+            node.as_deref(),
+        )
+        .await;
+    }
+
     let hash = request_hash(&cmd);
     let committed_cmd = cmd.clone();
     let api2 = api.clone();
@@ -761,7 +789,11 @@ fn apply(
         Command::BlobPut { .. }
         | Command::OutboxAiRevise { .. }
         | Command::SourcesSync { .. }
-        | Command::OwnerSelfProfileSave { .. } => {
+        | Command::OwnerSelfProfileSave { .. }
+        | Command::HubSettingsUpdate { .. }
+        | Command::JobToggle { .. }
+        | Command::JobRunNow { .. }
+        | Command::RoleBindingUpdate { .. } => {
             return Err(err(ErrorCode::BadRequest, "unexpected"));
         }
         // Approvals and outbox, projects and actions: owned by their packages (CommandHooks).
@@ -1377,4 +1409,103 @@ async fn write_owner_self_profile_save(
         seq: api.store().current_seq(),
         result: WriteResult::OwnerChart(Box::new(view)),
     })
+}
+
+async fn write_hub_settings_update(
+    api: &Api,
+    ctx: &WriteCtx,
+    patch: &ut_protocol::api::views::HubSettingsPatch,
+) -> Reply {
+    if !api.device_active(&ctx.device).await {
+        return Reply::Error(api_error(
+            ErrorCode::Forbidden,
+            "this device was removed; pair again",
+        ));
+    }
+    let Some(rt) = api.runtime_settings_handle() else {
+        return Reply::Error(api_error(
+            ErrorCode::Unavailable,
+            "hub home directory is not configured for hub settings",
+        ));
+    };
+    match rt.apply_patch(patch).await {
+        Ok(view) => Reply::Written(WriteAck {
+            seq: api.store().current_seq(),
+            result: WriteResult::HubSettings(Box::new(view)),
+        }),
+        Err(e) => Reply::Error(*e),
+    }
+}
+
+async fn write_job_toggle(api: &Api, ctx: &WriteCtx, name: &str, enabled: bool) -> Reply {
+    if !api.device_active(&ctx.device).await {
+        return Reply::Error(api_error(
+            ErrorCode::Forbidden,
+            "this device was removed; pair again",
+        ));
+    }
+    let Some(rt) = api.runtime_settings_handle() else {
+        return Reply::Error(api_error(
+            ErrorCode::Unavailable,
+            "hub home directory is not configured for hub settings",
+        ));
+    };
+    match rt.toggle_job(name, enabled).await {
+        Ok(view) => Reply::Written(WriteAck {
+            seq: api.store().current_seq(),
+            result: WriteResult::HubSettings(Box::new(view)),
+        }),
+        Err(e) => Reply::Error(*e),
+    }
+}
+
+async fn write_job_run_now(api: &Api, ctx: &WriteCtx, name: &str) -> Reply {
+    if !api.device_active(&ctx.device).await {
+        return Reply::Error(api_error(
+            ErrorCode::Forbidden,
+            "this device was removed; pair again",
+        ));
+    }
+    let Some(rt) = api.runtime_settings_handle() else {
+        return Reply::Error(api_error(
+            ErrorCode::Unavailable,
+            "hub home directory is not configured for hub settings",
+        ));
+    };
+    match rt.run_job_now(name, &ctx.client_op_id.0).await {
+        Ok(()) => Reply::Written(WriteAck {
+            seq: api.store().current_seq(),
+            result: WriteResult::Done,
+        }),
+        Err(e) => Reply::Error(*e),
+    }
+}
+
+async fn write_role_binding_update(
+    api: &Api,
+    ctx: &WriteCtx,
+    role: RoleName,
+    agent: &str,
+    model: Option<&str>,
+    node: Option<&str>,
+) -> Reply {
+    if !api.device_active(&ctx.device).await {
+        return Reply::Error(api_error(
+            ErrorCode::Forbidden,
+            "this device was removed; pair again",
+        ));
+    }
+    let Some(rt) = api.runtime_settings_handle() else {
+        return Reply::Error(api_error(
+            ErrorCode::Unavailable,
+            "hub home directory is not configured for hub settings",
+        ));
+    };
+    match rt.update_role_binding(role, agent, model, node).await {
+        Ok(view) => Reply::Written(WriteAck {
+            seq: api.store().current_seq(),
+            result: WriteResult::Roles(Box::new(view)),
+        }),
+        Err(e) => Reply::Error(*e),
+    }
 }

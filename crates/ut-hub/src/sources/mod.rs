@@ -295,6 +295,14 @@ enum Unit {
 }
 
 impl Unit {
+    fn key(&self) -> String {
+        match self {
+            Self::Mail(a, _) => format!("mail:{}", a.id),
+            Self::Git(_) => "git".to_owned(),
+            Self::Plugin(p) => format!("plugin:{}", p.id),
+        }
+    }
+
     fn interval(&self) -> Duration {
         let secs = match self {
             Self::Mail(_, every) => return (*every).max(MIN_INTERVAL),
@@ -321,6 +329,129 @@ pub fn spawn_loop(
     shutdown: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     spawn_loop_with(ctx, cfg, shutdown, INITIAL_DELAY)
+}
+
+/// Hot-reloading external sources loop: reloads `$UT_HOME/sources.yaml` whenever
+/// `RuntimeSettings::sources_revision` increments (staggering newly enabled units without restart).
+pub fn spawn_loop_with_reload(
+    ctx: SourcesContext,
+    mut rt_rx: watch::Receiver<crate::boot::runtime_settings::RuntimeSettings>,
+    mut shutdown: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last_rev = rt_rx.borrow().sources_revision;
+        let load_units = |home: &Path| -> Option<Vec<Unit>> {
+            match SourcesConfig::load(home) {
+                Ok(Some(cfg)) => {
+                    for p in cfg.problems() {
+                        tracing::warn!("sources.yaml: {p}");
+                    }
+                    Some(units(&cfg))
+                }
+                Ok(None) => Some(Vec::new()),
+                Err(e) => {
+                    tracing::warn!(error = %e, "sources.yaml reload failed; keeping previous schedule");
+                    None
+                }
+            }
+        };
+        let initial_start = Instant::now() + INITIAL_DELAY;
+        let mut due: Vec<(Unit, Instant, u32)> = load_units(&ctx.home)
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+            .map(|(i, u)| (u, initial_start + Duration::from_secs(5 * i as u64), 0))
+            .collect();
+
+        let rebuild_due = |old: Vec<(Unit, Instant, u32)>, fresh: Vec<Unit>| -> Vec<(Unit, Instant, u32)> {
+            let mut prev: BTreeMap<String, (Instant, u32)> = old
+                .into_iter()
+                .map(|(u, at, fails)| (u.key(), (at, fails)))
+                .collect();
+            let now = Instant::now();
+            fresh
+                .into_iter()
+                .enumerate()
+                .map(|(i, u)| {
+                    if let Some((at, fails)) = prev.remove(&u.key()) {
+                        let capped = at.min(now + u.interval());
+                        (u, capped, fails)
+                    } else {
+                        (u, now + Duration::from_secs(2 + 3 * i as u64), 0)
+                    }
+                })
+                .collect()
+        };
+
+        loop {
+            if *shutdown.borrow() {
+                return;
+            }
+            let cur_rev = rt_rx.borrow_and_update().sources_revision;
+            if cur_rev != last_rev {
+                last_rev = cur_rev;
+                if let Some(fresh) = load_units(&ctx.home) {
+                    due = rebuild_due(due, fresh);
+                    tracing::info!(units = due.len(), rev = last_rev, "sources.yaml hot-reloaded");
+                }
+            }
+            let Some((idx, at)) = due
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, at, _))| *at)
+                .map(|(i, (_, at, _))| (i, *at))
+            else {
+                tokio::select! {
+                    res = rt_rx.changed() => {
+                        if res.is_err() {
+                            return;
+                        }
+                    }
+                    _ = shutdown.changed() => return,
+                }
+                continue;
+            };
+            tokio::select! {
+                () = tokio::time::sleep_until(at) => {}
+                res = rt_rx.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                _ = shutdown.changed() => return,
+            }
+            let unit = due[idx].0.clone();
+            let line = tokio::select! {
+                l = unit.run(&ctx) => l,
+                _ = shutdown.changed() => return,
+            };
+            if let Some(err) = &line.status.error {
+                due[idx].2 = due[idx].2.saturating_add(1);
+                let retry_in = next_run_delay(unit.interval(), due[idx].2);
+                tracing::warn!(
+                    source = %line.source,
+                    error = %err,
+                    consecutive_failures = due[idx].2,
+                    retry_secs = retry_in.as_secs(),
+                    "source sync failed; scheduling retry"
+                );
+                due[idx].1 = Instant::now() + retry_in;
+            } else {
+                due[idx].2 = 0;
+                if line.status.added + line.status.updated > 0 {
+                    tracing::info!(
+                        source = %line.source,
+                        added = line.status.added,
+                        updated = line.status.updated,
+                        project_events = line.status.project_events,
+                        "source sync"
+                    );
+                }
+                due[idx].1 = Instant::now() + unit.interval();
+            }
+        }
+    })
 }
 
 fn units(cfg: &SourcesConfig) -> Vec<Unit> {

@@ -161,6 +161,13 @@ impl DesktopAppState {
             sources_error: None,
             hub_diagnostics: None,
             diagnostics_loading: false,
+            hub_settings: None,
+            hub_settings_loading: false,
+            hub_settings_saving: false,
+            hub_settings_error: None,
+            job_running: BTreeSet::new(),
+            role_saving: None,
+            node_settings_saving: BTreeSet::new(),
             archived_projects: Vec::new(),
             archived_loading: false,
             kb_domain_filter: None,
@@ -2598,6 +2605,13 @@ impl DesktopAppState {
         self.five_rings_error = None;
         self.browser_mcp_status = None;
         self.browser_mcp_loading = false;
+        self.hub_settings = None;
+        self.hub_settings_loading = false;
+        self.hub_settings_saving = false;
+        self.hub_settings_error = None;
+        self.job_running.clear();
+        self.role_saving = None;
+        self.node_settings_saving.clear();
     }
 
     /// Clears transient query `*_loading` flags while disconnected so refresh controls never stay
@@ -2612,6 +2626,7 @@ impl DesktopAppState {
             &mut self.kb_explorer_loading,
             &mut self.sources_loading,
             &mut self.diagnostics_loading,
+            &mut self.hub_settings_loading,
             &mut self.archived_loading,
         ] {
             if *flag {

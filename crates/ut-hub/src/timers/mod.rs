@@ -737,11 +737,36 @@ fn deliver_inner(
     }
 }
 
+/// Recomputes `due_at` for every future active cron timer using `tz` (called on live hub timezone
+/// change). Already-due timers (`due_at <= now`) are left untouched so no due fire is ever skipped.
+pub fn recompute_cron_dues_in_tx(
+    tx: &WriteTx<'_>,
+    tz: &TimeZone,
+) -> Result<usize, TimerError> {
+    let now = tx.now();
+    let rows: Vec<(String, String)> = {
+        let mut st = tx.prepare_cached(
+            "SELECT id, cron FROM timers WHERE status = 'active' AND cron IS NOT NULL AND due_at > ?1",
+        )?;
+        st.query_map([now], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut updated = 0usize;
+    for (id, expr) in rows {
+        if let Ok(next) = next_cron(&expr, now, tz) {
+            tx.prepare_cached("UPDATE timers SET due_at = ?2 WHERE id = ?1")?
+                .execute(params![id, next])?;
+            updated += 1;
+        }
+    }
+    Ok(updated)
+}
+
 /// Async scheduler over [`fire_due`]. Cheap to clone.
 #[derive(Clone)]
 pub struct Timers {
     store: Store,
-    clock: Arc<TimerClock>,
+    clock: Arc<std::sync::RwLock<TimerClock>>,
     wake: Arc<Notify>,
 }
 
@@ -758,17 +783,28 @@ impl Timers {
     pub fn new(store: Store, clock: TimerClock) -> Self {
         Self {
             store,
-            clock: Arc::new(clock),
+            clock: Arc::new(std::sync::RwLock::new(clock)),
             wake: Arc::new(Notify::new()),
         }
     }
 
-    pub fn clock(&self) -> &TimerClock {
-        &self.clock
+    pub fn clock(&self) -> TimerClock {
+        self.clock
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Hot-updates the scheduler's timezone and wakes the firing loop immediately.
+    pub fn set_tz(&self, tz: TimeZone) {
+        let mut guard = self.clock.write().unwrap_or_else(|p| p.into_inner());
+        guard.tz = tz;
+        drop(guard);
+        self.wake.notify_one();
     }
 
     pub async fn upsert(&self, spec: TimerSpec) -> Result<TsMs, TimerError> {
-        let clock = self.clock.clone();
+        let clock = self.clock();
         let due = self
             .store
             .write(move |tx| upsert_in_tx(tx, &spec, &clock))
@@ -782,7 +818,7 @@ impl Timers {
     }
 
     pub async fn resume(&self, id: String) -> Result<bool, TimerError> {
-        let clock = self.clock.clone();
+        let clock = self.clock();
         let ok = self
             .store
             .write(move |tx| resume_in_tx(tx, &id, &clock))
@@ -815,10 +851,10 @@ impl Timers {
     ) -> tokio::task::JoinHandle<()> {
         let this = self.clone();
         let handlers = Arc::new(handlers);
-        tracing::info!(tz = %self.clock.zone_name(), "timers started");
+        tracing::info!(tz = %self.clock().zone_name(), "timers started");
         tokio::spawn(async move {
             loop {
-                let clock = this.clock.clone();
+                let clock = this.clock();
                 let h = handlers.clone();
                 let pass = this
                     .store

@@ -172,30 +172,36 @@ impl Reactor {
     }
 
     pub async fn pass(&mut self) -> Result<(), StoreError> {
-        let since = now_ms() - MAX_AGE_MS;
-        let add = self.store.read(move |c| to_add(c, since)).await?;
-        for (input, msg) in add {
-            if !self.tried.insert(input) {
-                continue;
-            }
-            match self.api.add_reaction(&msg, &self.cfg.working).await {
-                Ok(reaction_id) => {
-                    let value = serde_json::to_string(&Placed { msg, reaction_id })?;
-                    self.store
-                        .write(move |tx| {
-                            let now = tx.now();
-                            tx.execute(
-                                "INSERT INTO kv(key, value_json, updated_at) VALUES (?1, ?2, ?3)
-                                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json,
-                                                                updated_at = excluded.updated_at",
-                                params![format!("{KV_PREFIX}{input}"), value, now],
-                            )?;
-                            Ok::<_, StoreError>(())
-                        })
-                        .await?;
+        self.pass_with_enabled(true).await
+    }
+
+    pub async fn pass_with_enabled(&mut self, add_enabled: bool) -> Result<(), StoreError> {
+        if add_enabled {
+            let since = now_ms() - MAX_AGE_MS;
+            let add = self.store.read(move |c| to_add(c, since)).await?;
+            for (input, msg) in add {
+                if !self.tried.insert(input) {
+                    continue;
                 }
-                Err(e) => {
-                    tracing::warn!(error = %e, input, "feishu: adding the working reaction failed")
+                match self.api.add_reaction(&msg, &self.cfg.working).await {
+                    Ok(reaction_id) => {
+                        let value = serde_json::to_string(&Placed { msg, reaction_id })?;
+                        self.store
+                            .write(move |tx| {
+                                let now = tx.now();
+                                tx.execute(
+                                    "INSERT INTO kv(key, value_json, updated_at) VALUES (?1, ?2, ?3)
+                                     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json,
+                                                                    updated_at = excluded.updated_at",
+                                    params![format!("{KV_PREFIX}{input}"), value, now],
+                                )?;
+                                Ok::<_, StoreError>(())
+                            })
+                            .await?;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, input, "feishu: adding the working reaction failed")
+                    }
                 }
             }
         }
@@ -215,7 +221,8 @@ impl Reactor {
                     tracing::warn!(error = %e, "feishu: taking the working reaction off failed");
                 }
             }
-            if let Some(done) = &self.cfg.done
+            if add_enabled
+                && let Some(done) = &self.cfg.done
                 && let Err(e) = self.api.add_reaction(&placed.msg, done).await
             {
                 tracing::warn!(error = %e, "feishu: adding the done reaction failed");
@@ -246,6 +253,46 @@ pub fn spawn(
             }
             tokio::select! {
                 changed = seq.changed() => if changed.is_err() { return; },
+                () = tokio::time::sleep(TICK) => {}
+            }
+        }
+    })
+}
+
+/// Hot-reloading reaction loop driven by [`crate::boot::runtime_settings::RuntimeSettings`].
+/// When disabled at runtime, stops adding new working emojis while still clearing already-placed ones.
+pub fn spawn_with_settings(
+    store: Store,
+    api: Arc<dyn ReactionApi>,
+    mut rt_rx: tokio::sync::watch::Receiver<crate::boot::runtime_settings::RuntimeSettings>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let mut seq = store.subscribe_seq();
+    let initial_cfg = rt_rx
+        .borrow()
+        .feishu_ack_reaction
+        .clone()
+        .unwrap_or_default();
+    let mut r = Reactor::new(store, api, initial_cfg);
+    tokio::spawn(async move {
+        loop {
+            if *shutdown.borrow() {
+                return;
+            }
+            let live_cfg = rt_rx.borrow_and_update().feishu_ack_reaction.clone();
+            let enabled = if let Some(cfg) = live_cfg {
+                r.cfg = cfg;
+                true
+            } else {
+                false
+            };
+            if let Err(e) = r.pass_with_enabled(enabled).await {
+                tracing::warn!(error = %e, "feishu: reaction pass failed");
+            }
+            tokio::select! {
+                changed = seq.changed() => if changed.is_err() { return; },
+                res = rt_rx.changed() => if res.is_err() { return; },
+                _ = shutdown.changed() => return,
                 () = tokio::time::sleep(TICK) => {}
             }
         }

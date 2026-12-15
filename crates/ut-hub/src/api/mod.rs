@@ -277,6 +277,8 @@ struct Inner {
     feishu_state: std::sync::Mutex<String>,
     /// Serializes on-demand `Command::SourcesSync` runs so concurrent button clicks never pile up.
     sources_sync_lock: tokio::sync::Mutex<()>,
+    /// Live hot-reloading hub settings handle (attached by `Boot::start`, or lazily built for standalone tests).
+    runtime_settings: std::sync::RwLock<Option<Arc<crate::boot::runtime_settings::RuntimeSettingsHandle>>>,
 }
 
 impl std::fmt::Debug for Api {
@@ -351,6 +353,7 @@ impl ApiBuilder {
                 started_at: std::time::Instant::now(),
                 feishu_state: std::sync::Mutex::new("off".to_owned()),
                 sources_sync_lock: tokio::sync::Mutex::new(()),
+                runtime_settings: std::sync::RwLock::new(None),
             }),
         }
     }
@@ -524,6 +527,54 @@ impl Api {
 
     pub(crate) fn sources_sync_lock(&self) -> &tokio::sync::Mutex<()> {
         &self.inner.sources_sync_lock
+    }
+
+    pub fn attach_runtime_settings(
+        &self,
+        handle: Arc<crate::boot::runtime_settings::RuntimeSettingsHandle>,
+    ) {
+        let mut guard = self
+            .inner
+            .runtime_settings
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        *guard = Some(handle);
+    }
+
+    /// Returns the live runtime settings handle only if already attached (or initialized by a
+    /// `HubSettings` request), without eagerly reading disk defaults that might override `opts.active_tz`.
+    pub(crate) fn attached_runtime_settings(
+        &self,
+    ) -> Option<Arc<crate::boot::runtime_settings::RuntimeSettingsHandle>> {
+        self.inner
+            .runtime_settings
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn runtime_settings_handle(
+        &self,
+    ) -> Option<Arc<crate::boot::runtime_settings::RuntimeSettingsHandle>> {
+        if let Some(h) = self.attached_runtime_settings() {
+            return Some(h);
+        }
+        let home = self.inner.opts.resolved_home_dir()?;
+        let built = crate::boot::runtime_settings::RuntimeSettingsHandle::standalone(
+            home,
+            self.inner.store.clone(),
+            self.inner.lanes.clone(),
+            self.inner.roles.clone(),
+        )?;
+        let mut guard = self
+            .inner
+            .runtime_settings
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        if guard.is_none() {
+            *guard = Some(built);
+        }
+        guard.clone()
     }
 
     pub(crate) fn auth_failures(&self) -> &devices::FailureLimiter {

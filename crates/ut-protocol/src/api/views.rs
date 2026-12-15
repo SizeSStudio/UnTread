@@ -1467,3 +1467,262 @@ pub struct BrowserMcpStatusView {
     #[serde(default)]
     pub entries: Vec<BrowserMcpEntryView>,
 }
+
+// ---------------------------------------------------------------- 主端热生效运营设置
+
+/// 飞书本人观察者最近一次同步状态（不含密钥、令牌或消息原文）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FeishuObserverStatusView {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<TsMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ok_at: Option<TsMs>,
+    #[serde(default)]
+    pub fetched: u64,
+    #[serde(default)]
+    pub inserted: u64,
+    #[serde(default)]
+    pub enriched_chats: u64,
+    #[serde(default)]
+    pub uat_expired: bool,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// 近期观察到的飞书群/私聊候选项（用于一键静音/取消静音；UI 仅展示 `name`，不直接暴露内部 ID）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KnownFeishuChatView {
+    /// 静音匹配键（优先人类可读群名或稳定引用键）。
+    pub key: String,
+    /// 人类可读展示名。
+    pub name: String,
+    /// `group` | `p2p`。
+    #[serde(default)]
+    pub chat_type: String,
+    #[serde(default)]
+    pub muted: bool,
+}
+
+/// 飞书观察与互动设置（热生效；绝不含 AppSecret / lark_cli 路径 / feishu.domain / owner open_id）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FeishuSettingsView {
+    /// 主端已配置飞书且本机/宿主机可调用 `lark-cli`。
+    #[serde(default)]
+    pub observer_available: bool,
+    /// `channels.yaml` 是否处于 `shadow` 模式（演练模式不连长连接也不发消息）。
+    #[serde(default)]
+    pub shadow_mode: bool,
+    #[serde(default)]
+    pub observe_groups: bool,
+    #[serde(default)]
+    pub observe_dm: bool,
+    #[serde(default)]
+    pub mute_chats: Vec<String>,
+    #[serde(default)]
+    pub observer_interval_s: u64,
+    #[serde(default)]
+    pub stream_replies: bool,
+    #[serde(default)]
+    pub ack_reaction_enabled: bool,
+    #[serde(default)]
+    pub ack_emoji: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ack_done_emoji: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observer_status: Option<FeishuObserverStatusView>,
+    #[serde(default)]
+    pub known_chats: Vec<KnownFeishuChatView>,
+}
+
+/// 语义消息分拣（Triage）运行设置。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TriageSettingsView {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub interval_s: u64,
+    #[serde(default)]
+    pub batch: u32,
+}
+
+/// 单个邮箱数据源的可编辑运营参数（不含 CLI 路径与登录目录）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MailSourceSettingView {
+    pub id: String,
+    pub kind: String,
+    pub domain: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub interval_secs: u64,
+    #[serde(default)]
+    pub max_fetch: u32,
+}
+
+/// GitLab 仓库配置项（`host` 可空）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GitlabRepoView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    pub project: String,
+}
+
+/// Git 数据源可编辑运营参数（不含 `gh_bin` / `glab_bin` 可执行路径）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GitSourceSettingView {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub scan_local_projects: bool,
+    #[serde(default)]
+    pub interval_secs: u64,
+    #[serde(default)]
+    pub lookback_days: u32,
+    #[serde(default)]
+    pub github_repos: Vec<String>,
+    #[serde(default)]
+    pub gitlab_repos: Vec<GitlabRepoView>,
+}
+
+/// 单个只读外部插件的启停与节奏（绝不含 `command` 与 `env`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PluginSourceSettingView {
+    pub id: String,
+    pub domain: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub interval_secs: u64,
+}
+
+/// `sources.yaml` 的可编辑运营视图。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SourcesSettingsView {
+    #[serde(default)]
+    pub mail_enabled: bool,
+    #[serde(default)]
+    pub mail_interval_secs: u64,
+    #[serde(default)]
+    pub mail_accounts: Vec<MailSourceSettingView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitSourceSettingView>,
+    #[serde(default)]
+    pub plugins: Vec<PluginSourceSettingView>,
+}
+
+/// 全局定时任务（`jobs.yaml` + `timers` 运行态）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduledJobView {
+    pub name: String,
+    /// 人可读日程描述（如「每天 08:30」「每周一 09:00」）。
+    pub schedule_label: String,
+    /// `do` 字段对应的任务标识。
+    pub action: String,
+    pub lane: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_at: Option<TsMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<TsMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// `Query::HubSettings` / `WriteResult::HubSettings` 返回：主端全部可热生效运营设置（严格不含密钥与命令路径）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HubSettingsView {
+    /// 主端当前生效的 IANA 时区名（用于定时任务与分拣）。
+    #[serde(default)]
+    pub tz: String,
+    /// 若宿主机设置了 `UT_TZ` 环境变量会覆盖 `hub.yaml` 的 `tz`，界面需提示。
+    #[serde(default)]
+    pub tz_overridden_by_env: bool,
+    #[serde(default)]
+    pub feishu: FeishuSettingsView,
+    #[serde(default)]
+    pub triage: TriageSettingsView,
+    #[serde(default)]
+    pub sources: SourcesSettingsView,
+    #[serde(default)]
+    pub jobs: Vec<ScheduledJobView>,
+}
+
+/// 更新单个邮箱账号的增量补丁。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MailAccountPatch {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fetch: Option<u32>,
+}
+
+/// 更新 Git 数据源的增量补丁。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GitSourcePatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_local_projects: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookback_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_repos: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gitlab_repos: Option<Vec<GitlabRepoView>>,
+}
+
+/// 更新单个只读插件启停与节奏的增量补丁（不可修改命令或环境变量）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PluginSourcePatch {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_secs: Option<u64>,
+}
+
+/// `Command::HubSettingsUpdate` 载荷：所有字段可选，仅改动提供的项并热生效。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HubSettingsPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tz: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feishu_observe: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feishu_dm: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feishu_mute_chats: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feishu_observer_interval_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feishu_stream_replies: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feishu_ack_reaction_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feishu_ack_emoji: Option<String>,
+    /// `Some("DONE")` = 设定完成表情；`Some("")` = 清空完成表情；`None` = 不改。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feishu_ack_done_emoji: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage_interval_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage_batch: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail_interval_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mail_accounts: Vec<MailAccountPatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitSourcePatch>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<PluginSourcePatch>,
+}

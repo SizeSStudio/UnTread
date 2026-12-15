@@ -77,6 +77,65 @@ impl Job {
             }
         })
     }
+
+    /// Human-readable Chinese schedule summary for Settings UI.
+    pub fn schedule_label(&self) -> String {
+        match self.every {
+            Every::Day => format!("每天 {}", self.at),
+            Every::Week => {
+                let day = match self.weekday.unwrap_or(0) {
+                    0 => "周日",
+                    1 => "周一",
+                    2 => "周二",
+                    3 => "周三",
+                    4 => "周四",
+                    5 => "周五",
+                    6 => "周六",
+                    _ => "每周",
+                };
+                format!("每{day} {}", self.at)
+            }
+            Every::Month => format!("每月 {} 日 {}", self.day.unwrap_or(1), self.at),
+        }
+    }
+
+    /// Resolved target lane for this job.
+    pub fn target_lane(&self) -> String {
+        job_route(&self.what, self.lane.as_deref()).lane
+    }
+}
+
+/// Builds the exact `LaneEvent` used when firing a `jobs.yaml` entry on demand (`Command::JobRunNow`).
+pub fn build_job_event(name: &str, job: &Job, source_msg_id: String) -> LaneEvent {
+    let route = job_route(&job.what, job.lane.as_deref());
+    let text = route.text(
+        job.text
+            .clone()
+            .unwrap_or_else(|| format!("定时任务：{}", job.what)),
+    );
+    LaneEvent {
+        lane: LaneId(route.lane.clone()),
+        kind: InputKind::Timer,
+        source: "timer".into(),
+        source_msg_id,
+        origin: Origin {
+            kind: OriginKind::Job,
+            label: format!("定时·{name}"),
+        },
+        device: None,
+        payload: InputPayload {
+            text,
+            data: json!({
+                "id": format!("job:{name}"),
+                "do": job.what,
+                "route": route.kind,
+                "context": route.context,
+                "manual": true,
+            }),
+            ..InputPayload::default()
+        },
+        not_before: None,
+    }
 }
 
 /// Parses `jobs.yaml`. Missing or empty file = no jobs. Bad entries are reported and skipped, never fatal.

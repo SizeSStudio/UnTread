@@ -1289,10 +1289,21 @@ impl Triage {
     /// One pass: close answered events, triage up to `batch` pending messages (and let the model judge
     /// earlier reply / decide events the owner has answered since), close again.
     pub async fn run_once(&self) -> Result<TriageReport, TriageError> {
+        self.run_once_with_overrides(self.cfg.batch, self.cfg.tz_offset_min)
+            .await
+    }
+
+    /// Like [`Self::run_once`], using hot-reloaded `max_batch` and `tz_offset_min`.
+    pub async fn run_once_with_overrides(
+        &self,
+        max_batch: usize,
+        tz_offset_min: i32,
+    ) -> Result<TriageReport, TriageError> {
+        let max_batch = max_batch.max(1);
         let (limit, deferred, suspect_ids, suspect_cursor, split_mode, review_limit, bad_reviews) = {
             let st = self.state();
             (
-                st.size,
+                st.size.min(max_batch),
                 st.next_try.is_some_and(|t| Instant::now() < t),
                 st.suspects.keys().copied().collect::<Vec<i64>>(),
                 st.suspect_cursor,
@@ -1415,7 +1426,7 @@ impl Triage {
         };
         let answer = if needs_model {
             let role = self.roles.current().resolve(RoleName::Triage);
-            let prompt = build_prompt_full(&batch, &reviews, &projects, self.cfg.tz_offset_min);
+            let prompt = build_prompt_full(&batch, &reviews, &projects, tz_offset_min);
             let call = tokio::time::timeout(self.cfg.agent_timeout, self.agent.run(&role, &prompt));
             match call.await {
                 Ok(Ok(a)) => Some(a),
@@ -1459,7 +1470,7 @@ impl Triage {
             st.bad_output = 0;
             st.next_try = None;
             if batch.iter().any(|m| !m.msg.from_owner && !m.context_only) {
-                st.size = (st.size * 2).min(self.cfg.batch.max(1));
+                st.size = (st.size * 2).min(max_batch);
             }
             if !reviews.is_empty() && st.review_size < usize::MAX {
                 st.review_size = st.review_size.saturating_mul(2);

@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
@@ -56,12 +56,16 @@ pub struct StreamConfig {
 }
 
 /// `feishu.cardkit` in the hub config (milliseconds); missing fields keep the defaults.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StreamConfigFile {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub min_interval_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_interval_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_retries: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub final_deadline_ms: Option<u64>,
 }
 
