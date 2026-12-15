@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::Command;
 use ut_protocol::api::views::{ChannelKind, Identity};
 
@@ -23,6 +23,37 @@ use crate::outbox::transport::{AuthProblem, AuthState, OutboundMessage, SendErro
 use crate::sources::config::SourcesConfig;
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CLI_STREAM_BYTES: u64 = 256 * 1024;
+
+/// Returns `true` when dedicated bot Git credentials are configured in the hub environment, so
+/// `as: bot` comments can authenticate without using the owner's personal `gh` / `glab` login.
+pub fn has_bot_credentials(channel: ChannelKind) -> bool {
+    !bot_git_env(channel).is_empty()
+}
+
+fn bot_git_env(channel: ChannelKind) -> Vec<(String, String)> {
+    let pairs: &[(&str, &str)] = match channel {
+        ChannelKind::GithubComment => &[
+            ("UT_BOT_GH_TOKEN", "GH_TOKEN"),
+            ("UT_BOT_GH_CONFIG_DIR", "GH_CONFIG_DIR"),
+        ],
+        ChannelKind::GitlabComment => &[
+            ("UT_BOT_GITLAB_TOKEN", "GITLAB_TOKEN"),
+            ("UT_BOT_GLAB_CONFIG_DIR", "GLAB_CONFIG_DIR"),
+        ],
+        _ => &[],
+    };
+    let mut out = Vec::new();
+    for (src, dst) in pairs {
+        if let Ok(v) = std::env::var(src) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                out.push(((*dst).to_owned(), trimmed.to_owned()));
+            }
+        }
+    }
+    out
+}
 
 /// Parsed GitHub Issue or PR comment destination.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,10 +143,9 @@ pub fn parse_github_comment_target(
 
 /// Parses a GitLab comment target from `target_ref` and `meta.reply_to`.
 ///
-/// Accepts:
-/// - `target_ref = "host/group/project"` (or `"group/project"`, defaulting host to `gitlab.com`)
-///   + `reply_to = Some("issue#9" | "mr!2" | "#9" | "!2")`
-/// - `target_ref = "host/group/project#9"` or `"host/group/project!2"` (matching `reply_to` if set)
+/// Requires an explicit host (`host/group/project` or `https://host/group/project`) so dotless
+/// self-hosted hostnames are never misrouted to `gitlab.com` and dotted groups are never misread
+/// as hosts. Accepts `reply_to = Some("issue#9" | "mr!2" | "#9" | "!2")` or inline `#9` / `!2`.
 pub fn parse_gitlab_comment_target(
     target_ref: &str,
     reply_to: Option<&str>,
@@ -227,27 +257,23 @@ fn validate_github_repo_slug(repo: &str) -> Result<(), String> {
 }
 
 fn split_gitlab_host_and_project(raw: &str) -> Result<(String, String), String> {
-    let trimmed = raw
-        .trim()
+    let trimmed = raw.trim();
+    let without_scheme = trimmed
         .strip_prefix("https://")
-        .or_else(|| raw.trim().strip_prefix("http://"))
-        .unwrap_or(raw.trim())
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed)
         .trim_matches('/');
-    let parts: Vec<&str> = trimmed.split('/').collect();
-    if parts.len() < 2 {
-        return Err(format!("GitLab 目标路径无效：{raw}"));
+    let parts: Vec<&str> = without_scheme.split('/').collect();
+    // Always require an explicit host segment (`host/group/project...`) so dotless self-hosted
+    // hosts (e.g. `gitlab-internal/team/app`) never silently fall back to `gitlab.com` and dotted
+    // group names (`my.group/sub/proj`) are never misparsed as a hostname.
+    if parts.len() < 3 {
+        return Err(format!(
+            "GitLab 目标需包含显式主机名与项目路径（如 gitlab.com/group/project）：{raw}"
+        ));
     }
-    let first = parts[0];
-    let looks_like_host = first.contains('.') || first.contains(':');
-    let (host, proj_parts) = if looks_like_host {
-        if parts.len() < 3 {
-            return Err(format!("GitLab 目标缺少项目路径：{raw}"));
-        }
-        let h = crate::mcp::normalize_gitlab_host(Some(first))?;
-        (h, &parts[1..])
-    } else {
-        ("gitlab.com".to_owned(), &parts[..])
-    };
+    let host = crate::mcp::normalize_gitlab_host(Some(parts[0]))?;
+    let proj_parts = &parts[1..];
     if !(2..=12).contains(&proj_parts.len()) {
         return Err(format!("GitLab 项目路径层级非法：{raw}"));
     }
@@ -300,6 +326,9 @@ pub struct CliRequest {
     pub bin: String,
     pub args: Vec<String>,
     pub envs: Vec<(String, String)>,
+    /// When `true`, do not inherit the host's personal `GH_*` / `GITHUB_*` / `GITLAB_*` / `GLAB_*`
+    /// auth variables (used when dedicated bot credentials are supplied in `envs`).
+    pub clear_owner_git_env: bool,
     pub stdin_json: String,
     pub timeout: Duration,
 }
@@ -332,7 +361,7 @@ impl GitCliRunner for SystemGitCliRunner {
             let mut cmd = Command::new(&req.bin);
             cmd.args(&req.args);
             cmd.env_clear();
-            for key in [
+            let base_keys: &[&str] = &[
                 "PATH",
                 "HOME",
                 "USER",
@@ -340,6 +369,14 @@ impl GitCliRunner for SystemGitCliRunner {
                 "LC_ALL",
                 "TMPDIR",
                 "XDG_CONFIG_HOME",
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "NO_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "no_proxy",
+            ];
+            let owner_git_keys: &[&str] = &[
                 "GH_TOKEN",
                 "GITHUB_TOKEN",
                 "GH_HOST",
@@ -347,15 +384,17 @@ impl GitCliRunner for SystemGitCliRunner {
                 "GITLAB_TOKEN",
                 "GITLAB_HOST",
                 "GLAB_CONFIG_DIR",
-                "HTTP_PROXY",
-                "HTTPS_PROXY",
-                "NO_PROXY",
-                "http_proxy",
-                "https_proxy",
-                "no_proxy",
-            ] {
+            ];
+            for key in base_keys {
                 if let Ok(v) = std::env::var(key) {
                     cmd.env(key, v);
+                }
+            }
+            if !req.clear_owner_git_env {
+                for key in owner_git_keys {
+                    if let Ok(v) = std::env::var(key) {
+                        cmd.env(key, v);
+                    }
                 }
             }
             for (k, v) in &req.envs {
@@ -374,23 +413,59 @@ impl GitCliRunner for SystemGitCliRunner {
                 Err(e) => return Err(CliExecError::Io(e.to_string())),
             };
 
-            if let Some(mut stdin) = child.stdin.take() {
-                if let Err(e) = stdin.write_all(req.stdin_json.as_bytes()).await {
-                    return Err(CliExecError::Io(format!("write stdin: {e}")));
-                }
-                drop(stdin);
-            }
+            let stdin_opt = child.stdin.take();
+            let stdout_opt = child.stdout.take();
+            let stderr_opt = child.stderr.take();
+            let stdin_bytes = req.stdin_json.into_bytes();
 
-            let out = tokio::time::timeout(req.timeout, child.wait_with_output())
+            let io_fut = async move {
+                let write_fut = async {
+                    if let Some(mut stdin) = stdin_opt {
+                        // Ignore BrokenPipe so an early exit (e.g. missing auth) still surfaces
+                        // stderr and exit status instead of masking it as an I/O error.
+                        if let Err(e) = stdin.write_all(&stdin_bytes).await
+                            && e.kind() != std::io::ErrorKind::BrokenPipe
+                        {
+                            return Err(CliExecError::Io(format!("write stdin: {e}")));
+                        }
+                        let _ = stdin.shutdown().await;
+                    }
+                    Ok(())
+                };
+                let read_out = async {
+                    let mut buf = Vec::new();
+                    if let Some(out) = stdout_opt {
+                        let _ = out.take(MAX_CLI_STREAM_BYTES).read_to_end(&mut buf).await;
+                    }
+                    buf
+                };
+                let read_err = async {
+                    let mut buf = Vec::new();
+                    if let Some(err) = stderr_opt {
+                        let _ = err.take(MAX_CLI_STREAM_BYTES).read_to_end(&mut buf).await;
+                    }
+                    buf
+                };
+                let (w_res, stdout, stderr) = tokio::join!(write_fut, read_out, read_err);
+                let status = child
+                    .wait()
+                    .await
+                    .map_err(|e| CliExecError::Io(e.to_string()))?;
+                if let Err(e) = w_res
+                    && status.success()
+                {
+                    return Err(e);
+                }
+                Ok(CliOutput {
+                    exit_code: status.code(),
+                    stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                })
+            };
+
+            tokio::time::timeout(req.timeout, io_fut)
                 .await
                 .map_err(|_| CliExecError::Timeout)?
-                .map_err(|e| CliExecError::Io(e.to_string()))?;
-
-            Ok(CliOutput {
-                exit_code: out.status.code(),
-                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            })
         })
     }
 }
@@ -434,6 +509,12 @@ impl GitCommentTransport {
     fn build_request(&self, msg: &OutboundMessage) -> Result<(CliRequest, String), SendError> {
         let (gh_bin, glab_bin) = self.resolve_bins();
         let stdin_json = json!({ "body": msg.body }).to_string();
+        let bot_envs = if msg.identity == Identity::Bot {
+            bot_git_env(msg.channel)
+        } else {
+            Vec::new()
+        };
+        let clear_owner_git_env = msg.identity == Identity::Bot && !bot_envs.is_empty();
         match msg.channel {
             ChannelKind::GithubComment => {
                 let target =
@@ -450,7 +531,8 @@ impl GitCommentTransport {
                         "--input".into(),
                         "-".into(),
                     ],
-                    envs: Vec::new(),
+                    envs: bot_envs,
+                    clear_owner_git_env,
                     stdin_json,
                     timeout: self.timeout,
                 };
@@ -468,6 +550,8 @@ impl GitCommentTransport {
                     target.kind.api_segment(),
                     target.iid
                 );
+                let mut envs = bot_envs;
+                envs.push(("GITLAB_HOST".into(), target.host.clone()));
                 let req = CliRequest {
                     bin: glab_bin,
                     args: vec![
@@ -480,7 +564,8 @@ impl GitCommentTransport {
                         "--input".into(),
                         "-".into(),
                     ],
-                    envs: vec![("GITLAB_HOST".into(), target.host.clone())],
+                    envs,
+                    clear_owner_git_env,
                     stdin_json,
                     timeout: self.timeout,
                 };
@@ -508,45 +593,111 @@ impl GitCommentTransport {
             CliExecError::Timeout => {
                 SendError::Unknown("git comment command timed out before replying".into())
             }
-            CliExecError::Io(e) => SendError::Transient(self.redactor.redact(&e)),
+            CliExecError::Io(e) => SendError::Unknown(self.redactor.redact(&e)),
         }
     }
 
     fn map_nonzero_output(&self, out: &CliOutput) -> SendError {
         let combined = format!("{} {}", out.stderr, out.stdout);
         let redacted = self.redactor.redact(combined.trim());
-        let lower = combined.to_ascii_lowercase();
-        if lower.contains("401")
-            || lower.contains("unauthorized")
-            || lower.contains("not logged")
-            || lower.contains("authentication")
-            || lower.contains("gh auth login")
-            || lower.contains("glab auth login")
-            || lower.contains("token expired")
-            || lower.contains("invalid_token")
-            || lower.contains("no token")
+        let status = extract_http_status(&out.stderr).or_else(|| extract_http_status(&out.stdout));
+        let lower_err = out.stderr.to_ascii_lowercase();
+        let lower_all = combined.to_ascii_lowercase();
+
+        // 1. Auth failures: explicit HTTP 401 or unambiguous CLI auth prompts.
+        if status == Some(401)
+            || lower_err.contains("not logged into")
+            || lower_err.contains("gh auth login")
+            || lower_err.contains("glab auth login")
+            || lower_err.contains("token has expired")
+            || lower_err.contains("invalid_token")
+            || lower_err.contains("no token found")
+            || lower_all.contains("requires authentication")
+            || lower_all.contains("bad credentials")
         {
             return SendError::Auth {
                 problem: AuthProblem::GitAuthExpired,
                 detail: redacted,
             };
         }
-        if lower.contains("429")
-            || lower.contains("rate limit")
-            || lower.contains("500")
-            || lower.contains("502")
-            || lower.contains("503")
-            || lower.contains("504")
-            || lower.contains("timed out")
-            || lower.contains("connection refused")
-            || lower.contains("connection reset")
-            || lower.contains("temporary failure")
-            || lower.contains("eof")
+
+        // 2. Provably pre-send failures: safe to retry without risking duplicate public comments.
+        if status == Some(429)
+            || lower_err.contains("could not resolve host")
+            || lower_err.contains("no such host")
+            || lower_err.contains("temporary failure in name resolution")
+            || lower_err.contains("connection refused")
+            || lower_err.contains("network is unreachable")
+            || lower_err.contains("no route to host")
+            || lower_all.contains("rate limit exceeded")
+            || lower_all.contains("too many requests")
         {
             return SendError::Transient(redacted);
         }
+
+        // 3. Maybe-sent failures (5xx, timeout, connection reset, unexpected EOF): since neither
+        // `gh api` nor `glab api` carries an idempotency key, mark Unknown so the sender never
+        // duplicates a public comment.
+        if status.is_some_and(|c| (500..=599).contains(&c))
+            || lower_err.contains("timed out")
+            || lower_err.contains("i/o timeout")
+            || lower_err.contains("connection reset")
+            || lower_err.contains("unexpected eof")
+            || lower_err.contains("broken pipe")
+        {
+            return SendError::Unknown(redacted);
+        }
+
         SendError::Permanent(redacted)
     }
+}
+
+/// Extracts an explicit HTTP status code from CLI error/JSON output without falsely matching
+/// numeric path segments or issue/MR numbers in echoed URLs.
+fn extract_http_status(text: &str) -> Option<u16> {
+    if let Ok(v) = serde_json::from_str::<Value>(text.trim()) {
+        for key in ["status", "http_status", "status_code"] {
+            if let Some(n) = v.get(key).and_then(Value::as_u64)
+                && (100..=599).contains(&n)
+            {
+                return Some(n as u16);
+            }
+            if let Some(s) = v.get(key).and_then(Value::as_str)
+                && let Ok(n) = s.trim().parse::<u16>()
+                && (100..=599).contains(&n)
+            {
+                return Some(n);
+            }
+        }
+    }
+    let bytes = text.as_bytes();
+    for (i, _) in text.match_indices("HTTP") {
+        let rest = &text[i + 4..];
+        let after = if let Some(r) = rest.strip_prefix('/') {
+            // `HTTP/1.1 404` or `HTTP/2 502`
+            let mut it = r.split_whitespace();
+            let _ver = it.next();
+            it.next()
+        } else if rest.starts_with(' ') {
+            // `(HTTP 404)` or `HTTP 401:`
+            rest.split_whitespace().next()
+        } else {
+            None
+        };
+        if let Some(tok) = after {
+            let digits: String = tok.chars().take_while(char::is_ascii_digit).collect();
+            if digits.len() == 3
+                && let Ok(code) = digits.parse::<u16>()
+                && (100..=599).contains(&code)
+            {
+                let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                if before_ok {
+                    return Some(code);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn extract_comment_ref(prefix: &str, stdout: &str, idem_key: &str) -> String {
@@ -700,7 +851,7 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_gitlab_comment_target("team/app#3", None).unwrap(),
+            parse_gitlab_comment_target("gitlab.com/team/app#3", None).unwrap(),
             GitlabCommentTarget {
                 host: "gitlab.com".into(),
                 project: "team/app".into(),
@@ -708,8 +859,30 @@ mod tests {
                 iid: 3
             }
         );
-        assert!(parse_gitlab_comment_target("team/app", Some("bad-ref")).is_err());
-        assert!(parse_gitlab_comment_target("team/../app", Some("issue#1")).is_err());
+        // Dotless self-hosted GitLab host is preserved, never misrouted to gitlab.com.
+        assert_eq!(
+            parse_gitlab_comment_target("gitlab-internal/team/app", Some("mr!5")).unwrap(),
+            GitlabCommentTarget {
+                host: "gitlab-internal".into(),
+                project: "team/app".into(),
+                kind: GitlabTargetKind::MergeRequest,
+                iid: 5
+            }
+        );
+        // Dotted group under explicit host is never misparsed as a host.
+        assert_eq!(
+            parse_gitlab_comment_target("https://gitlab.com/my.group/sub/proj#9", None).unwrap(),
+            GitlabCommentTarget {
+                host: "gitlab.com".into(),
+                project: "my.group/sub/proj".into(),
+                kind: GitlabTargetKind::Issue,
+                iid: 9
+            }
+        );
+        // Hostless 2-segment GitLab targets are refused to prevent accidental routing to gitlab.com.
+        assert!(parse_gitlab_comment_target("team/app#3", None).is_err());
+        assert!(parse_gitlab_comment_target("gitlab.com/team/app", Some("bad-ref")).is_err());
+        assert!(parse_gitlab_comment_target("gitlab.com/team/../app", Some("issue#1")).is_err());
     }
 
     #[tokio::test]
@@ -778,7 +951,7 @@ mod tests {
             missing
                 .send(&msg(
                     ChannelKind::GitlabComment,
-                    "team/app",
+                    "gitlab.com/team/app",
                     Some("issue#1"),
                     "hi"
                 ))
@@ -791,7 +964,7 @@ mod tests {
 
         let unauth = GitCommentTransport::with_runner(
             dir.path().to_path_buf(),
-            FakeRunner::err_out("HTTP 401: Unauthorized; run `gh auth login`"),
+            FakeRunner::err_out("gh: Unauthorized (HTTP 401); run `gh auth login`"),
         );
         assert!(matches!(
             unauth
@@ -808,9 +981,45 @@ mod tests {
             })
         ));
 
+        // 404 echoing a URL containing `401` / `1500` / `thereof` must stay Permanent, NOT Auth/Transient.
+        let tricky_404 = GitCommentTransport::with_runner(
+            dir.path().to_path_buf(),
+            FakeRunner::err_out(
+                "glab: GET projects/grp%2Fapi-401/issues/1500/notes: Not Found (HTTP 404) thereof",
+            ),
+        );
+        assert!(matches!(
+            tricky_404
+                .send(&msg(
+                    ChannelKind::GithubComment,
+                    "demo-org/harbor",
+                    Some("issue#1"),
+                    "hi"
+                ))
+                .await,
+            Err(SendError::Permanent(_))
+        ));
+
+        // 502 / timeout / connection reset are maybe-sent -> Unknown (never retried blindly).
+        let gateway_502 = GitCommentTransport::with_runner(
+            dir.path().to_path_buf(),
+            FakeRunner::err_out("gh: Bad Gateway (HTTP 502)"),
+        );
+        assert!(matches!(
+            gateway_502
+                .send(&msg(
+                    ChannelKind::GithubComment,
+                    "demo-org/harbor",
+                    Some("issue#1"),
+                    "hi"
+                ))
+                .await,
+            Err(SendError::Unknown(_))
+        ));
+
         let rate_limited = GitCommentTransport::with_runner(
             dir.path().to_path_buf(),
-            FakeRunner::err_out("HTTP 429 rate limit exceeded"),
+            FakeRunner::err_out("gh: rate limit exceeded (HTTP 429)"),
         );
         assert!(matches!(
             rate_limited

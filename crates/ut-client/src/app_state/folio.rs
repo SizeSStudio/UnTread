@@ -411,13 +411,13 @@ impl DesktopAppState {
                 self.apply_hub_settings_reply(*view);
             }
             (Query::ProjectViewContent { .. }, QueryResult::ProjectViewContent(view)) => {
-                self.project_view_loading = false;
-                self.project_view_error = None;
                 if matches!(
                     &self.inspector,
                     Some(InspectorState::ProjectView { project_id, view_id })
                         if *project_id == view.project_id && *view_id == view.view_id
                 ) {
+                    self.project_view_loading = false;
+                    self.project_view_error = None;
                     self.project_view_content = Some(view);
                 }
             }

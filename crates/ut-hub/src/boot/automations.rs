@@ -506,11 +506,19 @@ impl AutomationRunner {
         append_log(&log_path, &spec.title, &outcome);
 
         let (ok, mut summary, notable_event) = summarize_outcome(&spec.title, &outcome, timeout_secs);
-        let parsed_drafts = if ok {
-            read_and_cleanup_drafts_file(&drafts_path)
-        } else {
-            let _ = fs::remove_file(&drafts_path);
-            Ok(Vec::new())
+        let parsed_drafts = {
+            let path = drafts_path.clone();
+            if ok {
+                tokio::task::spawn_blocking(move || read_and_cleanup_drafts_file(&path))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("读取草稿任务异常：{e}")))
+            } else {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = fs::remove_file(&path);
+                })
+                .await;
+                Ok(Vec::new())
+            }
         };
         let (draft_entries, draft_parse_err) = match parsed_drafts {
             Ok(v) => (v, None),
@@ -589,12 +597,31 @@ impl AutomationRunner {
             })
             .await;
 
-        if let Ok(report) = ingested
-            && report.queued > 0
-            && let Some(outbox) = &self.outbox
-        {
-            outbox.cards_changed();
-            outbox.kick_sender();
+        match ingested {
+            Ok(report) => {
+                if !report.rejected.is_empty() {
+                    tracing::warn!(
+                        project = %project_id.0,
+                        automation = %automation_id,
+                        rejected = ?report.rejected,
+                        "automation script outbox drafts rejected"
+                    );
+                }
+                if report.queued > 0
+                    && let Some(outbox) = &self.outbox
+                {
+                    outbox.cards_changed();
+                    outbox.kick_sender();
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    project = %project_id.0,
+                    automation = %automation_id,
+                    error = %e,
+                    "failed to persist automation completion state"
+                );
+            }
         }
     }
 
@@ -712,22 +739,23 @@ fn resolve_cwd(root_path: &str, cwd: Option<&str>) -> PathBuf {
 fn read_and_cleanup_drafts_file(
     path: &Path,
 ) -> Result<Vec<crate::outbox::ScriptDraftEntry>, String> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("读取草稿文件失败：{e}")),
-    };
-    if !meta.file_type().is_file() {
-        let _ = fs::remove_file(path);
-        return Err("草稿文件不是常规文件（禁止符号链接）".into());
-    }
-    if meta.len() > MAX_DRAFTS_FILE_BYTES {
-        let _ = fs::remove_file(path);
-        return Err("草稿文件超过 1 MiB 上限".into());
-    }
-    let raw = fs::read_to_string(path).map_err(|e| format!("读取草稿文件失败：{e}"));
+    let read = crate::boot::private_file::read_regular_bounded(path, MAX_DRAFTS_FILE_BYTES);
     let _ = fs::remove_file(path);
-    crate::outbox::parse_script_drafts(&raw?)
+    match read {
+        Ok(None) => Ok(Vec::new()),
+        Ok(Some(file)) => {
+            let raw = String::from_utf8(file.bytes)
+                .map_err(|_| "草稿文件不是有效的 UTF-8 文本".to_owned())?;
+            crate::outbox::parse_script_drafts(&raw)
+        }
+        Err(crate::boot::private_file::FileError::NotAFile { .. }) => {
+            Err("草稿文件不是常规文件（禁止符号链接或管道）".into())
+        }
+        Err(crate::boot::private_file::FileError::TooLarge { .. }) => {
+            Err("草稿文件超过 1 MiB 上限".into())
+        }
+        Err(e) => Err(format!("读取草稿文件失败：{e}")),
+    }
 }
 
 async fn run_shell_command(

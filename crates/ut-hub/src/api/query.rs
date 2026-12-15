@@ -924,8 +924,25 @@ fn run(
     })
 }
 
-const MAX_PROJECT_VIEW_HTML_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_PROJECT_VIEW_HTML_BYTES: u64 = 4 * 1024 * 1024;
 const PROJECT_VIEW_HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+
+static LOOPBACK_HEALTH_CLIENT: std::sync::LazyLock<Result<reqwest::Client, String>> =
+    std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .resolve(
+                "localhost",
+                std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+                    std::net::Ipv4Addr::LOCALHOST,
+                    0,
+                )),
+            )
+            .timeout(PROJECT_VIEW_HEALTH_TIMEOUT)
+            .build()
+            .map_err(|e| e.to_string())
+    });
 
 async fn project_view_content_reply(api: &Api, project: &ProjectId, view_id: &str) -> Reply {
     let pid = project.0.clone();
@@ -986,28 +1003,49 @@ async fn project_view_content_reply(api: &Api, project: &ProjectId, view_id: &st
                 "视图文件超出项目根目录边界（已拦截符号链接逃逸）",
             )));
         }
-        let meta = std::fs::metadata(&canonical)
-            .map_err(|e| Box::new(api_error(ErrorCode::NotFound, format!("无法读取视图文件：{e}"))))?;
-        if !meta.is_file() {
-            return Err(Box::new(api_error(ErrorCode::BadRequest, "视图路径不是常规文件")));
-        }
-        if meta.len() > MAX_PROJECT_VIEW_HTML_BYTES {
+        let canon_ext = canonical
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase);
+        if !matches!(canon_ext.as_deref(), Some("html" | "htm")) {
             return Err(Box::new(api_error(
-                ErrorCode::BadRequest,
-                "视图 HTML 超过 10 MiB 限制，请改用系统浏览器打开",
+                ErrorCode::Forbidden,
+                "视图目标文件必须为 .html 或 .htm",
             )));
         }
-        let bytes = std::fs::read(&canonical)
-            .map_err(|e| Box::new(api_error(ErrorCode::Unavailable, format!("读取视图失败：{e}"))))?;
-        let html = String::from_utf8(bytes)
+        let file =
+            match crate::boot::private_file::read_regular_bounded(&canonical, MAX_PROJECT_VIEW_HTML_BYTES) {
+                Ok(Some(v)) => v,
+                Ok(None) => {
+                    return Err(Box::new(api_error(
+                        ErrorCode::NotFound,
+                        format!("视图文件尚未生成或不存在：{rel_path}"),
+                    )));
+                }
+                Err(crate::boot::private_file::FileError::NotAFile { .. }) => {
+                    return Err(Box::new(api_error(
+                        ErrorCode::BadRequest,
+                        "视图路径不是常规文件（禁止符号链接或管道）",
+                    )));
+                }
+                Err(crate::boot::private_file::FileError::TooLarge { .. }) => {
+                    return Err(Box::new(api_error(
+                        ErrorCode::BadRequest,
+                        "视图 HTML 超过 4 MiB 限制，请改用系统浏览器打开",
+                    )));
+                }
+                Err(e) => {
+                    return Err(Box::new(api_error(
+                        ErrorCode::Unavailable,
+                        format!("读取视图失败：{e}"),
+                    )));
+                }
+            };
+        let mtime_ms = file.mtime_ms;
+        let html = String::from_utf8(file.bytes)
             .map_err(|_| Box::new(api_error(ErrorCode::BadRequest, "视图文件不是有效的 UTF-8 文本")))?;
         use sha2::{Digest as _, Sha256};
         let sha256 = hex::encode(Sha256::digest(html.as_bytes()));
-        let mtime_ms = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64);
         Ok(ProjectViewContentView {
             project_id,
             view_id: view_id_owned,
@@ -1072,21 +1110,24 @@ async fn project_view_health_reply(api: &Api, project: &ProjectId, view_id: &str
         if let Err(reason) = crate::config::project::validate_loopback_health_path(hp) {
             return Reply::Error(api_error(ErrorCode::Forbidden, reason));
         }
-        if let Ok(joined) = probe_url.join(hp) {
-            // Re-check host & scheme after join so path cannot escape loopback.
-            if crate::config::project::validate_loopback_view_url(joined.as_str()).is_ok() {
-                probe_url = joined;
+        let joined = match probe_url.join(hp) {
+            Ok(u) => u,
+            Err(e) => {
+                return Reply::Error(api_error(
+                    ErrorCode::Forbidden,
+                    format!("health_path 拼接无效：{e}"),
+                ));
             }
+        };
+        // Re-check host & scheme after join; fail closed if it ever escapes loopback.
+        if let Err(reason) = crate::config::project::validate_loopback_view_url(joined.as_str()) {
+            return Reply::Error(api_error(ErrorCode::Forbidden, reason));
         }
+        probe_url = joined;
     }
 
     let checked_at = crate::store::now_ms();
-    let client = match reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .timeout(PROJECT_VIEW_HEALTH_TIMEOUT)
-        .build()
-    {
+    let client = match LOOPBACK_HEALTH_CLIENT.as_ref() {
         Ok(c) => c,
         Err(e) => {
             return Reply::Ok {

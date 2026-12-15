@@ -99,6 +99,18 @@ views:
     refresh_action: nonexistent_action
 "#;
     assert!(parse_project(bad_action_ref).is_err());
+
+    // Malicious health_path containing backslash, query, fragment, or traversal must be refused.
+    for bad_hp in ["/\\evil.com/x", "/api?token=1", "/api#frag", "/../secret"] {
+        let yaml = format!(
+            "version: 1\nname: Demo\nviews:\n  - {{ id: v1, title: 本地台, kind: loopback_app, url: \"http://127.0.0.1:8080\", health_path: {hp} }}\n",
+            hp = serde_json::to_string(bad_hp).unwrap()
+        );
+        assert!(
+            parse_project(&yaml).is_err(),
+            "health_path `{bad_hp}` must be rejected"
+        );
+    }
 }
 
 #[tokio::test]
@@ -194,4 +206,111 @@ outbound:
     assert_eq!(confirm_required, 1, "owner draft must require approval");
     assert_eq!(status, "queued_unsent");
     assert!(has_approval);
+}
+
+#[tokio::test]
+async fn script_drafts_refuse_stale_bot_confirmation_and_uncredentialed_git_auto_send() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let proj_root = dir.path().join("proj");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&proj_root).unwrap();
+
+    let script = r#"cat <<'EOF' > "$UT_OUTBOX_DRAFTS_FILE"
+{"outbound_id":"bot_chat","body":"定时汇报","idem_key":"chat-1"}
+{"outbound_id":"bot_gl","body":"自动评论","reply_to":"mr!9","idem_key":"gl-1"}
+EOF"#;
+
+    let yaml = format!(
+        r#"
+version: 1
+name: 安全边界测试仓
+sources:
+  - kind: gitlab
+    id: gl
+    host: gitlab-internal
+    project: team/app
+automations:
+  - id: emit_bot
+    title: 生成机器人草稿
+    every: 30m
+    command: {script_json}
+outbound:
+  - as: bot
+    id: bot_chat
+    confirm: false
+    channel: {{ kind: feishu_chat, chat: 研发群 }}
+  - as: bot
+    id: bot_gl
+    confirm: false
+    channel: {{ kind: gitlab_comment, source: gl }}
+"#,
+        script_json = serde_json::to_string(script).unwrap()
+    );
+    let parsed = parse_project(&yaml).unwrap();
+    let cfg_json = serde_json::to_string(&parsed.file).unwrap();
+
+    let store = Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap();
+    store
+        .write({
+            let root = proj_root.to_string_lossy().into_owned();
+            let cfg = cfg_json.clone();
+            move |tx| -> Result<(), ut_hub::store::StoreError> {
+                tx.execute(
+                    "INSERT INTO projects(id, slug, name, root_path, config_json, default_role, created_at, updated_at)
+                     VALUES ('pj_sec', 'sec', '安全边界测试仓', ?1, ?2, 'main', 1765000000000, 1765000000000)",
+                    params![root, cfg],
+                )?;
+                tx.execute(
+                    "INSERT INTO project_bindings(project_id, kind, display, ref, resolved_at)
+                     VALUES ('pj_sec', 'chat', '研发群', 'oc_fake_sec_chat_01', 1765000000000)",
+                    [],
+                )?;
+                // Seed a STALE confirmation hash (from before a retarget): must NOT allow auto-send!
+                tx.execute(
+                    "INSERT INTO kv(key, value_json, updated_at)
+                     VALUES ('outbound_confirmed:pj_sec:bot_chat', '{\"spec_hash\":\"stale_hash_from_old_target\"}', 1765000000000)",
+                    [],
+                )?;
+                // Even if a stale or forged confirmation existed for `bot_gl`, missing bot git
+                // credentials MUST still require owner approval.
+                tx.execute(
+                    "INSERT INTO kv(key, value_json, updated_at)
+                     VALUES ('outbound_confirmed:pj_sec:bot_gl', '{\"spec_hash\":\"stale\"}', 1765000000000)",
+                    [],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+    let outbox = Outbox::new(store.clone());
+    let runner = Arc::new(AutomationRunner::new(store.clone(), home.clone()).with_outbox(outbox));
+    runner
+        .execute(ProjectId("pj_sec".into()), "emit_bot".into())
+        .await;
+
+    let rows: Vec<(String, String, i64, bool)> = store
+        .read(|c| -> Result<_, ut_hub::store::StoreError> {
+            let mut stmt = c.prepare(
+                "SELECT outbound_id, target_ref, confirm_required, approval_id IS NOT NULL
+                 FROM outbox ORDER BY outbound_id",
+            )?;
+            let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            Ok(mapped.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2, "both drafts must be queued behind approvals: {rows:?}");
+    assert_eq!(rows[0].0, "bot_chat");
+    assert_eq!(rows[0].2, 1, "stale spec_hash MUST require approval");
+    assert!(rows[0].3);
+    assert_eq!(rows[1].0, "bot_gl");
+    assert_eq!(
+        rows[1].1, "gitlab-internal/team/app",
+        "dotless self-hosted GitLab host must be preserved"
+    );
+    assert_eq!(rows[1].2, 1, "uncredentialed bot git comment MUST require approval");
+    assert!(rows[1].3);
 }

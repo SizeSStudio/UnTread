@@ -555,6 +555,19 @@ impl DesktopAppState {
             self.push_toast("本机已解除配对，请重新配对后再操作", ToastTone::Danger);
             return false;
         }
+        let Some(ob) = self.session.store.outbox.get(&id) else {
+            return false;
+        };
+        if !matches!(
+            ob.status,
+            OutboxStatus::QueuedUnsent
+                | OutboxStatus::Approved
+                | OutboxStatus::Failed
+                | OutboxStatus::AwaitingAuth
+        ) {
+            self.push_toast("当前发件箱状态不可恢复历史版本", ToastTone::Danger);
+            return false;
+        }
         let Some(base_version) = self.outbox_rendered_version(&id) else {
             return false;
         };

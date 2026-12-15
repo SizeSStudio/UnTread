@@ -259,6 +259,12 @@ pub(super) async fn handle(
                     let id: String = tx.query_row("SELECT id FROM projects WHERE root_path = ?1 AND archived_at IS NULL", [&p.root_path], |r| r.get(0))?;
                     // The file's Feishu chats become the project's chat bindings.
                     crate::config::bindings::sync_project(tx, &id)?;
+                    // Reconcile stored outbound confirmations so retargeted/tightened entries
+                    // immediately invalidate stale `outbound_confirmed:*` rows and glance cards.
+                    let _ = crate::mcp::reconcile_outbound_confirmations(
+                        tx,
+                        &ut_protocol::api::types::ProjectId(id.clone()),
+                    )?;
                     tx.emit(EntityKind::Project, &id, ChangeOp::Upsert)?;
                 }
                 Ok::<_, StoreError>(())

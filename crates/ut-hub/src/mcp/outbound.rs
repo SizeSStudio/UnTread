@@ -333,6 +333,50 @@ pub(crate) fn resolve_target(
     })
 }
 
+/// Resolved outbound entry for deterministic script automation drafts (Issue #464).
+///
+/// Reuses [`load_entry`] and [`confirmed_spec_hash`] so script drafts obey the exact same
+/// `spec_hash` relaxation lock as MCP `untread.send` (a retargeted repo/host/binding immediately
+/// invalidates prior confirmation).
+#[derive(Debug, Clone)]
+pub(crate) struct ScriptOutboundResolved {
+    pub identity: Identity,
+    pub channel: ChannelKind,
+    pub target_ref: String,
+    pub confirm_required: bool,
+}
+
+/// Resolves a declared `outbound` entry for a script automation draft.
+pub(crate) fn resolve_script_outbound(
+    conn: &Connection,
+    project_id: &ProjectId,
+    file: &ProjectFile,
+    spec: &OutboundSpec,
+) -> Result<ScriptOutboundResolved, String> {
+    let entry = load_entry(conn, project_id, file, spec).map_err(ResolveError::into_message)?;
+    let outbound_id = outbound_spec_id(spec);
+    let confirmed_ok = !entry.file_confirm
+        && confirmed_spec_hash(conn, project_id, outbound_id)?.as_deref() == Some(&entry.hash);
+    // Security bottom line:
+    // - Owner sends ALWAYS require approval.
+    // - Bot git comments require approval unless a dedicated bot git credential is configured
+    //   (prevents auto-posting under the owner's personal `gh`/`glab` login).
+    let git_missing_bot_creds = entry.identity == Identity::Bot
+        && matches!(
+            entry.channel,
+            ChannelKind::GithubComment | ChannelKind::GitlabComment
+        )
+        && !crate::outbox::git_comment::has_bot_credentials(entry.channel);
+    let confirm_required =
+        entry.identity == Identity::Owner || !confirmed_ok || git_missing_bot_creds;
+    Ok(ScriptOutboundResolved {
+        identity: entry.identity,
+        channel: entry.channel,
+        target_ref: entry.dest.target_ref,
+        confirm_required,
+    })
+}
+
 /// `kv` key holding the owner's confirmation of one bot outbound entry (※ N2). Only the approval
 /// handler writes it, through [`confirm_outbound`]; no agent tool reaches `kv`.
 fn confirm_key(project_id: &ProjectId, outbound_id: &OutboundId) -> String {

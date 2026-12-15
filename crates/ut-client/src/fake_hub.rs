@@ -3422,6 +3422,18 @@ impl FakeHub {
                 let Some(ob) = self.outbox.get(&outbox).cloned() else {
                     return Err(api_err(ErrorCode::NotFound, "找不到该发件箱草稿"));
                 };
+                if !matches!(
+                    ob.status,
+                    OutboxStatus::QueuedUnsent
+                        | OutboxStatus::Approved
+                        | OutboxStatus::Failed
+                        | OutboxStatus::AwaitingAuth
+                ) {
+                    return Err(api_err(
+                        ErrorCode::BadRequest,
+                        format!("当前状态（{:?}）不可恢复历史版本", ob.status),
+                    ));
+                }
                 if ob.draft_version != draft_version {
                     return Err(Box::new(ApiError {
                         code: ErrorCode::Conflict,
@@ -3439,7 +3451,7 @@ impl FakeHub {
                     .cloned()
                 else {
                     return Err(api_err(
-                        ErrorCode::NotFound,
+                        ErrorCode::BadRequest,
                         format!("找不到历史版本 v{restore_version}"),
                     ));
                 };
