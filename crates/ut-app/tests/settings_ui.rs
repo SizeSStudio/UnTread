@@ -209,9 +209,11 @@ fn preferences_switch_live_persist_and_restore_defaults() -> Result<(), String> 
     assert!(saved.contains("\"theme_mode\": \"dark\""), "{saved}");
     assert!(saved.contains("claude-haiku-5-5"), "{saved}");
 
-    // `恢复默认设置` puts everything back, including the theme.
+    // `恢复默认设置` asks for explicit confirmation, then puts everything back including the theme.
     assert!(app.screen().enabled("id:settings-reset-btn")?);
     app.press("id:settings-reset-btn")?;
+    app.wait_for("id:settings-reset-confirm-btn")?;
+    app.press("id:settings-reset-confirm-btn")?;
     app.wait_for("text:已恢复本机默认设置")?;
     assert!(!app.screen().matches("id:settings-reset-count")?);
     assert!(!app.screen().enabled("id:settings-reset-btn")?);
@@ -221,6 +223,9 @@ fn preferences_switch_live_persist_and_restore_defaults() -> Result<(), String> 
     app.press("id:settings-nav-appearance")?;
     assert!(app.screen().selected("id:settings-theme-system")?);
     assert!(app.screen().selected("id:settings-font-scale-default")?);
+    // The live sidebar theme button must reflect the restored System (light in headless) appearance,
+    // not remain stuck on the prior Dark toggle state.
+    app.wait_for("label:切换夜间模式")?;
     assert!(saved_preferences(&app).contains("\"theme_mode\": \"system\""));
     Ok(())
 }

@@ -180,7 +180,7 @@ fn mobile_top_bar(store: AppStore, active_tab: Signal<MobileTab>) -> impl IntoEl
                 .unwrap_or_else(|| "线程".to_owned())
         })
     });
-    let is_dark = computed(move || store.read(|app| app.theme_dark));
+    let is_dark = computed(move || store.is_effective_dark());
 
     view()
         .test_id("mobile-top-bar")
@@ -958,19 +958,35 @@ fn mobile_preferences_panel(store: AppStore) -> impl IntoElement {
                     "邮件、Git 与插件",
                     move || {
                         store.read(|app| {
-                            SharedString::from(match &app.sources_status {
-                                None => "还没有读取到同步状态".to_owned(),
-                                Some(r) if !r.configured => "未配置外部数据源".to_owned(),
-                                Some(r) => {
-                                    let failing = r
-                                        .sources
-                                        .iter()
-                                        .filter(|s| s.enabled && s.last_run_at.is_some() && !s.ok)
-                                        .count();
-                                    if failing > 0 {
-                                        format!("{} 个数据源 · {failing} 项异常", r.sources.len())
-                                    } else {
-                                        format!("{} 个数据源 · 全部正常", r.sources.len())
+                            SharedString::from(if app.sources_loading && app.sources_status.is_none() {
+                                "正在读取同步状态…".to_owned()
+                            } else if let Some(err) = &app.sources_error {
+                                format!("读取异常：{err}")
+                            } else {
+                                match &app.sources_status {
+                                    None => "还没有读取到同步状态".to_owned(),
+                                    Some(r) if r.config_error.is_some() => {
+                                        format!(
+                                            "配置有误：{}",
+                                            r.config_error.as_deref().unwrap_or("")
+                                        )
+                                    }
+                                    Some(r) if !r.configured => "未配置外部数据源".to_owned(),
+                                    Some(r) => {
+                                        let enabled =
+                                            r.sources.iter().filter(|s| s.enabled).count();
+                                        let failing = r
+                                            .sources
+                                            .iter()
+                                            .filter(|s| {
+                                                s.enabled && s.last_run_at.is_some() && !s.ok
+                                            })
+                                            .count();
+                                        if failing > 0 {
+                                            format!("{enabled} 个数据源 · {failing} 项异常")
+                                        } else {
+                                            format!("{enabled} 个数据源 · 全部正常")
+                                        }
                                     }
                                 }
                             })
@@ -1210,6 +1226,16 @@ pub(crate) fn mobile_shell(show_demo_controls: bool) -> impl IntoElement {
 pub(crate) fn mobile_shell_with_store(store: AppStore) -> impl IntoElement {
     provide_context(store);
     set_interval(EVENT_PUMP_PERIOD, move || store.poll_events());
+    on_key_with(
+        "mod+enter",
+        KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            ..Default::default()
+        },
+        move |_| {
+            let _ = ui::composer::submit_focused_field();
+        },
+    );
 
     let initial_tab = store.read_untracked(|app| {
         if app.is_unpaired() && !app.is_demo_mode {
