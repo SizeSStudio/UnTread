@@ -10,8 +10,54 @@ use ut_protocol::api::views::{ComponentStatus, NodeView, SeatPhase};
 use crate::store::AppStore;
 use crate::ui::{
     self,
-    controls::{action_button, pill_badge, section_label},
+    controls::{action_button, pill_badge, section_label, segmented_control},
 };
+
+/// `max_parallel` presets for a node card (sessions it may run at once).
+const MAX_PARALLEL_CHOICES: [(&str, &str); 5] =
+    [("1", "1"), ("2", "2"), ("4", "4"), ("6", "6"), ("8", "8")];
+/// `seat_rank` presets: lower wins the seat; `none` keeps the node out of seat election.
+const SEAT_RANK_CHOICES: [(&str, &str); 4] = [
+    ("0", "主优先 (0)"),
+    ("1", "备选 (1)"),
+    ("2", "次备 (2)"),
+    (SEAT_RANK_NONE, "不参与"),
+];
+const SEAT_RANK_NONE: &str = "none";
+
+fn max_parallel_id(value: Option<u32>) -> &'static str {
+    match value {
+        Some(1) => "1",
+        Some(2) => "2",
+        Some(4) => "4",
+        Some(6) => "6",
+        Some(8) => "8",
+        _ => "",
+    }
+}
+
+fn seat_rank_id(value: Option<u32>) -> &'static str {
+    match value {
+        Some(0) => "0",
+        Some(1) => "1",
+        Some(2) => "2",
+        None => SEAT_RANK_NONE,
+        _ => "",
+    }
+}
+
+fn node_slug(device: &str) -> String {
+    device
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
 
 /// Renders the global seat & node status page.
 pub(crate) fn seat_view(store: AppStore) -> impl IntoElement {
@@ -220,7 +266,7 @@ pub(crate) fn seat_panel(store: AppStore, embedded: bool) -> impl IntoElement {
                     .child(view().gap_2().child(each(
                         nodes,
                         |n: &NodeView| n.device_id.0.clone(),
-                        |node, _| {
+                        move |node, _| {
                             view()
                                 .p_4()
                                 .gap_1()
@@ -287,6 +333,7 @@ pub(crate) fn seat_panel(store: AppStore, embedded: bool) -> impl IntoElement {
                                     .text_sm()
                                     .text_color(ui::muted_fg),
                                 )
+                                .child(node_controls(store, node))
                         },
                     )))
                     // Component health lights
@@ -313,4 +360,86 @@ pub(crate) fn seat_panel(store: AppStore, embedded: bool) -> impl IntoElement {
                     ))),
             ),
     )
+}
+
+/// Inline `并发上限` / `席位优先级` for one node card. `NodeSettings` writes both fields as a whole,
+/// so each change sends the other field's current value along.
+fn node_controls(store: AppStore, node: ReadSignal<NodeView>) -> impl IntoElement {
+    // Rows are keyed by device id, which never changes for the card.
+    let slug = node.with_untracked(|n| node_slug(&n.device_id.0));
+    let saving =
+        move || store.read(|app| node.with(|n| app.node_settings_saving.contains(&n.device_id)));
+    view()
+        .test_id(&format!("node-settings-{slug}"))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_4()
+        .pt_2()
+        .child(labelled(
+            "并发上限",
+            segmented_control(
+                &format!("node-max-parallel-{slug}"),
+                MAX_PARALLEL_CHOICES.to_vec(),
+                move || node.with(|n| max_parallel_id(n.max_parallel)),
+                move |id| {
+                    if let Ok(max) = id.parse::<u32>() {
+                        let (device, rank) =
+                            node.with_untracked(|n| (n.device_id.clone(), n.seat_rank));
+                        store.update_node_settings(device, Some(max), rank);
+                    }
+                },
+            ),
+        ))
+        .child(labelled(
+            "席位优先级",
+            segmented_control(
+                &format!("node-seat-rank-{slug}"),
+                SEAT_RANK_CHOICES.to_vec(),
+                move || node.with(|n| seat_rank_id(n.seat_rank)),
+                move |id| {
+                    let rank = if id == SEAT_RANK_NONE {
+                        None
+                    } else {
+                        id.parse::<u32>().ok()
+                    };
+                    let (device, max) =
+                        node.with_untracked(|n| (n.device_id.clone(), n.max_parallel));
+                    store.update_node_settings(device, max, rank);
+                },
+            ),
+        ))
+        .child(when(saving, {
+            let slug = slug.clone();
+            move || {
+                view()
+                    .test_id(&format!("node-saving-{slug}"))
+                    .child(pill_badge("保存中…", false))
+            }
+        }))
+}
+
+fn labelled<C: IntoElement>(label: &'static str, control: C) -> impl IntoElement + use<C> {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(text(label).text_xs().text_color(ui::muted_fg))
+        .child(control)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_presets_round_trip_and_off_preset_values_light_nothing() {
+        assert_eq!(max_parallel_id(Some(4)), "4");
+        assert_eq!(max_parallel_id(Some(3)), "");
+        assert_eq!(max_parallel_id(None), "");
+        assert_eq!(seat_rank_id(None), SEAT_RANK_NONE);
+        assert_eq!(seat_rank_id(Some(0)), "0");
+        assert_eq!(seat_rank_id(Some(7)), "");
+        assert_eq!(node_slug("node:mac main"), "node-mac-main");
+    }
 }

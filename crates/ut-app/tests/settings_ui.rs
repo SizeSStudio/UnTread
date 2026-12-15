@@ -468,3 +468,327 @@ fn mobile_connect_tab_offers_theme_send_key_and_sources_sync() -> Result<(), Str
     );
     Ok(())
 }
+
+// ---------------------------------------------------------------- 主端热生效设置
+
+#[test]
+fn settings_search_finds_feishu_and_jobs_sections() -> Result<(), String> {
+    let mut app = start_desktop();
+    app.press("id:nav-settings")?;
+    app.wait_for("id:settings-view")?;
+    app.type_text("id:settings-search-input", "静音")?;
+    app.wait_for("id:settings-nav-feishu")?;
+    assert!(!app.screen().matches("id:settings-nav-jobs")?);
+    app.clear("id:settings-search-input")?;
+    app.type_text("id:settings-search-input", "早报")?;
+    app.submit("id:settings-search-input")?;
+    app.wait_for("id:settings-title >> text:定时任务")?;
+    Ok(())
+}
+
+#[test]
+fn feishu_section_shows_observer_status_and_hot_saves_observe_mute_bot_and_triage()
+-> Result<(), String> {
+    let mut app = start_desktop();
+    open_settings_at(&mut app, "feishu")?;
+    app.wait_for("id:settings-title >> text:飞书与分拣")?;
+    app.wait_for("id:feishu-observer-headline >> text:观察者运行正常")?;
+    app.wait_for("id:feishu-observer-meta >> text:/拉取 18 · 新增 4 · 补全群名 3/")?;
+    assert!(!app.screen().matches("id:feishu-uat-expired")?);
+    assert!(app.screen().selected("id:feishu-observe-groups-toggle")?);
+    assert!(app.screen().selected("id:feishu-interval-120")?);
+
+    // 他人私聊观察 is off by default; switching it on saves to the hub at once.
+    assert!(!app.screen().selected("id:feishu-observe-dm-toggle")?);
+    app.press("id:feishu-observe-dm-toggle")?;
+    app.wait_for("text:设置已保存并立即生效")?;
+    assert!(app.screen().selected("id:feishu-observe-dm-toggle")?);
+    app.press("id:feishu-interval-300")?;
+    assert!(app.screen().selected("id:feishu-interval-300")?);
+    assert!(!app.screen().selected("id:feishu-interval-120")?);
+
+    // One-click mute and unmute known chats; the chip list follows live.
+    app.wait_for("id:feishu-chat-港湾交付群 >> text:群聊")?;
+    app.wait_for("id:feishu-chat-toggle-港湾交付群 >> text:静音")?;
+    app.press("id:feishu-chat-toggle-港湾交付群")?;
+    app.wait_for("id:feishu-chat-toggle-港湾交付群 >> text:取消静音")?;
+    app.wait_for("id:feishu-mute-chip-港湾交付群 >> text:港湾交付群")?;
+    app.wait_for("id:feishu-chat-toggle-闲聊测试群 >> text:取消静音")?;
+    app.press("id:feishu-chat-toggle-闲聊测试群")?;
+    app.wait_for("id:feishu-chat-toggle-闲聊测试群 >> text:静音")?;
+    assert!(!app.screen().matches("id:feishu-mute-chip-闲聊测试群")?);
+
+    // Mute by name, then drop the chip again.
+    assert!(!app.screen().enabled("id:feishu-mute-add-btn")?);
+    app.type_text("id:feishu-mute-input", "周末球友群")?;
+    app.press("id:feishu-mute-add-btn")?;
+    app.wait_for("id:feishu-mute-chip-周末球友群 >> text:周末球友群")?;
+    assert_eq!(app.screen().input_text("id:feishu-mute-input")?, Some(""));
+    app.press("id:feishu-mute-remove-周末球友群")?;
+    assert!(!app.screen().matches("id:feishu-mute-chip-周末球友群")?);
+    app.wait_for("id:feishu-mute-chip-港湾交付群")?;
+
+    // Bot interaction: done emoji set, then cleared with an empty value.
+    assert!(app.screen().selected("id:feishu-stream-toggle")?);
+    assert_eq!(
+        app.screen().input_text("id:feishu-ack-emoji-input")?,
+        Some("OnIt")
+    );
+    assert!(!app.screen().enabled("id:feishu-ack-save-btn")?);
+    app.type_text("id:feishu-done-emoji-input", "DONE")?;
+    app.press("id:feishu-ack-save-btn")?;
+    assert_eq!(
+        app.screen().input_text("id:feishu-done-emoji-input")?,
+        Some("DONE")
+    );
+    assert!(!app.screen().enabled("id:feishu-ack-save-btn")?);
+    app.clear("id:feishu-done-emoji-input")?;
+    app.press("id:feishu-ack-save-btn")?;
+    assert_eq!(
+        app.screen().input_text("id:feishu-done-emoji-input")?,
+        Some("")
+    );
+    assert!(!app.screen().enabled("id:feishu-ack-save-btn")?);
+
+    // Triage.
+    assert!(app.screen().selected("id:triage-enabled-toggle")?);
+    app.press("id:triage-enabled-toggle")?;
+    assert!(!app.screen().selected("id:triage-enabled-toggle")?);
+    assert!(app.screen().selected("id:triage-batch-50")?);
+    app.press("id:triage-batch-100")?;
+    assert!(app.screen().selected("id:triage-batch-100")?);
+    app.press("id:triage-interval-120")?;
+    assert!(app.screen().selected("id:triage-interval-120")?);
+    assert!(!app.screen().matches("id:hub-settings-error")?);
+    Ok(())
+}
+
+#[test]
+fn jobs_section_toggles_and_runs_scheduled_jobs() -> Result<(), String> {
+    let mut app = start_desktop();
+    open_settings_at(&mut app, "jobs")?;
+    app.wait_for("id:settings-title >> text:定时任务")?;
+    app.wait_for("id:jobs-summary >> text:共 3 个定时任务 · 已启用 2 个")?;
+    app.wait_for("id:job-row-morning_brief >> text:每天 08:30")?;
+    app.wait_for("id:job-row-morning_brief >> text:执行 today_briefing · 写入 主对话")?;
+    app.wait_for("id:job-times-night_cleanup >> text:已暂停 · 还没有运行过")?;
+    assert!(!app.screen().matches("id:jobs-empty")?);
+
+    assert!(app.screen().selected("id:job-toggle-morning_brief")?);
+    app.press("id:job-toggle-morning_brief")?;
+    app.wait_for("text:定时任务「morning_brief」已暂停")?;
+    assert!(!app.screen().selected("id:job-toggle-morning_brief")?);
+    app.wait_for("id:job-times-morning_brief >> text:/^已暂停 · 上次 /")?;
+    app.wait_for("id:jobs-summary >> text:共 3 个定时任务 · 已启用 1 个")?;
+    app.press("id:job-toggle-morning_brief")?;
+    app.wait_for("text:定时任务「morning_brief」已启用")?;
+    assert!(app.screen().selected("id:job-toggle-morning_brief")?);
+
+    app.wait_for("id:job-times-weekly_review >> text:/上次 2025-11-29 /")?;
+    app.press("id:job-run-weekly_review")?;
+    app.wait_for("text:已触发定时任务「weekly_review」立即运行")?;
+    app.wait_for("id:job-run-weekly_review >> text:立即运行")?;
+    assert!(app.screen().enabled("id:job-run-weekly_review")?);
+    app.wait_for("id:job-times-weekly_review >> text:/上次 2025-12-06 \\d\\d:\\d\\d$/")?;
+    app.press("id:jobs-refresh-btn")?;
+    app.wait_for("id:job-row-weekly_review")?;
+    Ok(())
+}
+
+#[test]
+fn sources_section_hot_edits_mail_git_and_plugin_settings() -> Result<(), String> {
+    let mut app = start_desktop();
+    open_settings_at(&mut app, "sources")?;
+    app.wait_for("id:sources-config")?;
+    // The sync status list stays as it was.
+    app.wait_for("id:source-row-git >> text:/累计写入 120/")?;
+    app.wait_for("id:sources-sync-btn >> text:立即同步")?;
+
+    // 邮件同步.
+    assert!(app.screen().selected("id:sources-mail-enabled-toggle")?);
+    assert!(app.screen().selected("id:sources-mail-interval-300")?);
+    assert!(app.screen().selected("id:sources-mail-max-fetch-work-30")?);
+    app.press("id:sources-mail-enabled-toggle")?;
+    app.wait_for("text:设置已保存并立即生效")?;
+    assert!(!app.screen().selected("id:sources-mail-enabled-toggle")?);
+    app.press("id:sources-mail-interval-600")?;
+    assert!(app.screen().selected("id:sources-mail-interval-600")?);
+    app.press("id:sources-mail-max-fetch-work-100")?;
+    assert!(app.screen().selected("id:sources-mail-max-fetch-work-100")?);
+
+    // Git 同步.
+    assert!(app.screen().selected("id:sources-git-enabled-toggle")?);
+    app.press("id:sources-git-enabled-toggle")?;
+    assert!(!app.screen().selected("id:sources-git-enabled-toggle")?);
+    app.press("id:sources-git-scan-toggle")?;
+    assert!(!app.screen().selected("id:sources-git-scan-toggle")?);
+    app.press("id:sources-git-lookback-14")?;
+    assert!(app.screen().selected("id:sources-git-lookback-14")?);
+
+    app.wait_for("id:sources-github-chip-example-org-harbor-web >> text:example-org/harbor-web")?;
+    assert!(!app.screen().enabled("id:sources-github-add-btn")?);
+    app.type_text("id:sources-github-input", "not a repo")?;
+    assert!(!app.screen().enabled("id:sources-github-add-btn")?);
+    app.clear("id:sources-github-input")?;
+    app.type_text("id:sources-github-input", "example-org/dock-api")?;
+    app.press("id:sources-github-add-btn")?;
+    app.wait_for("id:sources-github-chip-example-org-dock-api >> text:example-org/dock-api")?;
+    assert_eq!(app.screen().input_text("id:sources-github-input")?, Some(""));
+    app.press("id:sources-github-remove-example-org-harbor-web")?;
+    assert!(
+        !app.screen()
+            .matches("id:sources-github-chip-example-org-harbor-web")?
+    );
+    app.wait_for("id:sources-github-chip-example-org-dock-api")?;
+
+    app.wait_for("id:sources-gitlab-empty")?;
+    app.type_text("id:sources-gitlab-host-input", "gitlab.example.com")?;
+    app.type_text("id:sources-gitlab-input", "infra/berth-plan")?;
+    app.press("id:sources-gitlab-add-btn")?;
+    app.wait_for(
+        "id:sources-gitlab-chip-gitlab-example-com-infra-berth-plan >> text:gitlab.example.com/infra/berth-plan",
+    )?;
+    app.press("id:sources-gitlab-remove-gitlab-example-com-infra-berth-plan")?;
+    app.wait_for("id:sources-gitlab-empty")?;
+
+    // 只读外部插件: on/off and cadence only; command and env never shown.
+    assert!(app.screen().selected("id:sources-plugin-toggle-daily-metrics")?);
+    assert!(
+        app.screen()
+            .selected("id:sources-plugin-interval-daily-metrics-1800")?
+    );
+    app.press("id:sources-plugin-toggle-daily-metrics")?;
+    assert!(!app.screen().selected("id:sources-plugin-toggle-daily-metrics")?);
+    app.press("id:sources-plugin-interval-daily-metrics-3600")?;
+    assert!(
+        app.screen()
+            .selected("id:sources-plugin-interval-daily-metrics-3600")?
+    );
+    app.wait_for("id:sources-plugins-note")?;
+    assert!(!app.screen().matches("id:hub-settings-error")?);
+    Ok(())
+}
+
+#[test]
+fn seat_section_edits_node_parallelism_and_seat_rank_inline() -> Result<(), String> {
+    let mut app = start_desktop();
+    open_settings_at(&mut app, "seat")?;
+    app.wait_for("id:node-settings-node-vps-fallback")?;
+    assert!(
+        app.screen()
+            .selected("id:node-max-parallel-node-vps-fallback-2")?
+    );
+    assert!(app.screen().selected("id:node-seat-rank-node-vps-fallback-1")?);
+
+    app.press("id:node-max-parallel-node-vps-fallback-4")?;
+    app.wait_for("text:节点并发与席位设置已保存")?;
+    assert!(
+        app.screen()
+            .selected("id:node-max-parallel-node-vps-fallback-4")?
+    );
+    // The other field is sent along unchanged.
+    assert!(app.screen().selected("id:node-seat-rank-node-vps-fallback-1")?);
+    app.wait_for("text:/会话 0/4/")?;
+
+    app.press("id:node-seat-rank-node-vps-fallback-none")?;
+    assert!(
+        app.screen()
+            .selected("id:node-seat-rank-node-vps-fallback-none")?
+    );
+    assert!(
+        app.screen()
+            .selected("id:node-max-parallel-node-vps-fallback-4")?
+    );
+    app.wait_for("text:在线 · 不接席位")?;
+    assert!(!app.screen().matches("id:node-saving-node-vps-fallback")?);
+    Ok(())
+}
+
+#[test]
+fn rules_section_edits_role_bindings_and_keeps_self_roles_on_the_hub() -> Result<(), String> {
+    let mut app = start_desktop();
+    open_settings_at(&mut app, "rules")?;
+    app.wait_for("id:rule-current-main >> text:agy")?;
+    assert!(app.screen().selected("id:rule-node-main-default")?);
+    assert!(!app.screen().enabled("id:rule-save-main")?);
+
+    app.press("id:rule-agent-main")?;
+    app.wait_for("role:listbox")?;
+    app.press("role:option[codex]")?;
+    app.wait_for("id:rule-agent-main >> text:codex")?;
+    app.type_text("id:rule-model-main", "demo-model-1")?;
+    app.press("id:rule-node-main-any")?;
+    assert!(app.screen().enabled("id:rule-save-main")?);
+    app.press("id:rule-save-main")?;
+    app.wait_for("text:角色映射已保存并立即生效")?;
+    app.wait_for("id:rule-current-main >> text:codex · demo-model-1 · @any")?;
+    assert!(app.screen().selected("id:rule-node-main-any")?);
+    assert!(!app.screen().enabled("id:rule-save-main")?);
+
+    // `self/`-reading roles: the node is locked to the hub, with no picker at all.
+    app.wait_for("id:rule-node-lock-lens_read >> text:仅主端 hub · self/ 隐私红线")?;
+    app.wait_for("id:rule-node-lock-dream >> text:仅主端 hub · self/ 隐私红线")?;
+    assert!(!app.screen().matches("id:rule-node-lens_read")?);
+    assert!(!app.screen().matches("id:rule-node-dream-any")?);
+    assert!(!app.screen().matches("id:rule-node-lock-main")?);
+    app.wait_for("id:rule-current-lens_read >> text:未绑定")?;
+    assert!(!app.screen().enabled("id:rule-save-lens_read")?);
+    app.press("id:rule-agent-lens_read")?;
+    app.wait_for("role:listbox")?;
+    assert!(!app.screen().matches("role:option[与产出方不同（交叉复核）]")?);
+    app.press("role:option[claude-agent-acp]")?;
+    app.press("id:rule-save-lens_read")?;
+    app.wait_for("id:rule-current-lens_read >> text:claude-agent-acp · @hub")?;
+    assert!(!app.screen().matches("id:rule-node-lens_read")?);
+
+    // Only `review` offers the cross-check strategy.
+    app.press("id:rule-agent-review")?;
+    app.wait_for("role:option[与产出方不同（交叉复核）]")?;
+    app.press("role:option[与产出方不同（交叉复核）]")?;
+    app.press("id:rule-save-review")?;
+    app.wait_for("id:rule-current-review >> text:/^与产出方不同：/")?;
+
+    // Saving a custom agent clears local drafts and collapses the custom input once committed.
+    app.press("id:rule-agent-title")?;
+    app.wait_for("role:option[自定义…]")?;
+    app.press("role:option[自定义…]")?;
+    app.wait_for("id:rule-agent-custom-title")?;
+    app.type_text("id:rule-agent-custom-title", "demo-custom-agent")?;
+    app.press("id:rule-save-title")?;
+    app.wait_for("id:rule-current-title >> text:demo-custom-agent")?;
+    assert!(!app.screen().matches("id:rule-agent-custom-title")?);
+    app.wait_for("id:rule-agent-title >> text:demo-custom-agent")?;
+    assert!(!app.screen().enabled("id:rule-save-title")?);
+    assert!(!app.screen().matches("id:hub-settings-error")?);
+    Ok(())
+}
+
+#[test]
+fn general_section_sets_the_hub_time_zone_apart_from_the_local_display_zone()
+-> Result<(), String> {
+    let mut app = start_desktop();
+    open_settings_at(&mut app, "general")?;
+    app.wait_for("id:settings-group-hub-runtime")?;
+    app.wait_for("id:settings-hub-tz-select >> text:上海 · Asia/Shanghai")?;
+    assert!(!app.screen().matches("id:settings-hub-tz-env-override")?);
+
+    app.press("id:settings-hub-tz-select")?;
+    app.wait_for("role:listbox")?;
+    app.press("role:option[东京 · Asia/Tokyo]")?;
+    app.wait_for("text:设置已保存并立即生效")?;
+    app.wait_for("id:settings-hub-tz-select >> text:东京 · Asia/Tokyo")?;
+    // The hub zone is not a device preference: the local display zone and reset count stay.
+    app.wait_for("id:settings-timezone-select >> text:UTC+8 东八区（默认）")?;
+    assert!(!app.screen().matches("id:settings-reset-count")?);
+
+    // And the local display zone moves without touching the hub's.
+    app.press("id:settings-timezone-select")?;
+    app.wait_for("role:listbox")?;
+    app.press("role:option[UTC-5 美东]")?;
+    app.wait_for("id:settings-timezone-select >> text:UTC-5 美东")?;
+    app.wait_for("id:settings-hub-tz-select >> text:东京 · Asia/Tokyo")?;
+
+    app.press("id:settings-nav-diagnostics")?;
+    app.wait_for("id:diagnostics-rows >> text:Asia/Tokyo")?;
+    Ok(())
+}

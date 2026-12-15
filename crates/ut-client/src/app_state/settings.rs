@@ -45,23 +45,27 @@ pub enum SettingsSection {
     Keybindings,
     Seat,
     Rules,
+    Jobs,
     Skills,
     Sources,
+    Feishu,
     Pairing,
     Archived,
     Diagnostics,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
         Self::General,
         Self::Appearance,
         Self::Chat,
         Self::Keybindings,
         Self::Seat,
         Self::Rules,
+        Self::Jobs,
         Self::Skills,
         Self::Sources,
+        Self::Feishu,
         Self::Pairing,
         Self::Archived,
         Self::Diagnostics,
@@ -72,8 +76,8 @@ impl SettingsSection {
             Self::General | Self::Appearance | Self::Chat | Self::Keybindings => {
                 SettingsGroup::Preferences
             }
-            Self::Seat | Self::Rules | Self::Skills => SettingsGroup::Agents,
-            Self::Sources | Self::Pairing => SettingsGroup::Connections,
+            Self::Seat | Self::Rules | Self::Jobs | Self::Skills => SettingsGroup::Agents,
+            Self::Sources | Self::Feishu | Self::Pairing => SettingsGroup::Connections,
             Self::Archived | Self::Diagnostics => SettingsGroup::System,
         }
     }
@@ -86,8 +90,10 @@ impl SettingsSection {
             Self::Keybindings => "快捷键",
             Self::Seat => "席位与健康",
             Self::Rules => "角色与规则",
+            Self::Jobs => "定时任务",
             Self::Skills => "技能与 MCP",
             Self::Sources => "外部数据源",
+            Self::Feishu => "飞书与分拣",
             Self::Pairing => "配对与设备",
             Self::Archived => "已归档",
             Self::Diagnostics => "诊断与关于",
@@ -96,14 +102,16 @@ impl SettingsSection {
 
     pub const fn subtitle(self) -> &'static str {
         match self {
-            Self::General => "启动行为、桌面通知、时区与本机默认设置",
+            Self::General => "启动行为、桌面通知、本机时区与主端调度时区",
             Self::Appearance => "浅色 / 深色主题模式与文字排版密度",
             Self::Chat => "默认智能体、思考深度、发送键与右侧活页行为",
             Self::Keybindings => "全局与工作台快捷键一览",
-            Self::Seat => "主代理席位、在线节点与组件运行状态",
-            Self::Rules => "各角色的默认代理映射与工具权限状态",
+            Self::Seat => "主代理席位、节点并发与优先级、组件运行状态",
+            Self::Rules => "各角色的默认代理、模型与运行节点，改完即时生效",
+            Self::Jobs => "早报、周复盘等主端定时任务的启停与立即运行",
             Self::Skills => "当前可见的本地技能包与 MCP 工具服务",
-            Self::Sources => "邮件、Git 仓库与外部插件的同步状态和手动刷新",
+            Self::Sources => "邮件、Git 仓库与外部插件的同步状态、节奏与范围",
+            Self::Feishu => "飞书消息观察、静音群聊、机器人回复与语义分拣",
             Self::Pairing => "本机设备钥匙串身份、主端连接与已配对设备管理",
             Self::Archived => "已归档的项目与历史线程，随时可一键恢复",
             Self::Diagnostics => "版本信息、数据目录、存储体积与主端运行诊断",
@@ -118,8 +126,10 @@ impl SettingsSection {
             Self::Keybindings => "settings-nav-keybindings",
             Self::Seat => "settings-nav-seat",
             Self::Rules => "settings-nav-rules",
+            Self::Jobs => "settings-nav-jobs",
             Self::Skills => "settings-nav-skills",
             Self::Sources => "settings-nav-sources",
+            Self::Feishu => "settings-nav-feishu",
             Self::Pairing => "settings-nav-pairing",
             Self::Archived => "settings-nav-archived",
             Self::Diagnostics => "settings-nav-diagnostics",
@@ -129,8 +139,8 @@ impl SettingsSection {
     pub const fn search_terms(self) -> &'static [&'static str] {
         match self {
             Self::General => &[
-                "通用", "启动", "恢复", "通知", "提醒", "声音", "时区", "默认", "general",
-                "notification", "timezone", "restore",
+                "通用", "启动", "恢复", "通知", "提醒", "声音", "时区", "默认", "主端时区",
+                "iana", "general", "notification", "timezone", "restore",
             ],
             Self::Appearance => &[
                 "外观", "主题", "深色", "浅色", "夜间", "暗黑", "跟随系统", "字号", "密度",
@@ -144,17 +154,26 @@ impl SettingsSection {
                 "快捷键", "热键", "键盘", "cmd+k", "cmd+,", "esc", "keybindings", "shortcut",
             ],
             Self::Seat => &[
-                "席位", "节点", "健康", "探针", "主代理", "兜底", "seat", "node", "health",
+                "席位", "节点", "健康", "探针", "主代理", "兜底", "并发", "优先级", "seat",
+                "node", "health", "parallel",
             ],
             Self::Rules => &[
-                "规则", "角色", "roles", "原生工具", "映射", "rules", "prompt",
+                "规则", "角色", "roles", "原生工具", "映射", "模型", "rules", "prompt", "model",
+            ],
+            Self::Jobs => &[
+                "定时", "任务", "早报", "复盘", "调度", "计划", "立即运行", "cron", "jobs",
+                "schedule", "timer",
             ],
             Self::Skills => &[
                 "技能", "skill", "mcp", "插件", "工具", "skills",
             ],
             Self::Sources => &[
-                "数据源", "外部源", "同步", "邮件", "邮箱", "git", "插件", "8580", "sources",
-                "sync", "mail",
+                "数据源", "外部源", "同步", "邮件", "邮箱", "git", "github", "gitlab", "仓库",
+                "插件", "8580", "sources", "sync", "mail", "repo",
+            ],
+            Self::Feishu => &[
+                "飞书", "观察", "私聊", "群聊", "静音", "分拣", "表情", "卡片", "流式", "机器人",
+                "lark", "feishu", "triage", "mute", "observer",
             ],
             Self::Pairing => &[
                 "配对", "设备", "钥匙串", "连接", "邀请", "解绑", "pairing", "device", "keychain",
@@ -336,7 +355,11 @@ impl DesktopAppState {
 
     fn hydrate_settings_section(&mut self, section: SettingsSection) {
         match section {
-            SettingsSection::General | SettingsSection::Seat | SettingsSection::Rules => {
+            SettingsSection::General
+            | SettingsSection::Seat
+            | SettingsSection::Rules
+            | SettingsSection::Jobs
+            | SettingsSection::Feishu => {
                 self.refresh_hub_settings();
             }
             SettingsSection::Skills => {
@@ -894,6 +917,40 @@ mod tests {
         assert!(source_hits.contains(&SettingsSection::Sources));
         let key_hits = SettingsSection::search("shortcut");
         assert!(key_hits.contains(&SettingsSection::Keybindings));
+        for q in ["飞书", "静音", "分拣", "triage", "Mute"] {
+            assert!(SettingsSection::search(q).contains(&SettingsSection::Feishu), "{q}");
+        }
+        for q in ["早报", "定时", "cron", "Jobs"] {
+            assert!(SettingsSection::search(q).contains(&SettingsSection::Jobs), "{q}");
+        }
+        assert!(!SettingsSection::search("深色").contains(&SettingsSection::Feishu));
+    }
+
+    #[test]
+    fn settings_sections_group_and_ids_are_unique() {
+        assert_eq!(SettingsSection::Feishu.group(), SettingsGroup::Connections);
+        assert_eq!(SettingsSection::Jobs.group(), SettingsGroup::Agents);
+        assert_eq!(SettingsSection::Feishu.test_id(), "settings-nav-feishu");
+        assert_eq!(SettingsSection::Jobs.test_id(), "settings-nav-jobs");
+        let ids: std::collections::BTreeSet<_> =
+            SettingsSection::ALL.iter().map(|s| s.test_id()).collect();
+        assert_eq!(ids.len(), SettingsSection::ALL.len());
+    }
+
+    #[test]
+    fn settings_feishu_and_jobs_sections_hydrate_hub_settings() {
+        let mut app = DesktopAppState::new_connected_demo();
+        app.hub_settings = None;
+        app.open_settings(SettingsSection::Feishu);
+        assert!(
+            app.hub_settings
+                .as_ref()
+                .is_some_and(|h| !h.feishu.known_chats.is_empty())
+        );
+        app.hub_settings = None;
+        app.set_settings_section(SettingsSection::Jobs);
+        assert!(app.hub_settings.as_ref().is_some_and(|h| !h.jobs.is_empty()));
+        assert!(!app.hub_settings_loading);
     }
 
     #[test]
