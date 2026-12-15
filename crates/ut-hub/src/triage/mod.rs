@@ -108,6 +108,7 @@ pub const LEVELS: &[&str] = &["fyi", "watch", "reply", "decide"];
 /// evaluation); nothing here reaches a prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMsg {
+    pub surface: String,
     pub msg_ref: String,
     pub chat_ref: String,
     pub sender_ref: String,
@@ -134,7 +135,7 @@ pub struct ChatMsg {
 ///   the asker has not said anything in that chat after `o` (speaking again means it is not settled).
 /// - Merely speaking later in a busy group never counts.
 pub fn answered_by(o: &ChatMsg, x: &ChatMsg, chat: &[ChatMsg]) -> bool {
-    if !o.from_owner || x.from_owner || o.chat_ref != x.chat_ref || o.ts <= x.ts {
+    if !o.from_owner || x.from_owner || o.surface != x.surface || o.chat_ref != x.chat_ref || o.ts <= x.ts {
         return false;
     }
     if o.parent_ref.as_deref() == Some(x.msg_ref.as_str()) {
@@ -759,7 +760,7 @@ fn lookup_any(conn: &rusqlite::Connection, id: &str) -> Option<String> {
 }
 
 const MSG_COLS: &str = "id, msg_ref, chat_ref, sender_ref, sender_kind, ts,
-    json_extract(media_json, '$.chat_type'), parent_ref, root_ref, thread_ref, mention_refs, text, triage_status";
+    json_extract(media_json, '$.chat_type'), parent_ref, root_ref, thread_ref, mention_refs, text, triage_status, surface";
 
 struct Row {
     id: i64,
@@ -773,9 +774,11 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     let chat_type: Option<String> = r.get(6)?;
     let text: String = r.get(11)?;
     let status: String = r.get(12)?;
+    let surface: String = r.get(13)?;
     Ok(Row {
         id: r.get(0)?,
         msg: ChatMsg {
+            surface,
             msg_ref: r.get(1)?,
             chat_ref: r.get(2)?,
             sender_ref: r.get(3)?,
@@ -795,12 +798,12 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     })
 }
 
-/// `parent` is one of the owner's messages.
-fn replies_to_owner(conn: &rusqlite::Connection, parent: &str) -> bool {
+/// `parent` is one of the owner's messages on the same `surface`.
+fn replies_to_owner(conn: &rusqlite::Connection, surface: &str, parent: &str) -> bool {
     conn.prepare_cached(
-        "SELECT 1 FROM messages WHERE surface = 'feishu' AND msg_ref = ?1 AND sender_kind = 'owner'",
+        "SELECT 1 FROM messages WHERE surface = ?1 AND msg_ref = ?2 AND sender_kind = 'owner'",
     )
-    .and_then(|mut s| s.exists([parent]))
+    .and_then(|mut s| s.exists(params![surface, parent]))
     .unwrap_or(false)
 }
 
@@ -809,12 +812,17 @@ const CONTEXT_BEFORE_MS: i64 = 6 * 3600 * 1000;
 /// At most this many owner messages as context per batch (the latest ones).
 const CONTEXT_MAX: usize = 20;
 
-/// Every message of `chat` from `since` on (the view the rule judges against).
-fn chat_view(conn: &rusqlite::Connection, chat: &str, since: i64) -> rusqlite::Result<Vec<Row>> {
+/// Every message of `(surface, chat)` from `since` on (the view the rule judges against).
+fn chat_view(
+    conn: &rusqlite::Connection,
+    surface: &str,
+    chat: &str,
+    since: i64,
+) -> rusqlite::Result<Vec<Row>> {
     conn.prepare_cached(&format!(
-        "SELECT {MSG_COLS} FROM messages WHERE surface = 'feishu' AND chat_ref = ?1 AND ts >= ?2 ORDER BY ts, id"
+        "SELECT {MSG_COLS} FROM messages WHERE surface = ?1 AND chat_ref = ?2 AND ts >= ?3 ORDER BY ts, id"
     ))?
-    .query_map(params![chat, since], read_row)?
+    .query_map(params![surface, chat, since], read_row)?
     .collect()
 }
 
@@ -841,7 +849,7 @@ pub fn close_answered(tx: &WriteTx<'_>) -> Result<usize, TriageError> {
         )?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let mut views: HashMap<(String, i64), Vec<ChatMsg>> = HashMap::new();
+    let mut views: HashMap<(String, String, i64), Vec<ChatMsg>> = HashMap::new();
     let mut closed = 0;
     for (id, msg_ids) in open {
         let ids: Vec<i64> = serde_json::from_str(&msg_ids).unwrap_or_default();
@@ -858,9 +866,9 @@ pub fn close_answered(tx: &WriteTx<'_>) -> Result<usize, TriageError> {
         let Some(first) = event.iter().min_by_key(|m| m.ts) else {
             continue;
         };
-        let key = (first.chat_ref.clone(), first.ts);
+        let key = (first.surface.clone(), first.chat_ref.clone(), first.ts);
         if !views.contains_key(&key) {
-            let v = chat_view(tx, &key.0, key.1)?
+            let v = chat_view(tx, &key.0, &key.1, key.2)?
                 .into_iter()
                 .map(|r| r.msg)
                 .collect();
@@ -965,7 +973,7 @@ fn load_reviews(
             continue;
         };
         let last_ts = event.iter().map(|m| m.ts).max().unwrap_or(first.ts);
-        let rows = chat_view(conn, &first.chat_ref, first.ts)?;
+        let rows = chat_view(conn, &first.surface, &first.chat_ref, first.ts)?;
         let view: Vec<ChatMsg> = rows.iter().map(|r| r.msg.clone()).collect();
         let refs: Vec<&ChatMsg> = event.iter().collect();
 
@@ -1057,12 +1065,20 @@ fn apply_reviews(
             r.has_non_postponement_reply
         };
         if settled.contains(&i) && allow_settle {
-            closed += tx
+            let updated = tx
                 .prepare_cached(
-                    "UPDATE events SET state = 'done', done_at = ?2, done_by = 'owner@feishu'
+                    "UPDATE events SET state = 'done', done_at = ?2, done_by = 'owner@' || source
                      WHERE id = ?1 AND state IN ('open', 'seen')",
                 )?
                 .execute(params![r.event_id, tx.now()])?;
+            if updated > 0 {
+                closed += updated;
+                tx.emit(
+                    EntityKind::Waiting,
+                    &format!("event:{}", r.event_id),
+                    ChangeOp::Delete,
+                )?;
+            }
         } else {
             tx.prepare_cached("UPDATE events SET reviewed_ref = ?2 WHERE id = ?1")?
                 .execute(params![r.event_id, r.reply_ref])?;
@@ -1119,16 +1135,18 @@ fn load_batch(
         ))?
         .query_map(params![limit as i64, excluded_json], read_row)?
         .collect::<rusqlite::Result<_>>()?;
-    let mut since: HashMap<String, i64> = HashMap::new();
+    let mut since: HashMap<(String, String), i64> = HashMap::new();
     for r in &pending {
-        let e = since.entry(r.msg.chat_ref.clone()).or_insert(r.msg.ts);
+        let e = since
+            .entry((r.msg.surface.clone(), r.msg.chat_ref.clone()))
+            .or_insert(r.msg.ts);
         *e = (*e).min(r.msg.ts);
     }
     let pending_ids: HashSet<i64> = pending.iter().map(|r| r.id).collect();
     let mut all_chat_rows: Vec<Row> = Vec::new();
     let mut context: Vec<Row> = Vec::new();
-    for (chat, t) in &since {
-        for r in chat_view(conn, chat, t - CONTEXT_BEFORE_MS)? {
+    for ((surface, chat), t) in &since {
+        for r in chat_view(conn, surface, chat, t - CONTEXT_BEFORE_MS)? {
             if r.msg.from_owner && !r.pending && !pending_ids.contains(&r.id) {
                 context.push(Row {
                     id: r.id,
@@ -1157,8 +1175,16 @@ fn load_batch(
     let batch = rows
         .into_iter()
         .map(|(r, context_only)| {
-            let chat = lookup_name(conn, "chat", &r.msg.chat_ref)
-                .unwrap_or_else(|| if r.msg.p2p { "私聊" } else { "某群" }.to_owned());
+            let chat = lookup_name(conn, "chat", &r.msg.chat_ref).unwrap_or_else(|| {
+                if r.msg.surface == "feishu_mail" {
+                    "工作邮箱"
+                } else if r.msg.p2p {
+                    "私聊"
+                } else {
+                    "某群"
+                }
+                .to_owned()
+            });
             let sender =
                 lookup_name(conn, "person", &r.msg.sender_ref).unwrap_or_else(|| "某人".to_owned());
             let text = replace_internal_ids(&r.text, |id| lookup_any(conn, id), "（某人）");
@@ -1171,7 +1197,7 @@ fn load_batch(
                 || r.msg
                     .parent_ref
                     .as_deref()
-                    .is_some_and(|p| replies_to_owner(conn, p));
+                    .is_some_and(|p| replies_to_owner(conn, &r.msg.surface, p));
             let owner_replied_after = owner_replied(&r.msg, &view);
             BatchMessage {
                 row: r.id,
@@ -1782,14 +1808,21 @@ fn write_results(
         } else {
             None
         };
+        let event_source = if first.msg.surface == "feishu_mail" {
+            "email"
+        } else {
+            first.msg.surface.as_str()
+        };
+        let done_by = answered.then(|| format!("owner@{event_source}"));
         let n = tx
             .prepare_cached(
                 "INSERT INTO events(source, ref, chat_ref, actor_ref, kind, level, summary, domain, state, done_at,
                                     done_by, msg_ids_json, reviewed_ref, created_at, project_id)
-                 VALUES ('feishu', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT(source, ref) DO NOTHING",
             )?
             .execute(params![
+                event_source,
                 first.msg.msg_ref,
                 first.msg.chat_ref,
                 first.msg.sender_ref,
@@ -1799,7 +1832,7 @@ fn write_results(
                 e.domain,
                 state,
                 answered.then_some(now),
-                answered.then_some("owner@feishu"),
+                done_by,
                 serde_json::to_string(&rows).map_err(StoreError::from)?,
                 reviewed_ref,
                 now,
@@ -1809,6 +1842,13 @@ fn write_results(
             continue;
         }
         let event_id = tx.last_insert_rowid();
+        if !*answered && matches!(e.level.as_str(), "reply" | "decide") {
+            tx.emit(
+                EntityKind::Waiting,
+                &format!("event:{event_id}"),
+                ChangeOp::Upsert,
+            )?;
+        }
         if let Some(p) = &project_id {
             touched.insert(p.clone());
         }

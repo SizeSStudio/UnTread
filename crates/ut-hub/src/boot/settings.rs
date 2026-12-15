@@ -78,6 +78,12 @@ struct ChannelsFile {
 struct ChannelsFeishu {
     #[serde(default)]
     mode: Option<FeishuMode>,
+    #[serde(default)]
+    observe: Option<bool>,
+    #[serde(default)]
+    dm: Option<bool>,
+    #[serde(default)]
+    mute_chats: Vec<String>,
 }
 
 // ---- hub.yaml ----
@@ -112,6 +118,17 @@ pub struct FeishuFile {
     pub timing_unit_ms: Option<u64>,
     /// Emoji reaction on the owner's DM while a run handles it (`feishu::reaction`).
     pub ack_reaction: AckReactionFile,
+    /// Observe groups where the owner is present via `lark-cli --as user` (default on).
+    pub observe: Option<bool>,
+    /// Observe 1-on-1 Feishu DMs with others via `lark-cli --as user` (default on; bot DM excluded).
+    pub dm: Option<bool>,
+    /// Chat IDs or names silenced for the user observer.
+    #[serde(default)]
+    pub mute_chats: Vec<String>,
+    /// User observer poll interval in seconds (default 120).
+    pub observer_interval_s: Option<u64>,
+    /// Initial lookback window in seconds when no observer cursor exists yet (default 3600).
+    pub observer_lookback_s: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -169,6 +186,9 @@ pub struct Settings {
     /// `people.yaml` `owner.name`, trimmed; `None` when unset or blank.
     pub owner_name: Option<String>,
     pub feishu_mode: FeishuMode,
+    pub feishu_observe: bool,
+    pub feishu_dm: bool,
+    pub feishu_mute_chats: std::collections::BTreeSet<String>,
     pub hub: HubFile,
     pub config_dir: PathBuf,
     pub ut_home: PathBuf,
@@ -202,10 +222,23 @@ impl Settings {
             .and_then(|i| i.feishu)
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
+        let ch_feishu = channels.feishu.unwrap_or_default();
+        let feishu_observe = hub.feishu.observe.or(ch_feishu.observe).unwrap_or(true);
+        let feishu_dm = hub.feishu.dm.or(ch_feishu.dm).unwrap_or(true);
+        let feishu_mute_chats: std::collections::BTreeSet<String> = ch_feishu
+            .mute_chats
+            .into_iter()
+            .chain(hub.feishu.mute_chats.iter().cloned())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
         Ok(Self {
             owner_feishu,
             owner_name,
-            feishu_mode: channels.feishu.and_then(|f| f.mode).unwrap_or_default(),
+            feishu_mode: ch_feishu.mode.unwrap_or_default(),
+            feishu_observe,
+            feishu_dm,
+            feishu_mute_chats,
             hub,
             config_dir: dir,
             ut_home: home.root().to_owned(),
@@ -301,6 +334,48 @@ impl Settings {
             .home
             .clone()
             .unwrap_or_else(|| self.ut_home.join("lark"))
+    }
+
+    /// Owner-identity Feishu observer config (`None` in shadow mode or when both observe & dm are off).
+    pub fn feishu_observer(
+        &self,
+        clock: &crate::timers::TimerClock,
+    ) -> Option<crate::feishu::observer::ObserverConfig> {
+        if self.feishu_mode == FeishuMode::Shadow || (!self.feishu_observe && !self.feishu_dm) {
+            return None;
+        }
+        let d = crate::feishu::observer::ObserverConfig::default();
+        let tz_offset_min = self
+            .hub
+            .triage
+            .tz_offset_min
+            .unwrap_or_else(|| clock.tz.to_offset(jiff::Timestamp::now()).seconds() / 60);
+        Some(crate::feishu::observer::ObserverConfig {
+            bin: self.lark_cli_bin(),
+            home: self.lark_cli_home(),
+            timeout: self
+                .hub
+                .lark_cli
+                .timeout_s
+                .map_or(d.timeout, |s| Duration::from_secs(s.max(5))),
+            owner_open_id: self.owner_feishu.clone(),
+            owner_dm_chat: self.hub.feishu.owner_dm_chat.clone(),
+            observe_groups: self.feishu_observe,
+            observe_dm: self.feishu_dm,
+            mute_chats: self.feishu_mute_chats.clone(),
+            interval: self
+                .hub
+                .feishu
+                .observer_interval_s
+                .map_or(d.interval, |s| Duration::from_secs(s.max(10))),
+            initial_lookback: self
+                .hub
+                .feishu
+                .observer_lookback_s
+                .map_or(d.initial_lookback, |s| Duration::from_secs(s.max(60))),
+            overlap: d.overlap,
+            tz_offset_min,
+        })
     }
 }
 

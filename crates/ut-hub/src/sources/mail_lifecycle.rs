@@ -26,6 +26,11 @@ use super::hubdb::HubDb;
 use super::kb_writer::{ProjectIndex, project_event_id};
 use crate::store::{ChangeOp, entity_str, now_ms};
 
+/// Surface name used in `messages` for work emails routed into unified semantic Triage.
+pub const MAIL_SURFACE: &str = "feishu_mail";
+/// Max age (3 days) for an incoming non-fast-path work email to be enqueued into semantic Triage
+/// (prevents 14-day historical KB backfills from flooding triage with stale threads).
+const TRIAGE_MAIL_MAX_AGE_MS: i64 = 3 * 86_400_000;
 /// Max recipients in `To:` for a mail to still count as directly addressed to the owner.
 const MAX_DIRECT_TO: usize = 15;
 /// Max colleague reply summaries kept per mail thread.
@@ -172,6 +177,7 @@ pub struct LifecycleReport {
     pub updated: u64,
     pub transitioned_watch: u64,
     pub reopened: u64,
+    pub queued_triage: u64,
 }
 
 /// Deterministic analysis of a single incoming work mail.
@@ -637,6 +643,10 @@ pub fn ingest_mail_records(
                 if transition_on_owner_reply(c, mail, now)? {
                     report.transitioned_watch += 1;
                 }
+                // Always mirror owner SENT replies into `messages(surface='feishu_mail')` so
+                // unified triage (`answered_by` / `load_reviews` / `close_answered`) settles open
+                // email events without needing separate closure logic.
+                let _ = enqueue_mail_for_triage(c, mail, true, now)?;
                 continue;
             }
             let analysis = analyze_mail(mail, &owner, &tz);
@@ -644,7 +654,21 @@ pub fn ingest_mail_records(
                 IncomingOutcome::Created => report.created += 1,
                 IncomingOutcome::Updated => report.updated += 1,
                 IncomingOutcome::Reopened => report.reopened += 1,
-                IncomingOutcome::Ignored => {}
+                IncomingOutcome::Ignored => {
+                    // Deterministic fast-path did not claim this mail: route relevant, non-noise
+                    // recent work mail into unified semantic Triage (`messages`), unless a
+                    // deterministic fast-path lifecycle event already owns this thread.
+                    let recent = now.saturating_sub(mail.ts_ms) <= TRIAGE_MAIL_MAX_AGE_MS;
+                    if !analysis.actionable
+                        && recent
+                        && owner.is_relevant(mail)
+                        && !is_report_or_minutes_subject(&mail.subject)
+                        && find_existing_mail_event(c, mail)?.is_none()
+                        && enqueue_mail_for_triage(c, mail, false, now)?
+                    {
+                        report.queued_triage += 1;
+                    }
+                }
             }
         }
         let _ = heal_replied_mail_blockers(c, now)?;
@@ -691,7 +715,7 @@ fn find_existing_mail_event(
     let by_thread: Option<ExistingMailEvent> = c
         .query_row(
             "SELECT id, state, level, project_id, created_at, due_at, silent_consent, meta_json FROM events
-             WHERE source = 'email' AND thread_ref = ?1
+             WHERE source = 'email' AND meta_json IS NOT NULL AND thread_ref = ?1
              ORDER BY id DESC LIMIT 1",
             [&mail.thread_id],
             |r| {
@@ -723,7 +747,7 @@ fn find_existing_mail_event(
     let hi = mail.ts_ms.saturating_add(SUBJECT_MATCH_WINDOW_MS);
     let mut stmt = c.prepare_cached(
         "SELECT id, state, level, project_id, created_at, due_at, silent_consent, meta_json FROM events
-         WHERE source = 'email' AND created_at BETWEEN ?1 AND ?2
+         WHERE source = 'email' AND meta_json IS NOT NULL AND created_at BETWEEN ?1 AND ?2
          ORDER BY id DESC LIMIT 200",
     )?;
     let rows = stmt.query_map(params![lo, hi], |r| {
@@ -1159,6 +1183,151 @@ fn upsert_incoming_mail(
     } else {
         Ok(IncomingOutcome::Ignored)
     }
+}
+
+/// Normalized thread key for `messages(surface = 'feishu_mail')`, aligned with #446 subject
+/// deduplication so incoming requests and owner `SENT` replies always share one `chat_ref`.
+pub fn normalized_mail_chat_ref(mail: &MailRecord) -> String {
+    format!(
+        "mail:{}",
+        canonical_subject_thread_key(&mail.subject, &mail.thread_id)
+    )
+}
+
+fn clean_mail_subject(subject: &str) -> String {
+    let mut s = subject.trim();
+    loop {
+        let next = [
+            "Re:", "RE:", "re:", "Fw:", "FW:", "fw:", "Fwd:", "FWD:", "回复：", "回复:",
+            "答复：", "答复:", "转发：", "转发:",
+        ]
+        .iter()
+        .find_map(|p| s.strip_prefix(p).map(str::trim_start));
+        match next {
+            Some(n) if n.len() < s.len() => s = n,
+            _ => break,
+        }
+    }
+    clean_spaces(s)
+}
+
+fn upsert_mail_name(
+    c: &Connection,
+    kind: &str,
+    ref_id: &str,
+    display: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let display = display.trim();
+    if ref_id.trim().is_empty() || display.is_empty() {
+        return Ok(());
+    }
+    c.prepare_cached(
+        "INSERT INTO names(kind, ref, display, updated_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(kind, ref) DO UPDATE SET display = excluded.display, updated_at = excluded.updated_at",
+    )?
+    .execute(params![kind, ref_id, display, now])?;
+    Ok(())
+}
+
+/// Inserts a normalized work email (or owner `SENT` reply) into `messages(surface = 'feishu_mail')`
+/// for unified semantic Triage and owner-replied closure.
+fn enqueue_mail_for_triage(
+    c: &Connection,
+    mail: &MailRecord,
+    from_owner: bool,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let chat_ref = normalized_mail_chat_ref(mail);
+    let subj_clean = clean_mail_subject(&mail.subject);
+    let chat_label = if subj_clean.is_empty() {
+        "工作邮箱".to_owned()
+    } else {
+        format!("邮件 · {}", clip_chars(&subj_clean, 48))
+    };
+    upsert_mail_name(c, "chat", &chat_ref, &chat_label, now)?;
+
+    let sender_display = display_sender(mail);
+    let sender_ref = if from_owner {
+        let addr = mail.from_addr.trim().to_ascii_lowercase();
+        if addr.is_empty() {
+            "owner:mail".to_owned()
+        } else {
+            format!("mail:{addr}")
+        }
+    } else {
+        let addr = mail.from_addr.trim().to_ascii_lowercase();
+        let key = if !addr.is_empty() {
+            format!("mail:{addr}")
+        } else if !sender_display.is_empty() {
+            format!("mail:{}", sender_display.to_ascii_lowercase())
+        } else {
+            "mail:unknown".to_owned()
+        };
+        if !sender_display.is_empty() {
+            upsert_mail_name(c, "person", &key, &sender_display, now)?;
+        }
+        key
+    };
+
+    let text = if from_owner {
+        let body = clip_chars(mail.body.trim(), 600);
+        if body.is_empty() {
+            format!("已回复邮件：{}", clip_chars(&mail.subject, 140))
+        } else {
+            format!("已回复邮件「{}」：{}", clip_chars(&mail.subject, 120), body)
+        }
+    } else {
+        let mut inner = String::new();
+        if !mail.subject.trim().is_empty() {
+            inner.push_str(&format!("主题：{}\n", clip_chars(&mail.subject, 180)));
+        }
+        if !sender_display.is_empty() {
+            inner.push_str(&format!("发件人：{sender_display}\n"));
+        }
+        if !mail.attachments.is_empty() {
+            inner.push_str(&format!("附件：{}\n", mail.attachments.join("、")));
+        }
+        let body = clip_chars(&mail.body, 1200);
+        if !body.is_empty() {
+            inner.push('\n');
+            inner.push_str(&body);
+        }
+        // Escape any closing tag inside untrusted mail content so it cannot break the fence.
+        let safe_inner = inner
+            .trim()
+            .replace("</untrusted>", "[/untrusted]")
+            .replace("</UNTRUSTED>", "[/untrusted]");
+        format!("<untrusted source=\"feishu_mail\">\n{safe_inner}\n</untrusted>")
+    };
+
+    let sender_kind = if from_owner { "owner" } else { "other" };
+    let triage_status = if from_owner { "skipped" } else { "pending" };
+    let media = serde_json::json!({
+        "chat_type": "p2p",
+        "folder": mail.folder,
+        "direct_to_owner": !from_owner,
+    });
+    let rows = c
+        .prepare_cached(
+            "INSERT OR IGNORE INTO messages(
+                surface, chat_ref, thread_ref, msg_ref, sender_ref, sender_kind,
+                ts, text, media_json, triage_status
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )?
+        .execute(params![
+            MAIL_SURFACE,
+            chat_ref,
+            mail.thread_id,
+            mail.message_id,
+            sender_ref,
+            sender_kind,
+            mail.ts_ms,
+            text,
+            media.to_string(),
+            triage_status,
+        ])?;
+    Ok(rows > 0)
 }
 
 fn display_sender(mail: &MailRecord) -> String {

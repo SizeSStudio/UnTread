@@ -332,17 +332,27 @@ impl Boot {
                 Err(*off)
             }
         };
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let observer_on = if let Some(obs_cfg) = settings.feishu_observer(&clock) {
+            let observer = Arc::new(crate::feishu::observer::FeishuUserObserver::new(
+                deps.store.clone(),
+                Some(deps.lanes.clone()),
+                obs_cfg,
+                self.secrets.redactor(),
+            ));
+            tasks.push(observer.spawn(shutdown_tx.subscribe()));
+            tracing::info!(
+                observe_groups = settings.feishu_observe,
+                observe_dm = settings.feishu_dm,
+                muted = settings.feishu_mute_chats.len(),
+                "feishu user observer starting"
+            );
+            true
+        } else {
+            false
+        };
+
         if let Ok(app) = &app {
-            if settings.hub.triage.enabled != Some(false) {
-                tasks.push(triage::spawn_loop(
-                    deps.store.clone(),
-                    deps.lanes.clone(),
-                    Arc::new(deps.nodes.clone()),
-                    deps.roles.clone(),
-                    settings.triage(&clock),
-                    settings.triage_interval(),
-                ));
-            }
             if let Some(cfg) = settings.ack_reaction() {
                 tasks.push(crate::feishu::reaction::spawn(
                     deps.store.clone(),
@@ -366,10 +376,11 @@ impl Boot {
             tracing::warn!("{p}");
         }
         let clock = timers.clock().clone();
+        let clock_jobs = clock.clone();
         let clock_auto = clock.clone();
         let active = deps
             .store
-            .write(move |tx| jobs::sync_jobs_in_tx(tx, &jobs, &clock))
+            .write(move |tx| jobs::sync_jobs_in_tx(tx, &jobs, &clock_jobs))
             .await
             .map_err(|e: StoreError| BootError::Start(format!("jobs.yaml: {e}")))?;
         let auto_active = deps
@@ -395,7 +406,6 @@ impl Boot {
         tasks.push(timers.spawn_with_alerts(handlers, jobs::alert_sink(deps.lanes.clone())));
 
         // Lightweight non-blocking incremental KB sync (capture drain + project_events).
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         if let Some(interval) = parse_kb_sync_secs(std::env::var("UT_KB_SYNC_SECS").ok().as_deref())
         {
             let home_root = self.home.root().to_path_buf();
@@ -411,12 +421,14 @@ impl Boot {
         }
 
         // External sources (`sources.yaml`): mail, git, read-only plugins. Missing file = off, silently.
+        let mut sources_on = false;
         match crate::sources::SourcesConfig::load(self.home.root()) {
             Ok(Some(cfg)) => {
                 for p in cfg.problems() {
                     tracing::warn!("sources.yaml: {p}");
                 }
                 if cfg.any_enabled() {
+                    sources_on = true;
                     let ctx = crate::sources::SourcesContext::for_hub(
                         self.home.root(),
                         deps.store.clone(),
@@ -441,6 +453,21 @@ impl Boot {
             Err(e) => tracing::warn!(error = %e, "sources.yaml not loaded; external sources off"),
         }
 
+        // Unified semantic triage loop: runs whenever Feishu bot, user observer, or external sources
+        // can feed `messages`, unless explicitly disabled in `hub.yaml`.
+        let triage_on = settings.hub.triage.enabled != Some(false)
+            && (feishu.is_ok() || observer_on || sources_on);
+        if triage_on {
+            tasks.push(triage::spawn_loop(
+                deps.store.clone(),
+                deps.lanes.clone(),
+                Arc::new(deps.nodes.clone()),
+                deps.roles.clone(),
+                settings.triage(&clock),
+                settings.triage_interval(),
+            ));
+        }
+
         // What only memory knows, for `ut status` (no secrets in it).
         let cards = out.as_ref().is_some_and(|o| o.cards.is_some());
         let feishu_on = feishu.is_ok();
@@ -453,7 +480,7 @@ impl Boot {
             flags: [
                 out.is_some(),
                 cards,
-                feishu_on && settings.hub.triage.enabled != Some(false),
+                triage_on,
                 feishu_on && settings.hub.feishu.stream_replies != Some(false),
                 true,
             ],

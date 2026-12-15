@@ -653,13 +653,14 @@ async fn lark_pass(
             .await;
             match res {
                 Ok(Ok(rep)) => {
-                    if rep.created + rep.reopened + rep.transitioned_watch > 0 {
+                    if rep.created + rep.reopened + rep.transitioned_watch + rep.queued_triage > 0 {
                         tracing::info!(
                             account = %a.id,
                             created = rep.created,
                             updated = rep.updated,
                             reopened = rep.reopened,
                             watched = rep.transitioned_watch,
+                            queued_triage = rep.queued_triage,
                             "mail lifecycle synced"
                         );
                     }

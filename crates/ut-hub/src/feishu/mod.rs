@@ -18,6 +18,7 @@ pub mod hooks;
 pub mod ingest;
 pub mod internal_id;
 pub mod message;
+pub mod observer;
 pub mod openapi;
 pub mod proto;
 pub mod reaction;
@@ -46,6 +47,7 @@ pub use ingest::{
     Ingested, MAIN_LANE, NoopCardSink,
 };
 pub use message::{IncomingMessage, Mention};
+pub use observer::{FeishuUserObserver, ObserverConfig, ObserverReport, ObserverStatus};
 pub use openapi::{ApiCallError, ChatInfo, MessageHistory, OpenApi, Page};
 pub use proto::{AckPayload, Frame, FrameMethod, Header, header_key, message_type};
 pub use redact::{Redactor, SecretString};
