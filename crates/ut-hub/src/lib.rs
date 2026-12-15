@@ -7,6 +7,7 @@ pub mod api;
 pub mod boot;
 pub mod chart;
 pub mod config;
+pub mod deliveries;
 pub mod feishu;
 pub mod home;
 pub mod kb;
