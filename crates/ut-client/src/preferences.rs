@@ -178,6 +178,9 @@ pub struct UserPreferences {
     /// Optional device timezone offset in minutes from UTC (`None` = UTC+8 / 480).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeline_utc_offset_minutes: Option<i32>,
+    /// Mobile FCM push notification opt-in (strictly default OFF per DESIGN §底线 & 12 §5.2).
+    #[serde(default)]
+    pub mobile_push_enabled: bool,
 }
 
 impl Default for UserPreferences {
@@ -193,6 +196,7 @@ impl Default for UserPreferences {
             default_agent: None,
             default_thinking: None,
             timeline_utc_offset_minutes: None,
+            mobile_push_enabled: false,
         }
     }
 }
@@ -216,6 +220,7 @@ impl UserPreferences {
             + usize::from(self.default_agent != d.default_agent)
             + usize::from(self.default_thinking != d.default_thinking)
             + usize::from(self.timeline_utc_offset_minutes != d.timeline_utc_offset_minutes)
+            + usize::from(self.mobile_push_enabled != d.mobile_push_enabled)
     }
 
     /// Effective calendar day-bucketing offset in minutes (clamped to valid UTC offsets).

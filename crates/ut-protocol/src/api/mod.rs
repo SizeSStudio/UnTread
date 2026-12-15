@@ -518,6 +518,12 @@ pub enum Command {
     DeviceRemove {
         device: DeviceId,
     },
+    /// 本设备登记或清除手机推送令牌（FCM，12 §5.2；`token: None` 兼作探测 `fcm_enabled` 与清除令牌）。
+    /// 令牌仅用于当前已认证设备，绝不进 `client_ops`、数据库明文或日志。
+    DevicePushTokenSet {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+    },
     /// 生成配对邀请。明文链接只在这一次回执里出现，不持久化：`client_ops` 只存
     /// `invite_already_issued`，同一个 `client_op_id` 重试拿到的是它（请重新生成），不是原链接。
     PairInvite {
@@ -911,6 +917,11 @@ pub enum WriteResult {
     },
     BodyEntryAdded {
         entry: Box<BodyEntryView>,
+    },
+    /// `Command::DevicePushTokenSet` 回执（不回显令牌原文）。
+    DevicePushTokenUpdated {
+        fcm_enabled: bool,
+        registered: bool,
     },
 }
 

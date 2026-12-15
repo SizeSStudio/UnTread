@@ -677,6 +677,27 @@ impl DesktopAppState {
                         self.push_toast("已录入身体档案（仅本人可见）", ToastTone::Positive);
                     }
                     (
+                        Some(PendingWriteAction::SetDevicePushToken { clearing }),
+                        WriteResult::DevicePushTokenUpdated {
+                            fcm_enabled,
+                            registered,
+                        },
+                    ) => {
+                        self.fcm_token_updating = false;
+                        self.fcm_server_enabled = Some(fcm_enabled);
+                        self.fcm_token_registered = registered;
+                        let msg = if registered {
+                            "已启用并注册本机手机推送"
+                        } else if !self.preferences.mobile_push_enabled && clearing {
+                            "已关闭本机手机推送"
+                        } else if !fcm_enabled {
+                            "主端未启用 FCM，将继续使用飞书与应用内「等你」提醒"
+                        } else {
+                            "主端已就绪，等待系统下发推送令牌"
+                        };
+                        self.push_toast(msg, ToastTone::Positive);
+                    }
+                    (
                         Some(PendingWriteAction::AiReviseOutbox {
                             outbox_id,
                             base_version,
@@ -1149,6 +1170,13 @@ impl DesktopAppState {
                 Some(PendingWriteAction::RemoveDevice) => {
                     self.notice = Some(format!("移除设备失败：{}", error.message));
                 }
+                Some(PendingWriteAction::SetDevicePushToken { .. }) => {
+                    self.fcm_token_updating = false;
+                    self.push_toast(
+                        format!("更新推送令牌失败：{}", error.message),
+                        ToastTone::Danger,
+                    );
+                }
                 Some(action) if self.on_folio_write_failed(&action, &error.message) => {}
                 _ => {
                     self.notice = Some(error.message);
@@ -1181,6 +1209,8 @@ impl DesktopAppState {
                     self.briefing_refreshing = false;
                 } else if matches!(action, Some(PendingWriteAction::CompactThread)) {
                     self.assist.compacting = false;
+                } else if matches!(action, Some(PendingWriteAction::SetDevicePushToken { .. })) {
+                    self.fcm_token_updating = false;
                 }
                 // An unknown outcome must be checked by hand: it stays in the notice bar until
                 // dismissed, not only in a toast that expires.

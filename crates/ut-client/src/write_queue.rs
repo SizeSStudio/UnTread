@@ -125,6 +125,7 @@ impl WriteQueue {
             Command::OwnerSelfProfileSave { .. }
             | Command::MemoryForget { .. }
             | Command::PresenceHeartbeat { .. }
+            | Command::DevicePushTokenSet { .. }
             | Command::ReadingCastLiuyao { .. }
             | Command::ReadingRevisit { .. }
             | Command::CrosscheckCreate { .. }
@@ -1242,7 +1243,13 @@ mod tests {
             },
             1_012,
         );
-        q.enqueue(Command::WaterLevelSet { rest: true }, 1_013);
+        q.enqueue(
+            Command::DevicePushTokenSet {
+                token: Some("fake-fcm-secret-token-NEVER-CACHE-001".to_owned()),
+            },
+            1_013,
+        );
+        q.enqueue(Command::WaterLevelSet { rest: true }, 1_014);
 
         let sanitized = q.without_sensitive_commands();
         assert_eq!(sanitized.entries().len(), 1);
@@ -1255,6 +1262,7 @@ mod tests {
             "1991-03-14",
             "私人功课原话",
             "presence_heartbeat",
+            "fake-fcm-secret-token-NEVER-CACHE-001",
             "私密起卦问题",
             "私密解读回看",
             "私密互参",

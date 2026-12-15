@@ -439,6 +439,19 @@ impl DesktopAppState {
         });
     }
 
+    /// Toggles mobile FCM push opt-in (default OFF per DESIGN §底线 & 07-clients.md §FCM).
+    /// Turning OFF clears any registered device token; turning ON probes hub `fcm_enabled` with
+    /// `{ token: None }` when no token is registered yet.
+    pub fn set_mobile_push_enabled(&mut self, enabled: bool) {
+        self.update_preferences(|p| p.mobile_push_enabled = enabled);
+        if self.is_unpaired() || !self.session.connection.state().is_connected() {
+            return;
+        }
+        if !enabled || !self.fcm_token_registered {
+            let _ = self.set_device_push_token(None);
+        }
+    }
+
     /// Restores every device preference to its factory default (T3 Code "Restore device defaults").
     pub fn restore_default_preferences(&mut self) {
         if self.preferences.is_default() {

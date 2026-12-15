@@ -231,6 +231,13 @@ impl Secrets {
         (!id.is_empty()).then_some((id, secret))
     }
 
+    /// Whether all three FCM service-account credentials are present and non-empty in `secrets.env`.
+    pub fn has_fcm_credentials(&self) -> bool {
+        self.has(keys::FCM_PROJECT_ID)
+            && self.has(keys::FCM_CLIENT_EMAIL)
+            && self.has(keys::FCM_PRIVATE_KEY)
+    }
+
     /// Test helper: secrets from pairs.
     #[cfg(test)]
     pub(crate) fn from_pairs(pairs: &[(&str, &str)]) -> Self {

@@ -215,6 +215,9 @@ pub(crate) async fn write(api: &Api, ctx: WriteCtx, session_id: u64, cmd: Comman
     if let Command::PresenceHeartbeat { viewing_ref } = &cmd {
         return write_presence_heartbeat(api, &ctx, viewing_ref.as_deref()).await;
     }
+    if let Command::DevicePushTokenSet { token } = cmd {
+        return write_device_push_token_set(api, &ctx, token).await;
+    }
     if let Command::DreamRollback { run_id } = &cmd {
         return write_dream_rollback(api, &ctx, &cmd, run_id).await;
     }
@@ -336,7 +339,12 @@ async fn run_effects(api: &Api, effects: Vec<Effect>) {
                     }
                 }
             }
-            Effect::Kick(device) => api.kick(&device),
+            Effect::Kick(device) => {
+                if let Some(home) = api.opts().resolved_home_dir() {
+                    remove_push_token_secret(&home, &device.0);
+                }
+                api.kick(&device);
+            }
             Effect::Compact { lane, instructions } => {
                 if !api.nodes().compact_lane(&lane, instructions) {
                     tracing::info!(lane = %lane.0, "compaction not sent: the session's node is gone");
@@ -743,8 +751,10 @@ fn apply(
             let role: DeviceRole = role
                 .and_then(|r| wire_parse(&r))
                 .ok_or_else(|| err(ErrorCode::NotFound, "no such device"))?;
-            tx.prepare_cached("UPDATE devices SET removed_at = ?2, removed_by = ?3 WHERE id = ?1")?
-                .execute(params![device.0, tx.now(), ctx.device.0])?;
+            tx.prepare_cached(
+                "UPDATE devices SET removed_at = ?2, removed_by = ?3, push_token_ref = NULL WHERE id = ?1",
+            )?
+            .execute(params![device.0, tx.now(), ctx.device.0])?;
             audit_in_tx(tx, device, "removed", &ctx.device.0, None)?;
             // Takes effect now: queued inputs from it are void, its bridge tokens die, its runs stop.
             tx.prepare_cached(
@@ -1063,6 +1073,7 @@ fn apply(
         | Command::JobRunNow { .. }
         | Command::RoleBindingUpdate { .. }
         | Command::PresenceHeartbeat { .. }
+        | Command::DevicePushTokenSet { .. }
         | Command::DreamRollback { .. }
         | Command::MemoryForget { .. } => {
             return Err(err(ErrorCode::BadRequest, "unexpected"));
@@ -1726,6 +1737,295 @@ async fn write_presence_heartbeat(
         seq: api.store().current_seq(),
         result: WriteResult::PresenceAck,
     })
+}
+
+/// Maximum byte length accepted for a device FCM push registration token.
+const MAX_PUSH_TOKEN_BYTES: usize = 4096;
+
+fn sanitize_push_token_device_name(device_id: &str) -> Result<String, &'static str> {
+    if device_id.is_empty()
+        || device_id.len() > 64
+        || device_id == "."
+        || device_id == ".."
+        || !device_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("invalid device id for push token storage");
+    }
+    Ok(device_id.to_owned())
+}
+
+fn ensure_private_dir(path: &std::path::Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(format!("{} is not a regular directory", path.display()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(path).map_err(|err| format!("create dir {}: {err}", path.display()))?;
+        }
+        Err(e) => return Err(format!("stat {}: {e}", path.display())),
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod 0700 {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn push_token_file_path(
+    home: &std::path::Path,
+    device_id: &str,
+) -> Result<std::path::PathBuf, String> {
+    let clean = sanitize_push_token_device_name(device_id).map_err(str::to_owned)?;
+    Ok(home
+        .join("secrets")
+        .join("push-tokens")
+        .join(format!("{clean}.tok")))
+}
+
+fn write_push_token_secret(
+    home: &std::path::Path,
+    device_id: &str,
+    raw_token: &str,
+) -> Result<(), String> {
+    use std::io::Write as _;
+    let secrets_dir = home.join("secrets");
+    ensure_private_dir(&secrets_dir)?;
+    let tokens_dir = secrets_dir.join("push-tokens");
+    ensure_private_dir(&tokens_dir)?;
+    let target = push_token_file_path(home, device_id)?;
+    if let Ok(meta) = std::fs::symlink_metadata(&target)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err("push token target is not a regular file".to_owned());
+    }
+    let tmp = tokens_dir.join(format!(
+        ".{}.tmp",
+        hex::encode(super::devices::random_bytes::<8>())
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(raw_token.as_bytes())?;
+        f.write_all(b"\n")?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write push token secret: {e}"));
+    }
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("rename push token secret: {e}"));
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_push_token_secret(home: &std::path::Path, device_id: &str) {
+    let secrets_dir = home.join("secrets");
+    let Ok(smeta) = std::fs::symlink_metadata(&secrets_dir) else {
+        return;
+    };
+    if smeta.file_type().is_symlink() || !smeta.file_type().is_dir() {
+        return;
+    }
+    let tokens_dir = secrets_dir.join("push-tokens");
+    let Ok(tmeta) = std::fs::symlink_metadata(&tokens_dir) else {
+        return;
+    };
+    if tmeta.file_type().is_symlink() || !tmeta.file_type().is_dir() {
+        return;
+    }
+    let Ok(target) = push_token_file_path(home, device_id) else {
+        return;
+    };
+    if let Ok(meta) = std::fs::symlink_metadata(&target)
+        && meta.file_type().is_file()
+    {
+        let _ = std::fs::remove_file(&target);
+    }
+}
+
+async fn write_device_push_token_set(
+    api: &Api,
+    ctx: &WriteCtx,
+    token: Option<String>,
+) -> Reply {
+    if !api.device_active(&ctx.device).await {
+        return Reply::Error(api_error(
+            ErrorCode::Forbidden,
+            "this device was removed; pair again",
+        ));
+    }
+    let fcm_enabled = api.opts().fcm_enabled;
+    let home = api.opts().resolved_home_dir();
+    let device = ctx.device.clone();
+
+    match token {
+        None => {
+            let dev_for_tx = device.clone();
+            let res = api
+                .store()
+                .write(move |tx| -> Result<(), WErr> {
+                    let row: Option<(String, Option<String>)> = tx
+                        .prepare_cached(
+                            "SELECT role, push_token_ref FROM devices WHERE id = ?1 AND removed_at IS NULL",
+                        )?
+                        .query_row([&dev_for_tx.0], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .optional()?;
+                    let Some((role, existing)) = row else {
+                        return Err(removed());
+                    };
+                    if existing.is_some() {
+                        tx.prepare_cached(
+                            "UPDATE devices SET push_token_ref = NULL WHERE id = ?1",
+                        )?
+                        .execute([&dev_for_tx.0])?;
+                        audit_in_tx(tx, &dev_for_tx, "push_token_cleared", &dev_for_tx.0, None)?;
+                        emit_device(
+                            tx,
+                            &dev_for_tx,
+                            wire_parse(&role).unwrap_or(DeviceRole::Client),
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await;
+            match res {
+                Ok(()) => {
+                    if let Some(h) = home {
+                        let dev_id = device.0.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            remove_push_token_secret(&h, &dev_id);
+                        })
+                        .await;
+                    }
+                    Reply::Written(WriteAck {
+                        seq: api.store().current_seq(),
+                        result: WriteResult::DevicePushTokenUpdated {
+                            fcm_enabled,
+                            registered: false,
+                        },
+                    })
+                }
+                Err(WErr::Api(e)) => Reply::Error(*e),
+                Err(WErr::Store(e)) => Reply::Error(internal(e)),
+            }
+        }
+        Some(raw) => {
+            let raw = zeroize::Zeroizing::new(raw);
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > MAX_PUSH_TOKEN_BYTES
+                || trimmed.chars().any(char::is_control)
+            {
+                return Reply::Error(api_error(
+                    ErrorCode::BadRequest,
+                    "invalid push token format",
+                ));
+            }
+            if !fcm_enabled {
+                return Reply::Error(api_error(
+                    ErrorCode::Unavailable,
+                    "主端尚未启用 FCM 推送（hub.yaml fcm.enabled 默认关闭）",
+                ));
+            }
+            let token_ref = format!(
+                "fcm_{}",
+                &hex::encode(Sha256::digest(trimmed.as_bytes()))[..16]
+            );
+            let token_for_io = zeroize::Zeroizing::new(trimmed.to_owned());
+            drop(raw);
+            let wrote_file = if let Some(h) = home.clone() {
+                let dev_id = device.0.clone();
+                match tokio::task::spawn_blocking(move || {
+                    write_push_token_secret(&h, &dev_id, &token_for_io)
+                })
+                .await
+                {
+                    Ok(Ok(())) => true,
+                    Ok(Err(msg)) => {
+                        tracing::warn!(error = %msg, "failed to store device push token secret");
+                        return Reply::Error(api_error(
+                            ErrorCode::Internal,
+                            "failed to persist device push token",
+                        ));
+                    }
+                    Err(e) => return Reply::Error(internal(e)),
+                }
+            } else {
+                false
+            };
+
+            let dev_for_tx = device.clone();
+            let res = api
+                .store()
+                .write(move |tx| -> Result<(), WErr> {
+                    let row: Option<(String, Option<String>)> = tx
+                        .prepare_cached(
+                            "SELECT role, push_token_ref FROM devices WHERE id = ?1 AND removed_at IS NULL",
+                        )?
+                        .query_row([&dev_for_tx.0], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .optional()?;
+                    let Some((role, existing)) = row else {
+                        return Err(removed());
+                    };
+                    tx.prepare_cached(
+                        "INSERT INTO kv(key, value_json, updated_at) VALUES ('runtime.fcm_enabled', 'true', ?1)
+                         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                    )?
+                    .execute([tx.now()])?;
+                    if existing.as_deref() != Some(token_ref.as_str()) {
+                        tx.prepare_cached(
+                            "UPDATE devices SET push_token_ref = ?2 WHERE id = ?1",
+                        )?
+                        .execute(params![dev_for_tx.0, token_ref])?;
+                        audit_in_tx(tx, &dev_for_tx, "push_token_updated", &dev_for_tx.0, None)?;
+                        emit_device(
+                            tx,
+                            &dev_for_tx,
+                            wire_parse(&role).unwrap_or(DeviceRole::Client),
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await;
+            match res {
+                Ok(()) => Reply::Written(WriteAck {
+                    seq: api.store().current_seq(),
+                    result: WriteResult::DevicePushTokenUpdated {
+                        fcm_enabled: true,
+                        registered: true,
+                    },
+                }),
+                Err(err_val) => {
+                    if wrote_file && let Some(h) = home {
+                        let dev_id = device.0.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            remove_push_token_secret(&h, &dev_id);
+                        })
+                        .await;
+                    }
+                    match err_val {
+                        WErr::Api(e) => Reply::Error(*e),
+                        WErr::Store(e) => Reply::Error(internal(e)),
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn check_client_op_replay(

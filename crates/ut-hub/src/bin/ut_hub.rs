@@ -156,6 +156,22 @@ async fn main() -> ExitCode {
     opts.home_dir = Some(home.root().to_path_buf());
     opts.lark_cli_home = Some(boot.settings.lark_cli_home());
     opts.active_tz = Some(boot.settings.timer_clock().zone_name());
+    let fcm_enabled = boot.settings.fcm_enabled() && boot.secrets.has_fcm_credentials();
+    opts.fcm_enabled = fcm_enabled;
+    if let Err(e) = store
+        .write(move |tx| {
+            let val = if fcm_enabled { "true" } else { "false" };
+            tx.execute(
+                "INSERT INTO kv(key, value_json, updated_at) VALUES ('runtime.fcm_enabled', ?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                ut_hub::store::rusqlite::params![val, tx.now()],
+            )?;
+            Ok::<_, ut_hub::store::StoreError>(())
+        })
+        .await
+    {
+        return fail(format!("runtime.fcm_enabled: {e}"));
+    }
     // Pairing links point at the relay when there is one, else at this machine's loopback entry.
     opts.invite_url = Some(
         relay_url

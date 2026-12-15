@@ -214,6 +214,9 @@ pub struct ApiOptions {
     pub lark_cli_home: Option<PathBuf>,
     /// Active hub timezone name (for `Query::HubDiagnostics`).
     pub active_tz: Option<String>,
+    /// Whether FCM mobile push is explicitly enabled (`hub.yaml fcm.enabled: true` + `secrets.env`
+    /// FCM credentials). Strictly `false` by default (DESIGN §底线).
+    pub fcm_enabled: bool,
 }
 
 impl ApiOptions {
@@ -225,6 +228,7 @@ impl ApiOptions {
             home_dir: None,
             lark_cli_home: None,
             active_tz: None,
+            fcm_enabled: false,
         }
     }
 

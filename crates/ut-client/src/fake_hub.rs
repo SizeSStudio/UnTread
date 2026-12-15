@@ -149,6 +149,10 @@ pub struct FakeHub {
     /// Wave 3 five-rings life demo state (fictional data only).
     pub life_workbench: ut_protocol::api::views::LifeWorkbenchView,
     noticing_history: HashMap<String, Vec<bool>>,
+    /// Wave 4 Android S2: demo hub FCM enablement flag (strictly `false` by default).
+    pub fcm_enabled: bool,
+    /// Wave 4 Android S2: whether this demo device registered a push token.
+    pub device_push_token_registered: bool,
     next_id: u64,
 }
 
@@ -1617,6 +1621,8 @@ impl FakeHub {
             snoozed_approvals: HashMap::new(),
             life_workbench: demo_life_workbench(base_ts),
             noticing_history: HashMap::new(),
+            fcm_enabled: false,
+            device_push_token_registered: false,
             next_id: 100,
         };
         hub.rebuild_waiting();
@@ -4640,6 +4646,41 @@ impl FakeHub {
                 Ok((WriteResult::WaitingSnoozed { approval, until_ms }, None))
             }
             Command::PresenceHeartbeat { .. } => Ok((WriteResult::PresenceAck, None)),
+            Command::DevicePushTokenSet { token } => match token {
+                None => {
+                    self.device_push_token_registered = false;
+                    Ok((
+                        WriteResult::DevicePushTokenUpdated {
+                            fcm_enabled: self.fcm_enabled,
+                            registered: false,
+                        },
+                        None,
+                    ))
+                }
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty()
+                        || trimmed.len() > 4096
+                        || trimmed.chars().any(char::is_control)
+                    {
+                        return Err(api_err(ErrorCode::BadRequest, "无效的推送令牌格式"));
+                    }
+                    if !self.fcm_enabled {
+                        return Err(api_err(
+                            ErrorCode::Unavailable,
+                            "主端尚未启用 FCM 推送（hub.yaml fcm.enabled 默认关闭）",
+                        ));
+                    }
+                    self.device_push_token_registered = true;
+                    Ok((
+                        WriteResult::DevicePushTokenUpdated {
+                            fcm_enabled: true,
+                            registered: true,
+                        },
+                        None,
+                    ))
+                }
+            },
             Command::DreamRollback { run_id } => {
                 let ts = self.tick();
                 let Some(run) = self.dream_runs.iter_mut().find(|r| r.run_id == run_id) else {

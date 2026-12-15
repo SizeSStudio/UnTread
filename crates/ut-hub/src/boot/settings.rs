@@ -98,6 +98,17 @@ pub struct HubFile {
     pub outbox: OutboxFile,
     pub triage: TriageFile,
     pub lark_cli: LarkCliFile,
+    /// Android FCM push toggle (default off per DESIGN §底线 & 12 §5.2; requires `secrets.env` FCM credentials).
+    #[serde(default)]
+    pub fcm: FcmFile,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FcmFile {
+    /// Explicit opt-in for FCM push delivery; defaults to `false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -358,6 +369,11 @@ impl Settings {
 
     pub fn triage_interval(&self) -> Duration {
         Duration::from_secs(self.hub.triage.interval_s.unwrap_or(60).max(1))
+    }
+
+    /// Whether `hub.yaml` explicitly enabled FCM push delivery (defaults to `false`).
+    pub fn fcm_enabled(&self) -> bool {
+        self.hub.fcm.enabled.unwrap_or(false)
     }
 
     pub fn lark_cli_bin(&self) -> PathBuf {

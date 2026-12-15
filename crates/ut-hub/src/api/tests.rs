@@ -3195,3 +3195,198 @@ async fn wave3_api_client_ops_redacts_personal_plaintext_replays_and_latches_onc
         "Rest nourish flip must fire only once (只翻这一次)"
     );
 }
+
+#[tokio::test]
+async fn wave4_device_push_token_lifecycle_and_secret_hygiene() {
+    // 1. Default hub has FCM disabled: `{ token: None }` probe succeeds with `fcm_enabled: false`,
+    //    while registering a token is refused (`Unavailable`) without writing disk or DB.
+    let h_off = hub().await;
+    let (mut c_off, _, dev_off) = ready(&h_off).await;
+    let probe = written(
+        c_off
+            .write("op_fcm_probe", Command::DevicePushTokenSet { token: None })
+            .await,
+    );
+    assert_eq!(
+        probe.result,
+        WriteResult::DevicePushTokenUpdated {
+            fcm_enabled: false,
+            registered: false,
+        }
+    );
+    let refused = c_off
+        .write(
+            "op_fcm_refused",
+            Command::DevicePushTokenSet {
+                token: Some("fake-fcm-token-should-not-save-001".into()),
+            },
+        )
+        .await;
+    assert!(matches!(refused, Reply::Error(e) if e.code == ErrorCode::Unavailable));
+    let off_tok_path = h_off
+        ._dir
+        .path()
+        .join("secrets/push-tokens")
+        .join(format!("{}.tok", dev_off.0));
+    assert!(!off_tok_path.exists());
+
+    // 2. Hub with explicit `fcm_enabled = true`: registration stores 0600 file on disk,
+    //    writes only an opaque `fcm_<hash>` ref to `devices.push_token_ref`, never enters
+    //    `client_ops`, clears on `None`, and cleans up file + DB column on `DeviceRemove`.
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap();
+    let lanes = Lanes::new(store.clone());
+    lanes.ensure(LaneSpec::main()).await.unwrap();
+    let mut opts = ApiOptions::new(dir.path().join("blobs"));
+    opts.home_dir = Some(dir.path().to_path_buf());
+    opts.invite_url = Some("ws://127.0.0.1:7840/v1/api".into());
+    opts.fcm_enabled = true;
+    let api = Api::builder(
+        store,
+        lanes,
+        RolesHandle::fixed(RoleTable::defaults()),
+        HubKeys::generate().unwrap(),
+        opts,
+    )
+    .build();
+    let (addr, _task) = loopback::serve(api.clone(), "127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let h_on = Hub {
+        _dir: dir,
+        api,
+        addr,
+    };
+    let (mut c_admin, _, _) = ready(&h_on).await;
+    let (mut c_phone, _, dev_phone) = ready(&h_on).await;
+
+    // Control characters / empty tokens are rejected.
+    let bad = c_phone
+        .write(
+            "op_fcm_bad",
+            Command::DevicePushTokenSet {
+                token: Some("bad\ntoken".into()),
+            },
+        )
+        .await;
+    assert!(matches!(bad, Reply::Error(e) if e.code == ErrorCode::BadRequest));
+
+    let raw_token = "fake-fcm-device-reg-token-NEVER-IN-DB-9942";
+    let reg = written(
+        c_phone
+            .write(
+                "op_fcm_reg",
+                Command::DevicePushTokenSet {
+                    token: Some(raw_token.into()),
+                },
+            )
+            .await,
+    );
+    assert_eq!(
+        reg.result,
+        WriteResult::DevicePushTokenUpdated {
+            fcm_enabled: true,
+            registered: true,
+        }
+    );
+
+    let tok_path = h_on
+        ._dir
+        .path()
+        .join("secrets/push-tokens")
+        .join(format!("{}.tok", dev_phone.0));
+    assert!(tok_path.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&tok_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "push token secret file must be 0600");
+    }
+    assert_eq!(std::fs::read_to_string(&tok_path).unwrap().trim(), raw_token);
+
+    let dev_id = dev_phone.0.clone();
+    let (db_ref, client_ops_hits, has_active) = h_on
+        .api
+        .store()
+        .read(move |conn| {
+            let db_ref: Option<String> = conn.query_row(
+                "SELECT push_token_ref FROM devices WHERE id = ?1",
+                [&dev_id],
+                |r| r.get(0),
+            )?;
+            let hits: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM client_ops WHERE result_json LIKE '%NEVER-IN-DB%' OR request_hash LIKE '%NEVER-IN-DB%'",
+                [],
+                |r| r.get(0),
+            )?;
+            let has_active = crate::soul::has_active_fcm_token(conn);
+            Ok::<_, StoreError>((db_ref, hits, has_active))
+        })
+        .await
+        .unwrap();
+    let db_ref = db_ref.expect("push_token_ref set");
+    assert!(db_ref.starts_with("fcm_"), "unexpected ref: {db_ref}");
+    assert!(!db_ref.contains(raw_token));
+    assert_eq!(client_ops_hits, 0);
+    assert!(has_active);
+
+    // Clearing via `token: None` removes both DB ref and secret file.
+    let cleared = written(
+        c_phone
+            .write("op_fcm_clear", Command::DevicePushTokenSet { token: None })
+            .await,
+    );
+    assert_eq!(
+        cleared.result,
+        WriteResult::DevicePushTokenUpdated {
+            fcm_enabled: true,
+            registered: false,
+        }
+    );
+    assert!(!tok_path.exists());
+
+    // Re-register then remove the phone device from admin client -> DB ref & file both purged.
+    let _ = written(
+        c_phone
+            .write(
+                "op_fcm_reg2",
+                Command::DevicePushTokenSet {
+                    token: Some(raw_token.into()),
+                },
+            )
+            .await,
+    );
+    assert!(tok_path.exists());
+    let _ = written(
+        c_admin
+            .write(
+                "op_dev_remove",
+                Command::DeviceRemove {
+                    device: dev_phone.clone(),
+                },
+            )
+            .await,
+    );
+    assert!(
+        !tok_path.exists(),
+        "DeviceRemove must purge push token secret file"
+    );
+    let dev_id2 = dev_phone.0.clone();
+    let remaining_ref: Option<String> = h_on
+        .api
+        .store()
+        .read(move |conn| {
+            conn.query_row(
+                "SELECT push_token_ref FROM devices WHERE id = ?1",
+                [&dev_id2],
+                |r| r.get(0),
+            )
+            .map_err(StoreError::from)
+        })
+        .await
+        .unwrap();
+    assert!(
+        remaining_ref.is_none(),
+        "DeviceRemove must clear devices.push_token_ref"
+    );
+}
