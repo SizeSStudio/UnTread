@@ -4,15 +4,17 @@
 //! idempotent `client_op_id`, optimistic locking on `draft_version`, `outbox_preimage_v2` hashing,
 //! streaming `Delta`/`Snapshot`, seat transitions) using strictly fictitious data.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use ed25519_dalek::{Signature, SigningKey, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256};
 use ut_protocol::api::policy;
-use ut_protocol::api::project::{ActionNodeKeyword, ActionNodeSel, NamedNode};
-use ut_protocol::api::roles::{AgentChoice, RoleBinding};
+use ut_protocol::api::project::{
+    ActionNodeKeyword, ActionNodeSel, NamedNode, NodeKeyword, NodeSel,
+};
+use ut_protocol::api::roles::{AgentChoice, OtherThanProducer, RoleBinding};
 use ut_protocol::api::stream::{Beat, Change, Delta, Durable, Snapshot};
 use ut_protocol::api::types::{
     ActionId, AgentCapabilities, AgentId, AgentProbe, AgentSlot, AgentSpec, ApprovalId,
@@ -26,18 +28,20 @@ use ut_protocol::api::views::{
     ApprovalsPage, BaziChartView, BriefingView, BrowserMcpEntryView, BrowserMcpStatusView,
     ChannelKind, ChartPillarView, ComponentState, ComponentStatus, DecadeLuckView, DeliveryError,
     DeviceView, DiffFileStat, DiffPayload, ElementCountView, EntityKind, EntityRef, EntityView,
-    ExecSegment, ExternalSourceStatusView, FileLocation, FiveRingSlotView, FiveRingsView,
-    HubDiagnosticsView, HubInfo, HubStatus, Identity, ItemKind, ItemStatus, KbHitView,
-    McpServerSummary, NodeView, OutboxMeta, OutboxPage, OutboxStatus, OutboxView, OwnerChartView,
-    PalaceSummaryView, PatrolStatus, PatrolView, Preflight, PreflightCheck, ProgressView,
-    ProjectAutomationKind, ProjectAutomationStatus, ProjectAutomationView, ProjectConfigState,
-    ProjectDirView, ProjectEventCategory, ProjectEventView, ProjectEventsReply,
-    ProjectStatusPage, ProjectStatusSnapshot, ProjectView, ProjectsPage, ReviewStatus,
-    ReviewVerdict, ReviewView, ReviewsPage, RingHighlightView, RolesView, RunView, SeatPhase,
-    SeatTarget, SeatView, SeatWait, SelfPageContentView, SelfPageSummaryView, SkillEntry,
-    SkillsListReply, SourceRead, SourceView, SourcesStatusReply, TargetView, TaskStatus, TaskView,
-    TasksPage, ThreadKind, ThreadStatus, ThreadView, ThreadsPage, TimelineItem, TodayBriefingReply,
-    ToolCallView, WaitingKind, WaitingView, WorkdirView,
+    ExecSegment, ExternalSourceStatusView, FeishuObserverStatusView, FeishuSettingsView,
+    FileLocation, FiveRingSlotView, FiveRingsView, GitSourceSettingView, HubDiagnosticsView,
+    HubInfo, HubSettingsView, HubStatus, Identity, ItemKind, ItemStatus, KbHitView,
+    KnownFeishuChatView, MailSourceSettingView, McpServerSummary, NodeView, OutboxMeta, OutboxPage,
+    OutboxStatus, OutboxView, OwnerChartView, PalaceSummaryView, PatrolStatus, PatrolView,
+    PluginSourceSettingView, Preflight, PreflightCheck, ProgressView, ProjectAutomationKind,
+    ProjectAutomationStatus, ProjectAutomationView, ProjectConfigState, ProjectDirView,
+    ProjectEventCategory, ProjectEventView, ProjectEventsReply, ProjectStatusPage,
+    ProjectStatusSnapshot, ProjectView, ProjectsPage, ReviewStatus, ReviewVerdict, ReviewView,
+    ReviewsPage, RingHighlightView, RolesView, RunView, ScheduledJobView, SeatPhase, SeatTarget,
+    SeatView, SeatWait, SelfPageContentView, SelfPageSummaryView, SkillEntry, SkillsListReply,
+    SourceRead, SourceView, SourcesSettingsView, SourcesStatusReply, TargetView, TaskStatus,
+    TaskView, TasksPage, ThreadKind, ThreadStatus, ThreadView, ThreadsPage, TimelineItem,
+    TodayBriefingReply, ToolCallView, TriageSettingsView, WaitingKind, WaitingView, WorkdirView,
 };
 use ut_protocol::api::{
     ApiError, Bootstrap, ClientFrame, Command, Decision, ErrorCode, HubFrame, ItemsPage, Query,
@@ -105,6 +109,7 @@ pub struct FakeHub {
     pub devices: BTreeMap<DeviceId, DeviceView>,
     pub nodes: BTreeMap<DeviceId, NodeView>,
     pub roles: RolesView,
+    pub hub_settings: HubSettingsView,
     pub components: Vec<ComponentStatus>,
     /// Project timelines and unassigned events (`project_id == None`), Direction A v8 folio.
     pub project_events: Vec<ProjectEventView>,
@@ -1371,6 +1376,117 @@ impl FakeHub {
         let briefing = Some(crate::fake_hub_folio::demo_briefing(base_ts));
         let kb_docs = crate::fake_hub_folio::demo_kb_docs();
 
+        let hub_settings = HubSettingsView {
+            tz: "Asia/Shanghai".to_owned(),
+            tz_overridden_by_env: false,
+            feishu: FeishuSettingsView {
+                observer_available: true,
+                shadow_mode: false,
+                observe_groups: true,
+                observe_dm: false,
+                mute_chats: vec!["闲聊测试群".to_owned()],
+                observer_interval_s: 120,
+                stream_replies: true,
+                ack_reaction_enabled: true,
+                ack_emoji: "OnIt".to_owned(),
+                ack_done_emoji: None,
+                observer_status: Some(FeishuObserverStatusView {
+                    ok: true,
+                    last_run_at: Some(base_ts - 45_000),
+                    last_ok_at: Some(base_ts - 45_000),
+                    fetched: 18,
+                    inserted: 4,
+                    enriched_chats: 3,
+                    uat_expired: false,
+                    consecutive_failures: 0,
+                    error: None,
+                }),
+                known_chats: vec![
+                    KnownFeishuChatView {
+                        key: "港湾交付群".to_owned(),
+                        name: "港湾交付群".to_owned(),
+                        chat_type: "group".to_owned(),
+                        muted: false,
+                    },
+                    KnownFeishuChatView {
+                        key: "产品评审群".to_owned(),
+                        name: "产品评审群".to_owned(),
+                        chat_type: "group".to_owned(),
+                        muted: false,
+                    },
+                    KnownFeishuChatView {
+                        key: "闲聊测试群".to_owned(),
+                        name: "闲聊测试群".to_owned(),
+                        chat_type: "group".to_owned(),
+                        muted: true,
+                    },
+                ],
+            },
+            triage: TriageSettingsView {
+                enabled: true,
+                interval_s: 60,
+                batch: 50,
+            },
+            sources: SourcesSettingsView {
+                mail_enabled: true,
+                mail_interval_secs: 300,
+                mail_accounts: vec![MailSourceSettingView {
+                    id: "work".to_owned(),
+                    kind: "lark_cli".to_owned(),
+                    domain: "work".to_owned(),
+                    enabled: true,
+                    interval_secs: 300,
+                    max_fetch: 30,
+                }],
+                git: Some(GitSourceSettingView {
+                    enabled: true,
+                    scan_local_projects: true,
+                    interval_secs: 600,
+                    lookback_days: 7,
+                    github_repos: vec!["example-org/harbor-web".to_owned()],
+                    gitlab_repos: Vec::new(),
+                }),
+                plugins: vec![PluginSourceSettingView {
+                    id: "daily-metrics".to_owned(),
+                    domain: "work".to_owned(),
+                    enabled: true,
+                    interval_secs: 1800,
+                }],
+            },
+            jobs: vec![
+                ScheduledJobView {
+                    name: "morning_brief".to_owned(),
+                    schedule_label: "每天 08:30".to_owned(),
+                    action: "today_briefing".to_owned(),
+                    lane: "console:main".to_owned(),
+                    enabled: true,
+                    next_run_at: Some(base_ts + 3_600_000),
+                    last_run_at: Some(base_ts - 82_800_000),
+                    last_error: None,
+                },
+                ScheduledJobView {
+                    name: "weekly_review".to_owned(),
+                    schedule_label: "每周一 09:00".to_owned(),
+                    action: "weekly_review".to_owned(),
+                    lane: "console:main".to_owned(),
+                    enabled: true,
+                    next_run_at: Some(base_ts + 86_400_000),
+                    last_run_at: Some(base_ts - 604_800_000),
+                    last_error: None,
+                },
+                ScheduledJobView {
+                    name: "night_cleanup".to_owned(),
+                    schedule_label: "每天 03:00".to_owned(),
+                    action: "cleanup".to_owned(),
+                    lane: "task:cleanup".to_owned(),
+                    enabled: false,
+                    next_run_at: None,
+                    last_run_at: None,
+                    last_error: None,
+                },
+            ],
+        };
+
         let mut hub = Self {
             hub_id,
             hub_static_pub: DEMO_HUB_STATIC_PUB,
@@ -1392,6 +1508,7 @@ impl FakeHub {
             devices,
             nodes,
             roles,
+            hub_settings,
             components,
             project_events,
             project_status_snapshots,
@@ -2136,7 +2253,7 @@ impl FakeHub {
                     protocol_version: PROTOCOL_VERSION,
                     schema_version: 11,
                     uptime_secs: 3_600,
-                    active_tz: "Asia/Shanghai".to_owned(),
+                    active_tz: self.hub_settings.tz.clone(),
                     home_display: Some("~/.local/share/ut-rs/home (demo)".to_owned()),
                     db_size_bytes: 262_144,
                     kb_size_bytes: 524_288,
@@ -2201,6 +2318,9 @@ impl FakeHub {
                         },
                     ],
                 }),
+            },
+            Query::HubSettings => Reply::Ok {
+                result: QueryResult::HubSettings(Box::new(self.hub_settings.clone())),
             },
         }
     }
@@ -3753,6 +3873,236 @@ impl FakeHub {
                 self.tick();
                 let view = self.demo_owner_chart(&birth_date, &birth_time, &gender);
                 Ok((WriteResult::OwnerChart(Box::new(view)), None))
+            }
+            Command::HubSettingsUpdate { patch } => {
+                if let Some(tz) = &patch.tz {
+                    let t = tz.trim();
+                    if t.is_empty() || !t.contains('/') && t != "UTC" {
+                        return Err(api_err(ErrorCode::BadRequest, format!("无效的 IANA 时区：{t}")));
+                    }
+                    self.hub_settings.tz = t.to_owned();
+                }
+                if let Some(v) = patch.feishu_observe {
+                    self.hub_settings.feishu.observe_groups = v;
+                }
+                if let Some(v) = patch.feishu_dm {
+                    self.hub_settings.feishu.observe_dm = v;
+                }
+                if let Some(list) = &patch.feishu_mute_chats {
+                    let clean: Vec<String> = list
+                        .iter()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    let set: BTreeSet<&str> = clean.iter().map(String::as_str).collect();
+                    for chat in &mut self.hub_settings.feishu.known_chats {
+                        chat.muted = set.contains(chat.key.as_str()) || set.contains(chat.name.as_str());
+                    }
+                    self.hub_settings.feishu.mute_chats = clean;
+                }
+                if let Some(s) = patch.feishu_observer_interval_s {
+                    if !(10..=86_400).contains(&s) {
+                        return Err(api_err(ErrorCode::BadRequest, "飞书观察轮询间隔需在 10–86400 秒之间"));
+                    }
+                    self.hub_settings.feishu.observer_interval_s = s;
+                }
+                if let Some(v) = patch.feishu_stream_replies {
+                    self.hub_settings.feishu.stream_replies = v;
+                }
+                if let Some(v) = patch.feishu_ack_reaction_enabled {
+                    self.hub_settings.feishu.ack_reaction_enabled = v;
+                }
+                if let Some(emoji) = &patch.feishu_ack_emoji {
+                    let e = emoji.trim();
+                    if e.is_empty() {
+                        return Err(api_err(ErrorCode::BadRequest, "进行中表情不能为空"));
+                    }
+                    self.hub_settings.feishu.ack_emoji = e.to_owned();
+                }
+                if let Some(done) = &patch.feishu_ack_done_emoji {
+                    let t = done.trim();
+                    self.hub_settings.feishu.ack_done_emoji = (!t.is_empty()).then(|| t.to_owned());
+                }
+                if let Some(v) = patch.triage_enabled {
+                    self.hub_settings.triage.enabled = v;
+                }
+                if let Some(s) = patch.triage_interval_s {
+                    if !(10..=86_400).contains(&s) {
+                        return Err(api_err(ErrorCode::BadRequest, "语义分拣周期需在 10–86400 秒之间"));
+                    }
+                    self.hub_settings.triage.interval_s = s;
+                }
+                if let Some(b) = patch.triage_batch {
+                    if !(1..=200).contains(&b) {
+                        return Err(api_err(ErrorCode::BadRequest, "语义分拣单批条数需在 1–200 之间"));
+                    }
+                    self.hub_settings.triage.batch = b;
+                }
+                if let Some(v) = patch.mail_enabled {
+                    self.hub_settings.sources.mail_enabled = v;
+                    for a in &mut self.hub_settings.sources.mail_accounts {
+                        a.enabled = v;
+                    }
+                }
+                if let Some(s) = patch.mail_interval_secs {
+                    if !(60..=86_400).contains(&s) {
+                        return Err(api_err(ErrorCode::BadRequest, "邮件同步间隔需在 60–86400 秒之间"));
+                    }
+                    self.hub_settings.sources.mail_interval_secs = s;
+                    for a in &mut self.hub_settings.sources.mail_accounts {
+                        a.interval_secs = s;
+                    }
+                }
+                for mp in &patch.mail_accounts {
+                    let Some(acc) = self
+                        .hub_settings
+                        .sources
+                        .mail_accounts
+                        .iter_mut()
+                        .find(|a| a.id == mp.id)
+                    else {
+                        return Err(api_err(ErrorCode::NotFound, format!("找不到邮箱数据源：{}", mp.id)));
+                    };
+                    if let Some(mf) = mp.max_fetch {
+                        acc.max_fetch = mf.clamp(1, 200);
+                    }
+                }
+                if let Some(gp) = &patch.git {
+                    let git = self
+                        .hub_settings
+                        .sources
+                        .git
+                        .get_or_insert_with(GitSourceSettingView::default);
+                    if let Some(v) = gp.enabled {
+                        git.enabled = v;
+                    }
+                    if let Some(v) = gp.scan_local_projects {
+                        git.scan_local_projects = v;
+                    }
+                    if let Some(s) = gp.interval_secs {
+                        git.interval_secs = s.clamp(60, 86_400);
+                    }
+                    if let Some(ld) = gp.lookback_days {
+                        git.lookback_days = ld.clamp(1, 90);
+                    }
+                    if let Some(repos) = &gp.github_repos {
+                        git.github_repos = repos.clone();
+                    }
+                    if let Some(repos) = &gp.gitlab_repos {
+                        git.gitlab_repos = repos.clone();
+                    }
+                }
+                for pp in &patch.plugins {
+                    let Some(pl) = self
+                        .hub_settings
+                        .sources
+                        .plugins
+                        .iter_mut()
+                        .find(|p| p.id == pp.id)
+                    else {
+                        return Err(api_err(
+                            ErrorCode::NotFound,
+                            format!("找不到只读插件数据源：{}", pp.id),
+                        ));
+                    };
+                    if let Some(v) = pp.enabled {
+                        pl.enabled = v;
+                    }
+                    if let Some(s) = pp.interval_secs {
+                        pl.interval_secs = s.clamp(60, 86_400);
+                    }
+                }
+                self.tick();
+                Ok((
+                    WriteResult::HubSettings(Box::new(self.hub_settings.clone())),
+                    None,
+                ))
+            }
+            Command::JobToggle { name, enabled } => {
+                let now = self.tick();
+                let Some(job) = self.hub_settings.jobs.iter_mut().find(|j| j.name == name) else {
+                    return Err(api_err(ErrorCode::NotFound, format!("找不到定时任务：{name}")));
+                };
+                job.enabled = enabled;
+                job.next_run_at = enabled.then_some(now + 3_600_000);
+                Ok((
+                    WriteResult::HubSettings(Box::new(self.hub_settings.clone())),
+                    None,
+                ))
+            }
+            Command::JobRunNow { name } => {
+                let now = self.tick();
+                let Some(job) = self.hub_settings.jobs.iter_mut().find(|j| j.name == name) else {
+                    return Err(api_err(ErrorCode::NotFound, format!("找不到定时任务：{name}")));
+                };
+                job.last_run_at = Some(now);
+                job.last_error = None;
+                Ok((WriteResult::Done, None))
+            }
+            Command::RoleBindingUpdate {
+                role,
+                agent,
+                model,
+                node,
+            } => {
+                let agent_t = agent.trim();
+                if agent_t.is_empty() {
+                    return Err(api_err(ErrorCode::BadRequest, "智能体标识不能为空"));
+                }
+                let hub_only = matches!(role, RoleName::LensRead | RoleName::Dream);
+                let parsed_node = match node.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    None => None,
+                    Some("seat") => Some(NodeSel::Keyword(NodeKeyword::Seat)),
+                    Some("any") => Some(NodeSel::Keyword(NodeKeyword::Any)),
+                    Some("hub") => Some(NodeSel::Keyword(NodeKeyword::Hub)),
+                    Some(_) => {
+                        return Err(api_err(ErrorCode::BadRequest, "节点策略仅支持 seat、any 或 hub"));
+                    }
+                };
+                if hub_only && !matches!(parsed_node, None | Some(NodeSel::Keyword(NodeKeyword::Hub))) {
+                    return Err(api_err(
+                        ErrorCode::BadRequest,
+                        "该角色会读取 self/ 个人档案，只能运行在主端节点（hub）",
+                    ));
+                }
+                let choice = if agent_t == "other_than_producer" {
+                    if role != RoleName::Review {
+                        return Err(api_err(
+                            ErrorCode::BadRequest,
+                            "仅 review 角色支持 other_than_producer",
+                        ));
+                    }
+                    AgentChoice::OtherThanProducer(OtherThanProducer {
+                        other_than_producer: vec!["agy".into(), "claude-agent-acp".into()],
+                    })
+                } else {
+                    AgentChoice::Fixed(AgentId(agent_t.to_owned()))
+                };
+                let existing_note = self.roles.roles.get(&role).and_then(|b| b.note.clone());
+                self.roles.roles.insert(
+                    role,
+                    RoleBinding {
+                        agent: choice,
+                        model: model
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                        node: if hub_only {
+                            Some(NodeSel::Keyword(NodeKeyword::Hub))
+                        } else {
+                            parsed_node
+                        },
+                        note: existing_note,
+                    },
+                );
+                let now = self.tick();
+                let next_snap = self.alloc_id();
+                self.roles.snapshot_id = format!("snap_{next_snap}");
+                self.roles.loaded_at = now;
+                Ok((WriteResult::Roles(Box::new(self.roles.clone())), None))
             }
             Command::BriefingRefresh => {
                 let now = self.tick();

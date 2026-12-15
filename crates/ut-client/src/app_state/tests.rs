@@ -4381,3 +4381,115 @@
         assert_eq!(app.owner_chart_save_seq, 0);
         assert_eq!(app.chart_tab_target, "bazi");
     }
+
+    #[test]
+    fn hub_settings_hot_reload_jobs_roles_and_node_settings_roundtrip() {
+        use ut_protocol::api::roles::AgentChoice;
+        use ut_protocol::api::types::RoleName;
+        use ut_protocol::api::views::{GitSourcePatch, HubSettingsPatch, PluginSourcePatch};
+
+        let mut app = DesktopAppState::new_connected_demo();
+        app.open_settings(SettingsSection::General);
+        let initial = app
+            .hub_settings
+            .as_ref()
+            .expect("hub settings auto-hydrated on opening General");
+        assert_eq!(initial.tz, "Asia/Shanghai");
+        assert!(!initial.feishu.observe_dm);
+        assert!(initial.triage.enabled);
+
+        assert!(app.update_hub_settings(HubSettingsPatch {
+            tz: Some("Asia/Tokyo".to_owned()),
+            feishu_dm: Some(true),
+            feishu_mute_chats: Some(vec!["港湾交付群".to_owned()]),
+            triage_enabled: Some(false),
+            git: Some(GitSourcePatch {
+                enabled: Some(false),
+                ..GitSourcePatch::default()
+            }),
+            plugins: vec![PluginSourcePatch {
+                id: "daily-metrics".to_owned(),
+                enabled: Some(false),
+                interval_secs: Some(900),
+            }],
+            ..HubSettingsPatch::default()
+        }));
+        let updated = app.hub_settings.as_ref().unwrap();
+        assert_eq!(updated.tz, "Asia/Tokyo");
+        assert!(updated.feishu.observe_dm);
+        assert!(updated
+            .feishu
+            .known_chats
+            .iter()
+            .find(|c| c.name == "港湾交付群")
+            .unwrap()
+            .muted);
+        assert!(!updated.triage.enabled);
+        assert!(!updated.sources.git.as_ref().unwrap().enabled);
+        assert!(!updated.sources.plugins[0].enabled);
+        assert!(!app.hub_settings_saving);
+
+        assert!(app.toggle_scheduled_job("morning_brief", false));
+        assert!(
+            !app.hub_settings
+                .as_ref()
+                .unwrap()
+                .jobs
+                .iter()
+                .find(|j| j.name == "morning_brief")
+                .unwrap()
+                .enabled
+        );
+        assert!(app.run_scheduled_job_now("weekly_review"));
+        assert!(app.job_running.is_empty());
+
+        assert!(app.update_role_binding(
+            RoleName::Main,
+            "claude-agent-acp",
+            Some("claude-opus-4-6".to_owned()),
+            Some("seat".to_owned()),
+        ));
+        assert!(app.role_saving.is_none());
+        let main_role = app
+            .session
+            .store
+            .roles
+            .as_ref()
+            .unwrap()
+            .roles
+            .get(&RoleName::Main)
+            .unwrap();
+        assert_eq!(main_role.agent, AgentChoice::Fixed("claude-agent-acp".into()));
+        assert_eq!(main_role.model.as_deref(), Some("claude-opus-4-6"));
+
+        // Hub-only guardrail rejects moving LensRead off hub.
+        assert!(app.update_role_binding(
+            RoleName::LensRead,
+            "claude-agent-acp",
+            None,
+            Some("any".to_owned()),
+        ));
+        assert!(app.role_saving.is_none());
+        assert!(app.hub_settings_error.is_some());
+
+        // NodeSettings updates max_parallel & seat_rank live via Durable upsert.
+        let mac_node = DeviceId::from("node-mac-main");
+        assert!(app.update_node_settings(mac_node.clone(), Some(6), Some(0)));
+        assert!(app.node_settings_saving.is_empty());
+        let node = app.session.store.nodes.get(&mac_node).unwrap();
+        assert_eq!(node.max_parallel, Some(6));
+        assert_eq!(node.seat_rank, Some(0));
+
+        // Disconnecting clears loading flags and reset_per_hub_ui_state wipes hub_settings cleanly.
+        app.hub_settings_loading = true;
+        app.session.on_disconnected("temporary drop");
+        assert!(app.poll_events());
+        assert!(!app.hub_settings_loading);
+
+        app.reset_per_hub_ui_state();
+        assert!(app.hub_settings.is_none());
+        assert!(app.hub_settings_error.is_none());
+        assert!(app.job_running.is_empty());
+        assert!(app.role_saving.is_none());
+        assert!(app.node_settings_saving.is_empty());
+    }

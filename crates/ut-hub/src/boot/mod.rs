@@ -17,6 +17,7 @@ pub mod feishu_out;
 pub mod jobs;
 pub mod mail_watch;
 pub(crate) mod private_file;
+pub mod runtime_settings;
 pub mod secrets;
 pub mod settings;
 pub mod status;
@@ -333,49 +334,63 @@ impl Boot {
             }
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let observer_on = if let Some(obs_cfg) = settings.feishu_observer(&clock, feishu.is_ok()) {
+        let rt_handle = runtime_settings::RuntimeSettingsHandle::new(
+            self.home.clone(),
+            settings,
+            deps.store.clone(),
+            deps.lanes.clone(),
+            deps.roles.clone(),
+            feishu.is_ok(),
+        );
+        deps.api.attach_runtime_settings(rt_handle.clone());
+
+        let observer_on = if settings.feishu_observer_available(feishu.is_ok()) {
+            let obs_cfg = settings.feishu_observer_base(&clock);
             let observer = Arc::new(crate::feishu::observer::FeishuUserObserver::new(
                 deps.store.clone(),
                 Some(deps.lanes.clone()),
                 obs_cfg,
                 self.secrets.redactor(),
             ));
-            tasks.push(observer.spawn(shutdown_tx.subscribe()));
+            tasks.push(observer.spawn_with_settings(
+                rt_handle.subscribe(),
+                shutdown_tx.subscribe(),
+            ));
             tracing::info!(
                 observe_groups = settings.feishu_observe,
                 observe_dm = settings.feishu_dm,
                 muted = settings.feishu_mute_chats.len(),
-                "feishu user observer starting"
+                "feishu user observer ready (hot-reload)"
             );
-            true
+            settings.feishu_observe || settings.feishu_dm
         } else {
             false
         };
 
         if let Ok(app) = &app {
-            if let Some(cfg) = settings.ack_reaction() {
-                tasks.push(crate::feishu::reaction::spawn(
-                    deps.store.clone(),
-                    Arc::new(app.api.clone()),
-                    cfg,
-                ));
-            }
-            if settings.hub.feishu.stream_replies != Some(false) {
-                tasks.push(stream::spawn(
-                    deps.api.clone(),
-                    deps.store.clone(),
-                    Arc::new(app.api.clone()),
-                    settings.cardkit(),
-                ));
-            }
+            tasks.push(crate::feishu::reaction::spawn_with_settings(
+                deps.store.clone(),
+                Arc::new(app.api.clone()),
+                rt_handle.subscribe(),
+                shutdown_tx.subscribe(),
+            ));
+            tasks.push(stream::spawn_with_settings(
+                deps.api.clone(),
+                deps.store.clone(),
+                Arc::new(app.api.clone()),
+                settings.cardkit(),
+                rt_handle.subscribe(),
+                shutdown_tx.subscribe(),
+            ));
         }
 
         let timers = Timers::new(deps.store.clone(), clock.clone());
+        rt_handle.attach_timers(timers.clone());
         let (jobs, problems) = jobs::read_jobs(&settings.config_dir.join("jobs.yaml"));
         for p in &problems {
             tracing::warn!("{p}");
         }
-        let clock = timers.clock().clone();
+        let clock = timers.clock();
         let clock_jobs = clock.clone();
         let clock_auto = clock.clone();
         let active = deps
@@ -420,53 +435,54 @@ impl Boot {
             ));
         }
 
-        // External sources (`sources.yaml`): mail, git, read-only plugins. Missing file = off, silently.
-        let mut sources_on = false;
-        match crate::sources::SourcesConfig::load(self.home.root()) {
+        // External sources (`sources.yaml`): always spawn the hot-reloading scheduler so enabling
+        // mail/git/plugins from Settings takes effect immediately without restarting `ut-hub`.
+        let sources_on = match crate::sources::SourcesConfig::load(self.home.root()) {
             Ok(Some(cfg)) => {
                 for p in cfg.problems() {
                     tracing::warn!("sources.yaml: {p}");
                 }
-                if cfg.any_enabled() {
-                    sources_on = true;
-                    let ctx = crate::sources::SourcesContext::for_hub(
-                        self.home.root(),
-                        deps.store.clone(),
-                        settings.lark_cli_home(),
-                    );
-                    tasks.push(crate::sources::spawn_loop(
-                        ctx,
-                        cfg,
-                        shutdown_tx.subscribe(),
-                    ));
-                    tasks.push(mail_watch::spawn(
-                        deps.store.clone(),
-                        deps.lanes.clone(),
-                        native_kb_db_path(self.home.root()),
-                        timers.clock().tz.clone(),
-                        shutdown_tx.subscribe(),
-                    ));
-                    tracing::info!("external sources on (sources.yaml)");
-                }
+                cfg.any_enabled()
             }
-            Ok(None) => {}
-            Err(e) => tracing::warn!(error = %e, "sources.yaml not loaded; external sources off"),
+            Ok(None) => false,
+            Err(e) => {
+                tracing::warn!(error = %e, "sources.yaml not loaded; external sources start idle");
+                false
+            }
+        };
+        let src_ctx = crate::sources::SourcesContext::for_hub(
+            self.home.root(),
+            deps.store.clone(),
+            settings.lark_cli_home(),
+        );
+        tasks.push(crate::sources::spawn_loop_with_reload(
+            src_ctx,
+            rt_handle.subscribe(),
+            shutdown_tx.subscribe(),
+        ));
+        tasks.push(mail_watch::spawn_with_settings(
+            deps.store.clone(),
+            deps.lanes.clone(),
+            native_kb_db_path(self.home.root()),
+            rt_handle.subscribe(),
+            shutdown_tx.subscribe(),
+        ));
+        if sources_on {
+            tracing::info!("external sources on (sources.yaml, hot-reload)");
         }
 
-        // Unified semantic triage loop: runs whenever Feishu bot, user observer, or external sources
-        // can feed `messages`, unless explicitly disabled in `hub.yaml`.
+        // Unified semantic triage loop (hot-reload: sits idle when `triage.enabled == false`).
         let triage_on = settings.hub.triage.enabled != Some(false)
             && (feishu.is_ok() || observer_on || sources_on);
-        if triage_on {
-            tasks.push(triage::spawn_loop(
-                deps.store.clone(),
-                deps.lanes.clone(),
-                Arc::new(deps.nodes.clone()),
-                deps.roles.clone(),
-                settings.triage(&clock),
-                settings.triage_interval(),
-            ));
-        }
+        tasks.push(triage::spawn_loop_with_settings(
+            deps.store.clone(),
+            deps.lanes.clone(),
+            Arc::new(deps.nodes.clone()),
+            deps.roles.clone(),
+            settings.triage(&clock),
+            rt_handle.subscribe(),
+            shutdown_tx.subscribe(),
+        ));
 
         // What only memory knows, for `ut status` (no secrets in it).
         let cards = out.as_ref().is_some_and(|o| o.cards.is_some());

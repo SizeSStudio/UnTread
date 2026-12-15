@@ -300,7 +300,11 @@ impl FeishuUserObserver {
     }
 
     pub async fn run_once_at(&self, now: i64) -> ObserverReport {
-        if !self.cfg.observe_groups && !self.cfg.observe_dm {
+        self.run_once_at_with_cfg(now, &self.cfg).await
+    }
+
+    pub async fn run_once_at_with_cfg(&self, now: i64, cfg: &ObserverConfig) -> ObserverReport {
+        if !cfg.observe_groups && !cfg.observe_dm {
             return ObserverReport::default();
         }
         if self
@@ -328,15 +332,15 @@ impl FeishuUserObserver {
         let cursor_ms = self
             .read_cursor()
             .await
-            .unwrap_or_else(|| now.saturating_sub(self.cfg.initial_lookback.as_millis() as i64));
-        let overlap_ms = self.cfg.overlap.as_millis() as i64;
+            .unwrap_or_else(|| now.saturating_sub(cfg.initial_lookback.as_millis() as i64));
+        let overlap_ms = cfg.overlap.as_millis() as i64;
         let window_start = cursor_ms.saturating_sub(overlap_ms).max(0);
         // Bounded slice per pass so a multi-day outage recovers smoothly without timing out.
         let effective_end = cursor_ms.saturating_add(MAX_WINDOW_PER_PASS_MS).min(now);
         let window_end = effective_end.saturating_add(END_SLACK_MS);
 
-        let start_tz = self.cfg.offset_min_at(window_start);
-        let end_tz = self.cfg.offset_min_at(window_end);
+        let start_tz = cfg.offset_min_at(window_start);
+        let end_tz = cfg.offset_min_at(window_end);
         let start_iso = format_iso_offset(window_start, start_tz);
         let end_iso = format_iso_offset(window_end, end_tz);
 
@@ -428,7 +432,7 @@ impl FeishuUserObserver {
         // `source_cursors` or `inputs`), known human-partner p2p chats, and existing IDs.
         // Never swallow store errors here — a failed read must fail the pass rather than emptying guards.
         let candidate_ids: Vec<String> = messages.iter().map(|m| m.message_id.clone()).collect();
-        let (db_bot_p2p, db_human_p2p, existing_ids) = match self
+        let (db_bot_p2p, db_human_p2p, existing_ids, chat_names) = match self
             .store
             .read(move |c| {
                 let mut bot_chats = HashSet::new();
@@ -469,7 +473,13 @@ impl FeishuUserObserver {
                         have.insert(id.clone());
                     }
                 }
-                Ok::<_, StoreError>((bot_chats, human_p2p, have))
+                let mut names = HashMap::new();
+                let mut nstmt = c.prepare_cached("SELECT ref, display FROM names WHERE kind = 'chat'")?;
+                for row in nstmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                    let (k, v) = row?;
+                    names.insert(k, v);
+                }
+                Ok::<_, StoreError>((bot_chats, human_p2p, have, names))
             })
             .await
         {
@@ -491,8 +501,7 @@ impl FeishuUserObserver {
                 known_human_p2p.insert(m.chat_id.clone());
             }
         }
-        let has_explicit_owner_dm = self
-            .cfg
+        let has_explicit_owner_dm = cfg
             .owner_dm_chat
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
@@ -505,7 +514,12 @@ impl FeishuUserObserver {
             if !is_user_sender_type(&m.sender_type) || m.msg_type.eq_ignore_ascii_case("system") {
                 return false;
             }
-            if self.is_muted(&m.chat_id, m.chat_name.as_deref()) {
+            let effective_chat_name = m
+                .chat_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| chat_names.get(&m.chat_id).map(String::as_str));
+            if is_muted_with(cfg, &m.chat_id, effective_chat_name) {
                 return false;
             }
             if bot_p2p_chats.contains(&m.chat_id) {
@@ -521,9 +535,9 @@ impl FeishuUserObserver {
                 {
                     return false;
                 }
-                self.cfg.observe_dm
+                cfg.observe_dm
             } else {
-                self.cfg.observe_groups
+                cfg.observe_groups
             }
         });
 
@@ -725,17 +739,79 @@ impl FeishuUserObserver {
         })
     }
 
+    /// Hot-reloading background polling loop driven by [`crate::boot::runtime_settings::RuntimeSettings`].
+    pub fn spawn_with_settings(
+        self: Arc<Self>,
+        mut rt_rx: watch::Receiver<crate::boot::runtime_settings::RuntimeSettings>,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            if *shutdown.borrow() {
+                return;
+            }
+            let initial = INITIAL_DELAY.min(rt_rx.borrow().feishu_observer_interval.max(Duration::from_secs(10)));
+            tokio::select! {
+                () = tokio::time::sleep(initial) => {}
+                _ = shutdown.changed() => return,
+            }
+            loop {
+                if *shutdown.borrow() {
+                    break;
+                }
+                let rt = rt_rx.borrow_and_update().clone();
+                let enabled = rt.feishu_observer_available
+                    && (rt.feishu_observe || rt.feishu_dm);
+                if !enabled {
+                    tokio::select! {
+                        res = rt_rx.changed() => {
+                            if res.is_err() {
+                                break;
+                            }
+                        }
+                        _ = shutdown.changed() => break,
+                    }
+                    continue;
+                }
+                let mut live_cfg = self.cfg.clone();
+                live_cfg.observe_groups = rt.feishu_observe;
+                live_cfg.observe_dm = rt.feishu_dm;
+                live_cfg.mute_chats = rt.feishu_mute_chats.clone();
+                live_cfg.interval = rt.feishu_observer_interval.max(Duration::from_secs(10));
+                live_cfg.tz = Some(rt.tz.clone());
+                live_cfg.tz_offset_min = rt.effective_tz_offset_min();
+
+                let _ = self.run_once_at_with_cfg(now_ms(), &live_cfg).await;
+
+                let wait_until = tokio::time::Instant::now() + live_cfg.interval;
+                loop {
+                    tokio::select! {
+                        () = tokio::time::sleep_until(wait_until) => break,
+                        res = rt_rx.changed() => {
+                            if res.is_err() {
+                                return;
+                            }
+                            let next = rt_rx.borrow().clone();
+                            let next_enabled = next.feishu_observer_available
+                                && (next.feishu_observe || next.feishu_dm);
+                            let newly_enabled = (!rt.feishu_observe && next.feishu_observe)
+                                || (!rt.feishu_dm && next.feishu_dm);
+                            if !next_enabled
+                                || newly_enabled
+                                || next.feishu_observer_interval != rt.feishu_observer_interval
+                            {
+                                break;
+                            }
+                        }
+                        _ = shutdown.changed() => return,
+                    }
+                }
+            }
+        })
+    }
+
+    #[allow(dead_code)]
     fn is_muted(&self, chat_id: &str, chat_name: Option<&str>) -> bool {
-        if self.cfg.mute_chats.contains(chat_id) {
-            return true;
-        }
-        if let Some(name) = chat_name
-            && !name.trim().is_empty()
-            && self.cfg.mute_chats.contains(name.trim())
-        {
-            return true;
-        }
-        false
+        is_muted_with(&self.cfg, chat_id, chat_name)
     }
 
     async fn read_cursor(&self) -> Option<i64> {
@@ -859,6 +935,19 @@ impl FeishuUserObserver {
             error: Some(clean),
         }
     }
+}
+
+fn is_muted_with(cfg: &ObserverConfig, chat_id: &str, chat_name: Option<&str>) -> bool {
+    if cfg.mute_chats.contains(chat_id) {
+        return true;
+    }
+    if let Some(name) = chat_name
+        && !name.trim().is_empty()
+        && cfg.mute_chats.contains(name.trim())
+    {
+        return true;
+    }
+    false
 }
 
 fn save_kv(tx: &WriteTx<'_>, key: &str, val: &str, now: i64) -> rusqlite::Result<()> {

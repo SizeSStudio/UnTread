@@ -231,6 +231,8 @@ pub enum Query {
     FiveRingsSummary,
     /// S3 浏览器 MCP 接入与可用性摘要（不含密钥与原始命令参数）。
     BrowserMcpStatus,
+    /// 主端热生效运营设置（飞书观察、Triage、外部数据源、定时任务、主端时区；不含密钥与命令路径）。
+    HubSettings,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -265,6 +267,7 @@ pub enum QueryResult {
     OwnerSelfPage(SelfPageContentView),
     FiveRingsSummary(FiveRingsView),
     BrowserMcpStatus(BrowserMcpStatusView),
+    HubSettings(Box<HubSettingsView>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -552,6 +555,30 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         place: Option<String>,
     },
+    /// 热更新主端运营设置（落盘 `hub.yaml` / `sources.yaml` 并立即生效，无需重启 `ut-hub`）。
+    HubSettingsUpdate {
+        patch: Box<HubSettingsPatch>,
+    },
+    /// 启停一条全局定时任务（`jobs.yaml` 并立即同步 `timers`）。
+    JobToggle {
+        name: String,
+        enabled: bool,
+    },
+    /// 立即运行一次全局定时任务（按 `jobs.yaml` 投递 `timer` 输入，幂等去重）。
+    JobRunNow {
+        name: String,
+    },
+    /// 热更新单条 `roles.yaml` 角色映射（保持 `LensRead` / `Dream` 锁定主端节点等安全护栏）。
+    RoleBindingUpdate {
+        role: RoleName,
+        /// 智能体 ID（如 `agy`、`claude-agent-acp`）或 `other_than_producer`（仅 `Review` 支持）。
+        agent: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// 目标节点策略：`seat` | `any` | `hub`（空 = 回到角色默认）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<String>,
+    },
 }
 
 /// 对一张卡的回答。卡上给了哪些选项，就只能答哪些。
@@ -625,6 +652,10 @@ pub enum WriteResult {
     SourcesSynced(SourcesStatusReply),
     /// `Command::OwnerSelfProfileSave` 保存并重算后的命盘结果。
     OwnerChart(Box<OwnerChartView>),
+    /// `Command::HubSettingsUpdate` / `Command::JobToggle` 后的最新主端设置快照。
+    HubSettings(Box<HubSettingsView>),
+    /// `Command::RoleBindingUpdate` 后的最新角色映射快照。
+    Roles(Box<RolesView>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -467,6 +467,46 @@ pub fn spawn(
     })
 }
 
+/// Hot-reloading mail deadline watch loop that reads the live hub timezone from [`crate::boot::runtime_settings::RuntimeSettings`].
+pub fn spawn_with_settings(
+    store: Store,
+    lanes: Lanes,
+    kb_db: PathBuf,
+    rt_rx: watch::Receiver<crate::boot::runtime_settings::RuntimeSettings>,
+    mut shutdown: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if *shutdown.borrow() {
+            return;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(INITIAL_DELAY) => {}
+            _ = shutdown.changed() => return,
+        }
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            let tz = rt_rx.borrow().tz.clone();
+            match run_tick(&store, &lanes, &kb_db, &tz, now_ms(), true).await {
+                Ok(r) if r.escalated > 0 || r.prep_started > 0 => {
+                    tracing::info!(
+                        escalated = r.escalated,
+                        prep_started = r.prep_started,
+                        "mail deadline watch tick"
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "mail deadline watch tick failed"),
+            }
+            tokio::select! {
+                () = tokio::time::sleep(TICK_INTERVAL) => {}
+                _ = shutdown.changed() => break,
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -310,6 +310,7 @@ pub async fn load_and_record(
 #[derive(Debug, Clone)]
 pub struct RolesHandle {
     rx: watch::Receiver<Arc<RoleTable>>,
+    tx: Option<Arc<watch::Sender<Arc<RoleTable>>>>,
 }
 
 impl RolesHandle {
@@ -321,10 +322,20 @@ impl RolesHandle {
         self.rx.clone()
     }
 
+    /// Immediately swaps the active role table for all subscribers (used by API hot-updates).
+    pub fn push(&self, table: Arc<RoleTable>) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(table);
+        }
+    }
+
     /// A handle that never changes (tests, or running without a file).
     pub fn fixed(table: RoleTable) -> Self {
-        let (_tx, rx) = watch::channel(Arc::new(table));
-        Self { rx }
+        let (tx, rx) = watch::channel(Arc::new(table));
+        Self {
+            rx,
+            tx: Some(Arc::new(tx)),
+        }
     }
 }
 
@@ -353,12 +364,14 @@ pub async fn watch_roles(
         }
     };
     let (tx, rx) = watch::channel(Arc::new(initial));
+    let tx = Arc::new(tx);
+    let tx_watch = Arc::clone(&tx);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            if tx.is_closed() {
+            if tx_watch.is_closed() {
                 break;
             }
             let yaml = match read_file(&path) {
@@ -378,7 +391,7 @@ pub async fn watch_roles(
             match load_and_record(&store, yaml, SnapshotSource::File).await {
                 Ok(Ok(table)) => {
                     tracing::info!(snapshot = ?table.snapshot_id, "roles.yaml reloaded");
-                    let _ = tx.send(Arc::new(table));
+                    let _ = tx_watch.send(Arc::new(table));
                 }
                 Ok(Err(e)) => {
                     tracing::error!(error = %e, "roles.yaml invalid; keeping the previous table")
@@ -387,7 +400,7 @@ pub async fn watch_roles(
             }
         }
     });
-    Ok(RolesHandle { rx })
+    Ok(RolesHandle { rx, tx: Some(tx) })
 }
 
 fn read_file(path: &Path) -> std::io::Result<Option<String>> {

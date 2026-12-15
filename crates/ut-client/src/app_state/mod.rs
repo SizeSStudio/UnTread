@@ -12,16 +12,17 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use ut_protocol::api::project::{ActionNodeKeyword, ActionNodeSel};
 use ut_protocol::api::types::{
     ActionId, AgentId, AgentSlot, AgentSpec, ApprovalId, BlobRef, ClientOpId, DeviceId, DeviceRole,
-    HandshakeRefusal, HubId, InputId, ItemId, LaneId, OutboxId, ProjectId, RefusalReason, Seq,
-    TsMs,
+    HandshakeRefusal, HubId, InputId, ItemId, LaneId, OutboxId, ProjectId, RefusalReason, RoleName,
+    Seq, TsMs,
 };
 use ut_protocol::api::views::{
     ApprovalKind, ApprovalStatus, ApprovalView, BriefingView, BrowserMcpStatusView, ChannelKind,
-    ComponentState, EntityView, FiveRingsView, HubDiagnosticsView, Identity, KbHitView,
-    KbOverviewView, KbSearchReply, OutboxStatus, OutboxView, OwnerChartView, PatrolStatus,
-    ProjectEventCategory, ProjectEventView, ProjectStatusSnapshot, ProjectView, ReviewStatus,
-    ReviewVerdict, SeatPhase, SeatView, SeatWait, SelfPageContentView, SkillEntry, SourceRead,
-    SourceView, SourcesStatusReply, ThreadKind, ThreadStatus, ThreadView, WaitingKind, WaitingView,
+    ComponentState, EntityView, FiveRingsView, HubDiagnosticsView, HubSettingsView, Identity,
+    KbHitView, KbOverviewView, KbSearchReply, OutboxStatus, OutboxView, OwnerChartView,
+    PatrolStatus, ProjectEventCategory, ProjectEventView, ProjectStatusSnapshot, ProjectView,
+    ReviewStatus, ReviewVerdict, SeatPhase, SeatView, SeatWait, SelfPageContentView, SkillEntry,
+    SourceRead, SourceView, SourcesStatusReply, ThreadKind, ThreadStatus, ThreadView, WaitingKind,
+    WaitingView,
 };
 use ut_protocol::api::{Command, Decision, ErrorCode, HubFrame, WriteResult};
 use zeroize::{Zeroize, Zeroizing};
@@ -732,6 +733,20 @@ enum PendingWriteAction {
     },
     SyncSources,
     SaveOwnerSelfProfile,
+    UpdateHubSettings,
+    ToggleJob {
+        name: String,
+        enabled: bool,
+    },
+    RunJobNow {
+        name: String,
+    },
+    UpdateRoleBinding {
+        role: RoleName,
+    },
+    UpdateNodeSettings {
+        device: DeviceId,
+    },
 }
 
 /// Tracks an acknowledged `OutboxEdit` whose `Durable` event has not arrived yet (N4 split batch).
@@ -967,6 +982,17 @@ pub struct DesktopAppState {
     /// Latest `Query::HubDiagnostics` snapshot.
     pub hub_diagnostics: Option<HubDiagnosticsView>,
     pub diagnostics_loading: bool,
+    /// Latest `Query::HubSettings` / `WriteResult::HubSettings` hot-reload operational settings.
+    pub hub_settings: Option<HubSettingsView>,
+    pub hub_settings_loading: bool,
+    pub hub_settings_saving: bool,
+    pub hub_settings_error: Option<String>,
+    /// Global `jobs.yaml` task names currently awaiting an in-flight `JobRunNow`.
+    pub job_running: BTreeSet<String>,
+    /// Role currently awaiting an in-flight `RoleBindingUpdate`.
+    pub role_saving: Option<RoleName>,
+    /// Nodes currently awaiting an in-flight `NodeSettings` save.
+    pub node_settings_saving: BTreeSet<DeviceId>,
     /// Archived projects loaded for Settings -> 已归档.
     pub archived_projects: Vec<ProjectView>,
     pub archived_loading: bool,

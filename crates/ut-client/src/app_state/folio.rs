@@ -407,6 +407,9 @@ impl DesktopAppState {
             (Query::BrowserMcpStatus, QueryResult::BrowserMcpStatus(status)) => {
                 self.apply_browser_mcp_status_reply(status);
             }
+            (Query::HubSettings, QueryResult::HubSettings(view)) => {
+                self.apply_hub_settings_reply(*view);
+            }
             _ => {}
         }
     }
@@ -477,6 +480,10 @@ impl DesktopAppState {
             }
             Query::BrowserMcpStatus => {
                 self.browser_mcp_loading = false;
+            }
+            Query::HubSettings => {
+                self.hub_settings_loading = false;
+                self.hub_settings_error = Some(message);
             }
             _ => {}
         }

@@ -2859,6 +2859,96 @@
             "gender"
           ],
           "type": "object"
+        },
+        {
+          "description": "热更新主端运营设置（落盘 `hub.yaml` / `sources.yaml` 并立即生效，无需重启 `ut-hub`）。",
+          "properties": {
+            "cmd": {
+              "const": "hub_settings_update",
+              "type": "string"
+            },
+            "patch": {
+              "$ref": "#/$defs/HubSettingsPatch"
+            }
+          },
+          "required": [
+            "cmd",
+            "patch"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "启停一条全局定时任务（`jobs.yaml` 并立即同步 `timers`）。",
+          "properties": {
+            "cmd": {
+              "const": "job_toggle",
+              "type": "string"
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "name",
+            "enabled"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "立即运行一次全局定时任务（按 `jobs.yaml` 投递 `timer` 输入，幂等去重）。",
+          "properties": {
+            "cmd": {
+              "const": "job_run_now",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "热更新单条 `roles.yaml` 角色映射（保持 `LensRead` / `Dream` 锁定主端节点等安全护栏）。",
+          "properties": {
+            "agent": {
+              "description": "智能体 ID（如 `agy`、`claude-agent-acp`）或 `other_than_producer`（仅 `Review` 支持）。",
+              "type": "string"
+            },
+            "cmd": {
+              "const": "role_binding_update",
+              "type": "string"
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "node": {
+              "description": "目标节点策略：`seat` | `any` | `hub`（空 = 回到角色默认）。",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "role": {
+              "$ref": "#/$defs/RoleName"
+            }
+          },
+          "required": [
+            "cmd",
+            "role",
+            "agent"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -4167,6 +4257,136 @@
       ],
       "type": "object"
     },
+    "FeishuObserverStatusView": {
+      "description": "飞书本人观察者最近一次同步状态（不含密钥、令牌或消息原文）。",
+      "properties": {
+        "consecutive_failures": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "enriched_chats": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fetched": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "inserted": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "last_ok_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "last_run_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "ok": {
+          "default": false,
+          "type": "boolean"
+        },
+        "uat_expired": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "FeishuSettingsView": {
+      "description": "飞书观察与互动设置（热生效；绝不含 AppSecret / lark_cli 路径 / feishu.domain / owner open_id）。",
+      "properties": {
+        "ack_done_emoji": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ack_emoji": {
+          "default": "",
+          "type": "string"
+        },
+        "ack_reaction_enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "known_chats": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/KnownFeishuChatView"
+          },
+          "type": "array"
+        },
+        "mute_chats": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "observe_dm": {
+          "default": false,
+          "type": "boolean"
+        },
+        "observe_groups": {
+          "default": false,
+          "type": "boolean"
+        },
+        "observer_available": {
+          "default": false,
+          "description": "主端已配置飞书且本机/宿主机可调用 `lark-cli`。",
+          "type": "boolean"
+        },
+        "observer_interval_s": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "observer_status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FeishuObserverStatusView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "shadow_mode": {
+          "default": false,
+          "description": "`channels.yaml` 是否处于 `shadow` 模式（演练模式不连长连接也不发消息）。",
+          "type": "boolean"
+        },
+        "stream_replies": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "Fence": {
       "description": "写入防线：节点上来的每一条都带。",
       "properties": {
@@ -4275,6 +4495,116 @@
       "required": [
         "generated_at",
         "rings"
+      ],
+      "type": "object"
+    },
+    "GitSourcePatch": {
+      "description": "更新 Git 数据源的增量补丁。",
+      "properties": {
+        "enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "github_repos": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "gitlab_repos": {
+          "items": {
+            "$ref": "#/$defs/GitlabRepoView"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "interval_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "lookback_days": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "scan_local_projects": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "GitSourceSettingView": {
+      "description": "Git 数据源可编辑运营参数（不含 `gh_bin` / `glab_bin` 可执行路径）。",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "github_repos": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "gitlab_repos": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/GitlabRepoView"
+          },
+          "type": "array"
+        },
+        "interval_secs": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lookback_days": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "scan_local_projects": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "GitlabRepoView": {
+      "description": "GitLab 仓库配置项（`host` 可空）。",
+      "properties": {
+        "host": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "project": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "project"
       ],
       "type": "object"
     },
@@ -4598,6 +4928,185 @@
         "protocol",
         "version"
       ],
+      "type": "object"
+    },
+    "HubSettingsPatch": {
+      "description": "`Command::HubSettingsUpdate` 载荷：所有字段可选，仅改动提供的项并热生效。",
+      "properties": {
+        "feishu_ack_done_emoji": {
+          "description": "`Some(\"DONE\")` = 设定完成表情；`Some(\"\")` = 清空完成表情；`None` = 不改。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "feishu_ack_emoji": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "feishu_ack_reaction_enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "feishu_dm": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "feishu_mute_chats": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "feishu_observe": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "feishu_observer_interval_s": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "feishu_stream_replies": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "git": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitSourcePatch"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mail_accounts": {
+          "items": {
+            "$ref": "#/$defs/MailAccountPatch"
+          },
+          "type": "array"
+        },
+        "mail_enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "mail_interval_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "plugins": {
+          "items": {
+            "$ref": "#/$defs/PluginSourcePatch"
+          },
+          "type": "array"
+        },
+        "triage_batch": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "triage_enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "triage_interval_s": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "tz": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "HubSettingsView": {
+      "description": "`Query::HubSettings` / `WriteResult::HubSettings` 返回：主端全部可热生效运营设置（严格不含密钥与命令路径）。",
+      "properties": {
+        "feishu": {
+          "$ref": "#/$defs/FeishuSettingsView",
+          "default": {
+            "ack_emoji": "",
+            "ack_reaction_enabled": false,
+            "known_chats": [],
+            "mute_chats": [],
+            "observe_dm": false,
+            "observe_groups": false,
+            "observer_available": false,
+            "observer_interval_s": 0,
+            "shadow_mode": false,
+            "stream_replies": false
+          }
+        },
+        "jobs": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ScheduledJobView"
+          },
+          "type": "array"
+        },
+        "sources": {
+          "$ref": "#/$defs/SourcesSettingsView",
+          "default": {
+            "mail_accounts": [],
+            "mail_enabled": false,
+            "mail_interval_secs": 0,
+            "plugins": []
+          }
+        },
+        "triage": {
+          "$ref": "#/$defs/TriageSettingsView",
+          "default": {
+            "batch": 0,
+            "enabled": false,
+            "interval_s": 0
+          }
+        },
+        "tz": {
+          "default": "",
+          "description": "主端当前生效的 IANA 时区名（用于定时任务与分拣）。",
+          "type": "string"
+        },
+        "tz_overridden_by_env": {
+          "default": false,
+          "description": "若宿主机设置了 `UT_TZ` 环境变量会覆盖 `hub.yaml` 的 `tz`，界面需提示。",
+          "type": "boolean"
+        }
+      },
       "type": "object"
     },
     "HubStatus": {
@@ -5107,6 +5616,33 @@
       ],
       "type": "object"
     },
+    "KnownFeishuChatView": {
+      "description": "近期观察到的飞书群/私聊候选项（用于一键静音/取消静音；UI 仅展示 `name`，不直接暴露内部 ID）。",
+      "properties": {
+        "chat_type": {
+          "default": "",
+          "description": "`group` | `p2p`。",
+          "type": "string"
+        },
+        "key": {
+          "description": "静音匹配键（优先人类可读群名或稳定引用键）。",
+          "type": "string"
+        },
+        "muted": {
+          "default": false,
+          "type": "boolean"
+        },
+        "name": {
+          "description": "人类可读展示名。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "name"
+      ],
+      "type": "object"
+    },
     "LaneId": {
       "description": "lane = 线程。`console:main`、`th_…`、`task:t12`、`feishu:dm:owner`。",
       "type": "string"
@@ -5138,6 +5674,62 @@
         "fence",
         "session_ref",
         "busy"
+      ],
+      "type": "object"
+    },
+    "MailAccountPatch": {
+      "description": "更新单个邮箱账号的增量补丁。",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "max_fetch": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "MailSourceSettingView": {
+      "description": "单个邮箱数据源的可编辑运营参数（不含 CLI 路径与登录目录）。",
+      "properties": {
+        "domain": {
+          "type": "string"
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "interval_secs": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "max_fetch": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "domain"
       ],
       "type": "object"
     },
@@ -6671,6 +7263,58 @@
       ],
       "type": "object"
     },
+    "PluginSourcePatch": {
+      "description": "更新单个只读插件启停与节奏的增量补丁（不可修改命令或环境变量）。",
+      "properties": {
+        "enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "interval_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "PluginSourceSettingView": {
+      "description": "单个只读外部插件的启停与节奏（绝不含 `command` 与 `env`）。",
+      "properties": {
+        "domain": {
+          "type": "string"
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "interval_secs": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "domain"
+      ],
+      "type": "object"
+    },
     "Preflight": {
       "description": "预检（dry-run）结果；只对 `content_hash` 那一版有效。",
       "properties": {
@@ -8008,6 +8652,19 @@
             "q"
           ],
           "type": "object"
+        },
+        {
+          "description": "主端热生效运营设置（飞书观察、Triage、外部数据源、定时任务、主端时区；不含密钥与命令路径）。",
+          "properties": {
+            "q": {
+              "const": "hub_settings",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -8382,6 +9039,19 @@
           "properties": {
             "q": {
               "const": "browser_mcp_status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/HubSettingsView",
+          "properties": {
+            "q": {
+              "const": "hub_settings",
               "type": "string"
             }
           },
@@ -8997,6 +9667,56 @@
       ],
       "type": "object"
     },
+    "ScheduledJobView": {
+      "description": "全局定时任务（`jobs.yaml` + `timers` 运行态）。",
+      "properties": {
+        "action": {
+          "description": "`do` 字段对应的任务标识。",
+          "type": "string"
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "lane": {
+          "type": "string"
+        },
+        "last_error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_run_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "next_run_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "schedule_label": {
+          "description": "人可读日程描述（如「每天 08:30」「每周一 09:00」）。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "schedule_label",
+        "action",
+        "lane"
+      ],
+      "type": "object"
+    },
     "SeatGrant": {
       "properties": {
         "agent": {
@@ -9537,6 +10257,46 @@
         "kind",
         "display"
       ],
+      "type": "object"
+    },
+    "SourcesSettingsView": {
+      "description": "`sources.yaml` 的可编辑运营视图。",
+      "properties": {
+        "git": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitSourceSettingView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mail_accounts": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/MailSourceSettingView"
+          },
+          "type": "array"
+        },
+        "mail_enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "mail_interval_secs": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "plugins": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/PluginSourceSettingView"
+          },
+          "type": "array"
+        }
+      },
       "type": "object"
     },
     "SourcesStatusReply": {
@@ -10244,6 +11004,28 @@
       ],
       "type": "string"
     },
+    "TriageSettingsView": {
+      "description": "语义消息分拣（Triage）运行设置。",
+      "properties": {
+        "batch": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "interval_s": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "TurnInput": {
       "properties": {
         "attachments": {
@@ -10822,6 +11604,34 @@
           "properties": {
             "kind": {
               "const": "owner_chart",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/HubSettingsView",
+          "description": "`Command::HubSettingsUpdate` / `Command::JobToggle` 后的最新主端设置快照。",
+          "properties": {
+            "kind": {
+              "const": "hub_settings",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/RolesView",
+          "description": "`Command::RoleBindingUpdate` 后的最新角色映射快照。",
+          "properties": {
+            "kind": {
+              "const": "roles",
               "type": "string"
             }
           },

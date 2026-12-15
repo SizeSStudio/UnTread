@@ -19,9 +19,9 @@ use ut_client::preferences::{FontScale, NotificationMode, SendShortcut, ThemeMod
 use ut_client::blob_spool::UploadWakeup;
 use ut_protocol::api::Decision;
 use ut_protocol::api::types::{
-    ActionId, ApprovalId, ClientOpId, DeviceId, ItemId, LaneId, OutboxId, ProjectId,
+    ActionId, ApprovalId, ClientOpId, DeviceId, ItemId, LaneId, OutboxId, ProjectId, RoleName,
 };
-use ut_protocol::api::views::{ProjectEventCategory, ProjectEventView};
+use ut_protocol::api::views::{HubSettingsPatch, ProjectEventCategory, ProjectEventView};
 
 use crate::ui::controls::{pick_directory_async, pick_files_async};
 
@@ -590,6 +590,57 @@ impl AppStore {
 
     pub(crate) fn refresh_hub_diagnostics(self) {
         self.mutate(DesktopAppState::refresh_hub_diagnostics);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn refresh_hub_settings(self) {
+        self.mutate(DesktopAppState::refresh_hub_settings);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn update_hub_settings(self, patch: HubSettingsPatch) {
+        self.mutate(|app| {
+            let _ = app.update_hub_settings(patch);
+        });
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn toggle_scheduled_job(self, name: String, enabled: bool) {
+        self.mutate(|app| {
+            let _ = app.toggle_scheduled_job(name, enabled);
+        });
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn run_scheduled_job_now(self, name: String) {
+        self.mutate(|app| {
+            let _ = app.run_scheduled_job_now(name);
+        });
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn update_role_binding(
+        self,
+        role: RoleName,
+        agent: String,
+        model: Option<String>,
+        node: Option<String>,
+    ) {
+        self.mutate(|app| {
+            let _ = app.update_role_binding(role, agent, model, node);
+        });
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn update_node_settings(
+        self,
+        device: DeviceId,
+        max_parallel: Option<u32>,
+        seat_rank: Option<u32>,
+    ) {
+        self.mutate(|app| {
+            let _ = app.update_node_settings(device, max_parallel, seat_rank);
+        });
     }
 
     pub(crate) fn refresh_archived_items(self) {
