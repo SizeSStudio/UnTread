@@ -336,7 +336,13 @@ pub fn evaluate_push(category: PushCategory, ctx: &PushContext, cfg: &PushConfig
                 .saturating_add(i64::from(cfg.max_delay_minutes) * MINUTE_MS);
             if ctx.now_ms < latest {
                 let until_ms = quiet_end.min(latest);
-                if is_night(until_ms, &ctx.tz, cfg) && !category.allowed_during_night() {
+                let awake_at_until = ctx.last_owner_message_ms.is_some_and(|t| {
+                    until_ms.saturating_sub(t) < i64::from(cfg.awake_minutes) * MINUTE_MS
+                });
+                if !awake_at_until
+                    && is_night(until_ms, &ctx.tz, cfg)
+                    && !category.allowed_during_night()
+                {
                     return buffer_until_night_end(until_ms, &ctx.tz, cfg);
                 }
                 return PushDecision::Delay { until_ms };

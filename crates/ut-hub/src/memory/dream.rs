@@ -401,6 +401,7 @@ struct PageEdit {
     added: Vec<String>,
     removed: Vec<String>,
     forgotten: Vec<(String, String)>,
+    replaced: Vec<String>,
 }
 
 impl PageEdit {
@@ -414,6 +415,7 @@ impl PageEdit {
             added: Vec::new(),
             removed: Vec::new(),
             forgotten: Vec::new(),
+            replaced: Vec::new(),
         }
     }
 
@@ -554,8 +556,17 @@ pub async fn apply_dream_batch(
                 let i = page
                     .find(old_line)
                     .ok_or_else(|| not_found(&path, old_line))?;
-                let old = std::mem::replace(&mut page.lines[i], new_line.clone());
-                if old.trim() != new_line {
+                if page.lines[i].trim() != new_line {
+                    // Undated lines cannot be overwritten either; otherwise Replace+Forget would
+                    // bypass the undated-line guard.
+                    if !has_iso_date(&page.lines[i]) {
+                        return Err(DreamError::UndatedDelete {
+                            path,
+                            line: page.lines[i].clone(),
+                        });
+                    }
+                    let old = std::mem::replace(&mut page.lines[i], new_line.clone());
+                    page.replaced.push(old.clone());
                     page.removed.push(old);
                     page.added.push(new_line);
                 }
@@ -587,13 +598,32 @@ pub async fn apply_dream_batch(
         )]
         let allowed =
             (page.original_non_empty as f64 * f64::from(limits.max_delete_ratio)).floor() as usize;
-        // Replacements are edits in place; the cap counts lines that left the page.
         let deleted = page.forgotten.len();
         if deleted > allowed {
             return Err(DreamError::DeleteCapExceeded {
                 path: path.clone(),
                 requested: deleted,
                 allowed,
+            });
+        }
+        // Replacements also mutate existing facts and must stay bounded by the same drift cap
+        // (with a floor of 1 for an in-place dated-line update on tiny 1–4 line pages when no lines
+        // are deleted and ratio > 0).
+        let destructive = deleted + page.replaced.len();
+        let allowed_destructive = if deleted == 0
+            && !page.replaced.is_empty()
+            && page.original_non_empty > 0
+            && limits.max_delete_ratio > 0.0
+        {
+            allowed.max(1)
+        } else {
+            allowed
+        };
+        if destructive > allowed_destructive {
+            return Err(DreamError::DeleteCapExceeded {
+                path: path.clone(),
+                requested: destructive,
+                allowed: allowed_destructive,
             });
         }
         let net_add = page.added.len().saturating_sub(page.removed.len());
@@ -631,6 +661,12 @@ pub async fn apply_dream_batch(
                 .entry(archive_path_for(path, &date))
                 .or_default()
                 .push_str(&archive_record(&date, path, reason, line, "dream"));
+        }
+        for line in &page.replaced {
+            archive_entries
+                .entry(archive_path_for(path, &date))
+                .or_default()
+                .push_str(&archive_record(&date, path, "dream 替换更新", line, "dream"));
         }
         files.push(DreamFileDiff {
             path: path.clone(),
@@ -792,15 +828,36 @@ pub async fn rollback_dream_diff(
         }
     }
     let mut shas = Vec::new();
+    let mut rolled_back: Vec<&DreamFileDiff> = Vec::new();
     for f in &diff.files {
-        let res = repo
+        match repo
             .write_page(
                 &f.path,
                 &f.before_content,
                 &format!("rollback {}: restore {}", diff.run_id, f.path),
             )
-            .await?;
-        shas.push(res.commit_sha);
+            .await
+        {
+            Ok(res) => {
+                shas.push(res.commit_sha);
+                rolled_back.push(f);
+            }
+            Err(e) => {
+                for done in rolled_back.into_iter().rev() {
+                    if let Err(re) = repo
+                        .write_page(
+                            &done.path,
+                            &done.after_content,
+                            &format!("rollback {}: undo partial restore {}", diff.run_id, done.path),
+                        )
+                        .await
+                    {
+                        tracing::warn!(path = %done.path, error = %re, "dream: cannot undo partial rollback");
+                    }
+                }
+                return Err(e.into());
+            }
+        }
     }
     Ok(shas)
 }
@@ -1137,12 +1194,24 @@ mod tests {
             "# 关于我\n- 2026-12-15 喜欢喝茶，晚上改喝花茶\n"
         );
 
-        // Owner's zone date, not UTC's.
+        // Owner's zone date, not UTC's. Both forgotten and replaced lines are archived.
         assert_eq!(
             diff.archive_paths,
-            [".archive/2026-12-16/people-xiaolin.md"]
+            [
+                ".archive/2026-12-16/USER.md",
+                ".archive/2026-12-16/people-xiaolin.md",
+            ]
         );
-        let archived = fx.get(&diff.archive_paths[0]).await.unwrap();
+        let archived_user = fx.get(".archive/2026-12-16/USER.md").await.unwrap();
+        assert!(
+            archived_user.contains("- 2026-10-01 喜欢喝茶"),
+            "{archived_user}"
+        );
+        assert!(archived_user.contains("dream 替换更新"));
+        let archived = fx
+            .get(".archive/2026-12-16/people-xiaolin.md")
+            .await
+            .unwrap();
         assert!(archived.contains("- 2026-11-03 第 3 条"), "{archived}");
         assert!(archived.contains("path: people/xiaolin.md"));
         assert!(archived.contains("理由: 过时了"));
@@ -1403,5 +1472,47 @@ mod tests {
             archive_path_for("self/outlooks/current-week.md", "2026-12-16"),
             "self/.archive/2026-12-16/outlooks-current-week.md"
         );
+    }
+
+    #[tokio::test]
+    async fn replace_cannot_overwrite_undated_line_or_bypass_delete_cap() {
+        let fx = fixture();
+        fx.put("USER.md", "# 关于我\n- 不吃香菜\n").await;
+        // Undated line cannot be rewritten (prevents Replace -> Forget bypass).
+        let err = fx
+            .apply(&[DreamOp::ReplaceLine {
+                path: "USER.md".to_owned(),
+                old_line: "- 不吃香菜".to_owned(),
+                new_line: "- 2026-12-15 不吃香菜".to_owned(),
+                source: DreamSource::OwnerMain,
+            }])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DreamError::UndatedDelete { .. }), "{err:?}");
+
+        // On a 10-line page (20% = 2), replacing 3 dated lines is rejected.
+        fx.put("MEMORY.md", &dated_page(10)).await;
+        let ops: Vec<DreamOp> = (1..=3)
+            .map(|i| DreamOp::ReplaceLine {
+                path: "MEMORY.md".to_owned(),
+                old_line: format!("- 2026-11-{i:02} 第 {i} 条"),
+                new_line: format!("- 2026-12-15 改写 {i}"),
+                source: DreamSource::OwnerMain,
+            })
+            .collect();
+        let err = fx.apply(&ops).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DreamError::DeleteCapExceeded {
+                    requested: 3,
+                    allowed: 2,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        // Batch is all-or-nothing: original page untouched.
+        assert_eq!(fx.get("MEMORY.md").await.unwrap(), dated_page(10));
     }
 }

@@ -276,6 +276,34 @@ fn owner_awake_at_night_counts_as_day() {
 }
 
 #[test]
+fn owner_awake_at_night_delays_instead_of_buffering_when_still_awake_at_until() {
+    let cfg = PushConfig::default();
+    // Owner just typed at 23:00; non-urgent push arrives at 23:01.
+    // Quiet window ends at 23:05, still well inside the 30-minute awake window (until 23:30).
+    let mut c = ctx(day(23, 1));
+    c.last_owner_message_ms = Some(day(23, 0));
+    c.last_chat_activity_ms = Some(day(23, 0));
+    assert_eq!(
+        evaluate_push(PushCategory::Notice, &c, &cfg),
+        PushDecision::Delay {
+            until_ms: day(23, 5)
+        }
+    );
+
+    // If the quiet delay extends past the 30-minute awake window (22:32 + 30m = 23:02 < 23:04),
+    // it buffers until morning.
+    let mut expiring = ctx(day(22, 59));
+    expiring.last_owner_message_ms = Some(day(22, 32));
+    expiring.last_chat_activity_ms = Some(day(22, 59));
+    assert_eq!(
+        evaluate_push(PushCategory::Notice, &expiring, &cfg),
+        PushDecision::BufferForMorning {
+            at_ms: at(&tz(), 2026, 12, 16, 8, 0)
+        }
+    );
+}
+
+#[test]
 fn post_chat_quiet_window_delays_non_urgent() {
     let cfg = PushConfig::default();
     let mut c = ctx(day(15, 0));
