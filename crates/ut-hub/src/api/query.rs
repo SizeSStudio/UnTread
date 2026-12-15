@@ -171,7 +171,26 @@ pub(crate) async fn query(api: &Api, q: Query) -> Reply {
         })
         .await;
     match res {
-        Ok(result) => Reply::Ok { result },
+        Ok(result) => {
+            // One-shot latches (DESIGN §寸6): consume staged Rest-entry nourish flip and
+            // 3-consecutive-day body decline prompt once surfaced so polls never re-nag.
+            match &result {
+                QueryResult::SoulStatus(st) if !st.rest_nourish_titles.is_empty() => {
+                    let _ = api
+                        .store()
+                        .write(crate::life::consume_rest_nourish_flip_in_tx)
+                        .await;
+                }
+                QueryResult::LifeWorkbench(wb) if wb.body_decline_hint.is_some() => {
+                    let _ = api
+                        .store()
+                        .write(crate::life::consume_body_decline_hint_in_tx)
+                        .await;
+                }
+                _ => {}
+            }
+            Reply::Ok { result }
+        }
         Err(QErr::Api(e)) => Reply::Error(*e),
         Err(QErr::Store(e)) => Reply::Error(internal(e)),
     }
@@ -758,7 +777,10 @@ async fn five_rings_reply(api: &Api) -> FiveRingsView {
             FiveRingSlotView {
                 id: "aware".into(),
                 name: "觉".into(),
-                summary: format!("{outlooks_cnt} 份前瞻 · {} 篇复盘", reviews_cnt + review_pages.len() as u64),
+                summary: format!(
+                    "{outlooks_cnt} 份前瞻 · {} 篇复盘 · {active_timers} 项定时节律",
+                    reviews_cnt + review_pages.len() as u64
+                ),
                 metric_label: "前瞻与复盘".into(),
                 metric_value: outlooks_cnt + reviews_cnt + review_pages.len() as u64,
                 highlights: aware_highlights,

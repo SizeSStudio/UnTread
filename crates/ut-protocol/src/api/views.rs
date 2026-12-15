@@ -1948,6 +1948,15 @@ pub enum RevisitFeelingView {
     NotYet,
 }
 
+/// 单次回看追加记录（只追加不覆盖历史，DESIGN §参1 / §觉2）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RevisitEntryView {
+    pub id: String,
+    pub feeling: RevisitFeelingView,
+    pub owner_words: String,
+    pub revisited_at: TsMs,
+}
+
 /// 单门镜头解读账本条目（写入即冻结，之后只能追加回看，DESIGN §参1）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ReadingView {
@@ -1971,6 +1980,8 @@ pub struct ReadingView {
     pub revisit_at: Option<TsMs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revisited_at: Option<TsMs>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revisits: Vec<RevisitEntryView>,
 }
 
 /// 六爻单爻明细（自下而上 1..=6 爻）。
@@ -2044,6 +2055,8 @@ pub struct CrosscheckView {
     pub owner_words: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revisited_at: Option<TsMs>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revisits: Vec<RevisitEntryView>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -2068,6 +2081,8 @@ pub struct OutlookItemView {
     pub owner_words: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feeling: Option<RevisitFeelingView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revisits: Vec<RevisitEntryView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

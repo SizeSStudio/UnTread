@@ -496,8 +496,8 @@ const FROZEN_SECTIONS: [&str; 13] = [
     "0179f3ed1996419d734dd817f3ac1696eff071bfee74eefe20464007f07b9961",
     // 12: Wave 2 soul tables (dismissals, push_queue, dream_runs, learned_items, approvals snooze).
     "9cd4690f7b2be0301ea1aeb22321854e13b1c2e9752a1636c80d628ec19dc2ae",
-    // 13: Wave 3 five-rings life depth tables (readings, crosschecks, outlooks, personal_reviews, self_items, noticings, life_notes, body_entries).
-    "8806be52ea04c50fc37e26f52bcbbd16ff5c43ca78913086c339325e1823d92f",
+    // 13: Wave 3 five-rings life depth tables (readings, crosschecks, outlooks, life_revisits, personal_reviews, self_items, noticings, life_notes, body_entries + freeze triggers).
+    "b3f4643cb93c47af7969ea6d4588312c4c2fe6d3dc756fc82011f17aa25631fa",
 ];
 
 fn section_hash(sql: &str) -> String {

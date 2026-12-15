@@ -115,31 +115,84 @@ impl WriteQueue {
         &self.entries
     }
 
+    /// Returns `true` when `cmd` may be safely persisted to client `cache.json`.
+    /// Uses an exhaustive `match` (no wildcard) so every future `Command` variant forces an
+    /// explicit privacy decision at compile time (DESIGN §触6.4 / §读5.1 / §读5.2).
+    fn is_disk_persistable_command(cmd: &Command) -> bool {
+        match cmd {
+            // Never persist owner-personal / birth / self / Wave 3 life ledger payloads or
+            // ephemeral heartbeats to client `cache.json`.
+            Command::OwnerSelfProfileSave { .. }
+            | Command::MemoryForget { .. }
+            | Command::PresenceHeartbeat { .. }
+            | Command::ReadingCastLiuyao { .. }
+            | Command::ReadingRevisit { .. }
+            | Command::CrosscheckCreate { .. }
+            | Command::CrosscheckRevisit { .. }
+            | Command::OutlookCreate { .. }
+            | Command::OutlookRevisit { .. }
+            | Command::PersonalReviewSubmit { .. }
+            | Command::SelfItemSave { .. }
+            | Command::NoticingRecord { .. }
+            | Command::LifeNoteAdd { .. }
+            | Command::BodyEntryAdd { .. } => false,
+            Command::ThreadCreate { .. }
+            | Command::ThreadSend { .. }
+            | Command::ThreadUpdate { .. }
+            | Command::ThreadSetAgent { .. }
+            | Command::ThreadCompact { .. }
+            | Command::ThreadHandoff { .. }
+            | Command::RunStop { .. }
+            | Command::RunResume { .. }
+            | Command::InputWithdraw { .. }
+            | Command::TaskCancel { .. }
+            | Command::ApprovalDecide { .. }
+            | Command::OutboxEdit { .. }
+            | Command::OutboxPreflight { .. }
+            | Command::OutboxAiRevise { .. }
+            | Command::OutboxRestoreRevision { .. }
+            | Command::OutboxRetry { .. }
+            | Command::OutboxDiscard { .. }
+            | Command::ProjectAdd { .. }
+            | Command::ProjectGroupSet { .. }
+            | Command::ProjectPatrolNow { .. }
+            | Command::ActionRun { .. }
+            | Command::ProjectAutomationRun { .. }
+            | Command::ProjectAutomationToggle { .. }
+            | Command::DeviceRename { .. }
+            | Command::DeviceRemove { .. }
+            | Command::PairInvite { .. }
+            | Command::NodeSettings { .. }
+            | Command::BlobPut { .. }
+            | Command::ProjectDefinitionSet { .. }
+            | Command::ProjectNoteAdd { .. }
+            | Command::MiscEventAssign { .. }
+            | Command::MiscEventDismiss { .. }
+            | Command::BriefingRefresh
+            | Command::EventResolve { .. }
+            | Command::EventPromoteProject { .. }
+            | Command::ProjectArchive { .. }
+            | Command::SourcesSync { .. }
+            | Command::HubSettingsUpdate { .. }
+            | Command::JobToggle { .. }
+            | Command::JobRunNow { .. }
+            | Command::RoleBindingUpdate { .. }
+            | Command::WaterLevelSet { .. }
+            | Command::WaitingSnooze { .. }
+            | Command::DreamRollback { .. }
+            | Command::LearnedVeto { .. } => true,
+        }
+    }
+
     /// Returns a copy of this queue safe for disk persistence (`cache.json`): strips owner-only
     /// personal commands (`OwnerSelfProfileSave`, `MemoryForget`, and all Wave 3 `self/`/life
     /// ledger writes) so birth info, body data, readings, reviews, and quick notes never land on
     /// disk (DESIGN §触6.4 / §读5.1 / §读5.2), and drops ephemeral presence heartbeats.
     pub fn without_sensitive_commands(&self) -> Self {
         let mut filtered = self.clone();
-        filtered.entries.retain(|e| {
-            !matches!(
-                e.command,
-                Command::OwnerSelfProfileSave { .. }
-                    | Command::MemoryForget { .. }
-                    | Command::PresenceHeartbeat { .. }
-                    | Command::ReadingCastLiuyao { .. }
-                    | Command::ReadingRevisit { .. }
-                    | Command::CrosscheckCreate { .. }
-                    | Command::CrosscheckRevisit { .. }
-                    | Command::OutlookCreate { .. }
-                    | Command::OutlookRevisit { .. }
-                    | Command::PersonalReviewSubmit { .. }
-                    | Command::SelfItemSave { .. }
-                    | Command::NoticingRecord { .. }
-                    | Command::LifeNoteAdd { .. }
-                    | Command::BodyEntryAdd { .. }
-            )
-        });
+        filtered
+            .entries
+            .retain(|e| Self::is_disk_persistable_command(&e.command));
         filtered
     }
 
@@ -1040,8 +1093,20 @@ mod tests {
     }
 
     #[test]
-    fn without_sensitive_commands_strips_memory_forget_and_presence_heartbeat() {
+    fn without_sensitive_commands_strips_all_owner_personal_and_wave3_commands() {
+        use ut_protocol::api::views::*;
+
         let mut q = WriteQueue::new(HubId::from("hub_test"));
+        q.enqueue(
+            Command::OwnerSelfProfileSave {
+                birth_date: "1991-03-14".to_owned(),
+                birth_time: "08:20".to_owned(),
+                gender: "male".to_owned(),
+                timezone: None,
+                place: Some("虚构城".to_owned()),
+            },
+            999,
+        );
         q.enqueue(
             Command::MemoryForget {
                 path: "self/practice.md".to_owned(),
@@ -1056,6 +1121,106 @@ mod tests {
             },
             1_001,
         );
+        // All 11 Wave 3 owner-personal commands must be stripped before disk persistence.
+        q.enqueue(
+            Command::ReadingCastLiuyao {
+                question: "私密起卦问题".to_owned(),
+                method: "time".to_owned(),
+                numbers: None,
+                coins: None,
+                matter_id: None,
+            },
+            1_002,
+        );
+        q.enqueue(
+            Command::ReadingRevisit {
+                id: "rd_1".to_owned(),
+                feeling: RevisitFeelingView::Resonant,
+                owner_words: "私密解读回看".to_owned(),
+            },
+            1_003,
+        );
+        q.enqueue(
+            Command::CrosscheckCreate {
+                kind: "ad_hoc".to_owned(),
+                question: "私密互参".to_owned(),
+                sources: CrosscheckSourcesView::default(),
+                agreements: String::new(),
+                divergences: "私密分歧".to_owned(),
+                blind_spots: String::new(),
+                suggestion: String::new(),
+            },
+            1_004,
+        );
+        q.enqueue(
+            Command::CrosscheckRevisit {
+                id: "xc_1".to_owned(),
+                feeling: RevisitFeelingView::Neutral,
+                owner_words: "私密互参回看".to_owned(),
+            },
+            1_005,
+        );
+        q.enqueue(
+            Command::OutlookCreate {
+                horizon: OutlookHorizonView::Day,
+                period: "2026-12-15".to_owned(),
+                intention_words: "私密发心".to_owned(),
+                items: vec![OutlookItemView {
+                    text: "私密前瞻".to_owned(),
+                    why_refs: vec![],
+                    look_for: String::new(),
+                    revisit_at: None,
+                    owner_words: None,
+                    feeling: None,
+                    revisits: vec![],
+                }],
+                reading_ids: vec![],
+            },
+            1_006,
+        );
+        q.enqueue(
+            Command::OutlookRevisit {
+                id: "ol_1".to_owned(),
+                item_index: Some(0),
+                feeling: RevisitFeelingView::Resonant,
+                owner_words: "私密前瞻回看".to_owned(),
+            },
+            1_007,
+        );
+        q.enqueue(
+            Command::PersonalReviewSubmit {
+                id: None,
+                kind: PersonalReviewKindView::Daily,
+                period: "2026-12-15".to_owned(),
+                draft_facts: Some("私密事实".to_owned()),
+                owner_reflection: Some("私密复盘".to_owned()),
+                status: None,
+            },
+            1_008,
+        );
+        q.enqueue(
+            Command::SelfItemSave {
+                id: None,
+                kind: SelfItemKindView::Habit,
+                polarity: SelfItemPolarityView::Drain,
+                title: "私密习气".to_owned(),
+                detail: String::new(),
+                status: None,
+                owner_words: None,
+            },
+            1_009,
+        );
+        q.enqueue(
+            Command::NoticingRecord {
+                self_item_id: "si_1".to_owned(),
+                first_by_owner: true,
+                prompted: false,
+                has_new_facts: false,
+                owner_words: Some("私密看见".to_owned()),
+                ref_note: None,
+            },
+            1_010,
+        );
         q.enqueue(
             Command::LifeNoteAdd {
                 text: "私密随手记".to_owned(),
@@ -1063,21 +1228,21 @@ mod tests {
                 surface: None,
                 matter_id: None,
             },
-            1_002,
+            1_011,
         );
         q.enqueue(
             Command::BodyEntryAdd {
-                date: None,
-                kind: ut_protocol::api::views::BodyEntryKindView::DailySummary,
+                date: Some("2026-12-15".to_owned()),
+                kind: BodyEntryKindView::DailySummary,
                 summary: "睡眠偏少".to_owned(),
                 sleep_minutes: Some(330),
                 energy_level: Some(2),
                 steps: None,
                 note: None,
             },
-            1_003,
+            1_012,
         );
-        q.enqueue(Command::WaterLevelSet { rest: true }, 1_004);
+        q.enqueue(Command::WaterLevelSet { rest: true }, 1_013);
 
         let sanitized = q.without_sensitive_commands();
         assert_eq!(sanitized.entries().len(), 1);
@@ -1086,10 +1251,24 @@ mod tests {
             Command::WaterLevelSet { rest: true }
         ));
         let json = serde_json::to_string(&sanitized).expect("serialize");
-        assert!(!json.contains("私人功课原话"));
-        assert!(!json.contains("self/practice.md"));
-        assert!(!json.contains("presence_heartbeat"));
-        assert!(!json.contains("私密随手记"));
-        assert!(!json.contains("睡眠偏少"));
+        for forbidden in [
+            "1991-03-14",
+            "私人功课原话",
+            "presence_heartbeat",
+            "私密起卦问题",
+            "私密解读回看",
+            "私密互参",
+            "私密前瞻",
+            "私密复盘",
+            "私密习气",
+            "私密看见",
+            "私密随手记",
+            "睡眠偏少",
+        ] {
+            assert!(
+                !json.contains(forbidden),
+                "cache.json must never contain `{forbidden}`"
+            );
+        }
     }
 }

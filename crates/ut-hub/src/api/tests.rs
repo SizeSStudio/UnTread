@@ -3015,3 +3015,183 @@ outbound:
         Reply::Error(e) if e.code == ErrorCode::Conflict && matches!(e.latest, Some(EntityView::Outbox(_)))
     ));
 }
+
+#[tokio::test]
+async fn wave3_api_client_ops_redacts_personal_plaintext_replays_and_latches_once() {
+    use ut_protocol::api::views::{
+        BodyEntryKindView, LearningDomainView, SelfItemKindView, SelfItemPolarityView,
+        SelfItemStatusView,
+    };
+
+    let h = hub().await;
+    let (mut c, _, _) = ready(&h).await;
+
+    // 1. Personal note write: zero plaintext duplicated in `client_ops.result_json`,
+    //    exact idempotent replay with the same `client_op_id`.
+    let secret_note = "绝不该进 client_ops 的私密随手记-98123";
+    let cmd_note = Command::LifeNoteAdd {
+        text: secret_note.into(),
+        domain: Some(LearningDomainView::Personal),
+        surface: Some("desktop".into()),
+        matter_id: None,
+    };
+    let ack1 = written(c.write("op_w3_note_1", cmd_note.clone()).await);
+    let first_id = match ack1.result {
+        WriteResult::LifeNoteAdded { note: v } => {
+            assert_eq!(v.text, secret_note);
+            v.id
+        }
+        other => panic!("unexpected result: {other:?}"),
+    };
+    let raw_op_json: String = h
+        .api
+        .store()
+        .read(|conn| {
+            conn.query_row(
+                "SELECT result_json FROM client_ops WHERE client_op_id = 'op_w3_note_1'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(StoreError::from)
+        })
+        .await
+        .unwrap();
+    assert!(
+        !raw_op_json.contains(secret_note),
+        "client_ops.result_json must not duplicate personal plaintext: {raw_op_json}"
+    );
+    let ack2 = written(c.write("op_w3_note_1", cmd_note).await);
+    match ack2.result {
+        WriteResult::LifeNoteAdded { note: v } => {
+            assert_eq!(v.id, first_id);
+            assert_eq!(v.text, secret_note);
+        }
+        other => panic!("unexpected replay result: {other:?}"),
+    }
+
+    // 2. Time-based Liuyao cast: zero plaintext in `client_ops` + exact replay without re-casting.
+    let secret_q = "绝不该进 client_ops 的私密起卦-77661";
+    let cmd_cast = Command::ReadingCastLiuyao {
+        question: secret_q.into(),
+        method: "time".into(),
+        numbers: None,
+        coins: None,
+        matter_id: None,
+    };
+    let cast1 = written(c.write("op_w3_cast_1", cmd_cast.clone()).await);
+    let cast2 = written(c.write("op_w3_cast_1", cmd_cast).await);
+    assert_eq!(
+        cast1.result, cast2.result,
+        "replayed time cast must return identical reading & cast"
+    );
+    let raw_cast_json: String = h
+        .api
+        .store()
+        .read(|conn| {
+            conn.query_row(
+                "SELECT result_json FROM client_ops WHERE client_op_id = 'op_w3_cast_1'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(StoreError::from)
+        })
+        .await
+        .unwrap();
+    assert!(!raw_cast_json.contains(secret_q));
+
+    // 3. Malformed `numbers` length returns `BadRequest` (never silently drops frame).
+    let bad_len = c
+        .write(
+            "op_w3_bad_nums",
+            Command::ReadingCastLiuyao {
+                question: "长度校验".into(),
+                method: "numbers".into(),
+                numbers: Some(vec![1, 2]),
+                coins: None,
+                matter_id: None,
+            },
+        )
+        .await;
+    assert!(matches!(bad_len, Reply::Error(e) if e.code == ErrorCode::BadRequest));
+
+    // 4. Ask-once body decline hint latch + Rest-mode nourish one-shot flip over live queries.
+    for (i, (date, energy)) in [("2026-12-13", 4), ("2026-12-14", 3), ("2026-12-15", 2)]
+        .into_iter()
+        .enumerate()
+    {
+        let _ = written(
+            c.write(
+                &format!("op_w3_body_{i}"),
+                Command::BodyEntryAdd {
+                    date: Some(date.into()),
+                    kind: BodyEntryKindView::DailySummary,
+                    summary: format!("第{i}天状态"),
+                    sleep_minutes: Some(340),
+                    energy_level: Some(energy),
+                    steps: None,
+                    note: None,
+                },
+            )
+            .await,
+        );
+    }
+    let Reply::Ok {
+        result: QueryResult::LifeWorkbench(wb1),
+    } = c.query(Query::LifeWorkbench { limit: Some(20) }).await
+    else {
+        panic!("expected LifeWorkbench #1");
+    };
+    assert!(
+        wb1.body_decline_hint.is_some(),
+        "first LifeWorkbench query must surface the gentle Rest hint"
+    );
+    let Reply::Ok {
+        result: QueryResult::LifeWorkbench(wb2),
+    } = c.query(Query::LifeWorkbench { limit: Some(20) }).await
+    else {
+        panic!("expected LifeWorkbench #2");
+    };
+    assert!(
+        wb2.body_decline_hint.is_none(),
+        "second LifeWorkbench query must NOT re-nag (ask-once latch)"
+    );
+
+    // Confirm a `nourish` item, enter Rest -> `SoulStatus` flips it ONCE and clears.
+    let _ = written(
+        c.write(
+            "op_w3_nourish",
+            Command::SelfItemSave {
+                id: None,
+                kind: SelfItemKindView::Rhythm,
+                polarity: SelfItemPolarityView::Nourish,
+                title: "傍晚散步二十分钟".into(),
+                detail: "散完步心会静下来".into(),
+                status: Some(SelfItemStatusView::Confirmed),
+                owner_words: None,
+            },
+        )
+        .await,
+    );
+    let _ = written(c.write("op_w3_rest", Command::WaterLevelSet { rest: true }).await);
+    let Reply::Ok {
+        result: QueryResult::SoulStatus(st1),
+    } = c.query(Query::SoulStatus).await
+    else {
+        panic!("expected SoulStatus #1");
+    };
+    assert!(
+        st1.rest_nourish_titles
+            .iter()
+            .any(|t| t.contains("傍晚散步"))
+    );
+    let Reply::Ok {
+        result: QueryResult::SoulStatus(st2),
+    } = c.query(Query::SoulStatus).await
+    else {
+        panic!("expected SoulStatus #2");
+    };
+    assert!(
+        st2.rest_nourish_titles.is_empty(),
+        "Rest nourish flip must fire only once (只翻这一次)"
+    );
+}

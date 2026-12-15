@@ -88,9 +88,12 @@ DDL 在同目录 `schema.sql`，以它为准；这里写每张表为什么存在
 - 不发：`messages`、`names`、`usage`、`memory_*`、审计类。客户端按需查。
 - 序号太旧：`after < hi 且 (lo IS NULL 或 after + 1 < lo)` 发 `reset`（同 TS 版）。
 
-## 这一版不建、以后按需加
+## 后续按需加表（只做加法）
 
-只做加法，所以先不建不吃亏：`matters` / `matter_ops`（事与主线，§读3）、`persons` / `relations` / 图谱（§读4）、`readings` / `crosschecks` / `outlooks` / `reviews` 类复盘账本（§参、§觉）、`body_entries`、`signals` / `eval_cases` / `proposals`（§进）、`rooms`、`task_deps`、知识库表。S1 验收不依赖它们；要用时在同一个 PR 里加表、加 `EntityKind` 变体、更新快照。
+只做加法，所以按波次增量落库：
+- **迁移 12（Wave 2）**：`dismissals`、`push_queue`、`dream_runs`、`learned_items` 及 `approvals.snoozed_until`。
+- **迁移 13（Wave 3）**：严格仅限本人的五环后三环与生活深化表 `readings`、`crosschecks`、`outlooks`、`life_revisits`、`personal_reviews`、`self_items`、`noticings`、`life_notes`、`body_entries`（冻结账本核心列由 `BEFORE UPDATE` 触发器锁死，回看只追加 `life_revisits`）。
+- 仍留待后续按需建的表：`matters` / `matter_ops`（§读3）、`persons` / `relations` / 图谱（§读4）、`signals` / `eval_cases` / `proposals`（§进）、`rooms`、`task_deps`。要用时在同一个 PR 里加表、更新快照。
 
 ## 和 TS 版的主要差别
 

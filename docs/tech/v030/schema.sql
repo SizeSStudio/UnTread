@@ -951,6 +951,24 @@ CREATE TABLE readings (
 CREATE INDEX readings_time ON readings(ts DESC);
 CREATE INDEX readings_lens_time ON readings(lens, ts DESC);
 
+CREATE TRIGGER readings_freeze_core
+BEFORE UPDATE ON readings
+WHEN NEW.ts IS NOT OLD.ts
+  OR NEW.matter_id IS NOT OLD.matter_id
+  OR NEW.outlook_id IS NOT OLD.outlook_id
+  OR NEW.source IS NOT OLD.source
+  OR NEW.lens IS NOT OLD.lens
+  OR NEW.method IS NOT OLD.method
+  OR NEW.profile_version IS NOT OLD.profile_version
+  OR NEW.question IS NOT OLD.question
+  OR NEW.reading_ref IS NOT OLD.reading_ref
+  OR NEW.claim IS NOT OLD.claim
+  OR NEW.look_for IS NOT OLD.look_for
+  OR NEW.frozen_hash IS NOT OLD.frozen_hash
+BEGIN
+  SELECT RAISE(ABORT, 'readings frozen core columns are immutable');
+END;
+
 CREATE TABLE crosschecks (
   id              TEXT PRIMARY KEY,
   ts              INTEGER NOT NULL,
@@ -974,6 +992,26 @@ CREATE TABLE crosschecks (
 ) STRICT;
 CREATE INDEX crosschecks_time ON crosschecks(ts DESC);
 
+CREATE TRIGGER crosschecks_freeze_core
+BEFORE UPDATE ON crosschecks
+WHEN NEW.ts IS NOT OLD.ts
+  OR NEW.kind IS NOT OLD.kind
+  OR NEW.matter_id IS NOT OLD.matter_id
+  OR NEW.outlook_id IS NOT OLD.outlook_id
+  OR NEW.person_id IS NOT OLD.person_id
+  OR NEW.question IS NOT OLD.question
+  OR NEW.prompt_version IS NOT OLD.prompt_version
+  OR NEW.sources_json IS NOT OLD.sources_json
+  OR NEW.reading_ids IS NOT OLD.reading_ids
+  OR NEW.agreements IS NOT OLD.agreements
+  OR NEW.divergences IS NOT OLD.divergences
+  OR NEW.blind_spots IS NOT OLD.blind_spots
+  OR NEW.suggestion IS NOT OLD.suggestion
+  OR NEW.frozen_hash IS NOT OLD.frozen_hash
+BEGIN
+  SELECT RAISE(ABORT, 'crosschecks frozen core columns are immutable');
+END;
+
 CREATE TABLE outlooks (
   id              TEXT PRIMARY KEY,
   horizon         TEXT NOT NULL,            -- month|week|day
@@ -990,6 +1028,34 @@ CREATE TABLE outlooks (
   revisited_at    INTEGER
 ) STRICT;
 CREATE INDEX outlooks_horizon_period ON outlooks(horizon, period, created_at DESC);
+
+CREATE TRIGGER outlooks_freeze_core
+BEFORE UPDATE ON outlooks
+WHEN NEW.horizon IS NOT OLD.horizon
+  OR NEW.period IS NOT OLD.period
+  OR NEW.lane IS NOT OLD.lane
+  OR NEW.parent_id IS NOT OLD.parent_id
+  OR NEW.intention_words IS NOT OLD.intention_words
+  OR NEW.items_json IS NOT OLD.items_json
+  OR NEW.reading_ids IS NOT OLD.reading_ids
+  OR NEW.frozen_hash IS NOT OLD.frozen_hash
+  OR NEW.created_at IS NOT OLD.created_at
+BEGIN
+  SELECT RAISE(ABORT, 'outlooks frozen core columns are immutable');
+END;
+
+-- 只追加回看表：readings / crosschecks / outlooks 条目均不覆盖历史回看，冻结正文与回看完全分离（§参1 / §觉2）。
+CREATE TABLE life_revisits (
+  id           TEXT PRIMARY KEY,
+  target_kind  TEXT NOT NULL,               -- reading|crosscheck|outlook_item
+  target_id    TEXT NOT NULL,
+  item_index   INTEGER NOT NULL DEFAULT -1, -- -1=整条解读/互参；>=0=前瞻条目下标
+  feeling      TEXT NOT NULL,               -- resonant|neutral|not_yet
+  owner_words  TEXT NOT NULL,
+  revisited_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX life_revisits_target
+  ON life_revisits(target_kind, target_id, item_index, revisited_at, id);
 
 CREATE TABLE personal_reviews (
   id                TEXT PRIMARY KEY,
@@ -1019,6 +1085,7 @@ CREATE TABLE self_items (
   evidence_runs_json  TEXT NOT NULL DEFAULT '[]',
   owner_words         TEXT,
   last_evidence_at    INTEGER NOT NULL,
+  restored_at         INTEGER,
   created_at          INTEGER NOT NULL,
   updated_at          INTEGER NOT NULL
 ) STRICT;
@@ -1036,8 +1103,8 @@ CREATE TABLE noticings (
   owner_words     TEXT,
   ref_note        TEXT
 ) STRICT;
-CREATE INDEX noticings_item_time ON noticings(self_item_id, ts DESC);
-CREATE INDEX noticings_time ON noticings(ts DESC);
+CREATE INDEX noticings_item_time ON noticings(self_item_id, ts DESC, id DESC);
+CREATE INDEX noticings_time ON noticings(ts DESC, id DESC);
 
 CREATE TABLE life_notes (
   id              TEXT PRIMARY KEY,

@@ -6,8 +6,8 @@
 //! and Xunkong voids (旬空) purely offline with zero external dependencies.
 
 use jiff::tz::TimeZone;
-use tyme4rs::tyme::Culture;
 use tyme4rs::tyme::solar::SolarTime;
+use tyme4rs::tyme::{Culture, Tyme};
 use ut_protocol::api::views::{LiuyaoCastView, LiuyaoLineView};
 
 /// Standard Xiantian trigram index 0..=7:
@@ -211,14 +211,14 @@ fn xunkong_branches(day_stem_idx: usize, day_branch_idx: usize) -> String {
 }
 
 /// Casts a deterministic Six-Lines hexagram from `method`:
-/// - `"time"`: uses `tyme4rs` lunar calendar components of `(now_ms, tz)`
-/// - `"numbers"`: requires `numbers = Some([n1, n2, n3])`
-/// - `"coins"`: requires `coins = Some([c1..c6])` where each value is 6 (老阴), 7 (少阳), 8 (少阴), or 9 (老阳)
+/// - `"time"`: uses `tyme4rs` lunar calendar components (春节-based lunar year/month/day + hour) of `(now_ms, tz)`
+/// - `"numbers"`: requires `numbers = Some(&[n1, n2, n3])` with all positive integers (`> 0`)
+/// - `"coins"`: requires `coins = Some(&[c1..c6])` where each value is 6 (老阴), 7 (少阳), 8 (少阴), or 9 (老阳)
 pub fn cast_liuyao(
     question: &str,
     method: &str,
-    numbers: Option<[u32; 3]>,
-    coins: Option<[u8; 6]>,
+    numbers: Option<&[u32]>,
+    coins: Option<&[u8]>,
     now_ms: i64,
     tz: &TimeZone,
 ) -> Result<LiuyaoCastView, String> {
@@ -238,7 +238,6 @@ pub fn cast_liuyao(
     let sc_day = sc_hour.get_sixty_cycle_day();
     let day_sc = sc_day.get_sixty_cycle();
     let month_sc = sc_day.get_month();
-    let year_sc = sc_day.get_year();
 
     let day_stem_idx = day_sc.get_heaven_stem().get_index();
     let day_branch_idx = day_sc.get_earth_branch().get_index();
@@ -252,23 +251,42 @@ pub fn cast_liuyao(
 
     let yao_vals: [u8; 6] = match method.trim().to_ascii_lowercase().as_str() {
         "coins" => {
-            let arr = coins.ok_or_else(|| "铜钱起卦需要提供 6 爻数值（6/7/8/9）".to_owned())?;
+            let slice = coins.ok_or_else(|| "铜钱起卦需要提供 6 爻数值（6/7/8/9）".to_owned())?;
+            let arr: [u8; 6] = slice
+                .try_into()
+                .map_err(|_| "铜钱起卦需要恰好 6 爻数值（6/7/8/9）".to_owned())?;
             if arr.iter().any(|&v| !(6..=9).contains(&v)) {
                 return Err("每爻数值必须为 6（老阴）、7（少阳）、8（少阴）或 9（老阳）".into());
             }
             arr
         }
         "numbers" => {
-            let [n1, n2, n3] =
-                numbers.ok_or_else(|| "数字起卦需要提供 3 个正整数".to_owned())?;
-            let upper = XIANTIAN_TO_BITS[(n1.max(1) as usize - 1) % 8];
-            let lower = XIANTIAN_TO_BITS[(n2.max(1) as usize - 1) % 8];
-            let moving_idx = (n3.max(1) as usize - 1) % 6;
+            let slice = numbers.ok_or_else(|| "数字起卦需要提供 3 个正整数".to_owned())?;
+            let [n1, n2, n3]: [u32; 3] = slice
+                .try_into()
+                .map_err(|_| "数字起卦需要恰好提供 3 个正整数".to_owned())?;
+            if n1 == 0 || n2 == 0 || n3 == 0 {
+                return Err("数字起卦的 3 个数都必须为大于 0 的正整数".into());
+            }
+            let upper = XIANTIAN_TO_BITS[(n1 as usize - 1) % 8];
+            let lower = XIANTIAN_TO_BITS[(n2 as usize - 1) % 8];
+            let moving_idx = (n3 as usize - 1) % 6;
             build_yao_from_trigrams(lower, upper, moving_idx)
         }
         "time" | "" => {
-            let y_num = year_sc.get_earth_branch().get_index() + 1;
-            let lunar_day = lunar_hour.get_lunar_day();
+            // Consistent lunar convention (梅花易数): align 晚子时 (>= 23:00) rollover with day
+            // pillar and use the lunar year's earth branch (春节-based) alongside lunar month/day.
+            let raw_lunar_day = lunar_hour.get_lunar_day();
+            let lunar_day = if zdt.hour() >= 23 {
+                raw_lunar_day.next(1)
+            } else {
+                raw_lunar_day
+            };
+            let lunar_year_sc = lunar_day
+                .get_lunar_month()
+                .get_lunar_year()
+                .get_sixty_cycle();
+            let y_num = lunar_year_sc.get_earth_branch().get_index() + 1;
             let m_num = lunar_day.get_month().unsigned_abs();
             let d_num = lunar_day.get_day();
             let h_num = sc_hour.get_sixty_cycle().get_earth_branch().get_index() + 1;
@@ -421,7 +439,7 @@ mod tests {
         assert!(a.transformed_name.is_some());
 
         // Pure Qian static hexagram (all 7s)
-        let qian = cast_liuyao("纯乾静卦测试", "coins", None, Some([7; 6]), ts, &tz).unwrap();
+        let qian = cast_liuyao("纯乾静卦测试", "coins", None, Some(&[7; 6]), ts, &tz).unwrap();
         assert_eq!(qian.primary_name, "乾为天");
         assert_eq!(qian.transformed_name, None);
         assert_eq!(qian.palace, "乾宫");
@@ -430,14 +448,54 @@ mod tests {
         assert!(qian.lines[2].is_ying);
 
         // Moving line 1 of Qian (9,7,7,7,7,7) -> 天风姤
-        let gou = cast_liuyao("乾之姤测试", "coins", None, Some([9, 7, 7, 7, 7, 7]), ts, &tz).unwrap();
+        let gou =
+            cast_liuyao("乾之姤测试", "coins", None, Some(&[9, 7, 7, 7, 7, 7]), ts, &tz).unwrap();
         assert_eq!(gou.primary_name, "乾为天");
         assert_eq!(gou.transformed_name.as_deref(), Some("天风姤"));
         assert_eq!(gou.moving_lines, vec![1]);
 
         // Number casting
-        let num = cast_liuyao("数字起卦", "numbers", Some([1, 8, 2]), None, ts, &tz).unwrap();
+        let num = cast_liuyao("数字起卦", "numbers", Some(&[1, 8, 2]), None, ts, &tz).unwrap();
         assert_eq!(num.primary_name, "天地否");
         assert_eq!(num.moving_lines, vec![2]);
+
+        // Validation: zero in numbers and wrong-length arrays must be rejected cleanly
+        assert!(cast_liuyao("零测试", "numbers", Some(&[0, 2, 3]), None, ts, &tz).is_err());
+        assert!(cast_liuyao("缺数测试", "numbers", Some(&[1, 2]), None, ts, &tz).is_err());
+        assert!(cast_liuyao("缺爻测试", "coins", None, Some(&[7, 7, 7]), ts, &tz).is_err());
+    }
+
+    #[test]
+    fn time_cast_uses_consistent_lunar_year_between_lichun_and_spring_festival() {
+        let tz = tz_cn();
+        // 2026-02-10 10:00 +08:00 is AFTER 立春 (2026-02-04) and BEFORE 春节 (2026-02-17).
+        // Lunar calendar is still 乙巳年 (branch 巳 = 6), 十二月 (12), 廿三 (23), 巳时 (6).
+        // Upper: (6 + 12 + 23) = 41 -> 41 % 8 = 1 (乾)
+        // Lower: (41 + 6) = 47 -> 47 % 8 = 7 (艮); moving: 47 % 6 = 5.
+        // 乾上艮下 = 天山遁! (Whereas mixing 立春 午=7 would yield 42%8=2 兑上坤下 = 泽地萃).
+        let ts = tz
+            .to_timestamp(datetime(2026, 2, 10, 10, 0, 0, 0))
+            .unwrap()
+            .as_millisecond();
+        let res = cast_liuyao("立春至春节间校验", "time", None, None, ts, &tz).unwrap();
+        assert_eq!(res.primary_name, "天山遁");
+        assert_eq!(res.moving_lines, vec![5]);
+
+        // 23:30 晚子时 rolls lunar day forward to match the day pillar rollover (next lunar day).
+        let late_ts = tz
+            .to_timestamp(datetime(2026, 12, 15, 23, 30, 0, 0))
+            .unwrap()
+            .as_millisecond();
+        let early_next_ts = tz
+            .to_timestamp(datetime(2026, 12, 16, 0, 30, 0, 0))
+            .unwrap()
+            .as_millisecond();
+        let late = cast_liuyao("晚子时", "time", None, None, late_ts, &tz).unwrap();
+        let early = cast_liuyao("早子时", "time", None, None, early_next_ts, &tz).unwrap();
+        assert_eq!(
+            late.primary_name, early.primary_name,
+            "23:30 晚子时 and 00:30 早子时 belong to the same 子时/next lunar day"
+        );
+        assert_eq!(late.day_stem_branch, early.day_stem_branch);
     }
 }

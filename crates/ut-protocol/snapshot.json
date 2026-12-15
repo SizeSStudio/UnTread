@@ -3227,8 +3227,6 @@
                 "minimum": 0,
                 "type": "integer"
               },
-              "maxItems": 6,
-              "minItems": 6,
               "type": [
                 "array",
                 "null"
@@ -3250,8 +3248,6 @@
                 "minimum": 0,
                 "type": "integer"
               },
-              "maxItems": 3,
-              "minItems": 3,
               "type": [
                 "array",
                 "null"
@@ -3539,6 +3535,11 @@
               "type": "string"
             },
             "first_by_owner": {
+              "type": "boolean"
+            },
+            "has_new_facts": {
+              "default": false,
+              "description": "本条是否为带新事实的证据（`first_by_owner == false` 时默认不重置 180 天淡化计时，DESIGN §寸4）。",
               "type": "boolean"
             },
             "owner_words": {
@@ -4086,6 +4087,12 @@
             "integer",
             "null"
           ]
+        },
+        "revisits": {
+          "items": {
+            "$ref": "#/$defs/RevisitEntryView"
+          },
+          "type": "array"
         },
         "sources": {
           "$ref": "#/$defs/CrosscheckSourcesView"
@@ -8326,6 +8333,12 @@
             "null"
           ]
         },
+        "revisits": {
+          "items": {
+            "$ref": "#/$defs/RevisitEntryView"
+          },
+          "type": "array"
+        },
         "text": {
           "type": "string"
         },
@@ -11122,6 +11135,12 @@
             "null"
           ]
         },
+        "revisits": {
+          "items": {
+            "$ref": "#/$defs/RevisitEntryView"
+          },
+          "type": "array"
+        },
         "status": {
           "type": "string"
         },
@@ -11385,6 +11404,31 @@
       },
       "required": [
         "reviews"
+      ],
+      "type": "object"
+    },
+    "RevisitEntryView": {
+      "description": "单次回看追加记录（只追加不覆盖历史，DESIGN §参1 / §觉2）。",
+      "properties": {
+        "feeling": {
+          "$ref": "#/$defs/RevisitFeelingView"
+        },
+        "id": {
+          "type": "string"
+        },
+        "owner_words": {
+          "type": "string"
+        },
+        "revisited_at": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "feeling",
+        "owner_words",
+        "revisited_at"
       ],
       "type": "object"
     },
@@ -14124,7 +14168,7 @@
           "type": "object"
         },
         {
-          "description": "Wave 3 写回执。",
+          "description": "Wave 3 写回执（均用命名字段包装，避免内嵌视图的 `kind` 字段与外层 `#[serde(tag = \"kind\")]` 冲突）。",
           "properties": {
             "cast": {
               "$ref": "#/$defs/LiuyaoCastView"
@@ -14145,93 +14189,114 @@
           "type": "object"
         },
         {
-          "$ref": "#/$defs/ReadingView",
           "properties": {
             "kind": {
               "const": "reading_revisited",
               "type": "string"
+            },
+            "reading": {
+              "$ref": "#/$defs/ReadingView"
             }
           },
           "required": [
-            "kind"
+            "kind",
+            "reading"
           ],
           "type": "object"
         },
         {
-          "$ref": "#/$defs/CrosscheckView",
           "properties": {
+            "crosscheck": {
+              "$ref": "#/$defs/CrosscheckView"
+            },
             "kind": {
               "const": "crosscheck_created",
               "type": "string"
             }
           },
           "required": [
-            "kind"
+            "kind",
+            "crosscheck"
           ],
           "type": "object"
         },
         {
-          "$ref": "#/$defs/CrosscheckView",
           "properties": {
+            "crosscheck": {
+              "$ref": "#/$defs/CrosscheckView"
+            },
             "kind": {
               "const": "crosscheck_revisited",
               "type": "string"
             }
           },
           "required": [
-            "kind"
+            "kind",
+            "crosscheck"
           ],
           "type": "object"
         },
         {
-          "$ref": "#/$defs/OutlookView",
           "properties": {
             "kind": {
               "const": "outlook_created",
               "type": "string"
+            },
+            "outlook": {
+              "$ref": "#/$defs/OutlookView"
             }
           },
           "required": [
-            "kind"
+            "kind",
+            "outlook"
           ],
           "type": "object"
         },
         {
-          "$ref": "#/$defs/OutlookView",
           "properties": {
             "kind": {
               "const": "outlook_revisited",
               "type": "string"
+            },
+            "outlook": {
+              "$ref": "#/$defs/OutlookView"
             }
           },
           "required": [
-            "kind"
+            "kind",
+            "outlook"
           ],
           "type": "object"
         },
         {
-          "$ref": "#/$defs/PersonalReviewView",
           "properties": {
             "kind": {
               "const": "personal_review_saved",
               "type": "string"
+            },
+            "review": {
+              "$ref": "#/$defs/PersonalReviewView"
             }
           },
           "required": [
-            "kind"
+            "kind",
+            "review"
           ],
           "type": "object"
         },
         {
-          "$ref": "#/$defs/SelfItemView",
           "properties": {
+            "item": {
+              "$ref": "#/$defs/SelfItemView"
+            },
             "kind": {
               "const": "self_item_saved",
               "type": "string"
             }
           },
           "required": [
-            "kind"
+            "kind",
+            "item"
           ],
           "type": "object"
         },
@@ -14256,28 +14321,34 @@
           "type": "object"
         },
         {
-          "$ref": "#/$defs/LifeNoteView",
           "properties": {
             "kind": {
               "const": "life_note_added",
               "type": "string"
+            },
+            "note": {
+              "$ref": "#/$defs/LifeNoteView"
             }
           },
           "required": [
-            "kind"
+            "kind",
+            "note"
           ],
           "type": "object"
         },
         {
-          "$ref": "#/$defs/BodyEntryView",
           "properties": {
+            "entry": {
+              "$ref": "#/$defs/BodyEntryView"
+            },
             "kind": {
               "const": "body_entry_added",
               "type": "string"
             }
           },
           "required": [
-            "kind"
+            "kind",
+            "entry"
           ],
           "type": "object"
         }

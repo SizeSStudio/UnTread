@@ -2959,8 +2959,8 @@ impl DesktopAppState {
         &mut self,
         question: String,
         method: String,
-        numbers: Option<[u32; 3]>,
-        coins: Option<[u8; 6]>,
+        numbers: Option<Vec<u32>>,
+        coins: Option<Vec<u8>>,
         matter_id: Option<String>,
     ) -> bool {
         self.send_life_command(
@@ -3130,6 +3130,7 @@ impl DesktopAppState {
                 self_item_id,
                 first_by_owner,
                 prompted,
+                has_new_facts: false,
                 owner_words,
                 ref_note,
             },
@@ -4124,4 +4125,32 @@ fn expand_tilde_path(raw: &str) -> String {
         return Path::new(&home).join(rest).to_string_lossy().into_owned();
     }
     trimmed.to_owned()
+}
+
+#[cfg(test)]
+mod life_isolation_tests {
+    use super::*;
+
+    #[test]
+    fn reset_per_hub_ui_state_wipes_life_workbench_cast_and_soul_status() {
+        let mut app = DesktopAppState::new_connected_demo();
+        assert!(app.refresh_life_workbench(Some(20)));
+        app.poll_events();
+        assert!(app.cast_liuyao_reading(
+            "切换主端清理测试".into(),
+            "time".into(),
+            None,
+            None,
+            None,
+        ));
+        app.poll_events();
+        assert!(app.life_workbench.is_some());
+        assert!(app.last_liuyao_cast.is_some());
+
+        app.reset_per_hub_ui_state();
+        assert!(app.life_workbench.is_none());
+        assert!(app.last_liuyao_cast.is_none());
+        assert!(app.soul_status.is_none());
+        assert!(!app.life_workbench_loading);
+    }
 }

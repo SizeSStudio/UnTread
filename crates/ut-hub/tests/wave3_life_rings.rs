@@ -1,13 +1,16 @@
 //! Integration tests for Wave 3 Five-Rings Rear-Three-Rings & Life Depth:
-//! - Schema v13 (`readings`, `crosschecks`, `outlooks`, `personal_reviews`, `self_items`,
-//!   `noticings`, `life_notes`, `body_entries`)
-//! - Offline deterministic `liuyao` casting + frozen-hash verification + append-only revisit
-//! - Multi-perspective `crosschecks` (6 optional slots) + append-only revisit
-//! - `outlooks` item cap (§寸1: day <= 1, week/month <= 3) + append-only revisit
-//! - `personal_reviews` + code-driven `not_discussed` auto-sweep (respecting Rest quiet days!)
-//! - `self_items` (耗/养) 2-run inference threshold + `noticings` auto-`see_off` after 3 owner-first
-//!   + `fade_stale_self_items_in_tx` + Rest nourish flip into `SoulStatusView`
-//! - `life_notes` & `body_entries` (strict isolation, 3-day decline hint) + `weekly_work_checkup`
+//! - Schema v13 (`readings`, `crosschecks`, `outlooks`, `life_revisits`, `personal_reviews`,
+//!   `self_items`, `noticings`, `life_notes`, `body_entries`) + DB freeze triggers
+//! - Offline deterministic `liuyao` casting + frozen-hash verification + append-only revisit list
+//! - Multi-perspective `crosschecks` (6 optional slots) + raw-column hash + append-only revisits
+//! - `outlooks` per-period item cap (§寸1) + frozen_hash verification + append-only revisits
+//! - `personal_reviews` + code-driven `not_discussed` auto-sweep (Rest quiet without delete,
+//!   accurate `delivery`, `matter` no deadline, re-open resets deadline)
+//! - `self_items` (耗/养) 2-run inference threshold + bidirectional `see_off` (3 owner-first) &
+//!   `restore_after` (2 agent-first) + `faded -> candidate` + Rest nourish one-shot flip
+//! - `life_notes` & `body_entries` (date validation, 3 strictly consecutive days, ask-once latch,
+//!   Rest suppression) + real `weekly_work_checkup.tasks_done`
+//! - Zero plaintext personal data duplicated into Hub `client_ops.result_json` + idempotent replay
 
 use jiff::tz::{Offset, TimeZone};
 use tempfile::TempDir;
@@ -15,9 +18,9 @@ use ut_hub::life;
 use ut_hub::soul;
 use ut_hub::store::{SCHEMA_VERSION, Store, StoreOptions};
 use ut_protocol::api::views::{
-    BodyEntryKindView, CrosscheckSourcesView, LearningDomainView, OutlookHorizonView,
-    OutlookItemView, PersonalReviewKindView, PersonalReviewStatusView, RevisitFeelingView,
-    SelfItemKindView, SelfItemPolarityView, SelfItemStatusView,
+    BodyEntryKindView, CrosscheckSourcesView, OutlookHorizonView, OutlookItemView,
+    PersonalReviewKindView, PersonalReviewStatusView, RevisitFeelingView, SelfItemKindView,
+    SelfItemPolarityView, SelfItemStatusView,
 };
 
 fn tz_cn() -> TimeZone {
@@ -31,7 +34,8 @@ async fn wave3_life_rings_end_to_end_invariants() {
     let store = Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap();
     let tz = tz_cn();
 
-    // 1. Offline deterministic Liuyao casting -> frozen reading -> append-only revisit.
+    // 1. Offline deterministic Liuyao casting -> frozen reading -> DB freeze trigger ->
+    //    multiple append-only revisits preserving full history.
     let (reading, cast) = store
         .write({
             let tz = tz.clone();
@@ -41,7 +45,7 @@ async fn wave3_life_rings_end_to_end_invariants() {
                     "本月跨部门评审推进节奏",
                     "coins",
                     None,
-                    Some([9, 7, 7, 7, 7, 7]),
+                    Some(&[9, 7, 7, 7, 7, 7]),
                     None,
                     &tz,
                 )
@@ -56,7 +60,40 @@ async fn wave3_life_rings_end_to_end_invariants() {
     let orig_claim = reading.claim.clone();
     let orig_hash = reading.frozen_hash.clone();
 
-    let revisited = store
+    // DB-level freeze trigger must reject mutating frozen core columns directly.
+    store
+        .write({
+            let rid = reading.id.clone();
+            move |tx| -> Result<(), ut_hub::store::StoreError> {
+                let err = tx.execute(
+                    "UPDATE readings SET claim = 'tampered' WHERE id = ?1",
+                    [&rid],
+                );
+                assert!(err.is_err(), "DB trigger must reject mutating frozen reading claim");
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+    let rev1 = store
+        .write({
+            let rid = reading.id.clone();
+            move |tx| {
+                life::revisit_reading_in_tx(
+                    tx,
+                    &rid,
+                    RevisitFeelingView::NotYet,
+                    "第一周还没看出变化",
+                )
+                .map_err(|e| ut_hub::store::StoreError::Io(std::io::Error::other(e)))
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(rev1.revisits.len(), 1);
+
+    let rev2 = store
         .write({
             let rid = reading.id.clone();
             move |tx| {
@@ -64,19 +101,22 @@ async fn wave3_life_rings_end_to_end_invariants() {
                     tx,
                     &rid,
                     RevisitFeelingView::Resonant,
-                    "推进顺利但前期沟通的确要更细",
+                    "第二周推进顺利但前期沟通的确要更细",
                 )
                 .map_err(|e| ut_hub::store::StoreError::Io(std::io::Error::other(e)))
             }
         })
         .await
         .unwrap();
-    assert_eq!(revisited.status, "revisited");
-    assert_eq!(revisited.claim, orig_claim, "frozen claim must never mutate");
-    assert_eq!(revisited.frozen_hash, orig_hash);
-    assert_eq!(revisited.feeling, Some(RevisitFeelingView::Resonant));
+    assert_eq!(rev2.status, "revisited");
+    assert_eq!(rev2.claim, orig_claim, "frozen claim must never mutate");
+    assert_eq!(rev2.frozen_hash, orig_hash);
+    assert_eq!(rev2.feeling, Some(RevisitFeelingView::Resonant));
+    assert_eq!(rev2.revisits.len(), 2, "second revisit must append, not overwrite");
+    assert_eq!(rev2.revisits[0].owner_words, "第一周还没看出变化");
+    assert_eq!(rev2.revisits[1].owner_words, "第二周推进顺利但前期沟通的确要更细");
 
-    // 2. Multi-perspective crosscheck (optional slots, highlights divergences) + revisit.
+    // 2. Multi-perspective crosscheck + two append-only revisits.
     let xc = store
         .write({
             let rid = reading.id.clone();
@@ -107,6 +147,8 @@ async fn wave3_life_rings_end_to_end_invariants() {
         .write({
             let xid = xc.id.clone();
             move |tx| {
+                life::revisit_crosscheck_in_tx(tx, &xid, RevisitFeelingView::Neutral, "首次观察")
+                    .map_err(|e| ut_hub::store::StoreError::Io(std::io::Error::other(e)))?;
                 life::revisit_crosscheck_in_tx(
                     tx,
                     &xid,
@@ -119,71 +161,88 @@ async fn wave3_life_rings_end_to_end_invariants() {
         .await
         .unwrap();
     assert_eq!(xc_rev.status, "revisited");
+    assert_eq!(xc_rev.revisits.len(), 2);
 
-    // 3. Outlook caps (§寸1: day <= 1, week <= 3) + append-only revisit.
-    let day_cap_err = store
+    // 3. Outlook caps enforced PER PERIOD (§寸1) + frozen_hash verification + append-only revisits
+    //    without mutating `outlooks.items_json`.
+    fn mk_item(text: &str) -> OutlookItemView {
+        OutlookItemView {
+            text: text.into(),
+            why_refs: vec![],
+            look_for: "观察落点".into(),
+            revisit_at: None,
+            owner_words: None,
+            feeling: None,
+            revisits: vec![],
+        }
+    }
+    let day_ok = store
         .write(|tx| {
-            Ok::<_, ut_hub::store::StoreError>(life::create_outlook_in_tx(
+            life::create_outlook_in_tx(
                 tx,
                 OutlookHorizonView::Day,
                 "2026-12-15",
                 "收心推进一件大事",
-                &[
-                    OutlookItemView {
-                        text: "上午专注完成设计收口".into(),
-                        why_refs: vec![],
-                        look_for: "是否被打断".into(),
-                        revisit_at: None,
-                        owner_words: None,
-                        feeling: None,
-                    },
-                    OutlookItemView {
-                        text: "第二条超限建议".into(),
-                        why_refs: vec![],
-                        look_for: String::new(),
-                        revisit_at: None,
-                        owner_words: None,
-                        feeling: None,
-                    },
-                ],
-                &[],
-            ))
-        })
-        .await
-        .unwrap();
-    assert!(day_cap_err.is_err(), "day outlook must cap at 1 item");
-
-    let ol = store
-        .write(|tx| {
-            life::create_outlook_in_tx(
-                tx,
-                OutlookHorizonView::Week,
-                "2026-W51",
-                "先稳节奏再提速",
-                &[OutlookItemView {
-                    text: "周三前完成接口冻结，不做临时加项".into(),
-                    why_refs: vec!["rd_1".into()],
-                    look_for: "周三下班前状态".into(),
-                    revisit_at: None,
-                    owner_words: None,
-                    feeling: None,
-                }],
+                &[mk_item("上午专注完成设计收口")],
                 &[],
             )
             .map_err(|e| ut_hub::store::StoreError::Io(std::io::Error::other(e)))
         })
         .await
         .unwrap();
+    // A second Day outlook for the SAME date must be rejected by per-period cap!
+    let day_second_err = store
+        .write(|tx| {
+            Ok::<_, ut_hub::store::StoreError>(life::create_outlook_in_tx(
+                tx,
+                OutlookHorizonView::Day,
+                "2026-12-15",
+                "同日第二条",
+                &[mk_item("试图绕过日上限")],
+                &[],
+            ))
+        })
+        .await
+        .unwrap();
+    assert!(
+        day_second_err.is_err(),
+        "second Day outlook for same period must be blocked by per-period cap"
+    );
+
+    // DB trigger must prevent mutating `outlooks.items_json`, and multiple revisits must append.
+    store
+        .write({
+            let oid = day_ok.id.clone();
+            move |tx| -> Result<(), ut_hub::store::StoreError> {
+                let err = tx.execute(
+                    "UPDATE outlooks SET items_json = '[]' WHERE id = ?1",
+                    [&oid],
+                );
+                assert!(err.is_err(), "DB trigger must reject mutating outlooks.items_json");
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
     let ol_rev = store
         .write({
-            let oid = ol.id.clone();
+            let oid = day_ok.id.clone();
             move |tx| {
                 life::revisit_outlook_in_tx(
                     tx,
                     &oid,
                     Some(0),
+                    RevisitFeelingView::Neutral,
+                    "午间回顾：刚推进到一半",
+                )
+                .map_err(|e| ut_hub::store::StoreError::Io(std::io::Error::other(e)))?;
+                life::revisit_outlook_in_tx(
+                    tx,
+                    &oid,
+                    Some(0),
                     RevisitFeelingView::Resonant,
-                    "挡掉了两个临时加项，节奏稳住了",
+                    "晚间回顾：挡掉插单，设计顺利收口",
                 )
                 .map_err(|e| ut_hub::store::StoreError::Io(std::io::Error::other(e)))
             }
@@ -191,49 +250,134 @@ async fn wave3_life_rings_end_to_end_invariants() {
         .await
         .unwrap();
     assert_eq!(ol_rev.status, "revisited");
-    assert_eq!(ol_rev.items[0].feeling, Some(RevisitFeelingView::Resonant));
+    assert_eq!(ol_rev.items[0].revisits.len(), 2);
+    assert_eq!(ol_rev.items[0].revisits[0].owner_words, "午间回顾：刚推进到一半");
+    assert_eq!(ol_rev.items[0].revisits[1].owner_words, "晚间回顾：挡掉插单，设计顺利收口");
 
-    // 4. Personal reviews auto-sweep `not_discussed` in Normal mode (AI never ghostwrites!).
-    let open_rev = store
-        .write(|tx| {
-            life::submit_personal_review_in_tx(
-                tx,
-                None,
-                PersonalReviewKindView::Weekly,
-                "2026-W50",
-                Some("本周完成了 3 个核心 PR"),
-                None,
-                Some(PersonalReviewStatusView::Drafted),
-            )
-            .map_err(|e| ut_hub::store::StoreError::Io(std::io::Error::other(e)))
-        })
-        .await
-        .unwrap();
+    // 4. Personal reviews:
+    //    - `matter` gets NO deadline and is never swept (§觉4).
+    //    - `weekly` in `drafted` (sent) sweeps to `not_discussed` preserving `delivery='sent'`.
+    //    - `weekly` in `in_dialogue` sweeps to `not_discussed` with `delivery='replied'`.
+    //    - Re-opening a swept review resets `deadline_at` so a follow-up sweep does NOT re-close it.
+    //    - In Rest mode, overdue `daily` review is NOT hard-deleted and NOT marked `not_discussed`,
+    //      so the owner can still submit reflection later by id.
     store
         .write({
-            let pid = open_rev.id.clone();
+            let tz = tz.clone();
             move |tx| -> Result<(), ut_hub::store::StoreError> {
+                let matter_rev = life::submit_personal_review_in_tx(
+                    tx,
+                    None,
+                    PersonalReviewKindView::Matter,
+                    "matter-1",
+                    Some("项目收尾事实"),
+                    None,
+                    Some(PersonalReviewStatusView::Drafted),
+                )
+                .unwrap();
+                assert!(matter_rev.deadline_at.is_none(), "matter review must have no deadline");
+
+                let sent_rev = life::submit_personal_review_in_tx(
+                    tx,
+                    None,
+                    PersonalReviewKindView::Weekly,
+                    "2026-W50",
+                    Some("本周完成了 3 个核心 PR"),
+                    None,
+                    Some(PersonalReviewStatusView::Drafted),
+                )
+                .unwrap();
+                let dlg_rev = life::submit_personal_review_in_tx(
+                    tx,
+                    None,
+                    PersonalReviewKindView::Weekly,
+                    "2026-W51",
+                    Some("开启了半场对话"),
+                    None,
+                    Some(PersonalReviewStatusView::InDialogue),
+                )
+                .unwrap();
                 tx.execute(
-                    "UPDATE personal_reviews SET deadline_at = 1 WHERE id = ?1",
-                    [&pid],
+                    "UPDATE personal_reviews SET deadline_at = 1 WHERE id IN (?1, ?2)",
+                    rusqlite::params![&sent_rev.id, &dlg_rev.id],
                 )?;
                 let swept = life::sweep_overdue_reviews_in_tx(tx)?;
-                assert_eq!(swept, 1);
-                let after = life::get_personal_review(tx, &pid)?.unwrap();
-                assert_eq!(after.status, PersonalReviewStatusView::NotDiscussed);
-                assert!(after.owner_reflection.is_none());
+                assert_eq!(swept, 2);
+
+                let after_sent = life::get_personal_review(tx, &sent_rev.id)?.unwrap();
+                assert_eq!(after_sent.status, PersonalReviewStatusView::NotDiscussed);
+                assert_eq!(after_sent.delivery.as_deref(), Some("sent"));
+                assert!(after_sent.owner_reflection.is_none());
+
+                let after_dlg = life::get_personal_review(tx, &dlg_rev.id)?.unwrap();
+                assert_eq!(after_dlg.status, PersonalReviewStatusView::NotDiscussed);
+                assert_eq!(after_dlg.delivery.as_deref(), Some("replied"));
+
+                // Re-open `sent_rev` into `in_dialogue`: must reset deadline so immediate sweep skips it.
+                let reopened = life::submit_personal_review_in_tx(
+                    tx,
+                    Some(&sent_rev.id),
+                    PersonalReviewKindView::Weekly,
+                    "2026-W50",
+                    None,
+                    None,
+                    Some(PersonalReviewStatusView::InDialogue),
+                )
+                .unwrap();
+                assert!(reopened.deadline_at.is_some_and(|d| d > tx.now()));
+                assert_eq!(life::sweep_overdue_reviews_in_tx(tx)?, 0);
+
+                // In Rest mode, overdue `daily` review stays intact (not deleted, not `not_discussed`).
+                let daily_rev = life::submit_personal_review_in_tx(
+                    tx,
+                    None,
+                    PersonalReviewKindView::Daily,
+                    "2026-12-15",
+                    Some("今日草稿事实"),
+                    None,
+                    Some(PersonalReviewStatusView::InDialogue),
+                )
+                .unwrap();
+                tx.execute(
+                    "UPDATE personal_reviews SET deadline_at = 1 WHERE id = ?1",
+                    [&daily_rev.id],
+                )?;
+                soul::set_water_level_in_tx(tx, true, &tz)?;
+                let quiet_swept = life::sweep_overdue_reviews_in_tx(tx)?;
+                assert_eq!(quiet_swept, 1);
+                let intact = life::get_personal_review(tx, &daily_rev.id)?
+                    .expect("Rest sweep must NEVER hard-delete daily review");
+                assert_eq!(intact.status, PersonalReviewStatusView::InDialogue);
+                assert!(intact.deadline_at.is_none());
+                // Owner can still submit reflection later by id!
+                let done = life::submit_personal_review_in_tx(
+                    tx,
+                    Some(&daily_rev.id),
+                    PersonalReviewKindView::Daily,
+                    "2026-12-15",
+                    None,
+                    Some("补记一句今天的感受"),
+                    None,
+                )
+                .unwrap();
+                assert_eq!(done.status, PersonalReviewStatusView::Done);
+
+                // Switch back to Normal for subsequent tests.
+                soul::set_water_level_in_tx(tx, false, &tz)?;
                 Ok(())
             }
         })
         .await
         .unwrap();
 
-    // 5. Self items (耗/养): 2-run inference threshold + 3 owner-first noticings -> `see_off` + Rest nourish flip.
+    // 5. Self items (耗/养): 2-run inference threshold + dedupe + 3 owner-first -> `see_off` ->
+    //    2 agent-first (`restore_after`) -> `confirmed` + clean window + `faded -> candidate` +
+    //    Rest nourish one-shot flip.
     store
         .write({
             let tz = tz.clone();
             move |tx| -> Result<(), ut_hub::store::StoreError> {
-                // Inferred candidate with only 1 run_id MUST be ignored (§改1).
+                let thresholds = life::MeasureThresholds::default();
                 let one_run = life::propose_inferred_self_item_in_tx(
                     tx,
                     SelfItemKindView::Habit,
@@ -245,7 +389,6 @@ async fn wave3_life_rings_end_to_end_invariants() {
                 .unwrap();
                 assert!(one_run.is_none());
 
-                // 2 distinct run_ids creates a `candidate`.
                 let two_runs = life::propose_inferred_self_item_in_tx(
                     tx,
                     SelfItemKindView::Habit,
@@ -257,8 +400,19 @@ async fn wave3_life_rings_end_to_end_invariants() {
                 .unwrap()
                 .expect("2 distinct runs create candidate");
                 assert_eq!(two_runs.status, SelfItemStatusView::Candidate);
+                // Dedupe same title
+                let dup = life::propose_inferred_self_item_in_tx(
+                    tx,
+                    SelfItemKindView::Habit,
+                    SelfItemPolarityView::Drain,
+                    "临睡前看未读消息会拉长入睡时间",
+                    "重复推断",
+                    &["run_3".into(), "run_4".into()],
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(dup.id, two_runs.id, "duplicate inferred item must dedupe");
 
-                // Owner-confirmed habit -> 3 owner-first noticings automatically promote to `see_off` (§寸3).
                 let habit = life::save_self_item_in_tx(
                     tx,
                     None,
@@ -276,8 +430,10 @@ async fn wave3_life_rings_end_to_end_invariants() {
                         &habit.id,
                         true,
                         false,
+                        false,
                         Some(&format!("第 {i} 次我自己先觉察到并暂停了 10 分钟")),
                         None,
+                        thresholds,
                     )
                     .unwrap();
                     if i < 3 {
@@ -287,7 +443,92 @@ async fn wave3_life_rings_end_to_end_invariants() {
                     }
                 }
 
-                // Confirmed `nourish` (养) item flips into SoulStatusView when entering Rest (§寸6).
+                // 2 consecutive agent-first noticings restore `see_off` -> `confirmed` (§寸3 restore_after).
+                let (_nt, st1) = life::record_noticing_in_tx(
+                    tx,
+                    &habit.id,
+                    false,
+                    false,
+                    false,
+                    None,
+                    Some("复盘记录看出又连轴了"),
+                    thresholds,
+                )
+                .unwrap();
+                assert_eq!(st1, SelfItemStatusView::SeeOff);
+                let (_nt, st2) = life::record_noticing_in_tx(
+                    tx,
+                    &habit.id,
+                    false,
+                    false,
+                    false,
+                    None,
+                    Some("连续第二次未察觉"),
+                    thresholds,
+                )
+                .unwrap();
+                assert_eq!(st2, SelfItemStatusView::Confirmed);
+
+                // After restoring, a single owner-first noticing must NOT immediately re-promote!
+                // Advance timestamp slightly in SQL to simulate later noticing past `restored_at`.
+                tx.execute(
+                    "UPDATE self_items SET restored_at = restored_at - 10 WHERE id = ?1",
+                    [&habit.id],
+                )?;
+                let (_nt, st_after_one) = life::record_noticing_in_tx(
+                    tx,
+                    &habit.id,
+                    true,
+                    false,
+                    false,
+                    Some("这次先看到了"),
+                    None,
+                    thresholds,
+                )
+                .unwrap();
+                assert_eq!(
+                    st_after_one,
+                    SelfItemStatusView::Confirmed,
+                    "restored habit must require a fresh 3-streak, not reuse pre-restore noticings"
+                );
+
+                // Fading & revival to `candidate` (§寸4):
+                tx.execute(
+                    "UPDATE self_items SET last_evidence_at = 1 WHERE id = ?1",
+                    [&habit.id],
+                )?;
+                assert_eq!(life::fade_stale_self_items_in_tx(tx, Some(180))?, 1);
+                assert_eq!(
+                    life::get_self_item(tx, &habit.id)?.unwrap().status,
+                    SelfItemStatusView::Faded
+                );
+                // Passive agent-first echo does NOT revive a faded item; owner-first revives to `candidate`.
+                let (_nt, still_faded) = life::record_noticing_in_tx(
+                    tx,
+                    &habit.id,
+                    false,
+                    false,
+                    false,
+                    Some("嗯对"),
+                    None,
+                    thresholds,
+                )
+                .unwrap();
+                assert_eq!(still_faded, SelfItemStatusView::Faded);
+                let (_nt, revived) = life::record_noticing_in_tx(
+                    tx,
+                    &habit.id,
+                    true,
+                    false,
+                    false,
+                    Some("今天又觉察到这条老习气了"),
+                    None,
+                    thresholds,
+                )
+                .unwrap();
+                assert_eq!(revived, SelfItemStatusView::Candidate);
+
+                // Rest nourish one-shot flip: empty in Normal, staged on entering Rest, gone after consume.
                 let _nourish = life::save_self_item_in_tx(
                     tx,
                     None,
@@ -299,6 +540,11 @@ async fn wave3_life_rings_end_to_end_invariants() {
                     None,
                 )
                 .unwrap();
+                let normal_wb = life::life_workbench_view(tx, tx.now(), &tz, 20)?;
+                assert!(
+                    normal_wb.rest_nourish_cards.is_empty(),
+                    "Normal mode must not return Rest nourish flip cards"
+                );
                 soul::set_water_level_in_tx(tx, true, &tz)?;
                 let status = soul::soul_status_view(tx, tx.now(), &tz);
                 assert!(
@@ -307,58 +553,125 @@ async fn wave3_life_rings_end_to_end_invariants() {
                         .iter()
                         .any(|t| t.contains("午后散步"))
                 );
+                life::consume_rest_nourish_flip_in_tx(tx)?;
+                assert!(
+                    soul::soul_status_view(tx, tx.now(), &tz)
+                        .rest_nourish_titles
+                        .is_empty(),
+                    "Rest nourish flip must fire only once (只翻这一次)"
+                );
+                soul::set_water_level_in_tx(tx, false, &tz)?;
                 Ok(())
             }
         })
         .await
         .unwrap();
 
-    // 6. 3-second `life_notes` & `body_entries` (3-day decline hint + full `life_workbench_view`).
+    // 6. `body_entries` validation, strictly consecutive 3-day check, ask-once latch, Rest
+    //    suppression, AND real `weekly_work_checkup.tasks_done`.
     store
         .write({
             let tz = tz.clone();
             move |tx| -> Result<(), ut_hub::store::StoreError> {
-                life::add_life_note_in_tx(
+                // Invalid date string rejected cleanly.
+                let bad_date = life::add_body_entry_in_tx(
                     tx,
-                    "今天先把边界划清，不急着一次答完所有问题",
-                    LearningDomainView::Personal,
-                    Some("desktop"),
+                    Some("yesterday"),
+                    BodyEntryKindView::DailySummary,
+                    "无效日期测试",
+                    Some(360),
+                    Some(2),
                     None,
-                )
-                .unwrap();
-                for (date, energy, sleep) in [
-                    ("2026-12-13", 4, 420),
-                    ("2026-12-14", 3, 390),
-                    ("2026-12-15", 2, 330),
-                ] {
+                    None,
+                    &tz,
+                );
+                assert!(bad_date.is_err());
+
+                // Non-consecutive dates (10, 12, 14) must NOT trigger the 3-consecutive-day hint!
+                for (date, energy) in [("2026-12-10", 4), ("2026-12-12", 3), ("2026-12-14", 2)] {
                     life::add_body_entry_in_tx(
                         tx,
                         Some(date),
                         BodyEntryKindView::DailySummary,
-                        "精力略下滑",
-                        Some(sleep),
+                        "间隔日期记录",
+                        Some(390),
                         Some(energy),
-                        Some(6500),
+                        None,
                         None,
                         &tz,
                     )
                     .unwrap();
                 }
-                let wb = life::life_workbench_view(tx, tx.now(), &tz, 30)?;
-                assert_eq!(wb.readings.len(), 1);
-                assert_eq!(wb.crosschecks.len(), 1);
-                assert_eq!(wb.outlooks.len(), 1);
-                assert_eq!(wb.life_notes.len(), 1);
-                assert_eq!(wb.body_entries.len(), 3);
+                let wb_gap = life::life_workbench_view(tx, tx.now(), &tz, 30)?;
                 assert!(
-                    wb.body_decline_hint
-                        .as_deref()
-                        .is_some_and(|h| h.contains("省心")),
-                    "3-day declining energy must produce gentle rest hint"
+                    wb_gap.body_decline_hint.is_none(),
+                    "non-consecutive dates must not trigger Rest hint"
                 );
-                assert_eq!(wb.noticings_month_owner_first, 3);
-                assert!(!wb.timeline.is_empty());
-                assert!(wb.weekly_checkup.summary_line.contains("近 7 天"));
+
+                // Strictly consecutive 3 days (13, 14, 15) declining energy -> hint appears ONCE.
+                life::add_body_entry_in_tx(
+                    tx,
+                    Some("2026-12-13"),
+                    BodyEntryKindView::DailySummary,
+                    "精力尚可",
+                    Some(420),
+                    Some(4),
+                    None,
+                    None,
+                    &tz,
+                )
+                .unwrap();
+                life::add_body_entry_in_tx(
+                    tx,
+                    Some("2026-12-15"),
+                    BodyEntryKindView::DailySummary,
+                    "精力偏低",
+                    Some(330),
+                    Some(1),
+                    None,
+                    None,
+                    &tz,
+                )
+                .unwrap();
+                let wb_hit = life::life_workbench_view(tx, tx.now(), &tz, 30)?;
+                assert!(wb_hit.body_decline_hint.as_deref().is_some_and(|h| h.contains("省心")));
+                // Consume ask-once latch -> next read has no hint, and a 4th bad day (16) in the
+                // same streak does NOT re-nag!
+                life::consume_body_decline_hint_in_tx(tx)?;
+                assert!(life::life_workbench_view(tx, tx.now(), &tz, 30)?.body_decline_hint.is_none());
+                life::add_body_entry_in_tx(
+                    tx,
+                    Some("2026-12-16"),
+                    BodyEntryKindView::DailySummary,
+                    "第四天仍低",
+                    Some(320),
+                    Some(1),
+                    None,
+                    None,
+                    &tz,
+                )
+                .unwrap();
+                assert!(
+                    life::life_workbench_view(tx, tx.now(), &tz, 30)?
+                        .body_decline_hint
+                        .is_none(),
+                    "continuing same decline streak must not re-nag"
+                );
+
+                // Seed a real completed `tasks` row and assert `weekly_work_checkup.tasks_done == 1`.
+                let now = tx.now();
+                tx.execute(
+                    "INSERT INTO lanes(id, kind, domain, role, created_at) VALUES ('task:t1', 'task', 'work', 'main', ?1)",
+                    [now],
+                )?;
+                tx.execute(
+                    "INSERT INTO tasks(id, lane, goal, status, created_at, ended_at)
+                     VALUES ('t1', 'task:t1', '完成巡检脚本', 'done', ?1, ?1)",
+                    [now],
+                )?;
+                let checkup = life::weekly_work_checkup(tx, now, &tz);
+                assert_eq!(checkup.tasks_done, 1, "tasks_done must read `ended_at` cleanly");
+                assert!(checkup.summary_line.contains("近 7 天完成任务 1 项"));
                 Ok(())
             }
         })

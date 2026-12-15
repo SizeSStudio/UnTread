@@ -660,9 +660,9 @@ pub enum Command {
         /// `time` | `numbers` | `coins`
         method: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        numbers: Option<[u32; 3]>,
+        numbers: Option<Vec<u32>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        coins: Option<[u8; 6]>,
+        coins: Option<Vec<u8>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         matter_id: Option<String>,
     },
@@ -743,6 +743,9 @@ pub enum Command {
         first_by_owner: bool,
         #[serde(default)]
         prompted: bool,
+        /// 本条是否为带新事实的证据（`first_by_owner == false` 时默认不重置 180 天淡化计时，DESIGN §寸4）。
+        #[serde(default)]
+        has_new_facts: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         owner_words: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -873,24 +876,42 @@ pub enum WriteResult {
     LearnedVetoed {
         id: String,
     },
-    /// Wave 3 写回执。
+    /// Wave 3 写回执（均用命名字段包装，避免内嵌视图的 `kind` 字段与外层 `#[serde(tag = "kind")]` 冲突）。
     ReadingCreated {
         reading: Box<ReadingView>,
         cast: Box<LiuyaoCastView>,
     },
-    ReadingRevisited(Box<ReadingView>),
-    CrosscheckCreated(Box<CrosscheckView>),
-    CrosscheckRevisited(Box<CrosscheckView>),
-    OutlookCreated(Box<OutlookView>),
-    OutlookRevisited(Box<OutlookView>),
-    PersonalReviewSaved(Box<PersonalReviewView>),
-    SelfItemSaved(Box<SelfItemView>),
+    ReadingRevisited {
+        reading: Box<ReadingView>,
+    },
+    CrosscheckCreated {
+        crosscheck: Box<CrosscheckView>,
+    },
+    CrosscheckRevisited {
+        crosscheck: Box<CrosscheckView>,
+    },
+    OutlookCreated {
+        outlook: Box<OutlookView>,
+    },
+    OutlookRevisited {
+        outlook: Box<OutlookView>,
+    },
+    PersonalReviewSaved {
+        review: Box<PersonalReviewView>,
+    },
+    SelfItemSaved {
+        item: Box<SelfItemView>,
+    },
     NoticingRecorded {
         noticing: Box<NoticingView>,
         item_status: SelfItemStatusView,
     },
-    LifeNoteAdded(Box<LifeNoteView>),
-    BodyEntryAdded(Box<BodyEntryView>),
+    LifeNoteAdded {
+        note: Box<LifeNoteView>,
+    },
+    BodyEntryAdded {
+        entry: Box<BodyEntryView>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

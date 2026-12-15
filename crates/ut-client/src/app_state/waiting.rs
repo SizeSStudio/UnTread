@@ -608,16 +608,16 @@ impl DesktopAppState {
                     }
                     (
                         Some(PendingWriteAction::LifeRevisit),
-                        WriteResult::ReadingRevisited(_)
-                        | WriteResult::CrosscheckRevisited(_)
-                        | WriteResult::OutlookRevisited(_),
+                        WriteResult::ReadingRevisited { .. }
+                        | WriteResult::CrosscheckRevisited { .. }
+                        | WriteResult::OutlookRevisited { .. },
                     ) => {
                         let _ = self.session.load_life_workbench(Some(30));
                         self.push_toast("已追加回看记录（原结论保持冻结）", ToastTone::Positive);
                     }
                     (
                         Some(PendingWriteAction::LifeCrosscheckCreate),
-                        WriteResult::CrosscheckCreated(_),
+                        WriteResult::CrosscheckCreated { .. },
                     ) => {
                         let _ = self.session.load_life_workbench(Some(30));
                         let _ = self.session.load_five_rings_summary();
@@ -625,7 +625,7 @@ impl DesktopAppState {
                     }
                     (
                         Some(PendingWriteAction::LifeOutlookCreate),
-                        WriteResult::OutlookCreated(_),
+                        WriteResult::OutlookCreated { .. },
                     ) => {
                         let _ = self.session.load_life_workbench(Some(30));
                         let _ = self.session.load_five_rings_summary();
@@ -633,7 +633,7 @@ impl DesktopAppState {
                     }
                     (
                         Some(PendingWriteAction::LifeReviewSubmit),
-                        WriteResult::PersonalReviewSaved(_),
+                        WriteResult::PersonalReviewSaved { .. },
                     ) => {
                         let _ = self.session.load_life_workbench(Some(30));
                         let _ = self.session.load_five_rings_summary();
@@ -641,7 +641,7 @@ impl DesktopAppState {
                     }
                     (
                         Some(PendingWriteAction::LifeSelfItemSave),
-                        WriteResult::SelfItemSaved(_),
+                        WriteResult::SelfItemSaved { .. },
                     ) => {
                         let _ = self.session.load_life_workbench(Some(30));
                         let _ = self.session.load_five_rings_summary();
@@ -663,7 +663,7 @@ impl DesktopAppState {
                     }
                     (
                         Some(PendingWriteAction::LifeNoteAdd),
-                        WriteResult::LifeNoteAdded(_),
+                        WriteResult::LifeNoteAdded { .. },
                     ) => {
                         let _ = self.session.load_life_workbench(Some(30));
                         let _ = self.session.load_five_rings_summary();
@@ -671,7 +671,7 @@ impl DesktopAppState {
                     }
                     (
                         Some(PendingWriteAction::LifeBodyEntryAdd),
-                        WriteResult::BodyEntryAdded(_),
+                        WriteResult::BodyEntryAdded { .. },
                     ) => {
                         let _ = self.session.load_life_workbench(Some(30));
                         self.push_toast("已录入身体档案（仅本人可见）", ToastTone::Positive);

@@ -247,10 +247,20 @@ pub(crate) async fn write(api: &Api, ctx: WriteCtx, session_id: u64, cmd: Comman
                         "client_op_id was used for a different write",
                     ));
                 }
+                let replayed = if let Some(res) = rehydrate_wave3_personal_replay(
+                    tx,
+                    &api2,
+                    &cmd,
+                    &result,
+                )? {
+                    res
+                } else {
+                    serde_json::from_str(&result)?
+                };
                 return Ok((
                     WriteAck {
                         seq,
-                        result: serde_json::from_str(&result)?,
+                        result: replayed,
                     },
                     replay_effects(tx, &cmd)?,
                 ));
@@ -261,12 +271,19 @@ pub(crate) async fn write(api: &Api, ctx: WriteCtx, session_id: u64, cmd: Comman
                 tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM change_log", [], |r| {
                     r.get(0)
                 })?;
-            // The plaintext invite link is never stored (底线 2); a replay says "issued, generate again".
-            let stored = match &result {
-                WriteResult::Invite { expires_at, .. } => WriteResult::InviteAlreadyIssued {
-                    expires_at: *expires_at,
-                },
-                other => other.clone(),
+            // Never store plaintext invite links (底线 2) or duplicate Wave 3 owner-personal
+            // content into `client_ops.result_json`: Wave 3 writes store only an opaque entity ref
+            // and re-hydrate from the canonical table on idempotent replay.
+            let stored_json = if let Some(w3_ref) = redact_wave3_personal_result(&result) {
+                serde_json::to_string(&w3_ref)?
+            } else {
+                let stored = match &result {
+                    WriteResult::Invite { expires_at, .. } => WriteResult::InviteAlreadyIssued {
+                        expires_at: *expires_at,
+                    },
+                    other => other.clone(),
+                };
+                serde_json::to_string(&stored)?
             };
             tx.prepare_cached(
                 "INSERT INTO client_ops(device_id, client_op_id, request_hash, result_json, seq, ts)
@@ -276,7 +293,7 @@ pub(crate) async fn write(api: &Api, ctx: WriteCtx, session_id: u64, cmd: Comman
                 ctx.device.0,
                 ctx.client_op_id.0,
                 hash,
-                serde_json::to_string(&stored)?,
+                stored_json,
                 seq,
                 tx.now()
             ])?;
@@ -828,8 +845,8 @@ fn apply(
                 tx,
                 question,
                 method,
-                *numbers,
-                *coins,
+                numbers.as_deref(),
+                coins.as_deref(),
                 matter_id.as_deref(),
                 &tz,
             )
@@ -846,7 +863,9 @@ fn apply(
         } => {
             let view = crate::life::revisit_reading_in_tx(tx, id, *feeling, owner_words)
                 .map_err(|msg| err(ErrorCode::BadRequest, msg))?;
-            WriteResult::ReadingRevisited(Box::new(view))
+            WriteResult::ReadingRevisited {
+                reading: Box::new(view),
+            }
         }
         Command::CrosscheckCreate {
             kind,
@@ -868,7 +887,9 @@ fn apply(
                 suggestion,
             )
             .map_err(|msg| err(ErrorCode::BadRequest, msg))?;
-            WriteResult::CrosscheckCreated(Box::new(view))
+            WriteResult::CrosscheckCreated {
+                crosscheck: Box::new(view),
+            }
         }
         Command::CrosscheckRevisit {
             id,
@@ -877,7 +898,9 @@ fn apply(
         } => {
             let view = crate::life::revisit_crosscheck_in_tx(tx, id, *feeling, owner_words)
                 .map_err(|msg| err(ErrorCode::BadRequest, msg))?;
-            WriteResult::CrosscheckRevisited(Box::new(view))
+            WriteResult::CrosscheckRevisited {
+                crosscheck: Box::new(view),
+            }
         }
         Command::OutlookCreate {
             horizon,
@@ -895,7 +918,9 @@ fn apply(
                 reading_ids,
             )
             .map_err(|msg| err(ErrorCode::BadRequest, msg))?;
-            WriteResult::OutlookCreated(Box::new(view))
+            WriteResult::OutlookCreated {
+                outlook: Box::new(view),
+            }
         }
         Command::OutlookRevisit {
             id,
@@ -903,9 +928,12 @@ fn apply(
             feeling,
             owner_words,
         } => {
-            let view = crate::life::revisit_outlook_in_tx(tx, id, *item_index, *feeling, owner_words)
-                .map_err(|msg| err(ErrorCode::BadRequest, msg))?;
-            WriteResult::OutlookRevisited(Box::new(view))
+            let view =
+                crate::life::revisit_outlook_in_tx(tx, id, *item_index, *feeling, owner_words)
+                    .map_err(|msg| err(ErrorCode::BadRequest, msg))?;
+            WriteResult::OutlookRevisited {
+                outlook: Box::new(view),
+            }
         }
         Command::PersonalReviewSubmit {
             id,
@@ -925,7 +953,9 @@ fn apply(
                 *status,
             )
             .map_err(|msg| err(ErrorCode::BadRequest, msg))?;
-            WriteResult::PersonalReviewSaved(Box::new(view))
+            WriteResult::PersonalReviewSaved {
+                review: Box::new(view),
+            }
         }
         Command::SelfItemSave {
             id,
@@ -947,22 +977,32 @@ fn apply(
                 owner_words.as_deref(),
             )
             .map_err(|msg| err(ErrorCode::BadRequest, msg))?;
-            WriteResult::SelfItemSaved(Box::new(view))
+            WriteResult::SelfItemSaved {
+                item: Box::new(view),
+            }
         }
         Command::NoticingRecord {
             self_item_id,
             first_by_owner,
             prompted,
+            has_new_facts,
             owner_words,
             ref_note,
         } => {
+            let agent_home = api
+                .opts()
+                .resolved_home_dir()
+                .map(|h| h.join("agent-home"));
+            let thresholds = crate::life::load_measure_thresholds(agent_home.as_deref());
             let (noticing, item_status) = crate::life::record_noticing_in_tx(
                 tx,
                 self_item_id,
                 *first_by_owner,
                 *prompted,
+                *has_new_facts,
                 owner_words.as_deref(),
                 ref_note.as_deref(),
+                thresholds,
             )
             .map_err(|msg| err(ErrorCode::BadRequest, msg))?;
             WriteResult::NoticingRecorded {
@@ -984,7 +1024,9 @@ fn apply(
                 matter_id.as_deref(),
             )
             .map_err(|msg| err(ErrorCode::BadRequest, msg))?;
-            WriteResult::LifeNoteAdded(Box::new(view))
+            WriteResult::LifeNoteAdded {
+                note: Box::new(view),
+            }
         }
         Command::BodyEntryAdd {
             date,
@@ -1008,7 +1050,9 @@ fn apply(
                 &tz,
             )
             .map_err(|msg| err(ErrorCode::BadRequest, msg))?;
-            WriteResult::BodyEntryAdded(Box::new(view))
+            WriteResult::BodyEntryAdded {
+                entry: Box::new(view),
+            }
         }
         Command::BlobPut { .. }
         | Command::OutboxAiRevise { .. }
@@ -1937,4 +1981,151 @@ async fn write_role_binding_update(
         }),
         Err(e) => Reply::Error(*e),
     }
+}
+
+/// Minimal opaque replay receipt stored in `client_ops.result_json` for Wave 3 owner-personal
+/// writes so note/body/reflection/reading plaintext is never duplicated outside its canonical
+/// ledger table.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct Wave3PersonalRef {
+    w3_kind: String,
+    id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    item_id: Option<String>,
+}
+
+fn redact_wave3_personal_result(result: &WriteResult) -> Option<Wave3PersonalRef> {
+    let (kind, id, item_id) = match result {
+        WriteResult::ReadingCreated { reading, .. } => ("reading_cast", reading.id.clone(), None),
+        WriteResult::ReadingRevisited { reading } => ("reading_revisit", reading.id.clone(), None),
+        WriteResult::CrosscheckCreated { crosscheck } => {
+            ("crosscheck_create", crosscheck.id.clone(), None)
+        }
+        WriteResult::CrosscheckRevisited { crosscheck } => {
+            ("crosscheck_revisit", crosscheck.id.clone(), None)
+        }
+        WriteResult::OutlookCreated { outlook } => ("outlook_create", outlook.id.clone(), None),
+        WriteResult::OutlookRevisited { outlook } => ("outlook_revisit", outlook.id.clone(), None),
+        WriteResult::PersonalReviewSaved { review } => {
+            ("personal_review", review.id.clone(), None)
+        }
+        WriteResult::SelfItemSaved { item } => ("self_item", item.id.clone(), None),
+        WriteResult::NoticingRecorded { noticing, .. } => (
+            "noticing",
+            noticing.id.clone(),
+            Some(noticing.self_item_id.clone()),
+        ),
+        WriteResult::LifeNoteAdded { note } => ("life_note", note.id.clone(), None),
+        WriteResult::BodyEntryAdded { entry } => ("body_entry", entry.id.clone(), None),
+        _ => return None,
+    };
+    Some(Wave3PersonalRef {
+        w3_kind: kind.to_owned(),
+        id,
+        item_id,
+    })
+}
+
+fn rehydrate_wave3_personal_replay(
+    tx: &WriteTx<'_>,
+    api: &Api,
+    cmd: &Command,
+    raw_json: &str,
+) -> Result<Option<WriteResult>, WErr> {
+    let Ok(r) = serde_json::from_str::<Wave3PersonalRef>(raw_json) else {
+        return Ok(None);
+    };
+    let not_found = || err(ErrorCode::NotFound, "历史记录已不存在，无法重放");
+    let res = match r.w3_kind.as_str() {
+        "reading_cast" => {
+            let reading = crate::life::get_reading(tx, &r.id)?.ok_or_else(not_found)?;
+            let (method, numbers, coins) = match cmd {
+                Command::ReadingCastLiuyao {
+                    method,
+                    numbers,
+                    coins,
+                    ..
+                } => (method.as_str(), numbers.as_deref(), coins.as_deref()),
+                _ => (reading.method.as_str(), None, None),
+            };
+            let tz = api.timezone();
+            let cast = crate::life::liuyao::cast_liuyao(
+                &reading.question,
+                method,
+                numbers,
+                coins,
+                reading.ts,
+                &tz,
+            )
+            .map_err(|m| err(ErrorCode::Internal, m))?;
+            WriteResult::ReadingCreated {
+                reading: Box::new(reading),
+                cast: Box::new(cast),
+            }
+        }
+        "reading_revisit" => {
+            let v = crate::life::get_reading(tx, &r.id)?.ok_or_else(not_found)?;
+            WriteResult::ReadingRevisited {
+                reading: Box::new(v),
+            }
+        }
+        "crosscheck_create" => {
+            let v = crate::life::get_crosscheck(tx, &r.id)?.ok_or_else(not_found)?;
+            WriteResult::CrosscheckCreated {
+                crosscheck: Box::new(v),
+            }
+        }
+        "crosscheck_revisit" => {
+            let v = crate::life::get_crosscheck(tx, &r.id)?.ok_or_else(not_found)?;
+            WriteResult::CrosscheckRevisited {
+                crosscheck: Box::new(v),
+            }
+        }
+        "outlook_create" => {
+            let v = crate::life::get_outlook(tx, &r.id)?.ok_or_else(not_found)?;
+            WriteResult::OutlookCreated {
+                outlook: Box::new(v),
+            }
+        }
+        "outlook_revisit" => {
+            let v = crate::life::get_outlook(tx, &r.id)?.ok_or_else(not_found)?;
+            WriteResult::OutlookRevisited {
+                outlook: Box::new(v),
+            }
+        }
+        "personal_review" => {
+            let v = crate::life::get_personal_review(tx, &r.id)?.ok_or_else(not_found)?;
+            WriteResult::PersonalReviewSaved {
+                review: Box::new(v),
+            }
+        }
+        "self_item" => {
+            let v = crate::life::get_self_item(tx, &r.id)?.ok_or_else(not_found)?;
+            WriteResult::SelfItemSaved { item: Box::new(v) }
+        }
+        "noticing" => {
+            let noticing = crate::life::get_noticing(tx, &r.id)?.ok_or_else(not_found)?;
+            let item_id = r
+                .item_id
+                .as_deref()
+                .unwrap_or(&noticing.self_item_id);
+            let item_status = crate::life::get_self_item(tx, item_id)?
+                .map(|i| i.status)
+                .ok_or_else(not_found)?;
+            WriteResult::NoticingRecorded {
+                noticing: Box::new(noticing),
+                item_status,
+            }
+        }
+        "life_note" => {
+            let v = crate::life::get_life_note(tx, &r.id)?.ok_or_else(not_found)?;
+            WriteResult::LifeNoteAdded { note: Box::new(v) }
+        }
+        "body_entry" => {
+            let v = crate::life::get_body_entry(tx, &r.id)?.ok_or_else(not_found)?;
+            WriteResult::BodyEntryAdded { entry: Box::new(v) }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(res))
 }
