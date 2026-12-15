@@ -2455,7 +2455,7 @@ mod folio_label_tests {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(
             "CREATE TABLE project_events(id TEXT, project_id TEXT, category TEXT, title TEXT, summary TEXT, source TEXT, occurred_at INTEGER, created_at INTEGER, thread_id TEXT, outbox_id TEXT, quote TEXT, dismissed_at INTEGER, source_path TEXT, source_url TEXT);
-             CREATE TABLE events(id INTEGER, project_id TEXT, kind TEXT, summary TEXT, source TEXT, msg_ids_json TEXT, state TEXT DEFAULT 'open', level TEXT DEFAULT 'watch', meta_json TEXT, created_at INTEGER);
+             CREATE TABLE events(id INTEGER, project_id TEXT, kind TEXT, summary TEXT, source TEXT, ref TEXT DEFAULT '', msg_ids_json TEXT, state TEXT DEFAULT 'open', level TEXT DEFAULT 'watch', meta_json TEXT, created_at INTEGER);
              CREATE TABLE messages(id INTEGER, ts INTEGER, text TEXT);
              CREATE TABLE outbox(id TEXT, project_id TEXT, target_display TEXT, status TEXT, body TEXT, updated_at INTEGER);
              CREATE TABLE patrols(id INTEGER, project_id TEXT, status TEXT, summary TEXT, page_md TEXT, error TEXT, started_at INTEGER, ended_at INTEGER);",
@@ -2463,17 +2463,26 @@ mod folio_label_tests {
         .unwrap();
         c.execute("INSERT INTO project_events VALUES ('pe_1', 'pj_1', 'progress', '接口超时。后续详情不应进入标题', '接口超时，正在切换备用链路并观察恢复情况', 'owner', 30, 30, NULL, NULL, NULL, NULL, NULL, NULL)", [])
             .unwrap();
+        let dup_mail_pe = crate::sources::kb_writer::project_event_id("feishu:mail:mail_dup_1");
+        c.execute("INSERT INTO project_events VALUES (?1, 'pj_1', 'external', '重复邮件', '来自数据源的邮件记录', 'email', 25, 25, NULL, NULL, NULL, NULL, NULL, NULL)", [&dup_mail_pe])
+            .unwrap();
         c.execute(
             "INSERT INTO messages VALUES (1, 10, '群里原话：今晚先切备用链路，明早复盘。')",
             [],
         )
         .unwrap();
-        c.execute("INSERT INTO events VALUES (1, 'pj_1', 'risk', '接口风险仍在观察', 'feishu', '[1]', 'open', 'watch', NULL, 20)", [])
+        c.execute("INSERT INTO events VALUES (1, 'pj_1', 'risk', '接口风险仍在观察', 'feishu', 'om_1', '[1]', 'open', 'watch', NULL, 20)", [])
+            .unwrap();
+        c.execute("INSERT INTO events VALUES (2, 'pj_1', 'ask', '重复邮件的 Triage 记录', 'email', 'mail_dup_1', '[]', 'open', 'reply', NULL, 25)", [])
             .unwrap();
         c.execute("INSERT INTO patrols VALUES (2, 'pj_1', 'ok', '巡检通过', '# 巡检报告\\n\\n备用链路已验证，延迟恢复正常。', NULL, 40, 40)", [])
             .unwrap();
 
         let events = project_events(&c, Some("pj_1"), 10).unwrap();
+        assert!(
+            events.iter().all(|e| e.id != "event:2"),
+            "triage email event already represented by pe_src_* must be deduplicated"
+        );
         let timeline = events.iter().find(|event| event.id == "pe_1").unwrap();
         assert_eq!(timeline.title, "接口超时");
         assert!(timeline.summary.contains("备用链路"));
