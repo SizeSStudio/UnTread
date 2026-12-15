@@ -297,6 +297,7 @@ fn spawn_inner(
                     }
                     let enabled = rt_rx.as_ref().is_none_or(|r| r.borrow().feishu_stream_replies);
                     if !enabled && !runs.contains_key(&d.run.0) {
+                        runs.insert(d.run.0.clone(), None);
                         continue;
                     }
                     let run = d.run.clone();

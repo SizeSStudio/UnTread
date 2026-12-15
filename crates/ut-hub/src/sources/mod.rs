@@ -340,23 +340,24 @@ pub fn spawn_loop_with_reload(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut last_rev = rt_rx.borrow().sources_revision;
-        let load_units = |home: &Path| -> Vec<Unit> {
+        let load_units = |home: &Path| -> Option<Vec<Unit>> {
             match SourcesConfig::load(home) {
                 Ok(Some(cfg)) => {
                     for p in cfg.problems() {
                         tracing::warn!("sources.yaml: {p}");
                     }
-                    units(&cfg)
+                    Some(units(&cfg))
                 }
-                Ok(None) => Vec::new(),
+                Ok(None) => Some(Vec::new()),
                 Err(e) => {
-                    tracing::warn!(error = %e, "sources.yaml reload failed; keeping empty schedule");
-                    Vec::new()
+                    tracing::warn!(error = %e, "sources.yaml reload failed; keeping previous schedule");
+                    None
                 }
             }
         };
         let initial_start = Instant::now() + INITIAL_DELAY;
         let mut due: Vec<(Unit, Instant, u32)> = load_units(&ctx.home)
+            .unwrap_or_default()
             .into_iter()
             .enumerate()
             .map(|(i, u)| (u, initial_start + Duration::from_secs(5 * i as u64), 0))
@@ -389,9 +390,10 @@ pub fn spawn_loop_with_reload(
             let cur_rev = rt_rx.borrow_and_update().sources_revision;
             if cur_rev != last_rev {
                 last_rev = cur_rev;
-                let fresh = load_units(&ctx.home);
-                due = rebuild_due(due, fresh);
-                tracing::info!(units = due.len(), rev = last_rev, "sources.yaml hot-reloaded");
+                if let Some(fresh) = load_units(&ctx.home) {
+                    due = rebuild_due(due, fresh);
+                    tracing::info!(units = due.len(), rev = last_rev, "sources.yaml hot-reloaded");
+                }
             }
             let Some((idx, at)) = due
                 .iter()

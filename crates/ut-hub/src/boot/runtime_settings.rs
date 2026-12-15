@@ -33,21 +33,31 @@ use ut_protocol::api::{ApiError, ErrorCode};
 use crate::api::{api_error, views as api_views};
 use crate::boot::automations;
 use crate::boot::jobs;
+use crate::boot::private_file::{FileError, Strictness, read_checked};
 use crate::boot::settings::{FeishuMode, HubFile, Settings, cli_bin_available};
 use crate::config::roles::{
     RolesHandle, SnapshotSource, hub_only, load_and_record, validate_roles,
 };
-use crate::feishu::internal_id::contains_internal_id;
+use crate::feishu::internal_id::{contains_internal_id, replace_internal_ids};
 use crate::feishu::observer::STATUS_KV_KEY as OBSERVER_STATUS_KV_KEY;
 use crate::feishu::reaction::{DEFAULT_WORKING_EMOJI, ReactionConfig};
+use crate::feishu::redact::Redactor;
 use crate::home::UtHome;
 use crate::lane::{LaneSpec, Lanes, MAIN_LANE, ensure_lane, ensure_main_lane, post_in_tx};
 use crate::sources::config::{GitlabRepoConfig, MailAccountKind, SourceDomain, SourcesConfig};
 use crate::store::{Store, StoreError};
 use crate::timers::{TimerClock, Timers, recompute_cron_dues_in_tx};
 
+const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+
 fn err(code: ErrorCode, msg: impl Into<String>) -> Box<ApiError> {
     Box::new(api_error(code, msg))
+}
+
+fn redact_err_text(raw: &str) -> String {
+    let redactor = Redactor::new(Vec::<String>::new());
+    let clean = redactor.redact(raw);
+    replace_internal_ids(&clean, |_| None, "[id]")
 }
 
 /// Live hot-reloaded operational settings broadcast to hub background tasks.
@@ -108,10 +118,11 @@ impl RuntimeSettings {
     }
 
     pub fn tz_name(&self) -> String {
-        self.tz
-            .iana_name()
-            .map(str::to_owned)
-            .unwrap_or_else(|| "UTC".to_owned())
+        TimerClock {
+            tz: self.tz.clone(),
+            ..TimerClock::default()
+        }
+        .zone_name()
     }
 }
 
@@ -257,7 +268,7 @@ impl RuntimeSettingsHandle {
                     name: name.clone(),
                     schedule_label: job.schedule_label(),
                     action: job.what.clone(),
-                    lane: job.target_lane(),
+                    lane: replace_internal_ids(&job.target_lane(), |_| None, "[id]"),
                     enabled: job.enabled != Some(false),
                     next_run_at,
                     last_run_at,
@@ -278,6 +289,10 @@ impl RuntimeSettingsHandle {
 
     /// Validates and persists safe operational changes to `hub.yaml` / `sources.yaml` and pushes
     /// the updated [`RuntimeSettings`] snapshot so running services reload immediately.
+    ///
+    /// Both target YAML documents are built and schema-validated in memory BEFORE either file is
+    /// written to disk so a validation/lookup error in `sources.yaml` never leaves a half-applied
+    /// `hub.yaml` write behind.
     pub async fn apply_patch(
         &self,
         patch: &HubSettingsPatch,
@@ -285,26 +300,57 @@ impl RuntimeSettingsHandle {
         let _guard = self.write_lock.lock().await;
         validate_patch(patch)?;
 
+        let chat_names: BTreeMap<String, String> = if patch.feishu_mute_chats.is_some() {
+            self.store
+                .read(|c| {
+                    let mut out = BTreeMap::new();
+                    let mut st = c.prepare_cached("SELECT ref, display FROM names WHERE kind = 'chat'")?;
+                    for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                        let (k, v) = row?;
+                        let clean = v.trim();
+                        if !clean.is_empty() && !contains_internal_id(clean) {
+                            out.insert(k, clean.to_owned());
+                        }
+                    }
+                    Ok::<_, StoreError>(out)
+                })
+                .await
+                .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+        } else {
+            BTreeMap::new()
+        };
+
         let home = self.home.clone();
         let patch_clone = patch.clone();
         let prev_tz = self.current().tz_name();
 
         let (new_settings, touched_sources) = tokio::task::spawn_blocking(move || {
             let hub_path = home.config_dir().join("hub.yaml");
-            let hub_changed = apply_hub_yaml_patch(&hub_path, &patch_clone)?;
-            let _ = hub_changed;
+            let sources_path = home.root().join(crate::sources::config::FILE_NAME);
 
+            // Phase 1: Prepare & schema-validate ALL affected YAML documents before touching disk.
+            let prepared_hub = prepare_hub_yaml_patch(&hub_path, &patch_clone, &chat_names)?;
             let want_sources = patch_clone.mail_enabled.is_some()
                 || patch_clone.mail_interval_secs.is_some()
                 || !patch_clone.mail_accounts.is_empty()
                 || patch_clone.git.is_some()
                 || !patch_clone.plugins.is_empty();
-            if want_sources {
-                apply_sources_patch(&home, &patch_clone)?;
+            let prepared_sources = if want_sources {
+                Some(prepare_sources_yaml_patch(&home, &patch_clone)?)
+            } else {
+                None
+            };
+
+            // Phase 2: Atomic writes with strict permission preservation (`sources.yaml` always 0600).
+            if let Some(hub_yaml) = prepared_hub {
+                write_yaml_atomic(&hub_path, &hub_yaml, false)?;
+            }
+            if let Some(sources_yaml) = prepared_sources {
+                write_yaml_atomic(&sources_path, &sources_yaml, true)?;
             }
 
             let reloaded = Settings::load(&home)
-                .map_err(|e| err(ErrorCode::Internal, format!("reload settings: {e}")))?;
+                .map_err(|e| err(ErrorCode::Internal, format!("reload settings: {}", redact_err_text(&e.to_string()))))?;
             Ok::<_, Box<ApiError>>((reloaded, want_sources))
         })
         .await
@@ -317,10 +363,13 @@ impl RuntimeSettingsHandle {
         };
         let next_rt = RuntimeSettings::from_settings(&new_settings, self.feishu_bot_on, rev);
         let tz_changed = next_rt.tz_name() != prev_tz;
+        if tz_changed && let Some(t) = self.timers.get() {
+            t.set_tz(next_rt.tz.clone());
+        }
         let _ = self.tx.send(next_rt.clone());
 
-        if tz_changed {
-            self.resync_timers(&next_rt.tz).await?;
+        if tz_changed && let Err(e) = self.resync_timers(&next_rt.tz).await {
+            tracing::warn!(error = %e.message, "resync_timers failed after timezone update; scheduler tz already updated");
         }
 
         self.view().await
@@ -338,17 +387,15 @@ impl RuntimeSettingsHandle {
         let name_owned = name.to_owned();
         let jobs_map = tokio::task::spawn_blocking(move || {
             let path = home.config_dir().join("jobs.yaml");
-            ensure_not_symlink(&path)?;
-            let raw_text = std::fs::read_to_string(&path).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    err(ErrorCode::NotFound, "jobs.yaml 不存在")
-                } else {
-                    err(ErrorCode::Unavailable, format!("reading jobs.yaml: {e}"))
-                }
-            })?;
+            let Some(raw_text) = read_yaml_checked(&path)? else {
+                return Err(err(ErrorCode::NotFound, "jobs.yaml 不存在"));
+            };
             let mut root: serde_yaml_ng::Mapping =
                 serde_yaml_ng::from_str(&raw_text).map_err(|e| {
-                    err(ErrorCode::BadRequest, format!("jobs.yaml 格式无效：{e}"))
+                    err(
+                        ErrorCode::BadRequest,
+                        format!("jobs.yaml 格式无效：{}", redact_err_text(&e.to_string())),
+                    )
                 })?;
             let key = serde_yaml_ng::Value::String(name_owned.clone());
             let Some(entry) = root.get_mut(&key).and_then(serde_yaml_ng::Value::as_mapping_mut)
@@ -364,7 +411,7 @@ impl RuntimeSettingsHandle {
             );
             let yaml = serde_yaml_ng::to_string(&root)
                 .map_err(|e| err(ErrorCode::Internal, format!("serialize jobs.yaml: {e}")))?;
-            write_yaml_atomic(&path, &yaml)?;
+            write_yaml_atomic(&path, &yaml, false)?;
             let (jobs_map, _problems) = jobs::read_jobs(&path);
             Ok::<_, Box<ApiError>>(jobs_map)
         })
@@ -404,27 +451,37 @@ impl RuntimeSettingsHandle {
         .ok_or_else(|| err(ErrorCode::NotFound, format!("找不到定时任务：{name}")))?;
 
         let ev = jobs::build_job_event(name, &job, format!("job-now:{name}:{client_op_id}"));
-        self.store
-            .write(move |tx| {
+        let write_res: Result<(), Box<ApiError>> = self
+            .store
+            .write(move |tx| -> Result<Result<(), Box<ApiError>>, StoreError> {
                 if ev.lane.0 == MAIN_LANE {
-                    ensure_main_lane(tx)
-                        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-                } else {
-                    let spec = LaneSpec::new(
+                    if let Err(e) = ensure_main_lane(tx) {
+                        return Ok(Err(err(ErrorCode::Internal, e.to_string())));
+                    }
+                } else if ev.lane.0 == crate::boot::triage::TRIAGE_LANE {
+                    let mut spec = LaneSpec::new(
                         ev.lane.0.clone(),
                         ut_protocol::api::views::ThreadKind::Task,
                         Domain::Work,
-                        RoleName::Main,
+                        RoleName::Triage,
                     );
-                    ensure_lane(tx, &spec)
-                        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+                    spec.title = Some("分拣".to_owned());
+                    if let Err(e) = ensure_lane(tx, &spec) {
+                        return Ok(Err(err(ErrorCode::Internal, e.to_string())));
+                    }
                 }
-                post_in_tx(tx, &ev)
-                    .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-                Ok::<_, StoreError>(())
+                match post_in_tx(tx, &ev) {
+                    Ok(_) => Ok(Ok(())),
+                    Err(crate::lane::LaneError::UnknownLane(_)) => Ok(Err(err(
+                        ErrorCode::NotFound,
+                        "目标线程不存在，请先创建对应线程",
+                    ))),
+                    Err(other) => Ok(Err(err(ErrorCode::Internal, other.to_string()))),
+                }
             })
             .await
             .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+        write_res?;
         self.lanes.wake();
         Ok(())
     }
@@ -493,18 +550,14 @@ impl RuntimeSettingsHandle {
         let existing_table = self.roles.current();
         let agent_owned = agent_trimmed.to_owned();
         let yaml = tokio::task::spawn_blocking(move || {
-            ensure_not_symlink(&roles_path)?;
-            let mut file = match std::fs::read_to_string(&roles_path) {
-                Ok(raw) => serde_yaml_ng::from_str(&raw).map_err(|e| {
-                    err(ErrorCode::BadRequest, format!("roles.yaml 格式无效：{e}"))
+            let mut file = match read_yaml_checked(&roles_path)? {
+                Some(raw) => serde_yaml_ng::from_str(&raw).map_err(|e| {
+                    err(
+                        ErrorCode::BadRequest,
+                        format!("roles.yaml 格式无效：{}", redact_err_text(&e.to_string())),
+                    )
                 })?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => existing_table.file.clone(),
-                Err(e) => {
-                    return Err(err(
-                        ErrorCode::Unavailable,
-                        format!("reading roles.yaml: {e}"),
-                    ));
-                }
+                None => existing_table.file.clone(),
             };
             let existing_binding = file.roles.get(&role).cloned();
             let choice = if agent_owned == "other_than_producer" {
@@ -540,7 +593,7 @@ impl RuntimeSettingsHandle {
                 .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
             let yaml = serde_yaml_ng::to_string(&file)
                 .map_err(|e| err(ErrorCode::Internal, format!("serialize roles.yaml: {e}")))?;
-            write_yaml_atomic(&roles_path, &yaml)?;
+            write_yaml_atomic(&roles_path, &yaml, false)?;
             Ok::<_, Box<ApiError>>(yaml)
         })
         .await
@@ -697,6 +750,8 @@ fn validate_patch(p: &HubSettingsPatch) -> Result<(), Box<ApiError>> {
                 validate_repo_slug(&r.project, "GitLab 项目")?;
                 if let Some(h) = r.host.as_deref().map(str::trim).filter(|s| !s.is_empty())
                     && (h.len() > 120
+                        || h.starts_with('-')
+                        || h.starts_with('.')
                         || h.contains("://")
                         || h.contains('/')
                         || !h
@@ -751,6 +806,7 @@ fn validate_repo_slug(raw: &str, label: &str) -> Result<(), Box<ApiError>> {
     let ok_part = |s: &str| {
         !s.is_empty()
             && !s.starts_with('.')
+            && !s.starts_with('-')
             && !s.contains("..")
             && s.bytes()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'/'))
@@ -793,10 +849,16 @@ fn ensure_mapping<'a>(
         .expect("inserted mapping")
 }
 
-/// Patches only the allowlisted keys inside `hub.yaml` as a raw YAML mapping so any untouched
-/// sensitive/advanced fields (`feishu.domain`, `lark_cli`, `cardkit`, `outbox`, unknown keys)
-/// remain intact, then validates against [`HubFile`] before writing atomically.
-fn apply_hub_yaml_patch(path: &Path, patch: &HubSettingsPatch) -> Result<bool, Box<ApiError>> {
+/// Prepares and validates an allowlisted `hub.yaml` patch in memory without writing to disk.
+///
+/// Preserves untouched sensitive/advanced fields (`feishu.domain`, `lark_cli`, `cardkit`, `outbox`,
+/// unknown keys), as well as any existing internal-ID `mute_chats` entries that were either
+/// unresolvable in `names` (hidden from UI) or whose display name remains muted (rename-safe).
+fn prepare_hub_yaml_patch(
+    path: &Path,
+    patch: &HubSettingsPatch,
+    chat_names: &BTreeMap<String, String>,
+) -> Result<Option<String>, Box<ApiError>> {
     let wants_hub = patch.tz.is_some()
         || patch.feishu_observe.is_some()
         || patch.feishu_dm.is_some()
@@ -810,16 +872,18 @@ fn apply_hub_yaml_patch(path: &Path, patch: &HubSettingsPatch) -> Result<bool, B
         || patch.triage_interval_s.is_some()
         || patch.triage_batch.is_some();
     if !wants_hub {
-        return Ok(false);
+        return Ok(None);
     }
 
-    ensure_not_symlink(path)?;
-    let mut root: serde_yaml_ng::Mapping = match std::fs::read_to_string(path) {
-        Ok(raw) if raw.trim().is_empty() => serde_yaml_ng::Mapping::new(),
-        Ok(raw) => serde_yaml_ng::from_str(&raw)
-            .map_err(|e| err(ErrorCode::BadRequest, format!("hub.yaml 格式无效：{e}")))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_yaml_ng::Mapping::new(),
-        Err(e) => return Err(err(ErrorCode::Unavailable, format!("reading hub.yaml: {e}"))),
+    let mut root: serde_yaml_ng::Mapping = match read_yaml_checked(path)? {
+        Some(raw) if raw.trim().is_empty() => serde_yaml_ng::Mapping::new(),
+        Some(raw) => serde_yaml_ng::from_str(&raw).map_err(|e| {
+            err(
+                ErrorCode::BadRequest,
+                format!("hub.yaml 格式无效：{}", redact_err_text(&e.to_string())),
+            )
+        })?,
+        None => serde_yaml_ng::Mapping::new(),
     };
 
     if let Some(tz) = &patch.tz {
@@ -849,11 +913,51 @@ fn apply_hub_yaml_patch(path: &Path, patch: &HubSettingsPatch) -> Result<bool, B
             feishu.insert(yaml_key("dm"), serde_yaml_ng::Value::Bool(v));
         }
         if let Some(list) = &patch.feishu_mute_chats {
-            let cleaned: Vec<serde_yaml_ng::Value> = list
+            let requested: BTreeSet<String> = list
                 .iter()
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
-                .collect::<BTreeSet<_>>()
+                .collect();
+            let existing_raw: Vec<String> = feishu
+                .get(yaml_key("mute_chats"))
+                .and_then(serde_yaml_ng::Value::as_sequence)
+                .map(|seq| {
+                    seq.iter()
+                        .filter_map(serde_yaml_ng::Value::as_str)
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut final_mutes: BTreeSet<String> = BTreeSet::new();
+            let mut covered_display_names: BTreeSet<String> = BTreeSet::new();
+            for entry in &existing_raw {
+                if contains_internal_id(entry) {
+                    match chat_names.get(entry) {
+                        None => {
+                            // Unresolvable internal ID was hidden from the UI view: preserve it so
+                            // saving other edits from the UI never silently un-mutes that chat.
+                            final_mutes.insert(entry.clone());
+                        }
+                        Some(display) if requested.contains(display) => {
+                            // Still muted: keep the stable internal ID so chat renames don't break it.
+                            final_mutes.insert(entry.clone());
+                            covered_display_names.insert(display.clone());
+                        }
+                        Some(_) => {
+                            // Explicitly unmuted by the user via its resolved display name.
+                        }
+                    }
+                }
+            }
+            for item in &requested {
+                if !covered_display_names.contains(item) {
+                    final_mutes.insert(item.clone());
+                }
+            }
+
+            let cleaned: Vec<serde_yaml_ng::Value> = final_mutes
                 .into_iter()
                 .map(serde_yaml_ng::Value::String)
                 .collect();
@@ -912,15 +1016,19 @@ fn apply_hub_yaml_patch(path: &Path, patch: &HubSettingsPatch) -> Result<bool, B
     let yaml = serde_yaml_ng::to_string(&root)
         .map_err(|e| err(ErrorCode::Internal, format!("serialize hub.yaml: {e}")))?;
     // Schema validation before touching disk.
-    let _: HubFile = serde_yaml_ng::from_str(&yaml)
-        .map_err(|e| err(ErrorCode::BadRequest, format!("hub.yaml 校验失败：{e}")))?;
-    write_yaml_atomic(path, &yaml)?;
-    Ok(true)
+    let _: HubFile = serde_yaml_ng::from_str(&yaml).map_err(|e| {
+        err(
+            ErrorCode::BadRequest,
+            format!("hub.yaml 校验失败：{}", redact_err_text(&e.to_string())),
+        )
+    })?;
+    Ok(Some(yaml))
 }
 
-fn apply_sources_patch(home: &UtHome, patch: &HubSettingsPatch) -> Result<(), Box<ApiError>> {
-    let path = home.root().join(crate::sources::config::FILE_NAME);
-    ensure_not_symlink(&path)?;
+fn prepare_sources_yaml_patch(
+    home: &UtHome,
+    patch: &HubSettingsPatch,
+) -> Result<String, Box<ApiError>> {
     let mut cfg = SourcesConfig::load(home.root())
         .map_err(|e| err(ErrorCode::BadRequest, format!("sources.yaml: {e}")))?
         .unwrap_or_default();
@@ -996,8 +1104,7 @@ fn apply_sources_patch(home: &UtHome, patch: &HubSettingsPatch) -> Result<(), Bo
         .map_err(|e| err(ErrorCode::Internal, format!("serialize sources.yaml: {e}")))?;
     let _ = SourcesConfig::parse(&yaml)
         .map_err(|e| err(ErrorCode::BadRequest, format!("sources.yaml 校验失败：{e}")))?;
-    write_yaml_atomic(&path, &yaml)?;
-    Ok(())
+    Ok(yaml)
 }
 
 fn build_sources_view(cfg: &SourcesConfig) -> SourcesSettingsView {
@@ -1112,7 +1219,7 @@ fn read_observer_status(
         error: v
             .get("error")
             .and_then(serde_json::Value::as_str)
-            .map(str::to_owned),
+            .map(redact_err_text),
     }))
 }
 
@@ -1217,21 +1324,63 @@ fn resolve_display_mute_chats(
     Ok(out.into_iter().collect())
 }
 
-fn ensure_not_symlink(path: &Path) -> Result<(), Box<ApiError>> {
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(err(
-            ErrorCode::Forbidden,
-            format!("拒绝写入符号链接配置文件：{}", path.display()),
-        ));
+/// Reads a hub YAML config safely through `private_file::read_checked` (`O_NOFOLLOW`, owner,
+/// non-foreign-write mode check, size cap — eliminating check-then-read TOCTOU).
+fn read_yaml_checked(path: &Path) -> Result<Option<String>, Box<ApiError>> {
+    match read_checked(path, MAX_CONFIG_BYTES, Strictness::NoForeignWrite) {
+        Ok(Some(bytes)) => String::from_utf8(bytes.to_vec())
+            .map(Some)
+            .map_err(|_| err(ErrorCode::BadRequest, "配置文件不是有效的 UTF-8 文本")),
+        Ok(None) => Ok(None),
+        Err(FileError::NotAFile { .. } | FileError::Owner { .. } | FileError::Mode { .. }) => Err(
+            err(
+                ErrorCode::Forbidden,
+                format!("拒绝读取不安全或符号链接配置文件：{}", path.display()),
+            ),
+        ),
+        Err(FileError::TooLarge { .. }) => Err(err(
+            ErrorCode::BadRequest,
+            format!("配置文件超过大小上限：{}", path.display()),
+        )),
+        Err(FileError::Io { source, .. }) => Err(err(
+            ErrorCode::Unavailable,
+            format!("reading {}: {source}", path.display()),
+        )),
     }
-    Ok(())
 }
 
-/// Atomically writes a config YAML file with `0644` permissions (refusing symlinks).
-fn write_yaml_atomic(path: &Path, yaml: &str) -> Result<(), Box<ApiError>> {
-    ensure_not_symlink(path)?;
+fn ensure_not_symlink(path: &Path) -> Result<Option<u32>, Box<ApiError>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(err(
+                    ErrorCode::Forbidden,
+                    format!("拒绝写入符号链接配置文件：{}", path.display()),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                Ok(Some(meta.permissions().mode() & 0o644))
+            }
+            #[cfg(not(unix))]
+            {
+                Ok(None)
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(err(
+            ErrorCode::Unavailable,
+            format!("inspect config {}: {e}", path.display()),
+        )),
+    }
+}
+
+/// Atomically writes a config YAML file (refusing symlinks, preserving tight permissions or
+/// defaulting to `0600`; when `private_only` is true, always writes `0600`), then fsyncs the
+/// parent directory.
+fn write_yaml_atomic(path: &Path, yaml: &str, private_only: bool) -> Result<(), Box<ApiError>> {
+    let existing_mode = ensure_not_symlink(path)?;
     let parent = path
         .parent()
         .ok_or_else(|| err(ErrorCode::Internal, "config path has no parent directory"))?;
@@ -1249,7 +1398,16 @@ fn write_yaml_atomic(path: &Path, yaml: &str) -> Result<(), Box<ApiError>> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o644);
+    {
+        let mode = if private_only {
+            0o600
+        } else {
+            existing_mode.unwrap_or(0o600) | 0o600
+        };
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, mode);
+    }
+    #[cfg(not(unix))]
+    let _ = (existing_mode, private_only);
     let mut f = opts
         .open(&tmp)
         .map_err(|e| err(ErrorCode::Unavailable, format!("open temp config: {e}")))?;
@@ -1268,6 +1426,9 @@ fn write_yaml_atomic(path: &Path, yaml: &str) -> Result<(), Box<ApiError>> {
             ErrorCode::Unavailable,
             format!("replace config: {e}"),
         ));
+    }
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
     }
     let _ = cli_bin_available; // keep visibility check clean across targets
     Ok(())

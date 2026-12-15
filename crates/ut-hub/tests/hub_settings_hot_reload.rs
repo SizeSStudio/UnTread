@@ -483,6 +483,97 @@ async fn hub_settings_security_boundaries_jobs_and_roles_hot_swap() {
     // 4. Symlink config files are refused (never overwritten or followed).
     #[cfg(unix)]
     {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 4a. Cross-file atomicity: a patch with a valid hub.yaml edit + an unknown plugin id
+        //     must fail BEFORE touching hub.yaml on disk.
+        let hub_before = fs::read_to_string(home.config_dir().join("hub.yaml")).unwrap();
+        let atomic_err = handle
+            .apply_patch(&HubSettingsPatch {
+                tz: Some("Europe/London".to_owned()),
+                plugins: vec![PluginSourcePatch {
+                    id: "ghost-plugin".to_owned(),
+                    enabled: Some(false),
+                    interval_secs: None,
+                }],
+                ..HubSettingsPatch::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(atomic_err.code, ErrorCode::NotFound);
+        assert_eq!(
+            fs::read_to_string(home.config_dir().join("hub.yaml")).unwrap(),
+            hub_before,
+            "hub.yaml must not be modified when sources.yaml validation fails"
+        );
+
+        // 4b. sources.yaml must always be written with 0600 permissions (never world-readable).
+        let sources_path = home.root().join("sources.yaml");
+        fs::set_permissions(&sources_path, fs::Permissions::from_mode(0o600)).unwrap();
+        handle
+            .apply_patch(&HubSettingsPatch {
+                mail_enabled: Some(true),
+                ..HubSettingsPatch::default()
+            })
+            .await
+            .unwrap();
+        let mode = fs::metadata(&sources_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "sources.yaml must keep 0600 permissions");
+
+        // 4c. Leading '-' on repo slug or GitLab host is rejected (CLI flag injection guard).
+        let dash_slug = handle
+            .apply_patch(&HubSettingsPatch {
+                git: Some(GitSourcePatch {
+                    github_repos: Some(vec!["-flag/repo".to_owned()]),
+                    ..GitSourcePatch::default()
+                }),
+                ..HubSettingsPatch::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(dash_slug.code, ErrorCode::BadRequest);
+
+        // 4d. Unresolvable `oc_` mutes and existing resolved `oc_` mutes are preserved across UI edits.
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT OR REPLACE INTO names(kind, ref, display, updated_at) VALUES ('chat', 'oc_keep_1', '保留群', 1765000000000)",
+                    [],
+                )?;
+                Ok::<_, StoreError>(())
+            })
+            .await
+            .unwrap();
+        fs::write(
+            home.config_dir().join("hub.yaml"),
+            "tz: Asia/Shanghai\nfeishu:\n  mute_chats:\n    - oc_keep_1\n    - oc_hidden_no_name\n",
+        )
+        .unwrap();
+        // Keep "保留群" and add "新静音群": both oc_keep_1 (rename-safe) and oc_hidden_no_name stay!
+        let _ = handle
+            .apply_patch(&HubSettingsPatch {
+                feishu_mute_chats: Some(vec!["保留群".to_owned(), "新静音群".to_owned()]),
+                ..HubSettingsPatch::default()
+            })
+            .await
+            .unwrap();
+        let after_keep = fs::read_to_string(home.config_dir().join("hub.yaml")).unwrap();
+        assert!(after_keep.contains("oc_keep_1"));
+        assert!(after_keep.contains("oc_hidden_no_name"));
+        assert!(after_keep.contains("新静音群"));
+        // Now explicitly unmute "保留群": oc_keep_1 is removed, oc_hidden_no_name STILL preserved!
+        let _ = handle
+            .apply_patch(&HubSettingsPatch {
+                feishu_mute_chats: Some(vec!["新静音群".to_owned()]),
+                ..HubSettingsPatch::default()
+            })
+            .await
+            .unwrap();
+        let after_unmute = fs::read_to_string(home.config_dir().join("hub.yaml")).unwrap();
+        assert!(!after_unmute.contains("oc_keep_1"));
+        assert!(after_unmute.contains("oc_hidden_no_name"));
+
+        // 4e. Symlink config files are refused (never overwritten or followed).
         let target = dir.path().join("outside.yaml");
         fs::write(&target, "untouched: true\n").unwrap();
         let hub_yaml = home.config_dir().join("hub.yaml");

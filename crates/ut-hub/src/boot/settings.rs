@@ -264,19 +264,13 @@ impl Settings {
         let feishu_observe = hub.feishu.observe.or(ch_feishu.observe).unwrap_or(true);
         // DESIGN §读2.1 / §读2.2: 1-on-1 Feishu DMs with others default OFF unless explicitly enabled.
         let feishu_dm = hub.feishu.dm.or(ch_feishu.dm).unwrap_or(false);
-        let feishu_mute_chats: std::collections::BTreeSet<String> = match &hub.feishu.mute_chats {
-            Some(list) => list
-                .iter()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect(),
-            None => ch_feishu
-                .mute_chats
-                .into_iter()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect(),
-        };
+        let feishu_mute_chats: std::collections::BTreeSet<String> = ch_feishu
+            .mute_chats
+            .into_iter()
+            .chain(hub.feishu.mute_chats.iter().flatten().cloned())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
         Ok(Self {
             owner_feishu,
             owner_name,

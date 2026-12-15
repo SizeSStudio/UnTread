@@ -379,27 +379,29 @@ impl DesktopAppState {
                         self.owner_chart_save_seq = self.owner_chart_save_seq.wrapping_add(1);
                         self.push_toast("出生信息已保存并完成命盘重算", ToastTone::Positive);
                     }
-                    (
-                        Some(PendingWriteAction::UpdateHubSettings),
-                        WriteResult::HubSettings(view),
-                    ) => {
+                    (Some(PendingWriteAction::UpdateHubSettings), result) => {
                         self.hub_settings_saving = self.has_pending_hub_settings_write();
-                        let new_tz = view.tz.clone();
-                        self.apply_hub_settings_reply(*view);
-                        if let Some(diag) = self.hub_diagnostics.as_mut() {
-                            diag.active_tz = new_tz;
+                        if let WriteResult::HubSettings(view) = result {
+                            let new_tz = view.tz.clone();
+                            self.apply_hub_settings_reply(*view);
+                            if let Some(diag) = self.hub_diagnostics.as_mut() {
+                                diag.active_tz = new_tz;
+                            }
+                        } else {
+                            self.refresh_hub_settings();
                         }
                         if self.sources_status.is_some() {
                             self.refresh_sources_status();
                         }
                         self.push_toast("设置已保存并立即生效", ToastTone::Positive);
                     }
-                    (
-                        Some(PendingWriteAction::ToggleJob { name, enabled }),
-                        WriteResult::HubSettings(view),
-                    ) => {
+                    (Some(PendingWriteAction::ToggleJob { name, enabled }), result) => {
                         self.hub_settings_saving = self.has_pending_hub_settings_write();
-                        self.apply_hub_settings_reply(*view);
+                        if let WriteResult::HubSettings(view) = result {
+                            self.apply_hub_settings_reply(*view);
+                        } else {
+                            self.refresh_hub_settings();
+                        }
                         self.push_toast(
                             if enabled {
                                 format!("定时任务「{name}」已启用")
@@ -417,14 +419,13 @@ impl DesktopAppState {
                             ToastTone::Positive,
                         );
                     }
-                    (
-                        Some(PendingWriteAction::UpdateRoleBinding { role }),
-                        WriteResult::Roles(view),
-                    ) => {
+                    (Some(PendingWriteAction::UpdateRoleBinding { role }), result) => {
                         if self.role_saving == Some(role) {
                             self.role_saving = None;
                         }
-                        self.session.store.roles = Some(*view);
+                        if let WriteResult::Roles(view) = result {
+                            self.session.store.roles = Some(*view);
+                        }
                         self.push_toast("角色映射已保存并立即生效", ToastTone::Positive);
                     }
                     (Some(PendingWriteAction::UpdateNodeSettings { device }), _) => {
