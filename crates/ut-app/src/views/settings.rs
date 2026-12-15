@@ -10,7 +10,9 @@ use ut_client::app_state::{
 };
 use ut_client::preferences::{FontScale, NotificationMode, SendShortcut, ThemeMode};
 use ut_protocol::api::types::{LaneId, ProjectId, RoleName};
-use ut_protocol::api::views::ExternalSourceStatusView;
+use ut_protocol::api::views::{
+    BrowserMcpEntryView, BrowserMcpStatusView, ExternalSourceStatusView,
+};
 
 use crate::store::AppStore;
 use crate::ui::{
@@ -41,6 +43,26 @@ const TIMEZONE_CHOICES: [(Option<i32>, &str); 7] = [
 ];
 const TIMEZONE_DEFAULT_VALUE: &str = "default";
 
+/// Extra search words for 技能与 MCP: the browser collaboration group lives there.
+const BROWSER_SEARCH_TERMS: [&str; 6] =
+    ["浏览器", "browser", "mcp", "playwright", "chrome", "自动化"];
+
+/// [`SettingsSection::search`] plus the browser words, which land on 技能与 MCP.
+fn settings_matches(query: &str) -> Vec<SettingsSection> {
+    let mut found = SettingsSection::search(query);
+    let q = query.trim().to_lowercase();
+    if !q.is_empty()
+        && !found.contains(&SettingsSection::Skills)
+        && BROWSER_SEARCH_TERMS
+            .iter()
+            .any(|t| t.to_lowercase().contains(&q))
+    {
+        found.push(SettingsSection::Skills);
+        found.sort_by_key(|s| SettingsSection::ALL.iter().position(|a| a == s));
+    }
+    found
+}
+
 /// Shortcut table order.
 const SHORTCUT_CATEGORIES: [&str; 3] = ["导航", "对话与输入", "系统"];
 
@@ -65,7 +87,7 @@ pub(crate) fn settings_view(store: AppStore) -> impl IntoElement {
 // ---------------------------------------------------------------- Rail
 
 fn settings_rail(store: AppStore, section: Memo<SettingsSection>) -> impl IntoElement {
-    let matches = computed(move || store.read(|app| SettingsSection::search(&app.settings_search)));
+    let matches = computed(move || store.read(|app| settings_matches(&app.settings_search)));
     view()
         .test_id("settings-rail")
         .w(px(RAIL_WIDTH))
@@ -308,7 +330,11 @@ fn settings_body(store: AppStore, section: Memo<SettingsSection>) -> impl IntoEl
             pairing_panel(store, true)
         }))
         .child(when(is(SettingsSection::Skills), move || {
-            skills_panel(store)
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(skills_panel(store))
+                .child(view().px_5().pt_2().pb_4().child(browser_mcp_group(store)))
         }))
         .child(when(
             move || !is_panel(),
@@ -997,6 +1023,195 @@ fn rules_section(store: AppStore) -> impl IntoElement {
                 )
             },
         ))
+}
+
+// ---------------------------------------------------------------- 浏览器协作（Browser MCP）
+
+/// A browser tool server enabled in an agent profile counts as switched on; locally installed
+/// command-line tools alone do not (node injection stays off until asked for).
+fn browser_mcp_configured(status: &BrowserMcpStatusView) -> bool {
+    status.entries.iter().any(|e| e.kind == "mcp" && e.enabled)
+}
+
+fn browser_mcp_summary(status: Option<&BrowserMcpStatusView>, loading: bool) -> String {
+    match status {
+        None if loading => "正在检测本机浏览器工具…".to_owned(),
+        None => "还没有检测过".to_owned(),
+        Some(s) if browser_mcp_configured(s) => {
+            let names: Vec<&str> = s
+                .entries
+                .iter()
+                .filter(|e| e.kind == "mcp" && e.enabled)
+                .map(|e| e.name.as_str())
+                .collect();
+            format!("已接入 {}", names.join("、"))
+        }
+        Some(_) => "默认不让执行节点操作浏览器，需要时再显式开启".to_owned(),
+    }
+}
+
+fn browser_entry_dot(e: &BrowserMcpEntryView) -> AdaptiveColor {
+    if e.installed && e.enabled {
+        ui::status_online_color()
+    } else if e.installed {
+        ui::status_pending_color()
+    } else {
+        ui::muted_fg()
+    }
+}
+
+fn browser_mcp_group(store: AppStore) -> impl IntoElement {
+    let status = computed(move || store.read(|app| app.browser_mcp_status.clone()));
+    let loading = computed(move || store.read(|app| app.browser_mcp_loading));
+    let configured =
+        computed(move || status.with(|s| s.as_ref().is_some_and(browser_mcp_configured)));
+    let entries = computed(move || {
+        status.with(|s| s.as_ref().map(|s| s.entries.clone()).unwrap_or_default())
+    });
+    let installed = computed(move || entries.with(|e| e.iter().filter(|e| e.installed).count()));
+    let ready = computed(move || status.with(|s| s.as_ref().map_or(0, |s| s.ready_count)));
+
+    let status_row = settings_row(
+        "settings-browser-mcp-status",
+        "接入状态",
+        move || {
+            let loading = loading.get();
+            status.with(|s| SharedString::from(browser_mcp_summary(s.as_ref(), loading)))
+        },
+        view()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                view()
+                    .test_id("settings-browser-mcp-state")
+                    .child(pill_badge(
+                        move || {
+                            SharedString::from(if configured.get() {
+                                "已启用"
+                            } else {
+                                "默认关闭"
+                            })
+                        },
+                        false,
+                    )),
+            )
+            .child(quiet_button(
+                "settings-browser-mcp-refresh",
+                move || {
+                    SharedString::from(if loading.get() {
+                        "检测中…"
+                    } else {
+                        "刷新检测"
+                    })
+                },
+                || false,
+                move || {
+                    loading.get()
+                        || store.read(|app| !app.session.connection.state().is_connected())
+                },
+                move || store.refresh_browser_mcp_status(),
+            )),
+    );
+
+    let tools_row = view()
+        .test_id("settings-browser-mcp-tools")
+        .px_4()
+        .py_3()
+        .gap_2()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(
+                    text("本机浏览器工具")
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ui::fg),
+                )
+                .child(pill_badge(
+                    move || SharedString::from(format!("{} 个可用", ready.get())),
+                    false,
+                )),
+        )
+        .child(when(
+            move || installed.get() == 0,
+            || {
+                text("未检测到本机浏览器自动化工具")
+                    .test_id("settings-browser-mcp-empty")
+                    .text_xs()
+                    .text_color(ui::muted_fg)
+            },
+        ))
+        .child(each(
+            entries,
+            |e: &BrowserMcpEntryView| e.name.clone(),
+            |entry, _| {
+                let id = sanitize_id(&entry.get_untracked().name);
+                view()
+                    .test_id(&format!("settings-browser-mcp-tool-{id}"))
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(status_dot(move || entry.with(browser_entry_dot)))
+                    .child(
+                        text(move || entry.with(|e| SharedString::from(e.name.clone())))
+                            .text_xs()
+                            .font_family("ui-monospace")
+                            .text_color(ui::fg),
+                    )
+                    .child(
+                        text(move || entry.with(|e| SharedString::from(e.status_label.clone())))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_xs()
+                            .number_of_lines(1)
+                            .text_color(ui::muted_fg),
+                    )
+            },
+        ))
+        .into_element();
+
+    let policy_row = view()
+        .test_id("settings-browser-mcp-policy")
+        .px_4()
+        .py_3()
+        .gap_1()
+        .child(
+            text("安全边界")
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ui::fg),
+        )
+        .child(
+            text("默认关闭，只在你明确开启后才生效；只读巡检、群聊和非你本人的会话会自动拒绝浏览器操作。")
+                .text_xs()
+                .text_color(ui::muted_fg),
+        )
+        .child(when(
+            move || status.with(|s| s.as_ref().is_some_and(|s| !s.opt_in_note.trim().is_empty())),
+            move || {
+                text(move || {
+                    status.with(|s| {
+                        SharedString::from(
+                            s.as_ref().map(|s| s.opt_in_note.clone()).unwrap_or_default(),
+                        )
+                    })
+                })
+                .test_id("settings-browser-mcp-note")
+                .text_xs()
+                .text_color(ui::muted_fg)
+            },
+        ))
+        .into_element();
+
+    settings_group(
+        "settings-browser-mcp-group",
+        "浏览器协作（Browser MCP）",
+        vec![status_row, tools_row, policy_row],
+    )
 }
 
 // ---------------------------------------------------------------- 外部数据源
@@ -1796,5 +2011,42 @@ mod tests {
         assert_eq!(format_interval(300), "每 5 分钟");
         assert_eq!(calm_error("boom\nstack"), "boom");
         assert_eq!(sanitize_id("mail:demo_work"), "mail-demo_work");
+    }
+
+    #[test]
+    fn browser_words_find_the_skills_section() {
+        for q in ["浏览器", "Browser", "playwright"] {
+            assert!(
+                settings_matches(q).contains(&SettingsSection::Skills),
+                "{q}"
+            );
+        }
+        assert!(!settings_matches("深色").contains(&SettingsSection::Skills));
+        assert_eq!(settings_matches(""), SettingsSection::ALL.to_vec());
+    }
+
+    #[test]
+    fn browser_status_reads_off_until_a_profile_enables_a_server() {
+        let entry = |kind: &str, enabled: bool| BrowserMcpEntryView {
+            name: "demo-browser".into(),
+            kind: kind.into(),
+            transport: "stdio".into(),
+            installed: true,
+            enabled,
+            status_label: String::new(),
+        };
+        let mut status = BrowserMcpStatusView {
+            ready_count: 1,
+            opt_in_note: String::new(),
+            entries: vec![entry("cli", true)],
+        };
+        assert!(!browser_mcp_configured(&status));
+        assert_eq!(browser_mcp_summary(None, true), "正在检测本机浏览器工具…");
+        status.entries.push(entry("mcp", true));
+        assert!(browser_mcp_configured(&status));
+        assert_eq!(
+            browser_mcp_summary(Some(&status), false),
+            "已接入 demo-browser"
+        );
     }
 }
