@@ -48,6 +48,11 @@ feishu:
   stream_replies: true             # 主对话回复 owner 私聊时用 CardKit 流式卡
   ack_reaction: { enabled: true, emoji: OnIt }  # run 接手 owner 私聊时在原消息上点的表情，处理完摘掉；done_emoji 设了就换成它
   cardkit: { min_interval_ms: 100, max_interval_ms: 2000, max_retries: 3, final_deadline_ms: 10000 }
+  observe: true                    # 用本人 UAT（lark-cli）观察机器人不在的群（默认开；需配置飞书且安装 lark-cli）
+  dm: false                        # 用本人 UAT 观察同事 1v1 飞书私聊（默认关，按 DESIGN §读2.2 显式开启；本人↔机器人私聊永远排除）
+  mute_chats: []                   # 观察者静音的群 ID 或群名列表（可与 channels.yaml 合并）
+  observer_interval_s: 120         # 本人观察者增量轮询周期（秒，最小 10）
+  observer_lookback_s: 3600        # 首次启动无游标时的回看窗口（秒，最小 60）
 outbox:
   tick_ms: 30000                   # 发送兜底周期（批准时立即跑）
   card_tick_ms: 30000              # 审批卡同步兜底周期

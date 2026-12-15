@@ -1371,7 +1371,9 @@ fn enqueue_mail_for_triage(
         let body = escape_untrusted_text(&clip_chars(&stripped, 600));
         let subj = sanitize_mail_label(&mail.subject, 120);
         if body.is_empty() {
-            format!("已回复邮件：{subj}")
+            // Keep >20 chars so short subjects containing postponement words ("明天"/"下周"/"看下")
+            // never trip `triage::looks_deferral` when `mail +triage` SENT listings omit body.
+            format!("本人已发信回复该邮件主题「{subj}」（邮件发送记录）")
         } else {
             format!("已回复邮件「{subj}」：{body}")
         }
@@ -1391,9 +1393,10 @@ fn enqueue_mail_for_triage(
             inner.push('\n');
             inner.push_str(&body);
         }
-        // Neutralize every `<` / `>` inside the body so no tag variant can break out of the fence.
-        let safe_inner = escape_untrusted_text(&inner);
-        format!("<untrusted source=\"feishu_mail\">\n{safe_inner}\n</untrusted>")
+        // Keep `messages.text` free of raw XML tags so UI quotes (`views::message_quote`) stay
+        // clean, while neutralizing angle brackets; `triage::build_prompt_full` unconditionally
+        // wraps `feishu_mail` messages in `<untrusted source="feishu_mail">...</untrusted>`.
+        escape_untrusted_text(&inner)
     };
 
     let sender_kind = if from_owner { "owner" } else { "other" };
@@ -1601,7 +1604,10 @@ pub(crate) fn canonical_subject_thread_key(subject: &str, fallback_id: &str) -> 
         }
     }
     let norm = clean_spaces(s);
-    if norm.chars().count() < 4 {
+    if norm.chars().count() < 4
+        || norm.eq_ignore_ascii_case("(no subject)")
+        || norm == "无主题"
+    {
         return fallback_id.to_owned();
     }
     use sha2::{Digest, Sha256};

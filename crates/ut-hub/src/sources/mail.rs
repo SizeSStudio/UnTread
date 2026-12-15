@@ -479,10 +479,18 @@ async fn fetch_sent_lifecycle_records(
             continue;
         }
         let message_id = str_field(row, "message_id");
-        let thread_id = str_field(row, "thread_id");
-        if message_id.is_empty() || thread_id.is_empty() {
+        if message_id.is_empty() {
             continue;
         }
+        let subject = str_field(row, "subject");
+        let thread_id = {
+            let raw = str_field(row, "thread_id");
+            if raw.is_empty() {
+                super::mail_lifecycle::canonical_subject_thread_key(&subject, &message_id)
+            } else {
+                raw
+            }
+        };
         let ts_ms = row
             .get("internal_date")
             .map(text_of)
@@ -497,7 +505,7 @@ async fn fetch_sent_lifecycle_records(
             from_addr: owner_addr.clone(),
             to: Vec::new(),
             cc: Vec::new(),
-            subject: str_field(row, "subject"),
+            subject,
             body: String::new(),
             ts_ms,
             attachments: Vec::new(),

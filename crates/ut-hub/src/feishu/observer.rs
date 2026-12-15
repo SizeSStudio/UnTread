@@ -64,7 +64,7 @@ pub struct ObserverConfig {
     pub owner_dm_chat: Option<String>,
     /// Observe groups where the owner is present (default on).
     pub observe_groups: bool,
-    /// Observe 1-on-1 DMs with others (default on; owner↔bot DM is always excluded).
+    /// Observe 1-on-1 DMs with others (default off per DESIGN §读2.2; owner↔bot DM always excluded).
     pub observe_dm: bool,
     /// Chat IDs or display names to ignore silently.
     pub mute_chats: BTreeSet<String>,
@@ -86,7 +86,7 @@ impl Default for ObserverConfig {
             owner_open_id: None,
             owner_dm_chat: None,
             observe_groups: true,
-            observe_dm: true,
+            observe_dm: false,
             mute_chats: BTreeSet::new(),
             interval: DEFAULT_INTERVAL,
             initial_lookback: DEFAULT_INITIAL_LOOKBACK,
@@ -204,6 +204,8 @@ struct CliMessage {
     msg_type: String,
     content: String,
     mentions: Vec<Mention>,
+    partner_id: Option<String>,
+    partner_name: Option<String>,
     deleted: bool,
 }
 
@@ -314,6 +316,15 @@ impl FeishuUserObserver {
         let _guard = FlightGuard(Arc::clone(&self.in_flight));
 
         let owner_ids = self.owner_open_ids().await;
+        if owner_ids.is_empty() {
+            return self
+                .record_failure(
+                    now,
+                    "owner open_id unresolved; set people.yaml owner.ids.feishu or log in via lark-cli"
+                        .to_owned(),
+                )
+                .await;
+        }
         let cursor_ms = self
             .read_cursor()
             .await
@@ -409,11 +420,12 @@ impl FeishuUserObserver {
             bot_p2p_chats.insert(dm.to_owned());
         }
         for m in &messages {
-            if m.chat_type.as_deref() == Some("p2p") && is_bot_sender_type(&m.sender_type) {
+            if m.chat_type.as_deref() == Some("p2p") && !is_user_sender_type(&m.sender_type) {
                 bot_p2p_chats.insert(m.chat_id.clone());
             }
         }
-        // Query previously known bot-p2p chats, known human-partner p2p chats, and existing IDs.
+        // Query previously known bot-p2p chats (including any p2p chat ever seen by bot ingest via
+        // `source_cursors` or `inputs`), known human-partner p2p chats, and existing IDs.
         // Never swallow store errors here — a failed read must fail the pass rather than emptying guards.
         let candidate_ids: Vec<String> = messages.iter().map(|m| m.message_id.clone()).collect();
         let (db_bot_p2p, db_human_p2p, existing_ids) = match self
@@ -425,7 +437,15 @@ impl FeishuUserObserver {
                      WHERE surface = 'feishu'
                        AND json_extract(media_json, '$.chat_type') = 'p2p'
                        AND (sender_kind = 'bot'
-                            OR COALESCE(json_extract(media_json, '$.via'), '') <> 'user_observer')",
+                            OR COALESCE(json_extract(media_json, '$.via'), '') <> 'user_observer')
+                     UNION
+                     SELECT DISTINCT m.chat_ref FROM messages m
+                     JOIN source_cursors sc ON sc.surface = 'feishu' AND sc.chat_ref = m.chat_ref
+                     WHERE m.surface = 'feishu' AND json_extract(m.media_json, '$.chat_type') = 'p2p'
+                     UNION
+                     SELECT DISTINCT m.chat_ref FROM inputs i
+                     JOIN messages m ON m.id = CAST(json_extract(i.payload_json, '$.data.message_row') AS INTEGER)
+                     WHERE i.source = 'feishu' AND m.surface = 'feishu'",
                 )?;
                 for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
                     bot_chats.insert(row?);
@@ -465,7 +485,7 @@ impl FeishuUserObserver {
         let mut known_human_p2p = db_human_p2p;
         for m in &messages {
             if m.chat_type.as_deref() == Some("p2p")
-                && !is_bot_sender_type(&m.sender_type)
+                && is_user_sender_type(&m.sender_type)
                 && !is_owner_sender(&owner_ids, m.sender_id.as_deref())
             {
                 known_human_p2p.insert(m.chat_id.clone());
@@ -482,7 +502,7 @@ impl FeishuUserObserver {
             if m.deleted || m.message_id.is_empty() || m.chat_id.is_empty() {
                 return false;
             }
-            if is_bot_sender_type(&m.sender_type) {
+            if !is_user_sender_type(&m.sender_type) || m.msg_type.eq_ignore_ascii_case("system") {
                 return false;
             }
             if self.is_muted(&m.chat_id, m.chat_name.as_deref()) {
@@ -563,6 +583,9 @@ impl FeishuUserObserver {
                 "--no-reactions".to_owned(),
                 "--page-size".to_owned(),
                 "50".to_owned(),
+                "--page-all".to_owned(),
+                "--page-limit".to_owned(),
+                "5".to_owned(),
                 "--format".to_owned(),
                 "json".to_owned(),
             ];
@@ -742,7 +765,8 @@ impl FeishuUserObserver {
             "feishu user observer pass failed"
         );
         let err_clone = clean.clone();
-        let alert_kind = self
+        let emit_notice = self.lanes.is_some();
+        let _ = self
             .store
             .write(move |tx| {
                 let prev_val: Option<Value> = tx
@@ -770,7 +794,7 @@ impl FeishuUserObserver {
                     enriched_chats: 0,
                     uat_expired,
                     consecutive_failures,
-                    error: Some(err_clone),
+                    error: Some(err_clone.clone()),
                 };
                 if let Ok(json) = serde_json::to_string(&status) {
                     save_kv(tx, STATUS_KV_KEY, &json, now)?;
@@ -780,7 +804,7 @@ impl FeishuUserObserver {
                 } else if consecutive_failures >= CONSECUTIVE_FAILURE_ALERT_THRESHOLD {
                     FAILURE_ALERT_KV_KEY
                 } else {
-                    return Ok::<_, StoreError>(None);
+                    return Ok::<_, StoreError>(());
                 };
                 let last_alert: Option<i64> = tx
                     .query_row("SELECT value_json FROM kv WHERE key = ?1", [kv_key], |r| {
@@ -789,36 +813,22 @@ impl FeishuUserObserver {
                     .optional()?
                     .and_then(|s| s.trim().parse::<i64>().ok());
                 let due = last_alert.is_none_or(|t| now.saturating_sub(t) >= UAT_ALERT_COOLDOWN_MS);
-                if due {
+                if due && emit_notice {
+                    // Record cooldown timestamp + passive notice atomically in one transaction.
                     save_kv(tx, kv_key, &now.to_string(), now)?;
-                    Ok(Some((uat_expired, consecutive_failures)))
-                } else {
-                    Ok(None)
-                }
-            })
-            .await
-            .ok()
-            .flatten();
-
-        if let Some((is_uat, fails)) = alert_kind
-            && let Some(lanes) = &self.lanes
-        {
-            let (node_item, notice) = if is_uat {
-                (
-                    format!("feishu-observer-uat:{now}"),
-                    "【飞书本人观察者登录已失效】`lark-cli` 用户授权（UAT）已过期或未登录，观察群与 1v1 飞书私聊的增量同步已暂停。请在本机终端重新执行 `lark-cli auth login` 续期，主流程和机器人长连接不受影响。".to_owned(),
-                )
-            } else {
-                (
-                    format!("feishu-observer-fail:{now}"),
-                    format!(
-                        "【飞书本人观察者连续 {fails} 次同步失败】最近错误：{clean}。观察群与 1v1 私聊增量同步暂未推进，请检查 `lark-cli` 网络或授权状态。"
-                    ),
-                )
-            };
-            let _ = lanes
-                .store()
-                .write(move |tx| {
+                    let (node_item, notice) = if uat_expired {
+                        (
+                            format!("feishu-observer-uat:{now}"),
+                            "【飞书本人观察者登录已失效】`lark-cli` 用户授权（UAT）已过期或未登录，观察群与 1v1 飞书私聊的增量同步已暂停。请在本机终端重新执行 `lark-cli auth login` 续期，主流程和机器人长连接不受影响。".to_owned(),
+                        )
+                    } else {
+                        (
+                            format!("feishu-observer-fail:{now}"),
+                            format!(
+                                "【飞书本人观察者连续 {consecutive_failures} 次同步失败】最近错误：{err_clone}。观察群与 1v1 私聊增量同步暂未推进，请检查 `lark-cli` 网络或授权状态。"
+                            ),
+                        )
+                    };
                     ensure_main_lane(tx)
                         .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
                     let ts = tx.now();
@@ -832,10 +842,12 @@ impl FeishuUserObserver {
                         params![MAIN_LANE, ts],
                     )?;
                     tx.emit(EntityKind::Thread, MAIN_LANE, ChangeOp::Upsert)?;
-                    Ok::<_, StoreError>(())
-                })
-                .await;
-        }
+                } else if due {
+                    save_kv(tx, kv_key, &now.to_string(), now)?;
+                }
+                Ok(())
+            })
+            .await;
 
         ObserverReport {
             skipped_reentrant: false,
@@ -877,8 +889,8 @@ fn upsert_name(
     Ok(())
 }
 
-fn is_bot_sender_type(sender_type: &str) -> bool {
-    matches!(sender_type.trim().to_ascii_lowercase().as_str(), "app" | "bot")
+fn is_user_sender_type(sender_type: &str) -> bool {
+    sender_type.trim().eq_ignore_ascii_case("user")
 }
 
 fn is_owner_sender(owner_ids: &[String], sender_id: Option<&str>) -> bool {
@@ -933,8 +945,11 @@ fn store_observed_message(
     now: i64,
 ) -> Result<(bool, bool), StoreError> {
     // Always backfill human-readable display names (D11: never leak oc_/ou_/om_).
-    if let Some(cname) = m.chat_name.as_deref() {
+    if let Some(cname) = m.chat_name.as_deref().or(m.partner_name.as_deref()) {
         upsert_name(tx, "chat", &m.chat_id, cname, now)?;
+    }
+    if let (Some(pid), Some(pname)) = (m.partner_id.as_deref(), m.partner_name.as_deref()) {
+        upsert_name(tx, "person", pid, pname, now)?;
     }
     if let (Some(sid), Some(sname)) = (m.sender_id.as_deref(), m.sender_name.as_deref()) {
         upsert_name(tx, "person", sid, sname, now)?;
@@ -1081,38 +1096,59 @@ fn strip_at_tags(input: &str) -> (String, Vec<Mention>) {
         out.push_str(&rest[..start]);
         let after_open = &rest[start + 4..];
         let Some(gt) = after_open.find('>') else {
-            out.push_str(&rest[start..]);
-            return (out, extracted);
+            // Unclosed literal `<at ` without `>`: emit literally and keep scanning.
+            out.push_str("<at ");
+            rest = after_open;
+            continue;
         };
         let attrs = &after_open[..gt];
+        if attrs.contains('<') {
+            // Malformed fragment before a later real tag: emit literal prefix and resume.
+            out.push_str("<at ");
+            rest = after_open;
+            continue;
+        }
         let body_start = &after_open[gt + 1..];
         let Some(close) = body_start.find("</at>") else {
-            out.push_str(&rest[start..]);
-            return (out, extracted);
+            out.push_str("<at ");
+            rest = after_open;
+            continue;
         };
-        let name = body_start[..close].trim();
+        let raw_name = body_start[..close].trim();
         let uid = extract_attr(attrs, "user_id").or_else(|| extract_attr(attrs, "id"));
+        let is_raw_id = contains_internal_id(raw_name) || uid.as_deref() == Some(raw_name);
+        let safe_name = if raw_name.is_empty() || is_raw_id {
+            if uid.as_deref() == Some("all") {
+                "所有人"
+            } else {
+                "某人"
+            }
+        } else {
+            raw_name
+        };
         if let Some(id) = uid {
             if id == "all" {
                 extracted.push(Mention {
                     key: MENTION_ALL.to_owned(),
                     open_id: None,
-                    name: if name.is_empty() { "所有人".to_owned() } else { name.to_owned() },
+                    name: safe_name.to_owned(),
                 });
             } else {
                 extracted.push(Mention {
                     key: String::new(),
                     open_id: Some(id),
-                    name: name.to_owned(),
+                    name: if is_raw_id {
+                        String::new()
+                    } else {
+                        raw_name.to_owned()
+                    },
                 });
             }
         }
-        if !name.is_empty() {
-            if !name.starts_with('@') {
-                out.push('@');
-            }
-            out.push_str(name);
+        if !safe_name.starts_with('@') {
+            out.push('@');
         }
+        out.push_str(safe_name);
         rest = &body_start[close + 5..];
     }
     out.push_str(rest);
@@ -1171,71 +1207,132 @@ fn parse_cli_page(
 
     let mut out = Vec::with_capacity(list.len());
     for item in list {
-        let message_id = str_at(item, "message_id").unwrap_or_default();
-        if message_id.is_empty() {
-            continue;
-        }
-        let chat_id = str_at(item, "chat_id")
-            .filter(|s| !s.is_empty())
-            .or_else(|| fallback_chat_id.map(str::to_owned))
-            .unwrap_or_default();
-        if chat_id.is_empty() {
-            continue;
-        }
-        let sender = item.get("sender");
-        let sender_id = sender
-            .and_then(|s| str_at(s, "id").or_else(|| str_at(s, "open_id")))
-            .filter(|s| !s.is_empty());
-        let sender_name = sender
-            .and_then(|s| str_at(s, "name"))
-            .filter(|s| !s.is_empty());
-        let sender_type = sender
-            .and_then(|s| str_at(s, "sender_type"))
-            .unwrap_or_else(|| "user".to_owned());
-        let raw_ts = item
-            .get("create_time")
-            .and_then(|t| {
-                t.as_str()
-                    .map(str::to_owned)
-                    .or_else(|| t.as_i64().map(|n| n.to_string()))
-            })
-            .unwrap_or_default();
-        // Never forge `now_ms()` for missing/unparseable timestamps: skip the malformed row.
-        let Some(ts_ms) = parse_cli_ts(&raw_ts, tz_offset_min) else {
-            debug!(msg_id = %message_id, "feishu observer skipping row with unparseable create_time");
-            continue;
-        };
-        let msg_type = str_at(item, "msg_type")
-            .or_else(|| str_at(item, "message_type"))
-            .unwrap_or_else(|| "text".to_owned());
-        let content = str_at(item, "content")
-            .or_else(|| item.get("body").and_then(|b| str_at(b, "content")))
-            .unwrap_or_default();
-        let mentions = parse_cli_mentions(item.get("mentions"));
-
-        out.push(CliMessage {
-            message_id,
-            chat_id,
-            chat_name: str_at(item, "chat_name").filter(|s| !s.is_empty()),
-            chat_type: str_at(item, "chat_type").filter(|s| !s.is_empty()),
-            thread_id: str_at(item, "thread_id").filter(|s| !s.is_empty()),
-            root_id: str_at(item, "root_id").filter(|s| !s.is_empty()),
-            parent_id: str_at(item, "parent_id").filter(|s| !s.is_empty()),
-            sender_id,
-            sender_name,
-            sender_type,
-            ts_ms,
-            msg_type,
-            content,
-            mentions,
-            deleted: item.get("deleted").and_then(Value::as_bool).unwrap_or(false),
-        });
+        parse_cli_item_into(item, tz_offset_min, fallback_chat_id, None, None, None, None, &mut out);
     }
     Ok(CliPage {
         messages: out,
         has_more,
         page_token,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_cli_item_into(
+    item: &Value,
+    tz_offset_min: i32,
+    fallback_chat_id: Option<&str>,
+    fallback_chat_name: Option<&str>,
+    fallback_chat_type: Option<&str>,
+    fallback_root_id: Option<&str>,
+    fallback_thread_id: Option<&str>,
+    out: &mut Vec<CliMessage>,
+) {
+    let message_id = str_at(item, "message_id").unwrap_or_default();
+    if message_id.is_empty() {
+        return;
+    }
+    let chat_id = str_at(item, "chat_id")
+        .filter(|s| !s.is_empty())
+        .or_else(|| fallback_chat_id.map(str::to_owned))
+        .unwrap_or_default();
+    if chat_id.is_empty() {
+        return;
+    }
+    let sender = item.get("sender");
+    let sender_id = sender
+        .and_then(|s| str_at(s, "id").or_else(|| str_at(s, "open_id")))
+        .filter(|s| !s.is_empty());
+    let sender_name = sender
+        .and_then(|s| str_at(s, "name"))
+        .filter(|s| !s.is_empty());
+    let sender_type = sender
+        .and_then(|s| str_at(s, "sender_type"))
+        .unwrap_or_else(|| "user".to_owned());
+    let raw_ts = item
+        .get("create_time")
+        .and_then(|t| {
+            t.as_str()
+                .map(str::to_owned)
+                .or_else(|| t.as_i64().map(|n| n.to_string()))
+        })
+        .unwrap_or_default();
+    // Never forge `now_ms()` for missing/unparseable timestamps: skip the malformed row.
+    let Some(ts_ms) = parse_cli_ts(&raw_ts, tz_offset_min) else {
+        debug!(msg_id = %message_id, "feishu observer skipping row with unparseable create_time");
+        return;
+    };
+    let msg_type = str_at(item, "msg_type")
+        .or_else(|| str_at(item, "message_type"))
+        .unwrap_or_else(|| "text".to_owned());
+    let content = str_at(item, "content")
+        .or_else(|| item.get("body").and_then(|b| str_at(b, "content")))
+        .unwrap_or_default();
+    let mentions = parse_cli_mentions(item.get("mentions"));
+    let partner = item.get("chat_partner");
+    let partner_id = partner
+        .and_then(|p| str_at(p, "open_id").or_else(|| str_at(p, "id")))
+        .filter(|s| !s.is_empty());
+    let partner_name = partner
+        .and_then(|p| str_at(p, "name"))
+        .filter(|s| !s.is_empty());
+    let chat_name = str_at(item, "chat_name")
+        .filter(|s| !s.is_empty())
+        .or_else(|| fallback_chat_name.map(str::to_owned));
+    let chat_type = str_at(item, "chat_type")
+        .filter(|s| !s.is_empty())
+        .or_else(|| fallback_chat_type.map(str::to_owned));
+    let thread_id = str_at(item, "thread_id")
+        .filter(|s| !s.is_empty())
+        .or_else(|| fallback_thread_id.map(str::to_owned));
+    let root_id = str_at(item, "root_id")
+        .filter(|s| !s.is_empty())
+        .or_else(|| fallback_root_id.map(str::to_owned));
+    // `lark-cli` IM shortcuts emit `reply_to` in addition to or instead of `parent_id`.
+    let parent_id = str_at(item, "parent_id")
+        .filter(|s| !s.is_empty())
+        .or_else(|| str_at(item, "reply_to").filter(|s| !s.is_empty()));
+
+    let root_for_replies = message_id.clone();
+    let chat_id_for_replies = chat_id.clone();
+    let chat_name_for_replies = chat_name.clone();
+    let chat_type_for_replies = chat_type.clone();
+    let thread_for_replies = thread_id.clone();
+
+    out.push(CliMessage {
+        message_id,
+        chat_id,
+        chat_name,
+        chat_type,
+        thread_id,
+        root_id,
+        parent_id,
+        sender_id,
+        sender_name,
+        sender_type,
+        ts_ms,
+        msg_type,
+        content,
+        mentions,
+        partner_id,
+        partner_name,
+        deleted: item.get("deleted").and_then(Value::as_bool).unwrap_or(false),
+    });
+
+    // Flatten nested `thread_replies` arrays emitted by `lark-cli im +chat-messages-list`.
+    if let Some(replies) = item.get("thread_replies").and_then(Value::as_array) {
+        for reply in replies {
+            parse_cli_item_into(
+                reply,
+                tz_offset_min,
+                Some(&chat_id_for_replies),
+                chat_name_for_replies.as_deref(),
+                chat_type_for_replies.as_deref(),
+                Some(&root_for_replies),
+                thread_for_replies.as_deref(),
+                out,
+            );
+        }
+    }
 }
 
 fn parse_cli_mentions(raw: Option<&Value>) -> Vec<Mention> {
@@ -1272,28 +1369,37 @@ fn str_at(v: &Value, key: &str) -> Option<String> {
 }
 
 /// Parses `lark-cli` timestamps: epoch ms/s, RFC-3339, or local naive `"YYYY-MM-DD HH:MM[:SS]"`.
+/// UTF-8 safe (never slices across multi-byte codepoints) and rejects non-positive epochs.
 fn parse_cli_ts(raw: &str, tz_offset_min: i32) -> Option<i64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     if let Ok(n) = trimmed.parse::<i64>() {
+        if n <= 0 {
+            return None;
+        }
         return Some(if n < 10_000_000_000 { n * 1000 } else { n });
     }
     // If string carries timezone offset or `Z`, parse directly; otherwise attach local offset.
     if trimmed.ends_with('Z')
         || trimmed.contains('+')
-        || (trimmed.len() > 10 && trimmed[10..].contains('-'))
+        || trimmed.get(10..).is_some_and(|tail| tail.contains('-'))
     {
         return parse_ts(trimmed);
     }
     let sign = if tz_offset_min < 0 { '-' } else { '+' };
     let abs = tz_offset_min.unsigned_abs();
     let offset = format!("{sign}{:02}:{:02}", abs / 60, abs % 60);
-    let iso = if trimmed.len() == 16 && trimmed.as_bytes().get(10) == Some(&b' ') {
-        format!("{}T{}:00{offset}", &trimmed[..10], &trimmed[11..])
-    } else if trimmed.len() == 19 && trimmed.as_bytes().get(10) == Some(&b' ') {
-        format!("{}T{}{offset}", &trimmed[..10], &trimmed[11..])
+    let iso = if let (Some(date), Some(time)) = (trimmed.get(..10), trimmed.get(11..))
+        && trimmed.as_bytes().get(10) == Some(&b' ')
+        && (trimmed.len() == 16 || trimmed.len() == 19)
+    {
+        if trimmed.len() == 16 {
+            format!("{date}T{time}:00{offset}")
+        } else {
+            format!("{date}T{time}{offset}")
+        }
     } else {
         trimmed.to_owned()
     };
@@ -1336,6 +1442,9 @@ fn looks_like_uat_expired(err: &str) -> bool {
         "99991668",
         "99991677",
         "99991663",
+        "99991672",
+        "99991679",
+        "230027",
         "20005",
     ]
     .iter()
@@ -1528,6 +1637,7 @@ mod tests {
         let cfg = ObserverConfig {
             owner_open_id: Some("ou_owner_demo".into()),
             owner_dm_chat: Some("oc_owner_bot_dm".into()),
+            observe_dm: true,
             ..ObserverConfig::default()
         };
         let observer = FeishuUserObserver::with_runner(
@@ -1631,6 +1741,7 @@ mod tests {
         let mut mute = BTreeSet::new();
         mute.insert("oc_muted_chat".to_owned());
         let cfg = ObserverConfig {
+            owner_open_id: Some("ou_owner_demo".into()),
             observe_groups: true,
             observe_dm: false,
             mute_chats: mute,
@@ -1657,15 +1768,19 @@ mod tests {
     #[test]
     fn strip_at_tags_removes_internal_ids_and_extracts_mentions() {
         let (text, mentions) = strip_at_tags(
-            r#"<at user_id="ou_12345">Alex</at> please check <at user_id="all">所有人</at>"#,
+            r#"prefix <at broken then <at user_id="ou_12345">Alex</at> please check <at user_id="all">所有人</at> and <at user_id="ou_999">ou_999</at>"#,
         );
-        assert_eq!(text, "@Alex please check @所有人");
+        assert_eq!(text, "prefix <at broken then @Alex please check @所有人 and @某人");
         assert!(!contains_internal_id(&text));
-        assert_eq!(mentions.len(), 2);
+        assert_eq!(mentions.len(), 3);
         assert_eq!(mentions[0].open_id.as_deref(), Some("ou_12345"));
         assert_eq!(mentions[1].key, MENTION_ALL);
         assert!(!looks_like_uat_expired("failed to evaluate expression"));
         assert!(looks_like_uat_expired("user_access_token expired (99991668)"));
+        assert!(looks_like_uat_expired("code 230027 token invalid"));
+        // Non-ASCII timestamps must never panic on UTF-8 boundaries; epoch 0 must be rejected.
+        assert_eq!(parse_cli_ts("2026年12月15日 14:35", 480), None);
+        assert_eq!(parse_cli_ts("0", 480), None);
     }
 
     #[tokio::test]
@@ -1735,6 +1850,7 @@ mod tests {
         // Configured `owner_open_id` belongs to a DIFFERENT Feishu app than `lark-cli`.
         let cfg = ObserverConfig {
             owner_open_id: Some("ou_bot_app_owner".into()),
+            observe_dm: true,
             ..ObserverConfig::default()
         };
         let observer = FeishuUserObserver::with_runner(

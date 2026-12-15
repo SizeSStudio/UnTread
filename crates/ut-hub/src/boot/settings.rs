@@ -120,7 +120,7 @@ pub struct FeishuFile {
     pub ack_reaction: AckReactionFile,
     /// Observe groups where the owner is present via `lark-cli --as user` (default on).
     pub observe: Option<bool>,
-    /// Observe 1-on-1 Feishu DMs with others via `lark-cli --as user` (default on; bot DM excluded).
+    /// Observe 1-on-1 Feishu DMs with others via `lark-cli --as user` (default off per DESIGN §读2.2; bot DM always excluded).
     pub dm: Option<bool>,
     /// Chat IDs or names silenced for the user observer.
     #[serde(default)]
@@ -232,7 +232,8 @@ impl Settings {
             || hub.feishu.owner_dm_chat.is_some()
             || hub.lark_cli.bin.is_some();
         let feishu_observe = hub.feishu.observe.or(ch_feishu.observe).unwrap_or(true);
-        let feishu_dm = hub.feishu.dm.or(ch_feishu.dm).unwrap_or(true);
+        // DESIGN §读2.1 / §读2.2: 1-on-1 Feishu DMs with others default OFF unless explicitly enabled.
+        let feishu_dm = hub.feishu.dm.or(ch_feishu.dm).unwrap_or(false);
         let feishu_mute_chats: std::collections::BTreeSet<String> = ch_feishu
             .mute_chats
             .into_iter()

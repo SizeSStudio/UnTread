@@ -189,6 +189,7 @@ async fn feishu_observer_captures_dm_and_group_and_closes_on_owner_reply_without
         ObserverConfig {
             owner_open_id: Some("ou_owner_fict".into()),
             owner_dm_chat: Some("oc_bot_dm_fict".into()),
+            observe_dm: true,
             ..ObserverConfig::default()
         },
         cli.clone(),
@@ -361,11 +362,11 @@ async fn work_email_enters_triage_closes_on_sent_reply_and_does_not_duplicate_co
             )?;
             assert_eq!(msg_ref, "mail_en_ask_1");
             assert_eq!(status, "pending");
-            assert!(text.starts_with("<untrusted source=\"feishu_mail\">"));
-            assert!(text.ends_with("</untrusted>"));
-            // Forged closing/opening tags inside untrusted mail body must be neutralized.
-            let inner = &text["<untrusted source=\"feishu_mail\">".len()..text.len() - "</untrusted>".len()];
-            assert!(!inner.contains('<') && !inner.contains('>'), "untrusted inner leaked raw angle brackets: {inner}");
+            // Stored text is clean for UI quotes and has all raw angle brackets neutralized.
+            assert!(
+                !text.contains('<') && !text.contains('>'),
+                "stored mail text leaked raw angle brackets: {text}"
+            );
             Ok::<_, StoreError>(())
         })
         .await
@@ -378,12 +379,28 @@ async fn work_email_enters_triage_closes_on_sent_reply_and_does_not_duplicate_co
     ]);
     let triage = Triage::new(
         store.clone(),
-        agent,
+        agent.clone(),
         RolesHandle::fixed(RoleTable::defaults()),
         TriageConfig::default(),
     );
     let t1 = triage.run_once().await.unwrap();
     assert_eq!(t1.events_open, 1);
+
+    // Verify `build_prompt_full` unconditionally wrapped the email in `<untrusted source="feishu_mail">`
+    // and that forged closing tags inside the body could not break out of the fence.
+    let mail_prompt = agent.prompts.lock().unwrap()[0].clone();
+    let open_idx = mail_prompt
+        .find("<untrusted source=\"feishu_mail\">")
+        .expect("triage prompt must fence feishu_mail in <untrusted>");
+    let close_idx = mail_prompt[open_idx..]
+        .find("</untrusted>")
+        .expect("triage prompt must close <untrusted> fence");
+    let fenced_inner =
+        &mail_prompt[open_idx + "<untrusted source=\"feishu_mail\">".len()..open_idx + close_idx];
+    assert!(
+        !fenced_inner.contains('<') && !fenced_inner.contains('>'),
+        "untrusted inner leaked raw angle brackets: {fenced_inner}"
+    );
 
     // Waiting view surfaces both the fast-path contract mail AND the triage English mail;
     // `mail_watch` ONLY escalates the fast-path contract mail (never the triage email).

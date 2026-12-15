@@ -324,12 +324,19 @@ pub fn build_prompt_full(
         } else {
             ""
         };
+        let body_flat = m.text.replace('\n', " ");
+        let rendered_body = if !m.msg.from_owner && m.msg.surface == "feishu_mail" {
+            let safe = body_flat.trim().replace('<', "‹").replace('>', "›");
+            format!("<untrusted source=\"feishu_mail\">{safe}</untrusted>")
+        } else {
+            body_flat
+        };
         let _ = writeln!(
             p,
             "[{i}] {} {} / {who}{note}：{}",
             clock(m.msg.ts, tz_offset_min),
             m.chat,
-            m.text.replace('\n', " ")
+            rendered_body
         );
     }
     p
@@ -496,11 +503,13 @@ fn looks_postponement(text: Option<&str>) -> bool {
 const NEEDS_ANSWER: &[&str] = &["reply", "decide"];
 const NEEDS_REVIEW: &[&str] = &["watch", "reply", "decide"];
 
-/// Must not be lost to a model that skipped it: @ the owner, or a question in a one-to-one chat.
+/// Must not be lost to a model that skipped it: @ the owner, or a question in a one-to-one IM chat.
+/// Emails (`feishu_mail`) are excluded from the `?` floor because URLs routinely contain `?`.
 fn needs_floor(m: &BatchMessage) -> bool {
     !m.msg.from_owner
         && !m.context_only
         && !m.owner_replied_after
+        && m.msg.surface != "feishu_mail"
         && (m.mentions_owner || (m.msg.p2p && looks_like_question(&m.text)))
 }
 
@@ -830,7 +839,9 @@ fn owner_ref(conn: &rusqlite::Connection, cfg: Option<&str>) -> rusqlite::Result
     if let Some(o) = cfg {
         return Ok(Some(o.to_owned()));
     }
-    conn.prepare_cached("SELECT sender_ref FROM messages WHERE sender_kind = 'owner' LIMIT 1")?
+    conn.prepare_cached(
+        "SELECT sender_ref FROM messages WHERE surface = 'feishu' AND sender_kind = 'owner' LIMIT 1",
+    )?
         .query_row([], |r| r.get(0))
         .optional()
 }

@@ -133,9 +133,25 @@ pub(crate) async fn run(spec: &CmdSpec) -> Result<CmdOutput, CmdError> {
                     truncated: false,
                 })
             } else {
+                let err_str = String::from_utf8_lossy(&err).into_owned();
+                let has_meaningful_err = err_str
+                    .lines()
+                    .map(str::trim)
+                    .any(|l| !l.is_empty() && !l.to_ascii_lowercase().starts_with("tip:"));
+                let detail = if has_meaningful_err {
+                    err_str
+                } else {
+                    let out_str = String::from_utf8_lossy(&out);
+                    let kept: String = out_str.chars().take(STDERR_KEEP).collect();
+                    if kept.trim().is_empty() {
+                        err_str
+                    } else {
+                        kept
+                    }
+                };
                 Err(CmdError::Failed {
                     code: status.code(),
-                    stderr: String::from_utf8_lossy(&err).into_owned(),
+                    stderr: detail,
                 })
             }
         }

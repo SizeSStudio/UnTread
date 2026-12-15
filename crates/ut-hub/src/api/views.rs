@@ -1300,7 +1300,7 @@ pub fn project_events(
     // deduplicated against both `WaitingKind::MailDeadline` (for `project = None`) and their
     // canonical `project_events` row (`pe_src_*`) so one email never renders twice.
     let mut stmt = c.prepare_cached(
-        "SELECT id, project_id, kind, summary, source, msg_ids_json, created_at, level, meta_json, state
+        "SELECT id, project_id, kind, summary, source, msg_ids_json, created_at, level, meta_json, state, ref
          FROM events
          WHERE (?1 IS NULL AND project_id IS NULL AND state IN ('open', 'seen')) OR project_id = ?1
          ORDER BY created_at DESC LIMIT ?2",
@@ -1316,6 +1316,7 @@ pub fn project_events(
         let level: String = r.get(7)?;
         let meta_raw: Option<String> = r.get(8)?;
         let state: String = r.get(9)?;
+        let ev_ref: String = r.get(10)?;
         Ok((
             id,
             project_id,
@@ -1327,6 +1328,7 @@ pub fn project_events(
             level,
             meta_raw,
             state,
+            ev_ref,
         ))
     })? {
         let (
@@ -1340,9 +1342,19 @@ pub fn project_events(
             level,
             meta_raw,
             state,
+            ev_ref,
         ) = row?;
         if raw_source == "email" {
             if project.is_none() && matches!(level.as_str(), "reply" | "decide") {
+                continue;
+            }
+            // Deduplicate triage-created email events (`meta_json IS NULL`, `ref = <message_id>`)
+            // against their canonical `project_events` row (`pe_src_<hash("feishu:mail:<id>")>`).
+            if !ev_ref.is_empty()
+                && seen_pe_ids.contains(&crate::sources::kb_writer::project_event_id(&format!(
+                    "feishu:mail:{ev_ref}"
+                )))
+            {
                 continue;
             }
             if let Some(meta) = meta_raw
