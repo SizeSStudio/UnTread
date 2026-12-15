@@ -21,7 +21,7 @@ use ut_protocol::api::types::{ProjectId, RoleName};
 use ut_protocol::api::views::{
     ActionView, Identity, OutboxStatus, OutboxView, PatrolStatus, ProjectAutomationStatus,
     ProjectAutomationView, ProjectEventCategory, ProjectEventView, ProjectStatusSnapshot,
-    ProjectView, ThreadStatus, ThreadView,
+    ProjectView, ProjectViewEntry, ProjectViewKind, ThreadStatus, ThreadView,
 };
 
 use crate::store::AppStore;
@@ -1117,6 +1117,166 @@ fn automations_section(store: AppStore) -> impl IntoElement {
     )
 }
 
+// ---------------------------------------------------------------- Declared project views (Issue #464)
+
+/// Status of one declared view entry, as the dossier card shows it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewEntryState {
+    /// `html_file` present on the hub.
+    Ready,
+    /// `html_file` not generated yet (hub resolved no path).
+    Missing,
+    /// `loopback_app` answered its last probe.
+    Online,
+    /// `loopback_app` probed and down.
+    Offline,
+    /// `loopback_app` never probed / probe in flight.
+    Unchecked,
+}
+
+impl ViewEntryState {
+    fn of(app: &DesktopAppState, project_id: &ProjectId, entry: &ProjectViewEntry) -> Self {
+        match entry.kind {
+            ProjectViewKind::HtmlFile if entry.resolved_path.is_some() => Self::Ready,
+            ProjectViewKind::HtmlFile => Self::Missing,
+            ProjectViewKind::LoopbackApp => {
+                match app
+                    .project_view_health
+                    .get(&(project_id.clone(), entry.id.clone()))
+                {
+                    Some(h) if h.online => Self::Online,
+                    Some(_) => Self::Offline,
+                    None => Self::Unchecked,
+                }
+            }
+        }
+    }
+
+    fn color(self) -> AdaptiveColor {
+        match self {
+            Self::Ready | Self::Online => ui::status_online_color(),
+            Self::Missing | Self::Offline | Self::Unchecked => ui::muted_fg(),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ready => "",
+            Self::Missing => "未生成",
+            Self::Online => "在线",
+            Self::Offline => "未启动",
+            Self::Unchecked => "待检测",
+        }
+    }
+}
+
+fn view_kind_tag(kind: ProjectViewKind) -> &'static str {
+    match kind {
+        ProjectViewKind::HtmlFile => "页面",
+        ProjectViewKind::LoopbackApp => "本地应用",
+    }
+}
+
+fn project_view_card(store: AppStore, entry: ReadSignal<ProjectViewEntry>) -> impl IntoElement {
+    let view_id = entry.get_untracked().id;
+    let tid = format!("dossier-view-{view_id}");
+    let id_sel = view_id.clone();
+    let id_open = view_id;
+    // Reads `entry` and the health map reactively so the dot follows probes and config reloads.
+    let state = computed(move || {
+        store.read(|app| {
+            let Some(pid) = app.active_project_id() else {
+                return ViewEntryState::Unchecked;
+            };
+            entry.with(|e| ViewEntryState::of(app, &pid, e))
+        })
+    });
+    clickable_row(
+        &tid,
+        move || {
+            store.read(|app| {
+                matches!(
+                    &app.inspector,
+                    Some(InspectorState::ProjectView { project_id, view_id })
+                        if Some(project_id) == app.active_project_id().as_ref() && view_id == &id_sel
+                )
+            })
+        },
+        move || {
+            if let Some(pid) = store.read_untracked(|app| app.active_project_id()) {
+                store.open_project_view(pid, id_open.clone());
+            }
+        },
+        view()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2p5()
+            .border_1()
+            .border_color(ui::border_color)
+            .rounded(ui::radius)
+            .child(status_dot(move || state.get().color()))
+            .child(
+                text(move || entry.with(|e| SharedString::from(e.title.clone())))
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .number_of_lines(1)
+                    .text_color(ui::fg),
+            )
+            .child(pill_badge(
+                move || entry.with(|e| SharedString::from(view_kind_tag(e.kind))),
+                false,
+            ))
+            .child(view().flex_1())
+            .child(
+                text(move || SharedString::from(state.get().label()))
+                    .text_xs()
+                    .text_color(ui::muted_fg),
+            )
+            .child(text("打开 →").text_xs().text_color(ui::muted_fg)),
+    )
+}
+
+/// `项目视图`: the project's declared HTML pages and loopback apps; each opens in the `活页`.
+fn project_views_section(store: AppStore) -> impl IntoElement {
+    let views = computed(move || {
+        store.read(|app| {
+            app.active_project()
+                .map(|p| p.views.clone())
+                .unwrap_or_default()
+        })
+    });
+    when(
+        move || views.with(|list| !list.is_empty()),
+        move || {
+            view()
+                .test_id("dossier-views")
+                .gap_2p5()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(section_heading("项目视图"))
+                        .child(
+                            text(move || {
+                                views.with(|l| SharedString::from(format!("{} 个", l.len())))
+                            })
+                            .text_xs()
+                            .tabular_nums()
+                            .text_color(ui::muted_fg),
+                        ),
+                )
+                .child(view().gap_1p5().child(each(
+                    views,
+                    |v: &ProjectViewEntry| v.id.clone(),
+                    move |entry, _| project_view_card(store, entry),
+                )))
+        },
+    )
+}
+
 // ---------------------------------------------------------------- Section 2 · 现状判断
 
 fn pending_outbox_strip(store: AppStore) -> impl IntoElement {
@@ -2070,6 +2230,7 @@ fn project_dossier_view(store: AppStore) -> impl IntoElement {
                         .max_w(px(FOLIO_MAX_W))
                         .gap_8()
                         .child(definition_section(store))
+                        .child(project_views_section(store))
                         .child(automations_section(store))
                         .child(verdict_section(store))
                         .child(timeline_section(store)),

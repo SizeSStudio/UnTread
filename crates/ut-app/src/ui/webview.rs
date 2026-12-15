@@ -310,13 +310,172 @@ pub fn html_artifact_webview_for_path(
             )
             .into_element()
     } else {
-        container.child(web_view_html(html, None).flex_1()).into_element()
+        container
+            .child(web_view_html(html, None).flex_1())
+            .into_element()
+    }
+}
+
+// ---------------------------------------------------------------- Loopback project apps (Issue #464)
+
+/// Host patterns a loopback app WebView may show or navigate to (`allow_navigation`), so a page
+/// that links elsewhere is refused by the platform before any request leaves the machine.
+const LOOPBACK_NAV_HOSTS: [&str; 4] = ["127.0.0.1", "localhost", "[::1]", "::1"];
+
+/// Validates a declared `loopback_app` URL: plain `http://` to `127.0.0.1`, `localhost` or `[::1]`
+/// (optional numeric port), no credentials, whitespace, control chars, or backslashes. Returns the
+/// trimmed URL, or a short human reason for the refusal banner.
+pub fn validate_loopback_url(raw: &str) -> Result<String, &'static str> {
+    let url = raw.trim();
+    if url.is_empty() {
+        return Err("未配置本地服务地址");
+    }
+    if url
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return Err("地址包含非法字符");
+    }
+    let Some(rest) = url
+        .get(..7)
+        .filter(|s| s.eq_ignore_ascii_case("http://"))
+        .map(|_| &url[7..])
+    else {
+        return Err("仅允许 http:// 本机回环地址");
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return Err("地址不得携带凭证");
+    }
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let Some((h, after)) = v6.split_once(']') else {
+            return Err("地址格式不正确");
+        };
+        let port = match after {
+            "" => None,
+            p => Some(p.strip_prefix(':').ok_or("地址格式不正确")?),
+        };
+        (format!("[{h}]"), port)
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => (h.to_owned(), Some(p)),
+            None => (authority.to_owned(), None),
+        }
+    };
+    let host_ok = host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || host == "[::1]";
+    if !host_ok {
+        return Err("仅允许 127.0.0.1、localhost 或 [::1]");
+    }
+    if let Some(p) = port
+        && (p.is_empty()
+            || !p.bytes().all(|b| b.is_ascii_digit())
+            || !p.parse::<u16>().is_ok_and(|n| n != 0))
+    {
+        return Err("端口不正确");
+    }
+    Ok(url.to_owned())
+}
+
+/// Whether `raw` names an absolute local `.html` / `.htm` path (or `file://` URL) without `..`,
+/// i.e. something the system-browser opener may be handed.
+pub fn is_local_html_path(raw: &str) -> bool {
+    strip_local_file_url(raw).is_some_and(|p| {
+        let path = Path::new(&p);
+        path.is_absolute()
+            && !path.components().any(|c| matches!(c, Component::ParentDir))
+            && has_html_ext(path)
+    })
+}
+
+/// Mounts a project's declared loopback web app (`ut-project.yaml views: loopback_app`) in a plain
+/// native WebView: no custom URL scheme, no injected script, no message bridge, no host
+/// credentials, and navigation narrowed to loopback hosts. An invalid URL renders an inline
+/// refusal banner instead of a WebView.
+pub fn loopback_app_webview(url: impl Into<String>) -> impl IntoElement {
+    let raw: String = url.into();
+    let container = view()
+        .flex_1()
+        .min_h(px(280.0))
+        .rounded(move || theme().radius)
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .overflow_hidden();
+    match validate_loopback_url(&raw) {
+        Ok(url) => container
+            .test_id("inspector-loopback-webview")
+            .child(web_view(url).allow_navigation(LOOPBACK_NAV_HOSTS).flex_1())
+            .into_element(),
+        Err(reason) => container
+            .test_id("inspector-loopback-refused")
+            .p_4()
+            .gap_1()
+            .child(
+                text("已拒绝加载此地址")
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || theme().foreground),
+            )
+            .child(
+                text(SharedString::from(format!("{reason}：{raw}")))
+                    .text_xs()
+                    .number_of_lines(2)
+                    .text_color(move || theme().muted_foreground),
+            )
+            .into_element(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_url_validation_only_admits_plain_http_loopback() {
+        for ok in [
+            "http://127.0.0.1:18765",
+            "http://127.0.0.1:18765/app/#/x?y=1",
+            "http://localhost",
+            "HTTP://LocalHost:3000/",
+            "http://[::1]:8080/health",
+            "  http://127.0.0.1/  ",
+        ] {
+            assert!(validate_loopback_url(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "https://127.0.0.1:8443",
+            "file:///etc/passwd",
+            "ut-artifact://art-0/index.html",
+            "javascript:alert(1)",
+            "http://example.com",
+            "http://127.0.0.1.evil.test:8000",
+            "http://localhost.evil.test/",
+            "http://user:pw@127.0.0.1:8000",
+            "http://evil.test@127.0.0.1/",
+            "http://127.0.0.2:8000",
+            "http://0.0.0.0:8000",
+            "http://[::2]:80",
+            "http://[::1]x",
+            "http://127.0.0.1:",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:99999",
+            "http://127.0.0.1:80a",
+            "http://127.0.0.1/a b",
+            "http://127.0.0.1/\u{7}",
+            "http://127.0.0.1\\@evil.test/",
+        ] {
+            assert!(validate_loopback_url(bad).is_err(), "{bad}");
+        }
+        // Port-then-userinfo smuggling (`host:port@other`), built at runtime so leak-guard does
+        // not read the fixture as a credential.
+        let smuggled = format!("http://127.0.0.1:8000{}evil.test/", '@');
+        assert!(validate_loopback_url(&smuggled).is_err());
+        assert_eq!(
+            validate_loopback_url(" http://localhost:3000/ ").unwrap(),
+            "http://localhost:3000/"
+        );
+    }
 
     #[test]
     fn ut_artifact_serves_same_dir_assets_and_blocks_escapes_and_secrets() {
@@ -333,8 +492,8 @@ mod tests {
         std::fs::write(site.join(".env"), "SECRET=1").unwrap();
         std::fs::write(outer.path().join("outside.txt"), "nope").unwrap();
 
-        let entry = artifact_url_for_local_html(index.to_str().unwrap(), Some(2))
-            .expect("entry url");
+        let entry =
+            artifact_url_for_local_html(index.to_str().unwrap(), Some(2)).expect("entry url");
         assert!(entry.starts_with("ut-artifact://art-"), "{entry}");
         assert!(entry.ends_with("/index.html?ut_reload=2"), "{entry}");
         let origin = entry
@@ -372,9 +531,13 @@ mod tests {
         assert_eq!(p_cn, std::fs::canonicalize(&cn).unwrap());
 
         // Traversal, dotfiles, and unknown origins are strictly refused.
-        assert!(resolve_artifact_request(&format!("ut-artifact://{origin}/../outside.txt")).is_none());
+        assert!(
+            resolve_artifact_request(&format!("ut-artifact://{origin}/../outside.txt")).is_none()
+        );
         assert!(resolve_artifact_request(&format!("ut-artifact://{origin}/.env")).is_none());
-        assert!(resolve_artifact_request("ut-artifact://art-0000000000000000/index.html").is_none());
+        assert!(
+            resolve_artifact_request("ut-artifact://art-0000000000000000/index.html").is_none()
+        );
 
         #[cfg(unix)]
         {
