@@ -438,6 +438,15 @@ impl DesktopAppState {
                 self.dream_loading = false;
                 self.dream_history = runs;
             }
+            (Query::LifeWorkbench { .. }, QueryResult::LifeWorkbench(wb)) => {
+                self.life_workbench_loading = false;
+                self.life_workbench = Some(*wb);
+            }
+            (Query::WeeklyWorkCheckup, QueryResult::WeeklyWorkCheckup(checkup)) => {
+                if let Some(wb) = self.life_workbench.as_mut() {
+                    wb.weekly_checkup = checkup;
+                }
+            }
             _ => {}
         }
     }
@@ -535,6 +544,9 @@ impl DesktopAppState {
             }
             Query::DreamHistory { .. } => {
                 self.dream_loading = false;
+            }
+            Query::LifeWorkbench { .. } => {
+                self.life_workbench_loading = false;
             }
             _ => {}
         }

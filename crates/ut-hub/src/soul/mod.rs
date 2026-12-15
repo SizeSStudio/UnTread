@@ -95,6 +95,12 @@ pub fn set_water_level_in_tx(
          ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
     )?
     .execute(params![KV_WATER_LEVEL, val, now])?;
+    // DESIGN §寸6: flip 1–2 confirmed `nourish` items ONCE when entering Rest; clear on Normal.
+    if rest && !current.is_rest() {
+        let _ = crate::life::stage_rest_nourish_flip_in_tx(tx, crate::life::DEFAULT_EASE_FLIP)?;
+    } else if !rest && current.is_rest() {
+        crate::life::consume_rest_nourish_flip_in_tx(tx)?;
+    }
     Ok(water_level_view(&next, now, tz))
 }
 
@@ -593,6 +599,17 @@ pub fn drain_due_soul_events_in_tx(tx: &WriteTx<'_>, tz: &TimeZone) -> Result<us
            AND enqueued_at < ?1",
     )?
     .execute([retention_cutoff])?;
+
+    // 4. Wave 3 life maintenance: auto-close overdue unanswered reviews as `not_discussed` (never
+    //    ghostwritten by AI, §觉4) and fade stale confirmed/see_off habits untouched for 180d (§寸4).
+    match crate::life::sweep_overdue_reviews_in_tx(tx) {
+        Ok(n) => woke += n,
+        Err(e) => tracing::warn!(error = %e, "sweep_overdue_reviews_in_tx failed"),
+    }
+    match crate::life::fade_stale_self_items_in_tx(tx, None) {
+        Ok(n) => woke += n,
+        Err(e) => tracing::warn!(error = %e, "fade_stale_self_items_in_tx failed"),
+    }
 
     Ok(woke)
 }
@@ -1187,6 +1204,11 @@ pub async fn owner_forget_line(
 pub fn soul_status_view(conn: &Connection, now: i64, tz: &TimeZone) -> SoulStatusView {
     let wl = get_water_level(conn);
     let latest_dream = list_dream_runs(conn, 1).ok().and_then(|mut v| v.pop());
+    let rest_nourish_titles = if wl.is_rest() {
+        crate::life::peek_rest_nourish_flip(conn)
+    } else {
+        Vec::new()
+    };
     SoulStatusView {
         water_level: water_level_view(&wl, now, tz),
         latest_dream,
@@ -1194,5 +1216,6 @@ pub fn soul_status_view(conn: &Connection, now: i64, tz: &TimeZone) -> SoulStatu
         buffered_morning_count: buffered_morning_count(conn),
         proactive_sent_today: proactive_sent_today(conn, now, tz),
         daily_cap: PushConfig::default().daily_cap,
+        rest_nourish_titles,
     }
 }

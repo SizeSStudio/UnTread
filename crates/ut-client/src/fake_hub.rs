@@ -146,6 +146,9 @@ pub struct FakeHub {
     pub dream_runs: Vec<ut_protocol::api::views::DreamRunView>,
     pub learned_items: Vec<ut_protocol::api::views::LearnedItemView>,
     pub snoozed_approvals: HashMap<ApprovalId, TsMs>,
+    /// Wave 3 five-rings life demo state (fictional data only).
+    pub life_workbench: ut_protocol::api::views::LifeWorkbenchView,
+    noticing_history: HashMap<String, Vec<bool>>,
     next_id: u64,
 }
 
@@ -1612,6 +1615,8 @@ impl FakeHub {
                 status: ut_protocol::api::views::LearnedStatusView::Active,
             }],
             snoozed_approvals: HashMap::new(),
+            life_workbench: demo_life_workbench(base_ts),
+            noticing_history: HashMap::new(),
             next_id: 100,
         };
         hub.rebuild_waiting();
@@ -2470,6 +2475,23 @@ impl FakeHub {
                     .iter()
                     .filter(|i| i.status == ut_protocol::api::views::LearnedStatusView::Active)
                     .count() as u32;
+                let rest_nourish_titles = if self.water_level.mode
+                    == ut_protocol::api::views::WaterLevelMode::Rest
+                {
+                    self.life_workbench
+                        .self_items
+                        .iter()
+                        .filter(|i| {
+                            i.status == ut_protocol::api::views::SelfItemStatusView::Confirmed
+                                && i.polarity
+                                    == ut_protocol::api::views::SelfItemPolarityView::Nourish
+                        })
+                        .take(2)
+                        .map(|i| i.title.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 Reply::Ok {
                     result: QueryResult::SoulStatus(Box::new(
                         ut_protocol::api::views::SoulStatusView {
@@ -2479,6 +2501,7 @@ impl FakeHub {
                             buffered_morning_count: 1,
                             proactive_sent_today: 2,
                             daily_cap: 6,
+                            rest_nourish_titles,
                         },
                     )),
                 }
@@ -2509,6 +2532,24 @@ impl FakeHub {
                     ),
                 }
             }
+            Query::LifeWorkbench { limit } => {
+                let cap = limit.unwrap_or(30).clamp(5, 100) as usize;
+                let mut wb = self.life_workbench.clone();
+                wb.readings.truncate(cap);
+                wb.crosschecks.truncate(cap);
+                wb.outlooks.truncate(cap);
+                wb.personal_reviews.truncate(cap);
+                wb.self_items.truncate(cap);
+                wb.life_notes.truncate(cap);
+                wb.body_entries.truncate(cap);
+                wb.timeline.truncate(cap);
+                Reply::Ok {
+                    result: QueryResult::LifeWorkbench(Box::new(wb)),
+                }
+            }
+            Query::WeeklyWorkCheckup => Reply::Ok {
+                result: QueryResult::WeeklyWorkCheckup(self.life_workbench.weekly_checkup.clone()),
+            },
         }
     }
 
@@ -4643,6 +4684,629 @@ impl FakeHub {
                 self.seq += 1;
                 Ok((WriteResult::LearnedVetoed { id }, None))
             }
+            Command::ReadingCastLiuyao {
+                question, method, ..
+            } => {
+                let q = question.trim();
+                if q.is_empty() {
+                    return Err(api_err(ErrorCode::BadRequest, "请先写清楚这次想看的问题"));
+                }
+                self.next_id += 1;
+                let id = format!("rd_demo_{}", self.next_id);
+                let now = self.now_ms;
+                let cast = ut_protocol::api::views::LiuyaoCastView {
+                    primary_name: "地天泰".to_owned(),
+                    transformed_name: Some("地泽临".to_owned()),
+                    palace: "坤宫".to_owned(),
+                    element: "土".to_owned(),
+                    month_branch: "子".to_owned(),
+                    day_stem_branch: "甲午".to_owned(),
+                    void_branches: "辰巳".to_owned(),
+                    moving_lines: vec![3],
+                    lines: vec![
+                        ut_protocol::api::views::LiuyaoLineView {
+                            index: 1,
+                            yao_kind: "少阳".to_owned(),
+                            moving: false,
+                            stem_branch: "甲子".to_owned(),
+                            six_relative: "妻财".to_owned(),
+                            six_god: "青龙".to_owned(),
+                            is_shi: false,
+                            is_ying: false,
+                        },
+                        ut_protocol::api::views::LiuyaoLineView {
+                            index: 2,
+                            yao_kind: "少阳".to_owned(),
+                            moving: false,
+                            stem_branch: "甲寅".to_owned(),
+                            six_relative: "官鬼".to_owned(),
+                            six_god: "朱雀".to_owned(),
+                            is_shi: false,
+                            is_ying: false,
+                        },
+                        ut_protocol::api::views::LiuyaoLineView {
+                            index: 3,
+                            yao_kind: "老阳".to_owned(),
+                            moving: true,
+                            stem_branch: "甲辰".to_owned(),
+                            six_relative: "兄弟".to_owned(),
+                            six_god: "勾陈".to_owned(),
+                            is_shi: true,
+                            is_ying: false,
+                        },
+                        ut_protocol::api::views::LiuyaoLineView {
+                            index: 4,
+                            yao_kind: "少阴".to_owned(),
+                            moving: false,
+                            stem_branch: "癸丑".to_owned(),
+                            six_relative: "兄弟".to_owned(),
+                            six_god: "腾蛇".to_owned(),
+                            is_shi: false,
+                            is_ying: false,
+                        },
+                        ut_protocol::api::views::LiuyaoLineView {
+                            index: 5,
+                            yao_kind: "少阴".to_owned(),
+                            moving: false,
+                            stem_branch: "癸亥".to_owned(),
+                            six_relative: "妻财".to_owned(),
+                            six_god: "白虎".to_owned(),
+                            is_shi: false,
+                            is_ying: false,
+                        },
+                        ut_protocol::api::views::LiuyaoLineView {
+                            index: 6,
+                            yao_kind: "少阴".to_owned(),
+                            moving: false,
+                            stem_branch: "癸酉".to_owned(),
+                            six_relative: "子孙".to_owned(),
+                            six_god: "玄武".to_owned(),
+                            is_shi: false,
+                            is_ying: true,
+                        },
+                    ],
+                    summary: format!("问「{q}」得 地天泰 之 地泽临（坤宫·土，子月 甲午日，旬空辰巳，动爻：第 3 爻）。"),
+                };
+                let reading = ut_protocol::api::views::ReadingView {
+                    id,
+                    ts: now,
+                    lens: "liuyao".to_owned(),
+                    method,
+                    question: q.to_owned(),
+                    reading_ref: Some("地天泰→地泽临 (甲午)".to_owned()),
+                    claim: cast.summary.clone(),
+                    look_for: "留意一周内实际推进与沟通顺畅度对照".to_owned(),
+                    frozen_hash: format!("demo-hash-{}", self.next_id),
+                    status: "frozen".to_owned(),
+                    feeling: None,
+                    owner_words: None,
+                    revisit_at: Some(now + 7 * 86_400_000),
+                    revisited_at: None,
+                    revisits: Vec::new(),
+                };
+                self.life_workbench.readings.insert(0, reading.clone());
+                self.seq += 1;
+                Ok((
+                    WriteResult::ReadingCreated {
+                        reading: Box::new(reading),
+                        cast: Box::new(cast),
+                    },
+                    None,
+                ))
+            }
+            Command::ReadingRevisit {
+                id,
+                feeling,
+                owner_words,
+            } => {
+                let words = owner_words.trim();
+                if words.is_empty() {
+                    return Err(api_err(ErrorCode::BadRequest, "回看请写一句你自己的真实感受或事实对照"));
+                }
+                let now = self.now_ms;
+                self.next_id += 1;
+                let rv_id = format!("rv_demo_{}", self.next_id);
+                let Some(r) = self.life_workbench.readings.iter_mut().find(|r| r.id == id) else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到解读记录"));
+                };
+                r.status = "revisited".to_owned();
+                r.feeling = Some(feeling);
+                r.owner_words = Some(words.to_owned());
+                r.revisited_at = Some(now);
+                r.revisits.push(ut_protocol::api::views::RevisitEntryView {
+                    id: rv_id,
+                    feeling,
+                    owner_words: words.to_owned(),
+                    revisited_at: now,
+                });
+                let out = r.clone();
+                self.seq += 1;
+                Ok((
+                    WriteResult::ReadingRevisited {
+                        reading: Box::new(out),
+                    },
+                    None,
+                ))
+            }
+            Command::CrosscheckCreate {
+                kind,
+                question,
+                sources,
+                agreements,
+                divergences,
+                blind_spots,
+                suggestion,
+            } => {
+                let q = question.trim();
+                if q.is_empty() {
+                    return Err(api_err(ErrorCode::BadRequest, "互参问题不能为空"));
+                }
+                self.next_id += 1;
+                let now = self.now_ms;
+                let xc = ut_protocol::api::views::CrosscheckView {
+                    id: format!("xc_demo_{}", self.next_id),
+                    ts: now,
+                    kind,
+                    question: q.to_owned(),
+                    sources,
+                    agreements,
+                    divergences,
+                    blind_spots,
+                    suggestion,
+                    frozen_hash: format!("demo-xc-{}", self.next_id),
+                    status: "frozen".to_owned(),
+                    feeling: None,
+                    owner_words: None,
+                    revisited_at: None,
+                    revisits: Vec::new(),
+                };
+                self.life_workbench.crosschecks.insert(0, xc.clone());
+                self.seq += 1;
+                Ok((
+                    WriteResult::CrosscheckCreated {
+                        crosscheck: Box::new(xc),
+                    },
+                    None,
+                ))
+            }
+            Command::CrosscheckRevisit {
+                id,
+                feeling,
+                owner_words,
+            } => {
+                let words = owner_words.trim();
+                if words.is_empty() {
+                    return Err(api_err(ErrorCode::BadRequest, "回看请写一句你自己的判断或事实"));
+                }
+                let now = self.now_ms;
+                self.next_id += 1;
+                let rv_id = format!("rv_demo_{}", self.next_id);
+                let Some(xc) = self
+                    .life_workbench
+                    .crosschecks
+                    .iter_mut()
+                    .find(|x| x.id == id)
+                else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到互参记录"));
+                };
+                xc.status = "revisited".to_owned();
+                xc.feeling = Some(feeling);
+                xc.owner_words = Some(words.to_owned());
+                xc.revisited_at = Some(now);
+                xc.revisits.push(ut_protocol::api::views::RevisitEntryView {
+                    id: rv_id,
+                    feeling,
+                    owner_words: words.to_owned(),
+                    revisited_at: now,
+                });
+                let out = xc.clone();
+                self.seq += 1;
+                Ok((
+                    WriteResult::CrosscheckRevisited {
+                        crosscheck: Box::new(out),
+                    },
+                    None,
+                ))
+            }
+            Command::OutlookCreate {
+                horizon,
+                period,
+                intention_words,
+                items,
+                reading_ids,
+            } => {
+                let max_items = match horizon {
+                    ut_protocol::api::views::OutlookHorizonView::Day => 1,
+                    _ => 3,
+                };
+                let existing_count: usize = self
+                    .life_workbench
+                    .outlooks
+                    .iter()
+                    .filter(|o| o.horizon == horizon && o.period == period.trim())
+                    .map(|o| o.items.len())
+                    .sum();
+                if items.is_empty() || existing_count + items.len() > max_items {
+                    return Err(api_err(ErrorCode::BadRequest, "前瞻条数超出分寸上限"));
+                }
+                self.next_id += 1;
+                let now = self.now_ms;
+                let ol = ut_protocol::api::views::OutlookView {
+                    id: format!("ol_demo_{}", self.next_id),
+                    horizon,
+                    period: period.trim().to_owned(),
+                    intention_words,
+                    items,
+                    reading_ids,
+                    frozen_hash: format!("demo-ol-{}", self.next_id),
+                    status: "drafted".to_owned(),
+                    created_at: now,
+                    revisited_at: None,
+                };
+                self.life_workbench.outlooks.insert(0, ol.clone());
+                self.seq += 1;
+                Ok((
+                    WriteResult::OutlookCreated {
+                        outlook: Box::new(ol),
+                    },
+                    None,
+                ))
+            }
+            Command::OutlookRevisit {
+                id,
+                item_index,
+                feeling,
+                owner_words,
+            } => {
+                let words = owner_words.trim();
+                if words.is_empty() {
+                    return Err(api_err(ErrorCode::BadRequest, "回看内容不能为空"));
+                }
+                let now = self.now_ms;
+                self.next_id += 1;
+                let rv_id = format!("rv_demo_{}", self.next_id);
+                let Some(ol) = self
+                    .life_workbench
+                    .outlooks
+                    .iter_mut()
+                    .find(|o| o.id == id)
+                else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到前瞻记录"));
+                };
+                let idx = item_index.unwrap_or(0) as usize;
+                let Some(it) = ol.items.get_mut(idx) else {
+                    return Err(api_err(ErrorCode::BadRequest, "前瞻条目索引超出范围"));
+                };
+                it.feeling = Some(feeling);
+                it.owner_words = Some(words.to_owned());
+                it.revisits.push(ut_protocol::api::views::RevisitEntryView {
+                    id: rv_id,
+                    feeling,
+                    owner_words: words.to_owned(),
+                    revisited_at: now,
+                });
+                ol.status = "revisited".to_owned();
+                ol.revisited_at = Some(now);
+                let out = ol.clone();
+                self.seq += 1;
+                Ok((
+                    WriteResult::OutlookRevisited {
+                        outlook: Box::new(out),
+                    },
+                    None,
+                ))
+            }
+            Command::PersonalReviewSubmit {
+                id,
+                kind,
+                period,
+                draft_facts,
+                owner_reflection,
+                status,
+            } => {
+                let now = self.now_ms;
+                let refl_clean = owner_reflection
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let saved = if let Some(eid) = id.as_deref()
+                    && let Some(prev) = self
+                        .life_workbench
+                        .personal_reviews
+                        .iter_mut()
+                        .find(|r| r.id == eid)
+                {
+                    if let Some(f) = draft_facts {
+                        prev.draft_facts = f;
+                    }
+                    if let Some(r) = refl_clean {
+                        prev.owner_reflection = Some(r);
+                    }
+                    let next_status = status.unwrap_or_else(|| {
+                        if prev.owner_reflection.is_some() {
+                            ut_protocol::api::views::PersonalReviewStatusView::Done
+                        } else {
+                            ut_protocol::api::views::PersonalReviewStatusView::InDialogue
+                        }
+                    });
+                    prev.status = next_status;
+                    prev.ended_at = matches!(
+                        next_status,
+                        ut_protocol::api::views::PersonalReviewStatusView::Done
+                            | ut_protocol::api::views::PersonalReviewStatusView::NotDiscussed
+                    )
+                    .then_some(now);
+                    prev.clone()
+                } else {
+                    self.next_id += 1;
+                    let next_status = status.unwrap_or_else(|| {
+                        if refl_clean.is_some() {
+                            ut_protocol::api::views::PersonalReviewStatusView::Done
+                        } else {
+                            ut_protocol::api::views::PersonalReviewStatusView::Drafted
+                        }
+                    });
+                    let pr = ut_protocol::api::views::PersonalReviewView {
+                        id: format!("pr_demo_{}", self.next_id),
+                        kind,
+                        period,
+                        matter_id: None,
+                        outlook_id: None,
+                        draft_facts: draft_facts.unwrap_or_default(),
+                        owner_reflection: refl_clean.clone(),
+                        status: next_status,
+                        delivery: Some(
+                            if refl_clean.is_some() { "replied" } else { "sent" }.to_owned(),
+                        ),
+                        deadline_at: (kind
+                            != ut_protocol::api::views::PersonalReviewKindView::Matter
+                            && matches!(
+                                next_status,
+                                ut_protocol::api::views::PersonalReviewStatusView::Drafted
+                                    | ut_protocol::api::views::PersonalReviewStatusView::InDialogue
+                            ))
+                        .then_some(now + 86_400_000),
+                        started_at: now,
+                        ended_at: matches!(
+                            next_status,
+                            ut_protocol::api::views::PersonalReviewStatusView::Done
+                                | ut_protocol::api::views::PersonalReviewStatusView::NotDiscussed
+                        )
+                        .then_some(now),
+                    };
+                    self.life_workbench.personal_reviews.insert(0, pr.clone());
+                    pr
+                };
+                self.seq += 1;
+                Ok((
+                    WriteResult::PersonalReviewSaved {
+                        review: Box::new(saved),
+                    },
+                    None,
+                ))
+            }
+            Command::SelfItemSave {
+                id,
+                kind,
+                polarity,
+                title,
+                detail,
+                status,
+                owner_words,
+            } => {
+                let now = self.now_ms;
+                let saved = if let Some(eid) = id.as_deref()
+                    && let Some(prev) = self
+                        .life_workbench
+                        .self_items
+                        .iter_mut()
+                        .find(|s| s.id == eid)
+                {
+                    let was_see_off =
+                        prev.status == ut_protocol::api::views::SelfItemStatusView::SeeOff;
+                    prev.kind = kind;
+                    prev.polarity = polarity;
+                    prev.title = title;
+                    prev.detail = detail;
+                    if let Some(st) = status {
+                        prev.status = st;
+                        if was_see_off
+                            && matches!(
+                                st,
+                                ut_protocol::api::views::SelfItemStatusView::Confirmed
+                                    | ut_protocol::api::views::SelfItemStatusView::Candidate
+                            )
+                        {
+                            self.noticing_history.remove(eid);
+                        }
+                    }
+                    if owner_words.is_some() {
+                        prev.owner_words = owner_words;
+                    }
+                    prev.updated_at = now;
+                    prev.clone()
+                } else {
+                    self.next_id += 1;
+                    let si = ut_protocol::api::views::SelfItemView {
+                        id: format!("si_demo_{}", self.next_id),
+                        kind,
+                        polarity,
+                        title,
+                        detail,
+                        status: status
+                            .unwrap_or(ut_protocol::api::views::SelfItemStatusView::Confirmed),
+                        evidence_count: 1,
+                        owner_words,
+                        owner_first_count: 0,
+                        agent_first_count: 0,
+                        last_evidence_at: now,
+                        updated_at: now,
+                    };
+                    self.life_workbench.self_items.insert(0, si.clone());
+                    si
+                };
+                self.seq += 1;
+                Ok((
+                    WriteResult::SelfItemSaved {
+                        item: Box::new(saved),
+                    },
+                    None,
+                ))
+            }
+            Command::NoticingRecord {
+                self_item_id,
+                first_by_owner,
+                prompted,
+                has_new_facts: _,
+                owner_words,
+                ref_note,
+            } => {
+                let now = self.now_ms;
+                let Some(item) = self
+                    .life_workbench
+                    .self_items
+                    .iter_mut()
+                    .find(|s| s.id == self_item_id)
+                else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到对应的习气或节律"));
+                };
+                if first_by_owner {
+                    item.owner_first_count += 1;
+                    self.life_workbench.noticings_month_owner_first += 1;
+                } else {
+                    item.agent_first_count += 1;
+                }
+                self.life_workbench.noticings_month_total += 1;
+                let hist = self
+                    .noticing_history
+                    .entry(self_item_id.clone())
+                    .or_default();
+                hist.push(first_by_owner);
+                if item.kind == ut_protocol::api::views::SelfItemKindView::Habit
+                    && item.status == ut_protocol::api::views::SelfItemStatusView::Confirmed
+                    && hist.len() >= 3
+                    && hist[hist.len() - 3..].iter().all(|&o| o)
+                {
+                    item.status = ut_protocol::api::views::SelfItemStatusView::SeeOff;
+                    hist.clear();
+                } else if item.kind == ut_protocol::api::views::SelfItemKindView::Habit
+                    && item.status == ut_protocol::api::views::SelfItemStatusView::SeeOff
+                    && hist.len() >= 2
+                    && hist[hist.len() - 2..].iter().all(|&o| !o)
+                {
+                    item.status = ut_protocol::api::views::SelfItemStatusView::Confirmed;
+                    hist.clear();
+                }
+                let item_status = item.status;
+                let item_kind = item.kind;
+                self.next_id += 1;
+                let noticing = ut_protocol::api::views::NoticingView {
+                    id: format!("nt_demo_{}", self.next_id),
+                    ts: now,
+                    self_item_id,
+                    kind: item_kind,
+                    first_by: if first_by_owner { "owner" } else { "agent" }.to_owned(),
+                    prompted,
+                    review_id: None,
+                    owner_words,
+                    ref_note,
+                };
+                self.seq += 1;
+                Ok((
+                    WriteResult::NoticingRecorded {
+                        noticing: Box::new(noticing),
+                        item_status,
+                    },
+                    None,
+                ))
+            }
+            Command::LifeNoteAdd {
+                text,
+                domain,
+                surface,
+                matter_id,
+            } => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return Err(api_err(ErrorCode::BadRequest, "随手记内容不能为空"));
+                }
+                self.next_id += 1;
+                let now = self.now_ms;
+                let note = ut_protocol::api::views::LifeNoteView {
+                    id: format!("lnote_demo_{}", self.next_id),
+                    ts: now,
+                    surface: surface.unwrap_or_else(|| "desktop".to_owned()),
+                    text: trimmed.to_owned(),
+                    domain: domain.unwrap_or(ut_protocol::api::views::LearningDomainView::Personal),
+                    matter_id,
+                };
+                self.life_workbench.life_notes.insert(0, note.clone());
+                self.life_workbench.timeline.insert(
+                    0,
+                    ut_protocol::api::views::PersonalTimelineItemView {
+                        ts: now,
+                        kind: "随手记".to_owned(),
+                        title: note.text.clone(),
+                        detail: Some(note.surface.clone()),
+                        ref_id: note.id.clone(),
+                    },
+                );
+                self.seq += 1;
+                Ok((
+                    WriteResult::LifeNoteAdded {
+                        note: Box::new(note),
+                    },
+                    None,
+                ))
+            }
+            Command::BodyEntryAdd {
+                date,
+                kind,
+                summary,
+                sleep_minutes,
+                energy_level,
+                steps,
+                note,
+            } => {
+                let summary = summary.trim();
+                if summary.is_empty() {
+                    return Err(api_err(ErrorCode::BadRequest, "身体记录摘要不能为空"));
+                }
+                self.next_id += 1;
+                let now = self.now_ms;
+                let entry = ut_protocol::api::views::BodyEntryView {
+                    id: format!("body_demo_{}", self.next_id),
+                    ts: now,
+                    date: date.unwrap_or_else(|| "2026-12-15".to_owned()),
+                    kind,
+                    summary: summary.to_owned(),
+                    sleep_minutes,
+                    energy_level,
+                    steps,
+                    source: "owner_chat".to_owned(),
+                    confirmed: true,
+                    note,
+                };
+                self.life_workbench.body_entries.insert(0, entry.clone());
+                self.life_workbench.timeline.insert(
+                    0,
+                    ut_protocol::api::views::PersonalTimelineItemView {
+                        ts: now,
+                        kind: "身体".to_owned(),
+                        title: format!("{} · {}", entry.date, entry.summary),
+                        detail: entry.note.clone(),
+                        ref_id: entry.id.clone(),
+                    },
+                );
+                self.seq += 1;
+                Ok((
+                    WriteResult::BodyEntryAdded {
+                        entry: Box::new(entry),
+                    },
+                    None,
+                ))
+            }
         }
     }
 
@@ -5176,6 +5840,185 @@ fn api_err(code: ErrorCode, msg: impl Into<String>) -> Box<ApiError> {
 
 fn not_found(msg: &str) -> Reply {
     Reply::Error(*api_err(ErrorCode::NotFound, msg))
+}
+
+fn demo_life_workbench(base_ts: TsMs) -> ut_protocol::api::views::LifeWorkbenchView {
+    use ut_protocol::api::views::*;
+    let reading = ReadingView {
+        id: "rd_demo_1".to_owned(),
+        ts: base_ts - 2 * 86_400_000,
+        lens: "liuyao".to_owned(),
+        method: "time".to_owned(),
+        question: "本月排班系统灰度推进节奏".to_owned(),
+        reading_ref: Some("地天泰→地泽临 (甲午)".to_owned()),
+        claim: "问「本月排班系统灰度推进节奏」得 地天泰 之 地泽临（坤宫·土，子月 甲午日，旬空辰巳，动爻：第 3 爻）。".to_owned(),
+        look_for: "留意一周内跨团队接口沟通是否顺畅".to_owned(),
+        frozen_hash: "demo-hash-rd1".to_owned(),
+        status: "frozen".to_owned(),
+        feeling: None,
+        owner_words: None,
+        revisit_at: Some(base_ts + 5 * 86_400_000),
+        revisited_at: None,
+        revisits: Vec::new(),
+    };
+    let crosscheck = CrosscheckView {
+        id: "xc_demo_1".to_owned(),
+        ts: base_ts - 86_400_000,
+        kind: "matter".to_owned(),
+        question: "本周是否提前切入灰度放量".to_owned(),
+        sources: CrosscheckSourcesView {
+            facts: Some("主流程测试已绿，回滚脚本待复测".to_owned()),
+            ai_reasoning: Some("小步灰度能提前暴露边界输入".to_owned()),
+            reading_ids: vec!["rd_demo_1".to_owned()],
+            body: Some("近两日睡眠 7.5 小时，精力稳".to_owned()),
+            others_words: None,
+            owner_words: Some("倾向先灰度 10% 观察两天".to_owned()),
+        },
+        agreements: "事实与本人体感都支持先小步验证".to_owned(),
+        divergences: "排期紧与留足观测窗口之间有张力".to_owned(),
+        blind_spots: "需先验证回滚脚本耗时".to_owned(),
+        suggestion: "先演练回滚，再按 10% 放量".to_owned(),
+        frozen_hash: "demo-hash-xc1".to_owned(),
+        status: "frozen".to_owned(),
+        feeling: None,
+        owner_words: None,
+        revisited_at: None,
+        revisits: Vec::new(),
+    };
+    let outlook = OutlookView {
+        id: "ol_demo_1".to_owned(),
+        horizon: OutlookHorizonView::Week,
+        period: "2026-W50".to_owned(),
+        intention_words: "稳住节奏，不接临时加项".to_owned(),
+        items: vec![OutlookItemView {
+            text: "周三前完成接口冻结，新需求统一放进下周池".to_owned(),
+            why_refs: vec!["rd_demo_1".to_owned()],
+            look_for: "周三下班前是否守住范围".to_owned(),
+            revisit_at: Some(base_ts + 3 * 86_400_000),
+            owner_words: None,
+            feeling: None,
+            revisits: Vec::new(),
+        }],
+        reading_ids: vec!["rd_demo_1".to_owned()],
+        frozen_hash: "demo-hash-ol1".to_owned(),
+        status: "sent".to_owned(),
+        created_at: base_ts - 3 * 86_400_000,
+        revisited_at: None,
+    };
+    let review = PersonalReviewView {
+        id: "pr_demo_1".to_owned(),
+        kind: PersonalReviewKindView::Weekly,
+        period: "2026-W49".to_owned(),
+        matter_id: None,
+        outlook_id: Some("ol_demo_1".to_owned()),
+        draft_facts: "上周推进了 3 个重点项目，挡回 2 次临期插单。".to_owned(),
+        owner_reflection: Some("提前把边界讲清，反而省下了反复拉扯的精力。".to_owned()),
+        status: PersonalReviewStatusView::Done,
+        delivery: Some("replied".to_owned()),
+        deadline_at: None,
+        started_at: base_ts - 4 * 86_400_000,
+        ended_at: Some(base_ts - 4 * 86_400_000 + 600_000),
+    };
+    let nourish = SelfItemView {
+        id: "si_demo_nourish_1".to_owned(),
+        kind: SelfItemKindView::Rhythm,
+        polarity: SelfItemPolarityView::Nourish,
+        title: "午后散步 20 分钟不带手机".to_owned(),
+        detail: "散完步下午专注度明显回升".to_owned(),
+        status: SelfItemStatusView::Confirmed,
+        evidence_count: 3,
+        owner_words: Some("这招对我最管用".to_owned()),
+        owner_first_count: 2,
+        agent_first_count: 0,
+        last_evidence_at: base_ts - 86_400_000,
+        updated_at: base_ts - 86_400_000,
+    };
+    let drain = SelfItemView {
+        id: "si_demo_drain_1".to_owned(),
+        kind: SelfItemKindView::Habit,
+        polarity: SelfItemPolarityView::Drain,
+        title: "连轴开会超过 3 小时后容易急躁".to_owned(),
+        detail: "下午 3 点后若无 10 分钟空档，回复语气容易变硬".to_owned(),
+        status: SelfItemStatusView::Confirmed,
+        evidence_count: 2,
+        owner_words: None,
+        owner_first_count: 2,
+        agent_first_count: 1,
+        last_evidence_at: base_ts - 2 * 86_400_000,
+        updated_at: base_ts - 2 * 86_400_000,
+    };
+    let note = LifeNoteView {
+        id: "lnote_demo_1".to_owned(),
+        ts: base_ts - 3_600_000,
+        surface: "desktop".to_owned(),
+        text: "今天先把关键接口边界说透，其余留到明天晨报".to_owned(),
+        domain: LearningDomainView::Personal,
+        matter_id: None,
+    };
+    let body = BodyEntryView {
+        id: "body_demo_1".to_owned(),
+        ts: base_ts - 7_200_000,
+        date: "2026-12-06".to_owned(),
+        kind: BodyEntryKindView::DailySummary,
+        summary: "昨晚睡得稳，上午思路清晰".to_owned(),
+        sleep_minutes: Some(450),
+        energy_level: Some(4),
+        steps: Some(8200),
+        source: "owner_chat".to_owned(),
+        confirmed: true,
+        note: None,
+    };
+    let timeline = vec![
+        PersonalTimelineItemView {
+            ts: note.ts,
+            kind: "随手记".to_owned(),
+            title: note.text.clone(),
+            detail: Some("desktop".to_owned()),
+            ref_id: note.id.clone(),
+        },
+        PersonalTimelineItemView {
+            ts: body.ts,
+            kind: "身体".to_owned(),
+            title: format!("{} · {}", body.date, body.summary),
+            detail: None,
+            ref_id: body.id.clone(),
+        },
+        PersonalTimelineItemView {
+            ts: crosscheck.ts,
+            kind: "多视角互参".to_owned(),
+            title: crosscheck.question.clone(),
+            detail: Some(format!("分歧：{}", crosscheck.divergences)),
+            ref_id: crosscheck.id.clone(),
+        },
+    ];
+    let weekly_checkup = WeeklyWorkCheckupView {
+        period_label: "2026-11-30 – 2026-12-06".to_owned(),
+        generated_at: base_ts,
+        tasks_done: 7,
+        outbox_approved: 5,
+        outbox_edited: 2,
+        outbox_rejected: 1,
+        open_risks: 1,
+        waiting_pending: 2,
+        proactive_sent_today: 2,
+        daily_cap: 6,
+        summary_line: "近 7 天完成任务 7 项；外发批准 5（本人改稿 2、拒绝 1）；未结风险 1 项；待处理 2 项。".to_owned(),
+    };
+    LifeWorkbenchView {
+        readings: vec![reading],
+        crosschecks: vec![crosscheck],
+        outlooks: vec![outlook],
+        personal_reviews: vec![review],
+        self_items: vec![nourish.clone(), drain],
+        noticings_month_owner_first: 4,
+        noticings_month_total: 5,
+        life_notes: vec![note],
+        body_entries: vec![body],
+        body_decline_hint: None,
+        rest_nourish_cards: vec![nourish],
+        timeline,
+        weekly_checkup,
+    }
 }
 
 #[cfg(test)]

@@ -550,7 +550,9 @@ impl ClientStore {
             | QueryResult::ProjectViewHealth(_)
             | QueryResult::SoulStatus(_)
             | QueryResult::LearnedList(_)
-            | QueryResult::DreamHistory(_) => {}
+            | QueryResult::DreamHistory(_)
+            | QueryResult::LifeWorkbench(_)
+            | QueryResult::WeeklyWorkCheckup(_) => {}
         }
         Ok(())
     }

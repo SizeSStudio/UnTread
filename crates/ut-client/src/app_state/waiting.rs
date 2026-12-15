@@ -598,6 +598,85 @@ impl DesktopAppState {
                         self.push_toast("已否决该条学到的偏好，以后不再采用", ToastTone::Positive);
                     }
                     (
+                        Some(PendingWriteAction::LifeCastLiuyao),
+                        WriteResult::ReadingCreated { cast, .. },
+                    ) => {
+                        self.last_liuyao_cast = Some(*cast);
+                        let _ = self.session.load_life_workbench(Some(30));
+                        let _ = self.session.load_five_rings_summary();
+                        self.push_toast("已起卦并冻结写入解读账本", ToastTone::Positive);
+                    }
+                    (
+                        Some(PendingWriteAction::LifeRevisit),
+                        WriteResult::ReadingRevisited { .. }
+                        | WriteResult::CrosscheckRevisited { .. }
+                        | WriteResult::OutlookRevisited { .. },
+                    ) => {
+                        let _ = self.session.load_life_workbench(Some(30));
+                        self.push_toast("已追加回看记录（原结论保持冻结）", ToastTone::Positive);
+                    }
+                    (
+                        Some(PendingWriteAction::LifeCrosscheckCreate),
+                        WriteResult::CrosscheckCreated { .. },
+                    ) => {
+                        let _ = self.session.load_life_workbench(Some(30));
+                        let _ = self.session.load_five_rings_summary();
+                        self.push_toast("已写入多视角互参账本", ToastTone::Positive);
+                    }
+                    (
+                        Some(PendingWriteAction::LifeOutlookCreate),
+                        WriteResult::OutlookCreated { .. },
+                    ) => {
+                        let _ = self.session.load_life_workbench(Some(30));
+                        let _ = self.session.load_five_rings_summary();
+                        self.push_toast("已保存前瞻并冻结原文", ToastTone::Positive);
+                    }
+                    (
+                        Some(PendingWriteAction::LifeReviewSubmit),
+                        WriteResult::PersonalReviewSaved { .. },
+                    ) => {
+                        let _ = self.session.load_life_workbench(Some(30));
+                        let _ = self.session.load_five_rings_summary();
+                        self.push_toast("已记录复盘", ToastTone::Positive);
+                    }
+                    (
+                        Some(PendingWriteAction::LifeSelfItemSave),
+                        WriteResult::SelfItemSaved { .. },
+                    ) => {
+                        let _ = self.session.load_life_workbench(Some(30));
+                        let _ = self.session.load_five_rings_summary();
+                        self.push_toast("已更新习气 / 节律条目", ToastTone::Positive);
+                    }
+                    (
+                        Some(PendingWriteAction::LifeNoticingRecord),
+                        WriteResult::NoticingRecorded { item_status, .. },
+                    ) => {
+                        let _ = self.session.load_life_workbench(Some(30));
+                        let msg = if item_status
+                            == ut_protocol::api::views::SelfItemStatusView::SeeOff
+                        {
+                            "已记录：连续 3 次是你先看见，该条目已进入「送一程」"
+                        } else {
+                            "已记录一条「谁先看见」"
+                        };
+                        self.push_toast(msg, ToastTone::Positive);
+                    }
+                    (
+                        Some(PendingWriteAction::LifeNoteAdd),
+                        WriteResult::LifeNoteAdded { .. },
+                    ) => {
+                        let _ = self.session.load_life_workbench(Some(30));
+                        let _ = self.session.load_five_rings_summary();
+                        self.push_toast("已随手记下", ToastTone::Positive);
+                    }
+                    (
+                        Some(PendingWriteAction::LifeBodyEntryAdd),
+                        WriteResult::BodyEntryAdded { .. },
+                    ) => {
+                        let _ = self.session.load_life_workbench(Some(30));
+                        self.push_toast("已录入身体档案（仅本人可见）", ToastTone::Positive);
+                    }
+                    (
                         Some(PendingWriteAction::AiReviseOutbox {
                             outbox_id,
                             base_version,

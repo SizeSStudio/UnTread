@@ -473,7 +473,7 @@ fn v5_to_v6_migration_is_lossless_and_adds_projects_group_name() {
 /// sha256 of each landed migration section (trailing whitespace trimmed, so appending the next marker
 /// after a blank line or not does not count as an edit). Landed sections never change: to alter the
 /// schema, append `-- @migration <n>` at the end of `schema.sql` and add its hash here.
-const FROZEN_SECTIONS: [&str; 12] = [
+const FROZEN_SECTIONS: [&str; 13] = [
     "6d1a88a9bcf011c1e48b65ab59eec6d479cb1763dd28962b527a4f6385d99049",
     "e24a91eb9be873c88232bb3a8533c73cffdff4d6e165b3e77791a1bc269ca3ad",
     // 3: outbox status/lock/fixed-column triggers + outbox.retries (#364, round 3).
@@ -496,6 +496,8 @@ const FROZEN_SECTIONS: [&str; 12] = [
     "0179f3ed1996419d734dd817f3ac1696eff071bfee74eefe20464007f07b9961",
     // 12: Wave 2 soul tables (dismissals, push_queue, dream_runs, learned_items, approvals snooze).
     "9cd4690f7b2be0301ea1aeb22321854e13b1c2e9752a1636c80d628ec19dc2ae",
+    // 13: Wave 3 five-rings life depth tables (readings, crosschecks, outlooks, life_revisits, personal_reviews, self_items, noticings, life_notes, body_entries + freeze triggers).
+    "b3f4643cb93c47af7969ea6d4588312c4c2fe6d3dc756fc82011f17aa25631fa",
 ];
 
 fn section_hash(sql: &str) -> String {
