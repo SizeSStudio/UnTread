@@ -202,9 +202,12 @@ impl CommandHooks for CompositeHooks {
 #[derive(Debug, Clone)]
 pub struct ApiOptions {
     pub beat: Duration,
-    /// Base for pairing links (`relay=` in `untread://pair?...`): the relay's `wss://` URL, or the
-    /// loopback `ws://127.0.0.1:<port>/v1/api` when the hub has no relay.
+    /// Base for pairing links (`relay=` in `untread://pair?...`): the relay's `wss://` URL,
+    /// the Tailscale direct `ws://<ts_ip>:<port>/v1/api` URL, or the loopback
+    /// `ws://127.0.0.1:<port>/v1/api` when neither relay nor Tailscale is active.
     pub invite_url: Option<String>,
+    /// Active Tailscale direct `/v1/api` URL (e.g. `ws://100.64.x.y:7840/v1/api`), when bound.
+    pub direct_url: Option<String>,
     /// Content-addressed blobs (`$UT_HOME/blobs`).
     pub blobs_dir: PathBuf,
     /// Hub home directory (`$UT_HOME`), used for `Query::SourcesStatus`, `Command::SourcesSync`,
@@ -224,6 +227,7 @@ impl ApiOptions {
         Self {
             beat: BEAT,
             invite_url: None,
+            direct_url: None,
             blobs_dir: blobs_dir.into(),
             home_dir: None,
             lark_cli_home: None,
@@ -279,6 +283,8 @@ struct Inner {
     next_session_id: AtomicU64,
     started_at: std::time::Instant,
     feishu_state: std::sync::Mutex<String>,
+    invite_url: std::sync::RwLock<Option<String>>,
+    direct_url: tokio::sync::watch::Sender<Option<String>>,
     /// Serializes on-demand `Command::SourcesSync` runs so concurrent button clicks never pile up.
     sources_sync_lock: tokio::sync::Mutex<()>,
     /// Live hot-reloading hub settings handle (attached by `Boot::start`, or lazily built for standalone tests).
@@ -335,6 +341,8 @@ impl ApiBuilder {
             protocol: ut_protocol::PROTOCOL_VERSION,
             version: hub_version(),
         };
+        let initial_invite = self.opts.invite_url.clone();
+        let (direct_url, _) = tokio::sync::watch::channel(self.opts.direct_url.clone());
         Api {
             inner: Arc::new(Inner {
                 store: self.store,
@@ -356,6 +364,8 @@ impl ApiBuilder {
                 next_session_id: AtomicU64::new(1),
                 started_at: std::time::Instant::now(),
                 feishu_state: std::sync::Mutex::new("off".to_owned()),
+                invite_url: std::sync::RwLock::new(initial_invite),
+                direct_url,
                 sources_sync_lock: tokio::sync::Mutex::new(()),
                 runtime_settings: std::sync::RwLock::new(None),
             }),
@@ -424,9 +434,9 @@ impl Api {
     }
 
     /// A pairing link made on the hub's own machine (the first device has nobody to invite it).
-    /// `None` when no relay or loopback address is configured for links. The link is shown once.
+    /// `None` when no relay, Tailscale, or loopback address is configured for links. The link is shown once.
     pub async fn invite(&self, role: DeviceRole) -> Result<Option<(SecretToken, i64)>, StoreError> {
-        let Some(url) = self.inner.opts.invite_url.clone() else {
+        let Some(url) = self.invite_url() else {
             return Ok(None);
         };
         let keys = self.inner.keys.clone();
@@ -514,6 +524,35 @@ impl Api {
             4 => LinkState::Stopped,
             _ => LinkState::Off,
         }
+    }
+
+    pub fn invite_url(&self) -> Option<String> {
+        self.inner
+            .invite_url
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn set_invite_url(&self, url: Option<String>) {
+        let mut guard = self
+            .inner
+            .invite_url
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        *guard = url;
+    }
+
+    pub fn direct_url(&self) -> Option<String> {
+        self.inner.direct_url.borrow().clone()
+    }
+
+    pub fn set_direct_url(&self, url: Option<String>) {
+        let _ = self.inner.direct_url.send(url);
+    }
+
+    pub fn subscribe_direct_url(&self) -> tokio::sync::watch::Receiver<Option<String>> {
+        self.inner.direct_url.subscribe()
     }
 
     pub fn set_feishu_state(&self, state: &str) {
@@ -630,6 +669,14 @@ impl Api {
                 name: "relay".into(),
                 state,
                 detail,
+                version: None,
+            });
+        }
+        if self.direct_url().is_some() {
+            components.push(ComponentStatus {
+                name: "tailscale".into(),
+                state: ComponentState::Ok,
+                detail: Some("Tailscale 直连（Noise NK）".into()),
                 version: None,
             });
         }

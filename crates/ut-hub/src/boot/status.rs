@@ -42,6 +42,9 @@ pub struct StatusFile {
     /// `connected`, `reconnecting`, … or `off (…why…)`.
     pub feishu: String,
     pub relay: String,
+    /// Active Tailscale direct `/v1/api` URL (`ws://<ts_ip>:<port>/v1/api`), when bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<String>,
     pub nodes: Vec<NodeStatus>,
     pub outbox_sender: bool,
     pub approval_cards: bool,
@@ -213,6 +216,7 @@ async fn sample(
         updated_at: now_ms(),
         feishu,
         relay: relay_text(src.api.relay_state()),
+        direct: src.api.direct_url(),
         nodes,
         outbox_sender,
         approval_cards,
@@ -266,6 +270,8 @@ pub fn spawn(src: Sources) -> tokio::task::JoinHandle<()> {
         let file = path(&src.home);
         let mut warned = false;
         let mut feishu_rx = src.feishu.as_ref().ok().cloned();
+        let mut direct_rx = src.api.subscribe_direct_url();
+        let mut direct_open = true;
         let mut cached_devices: Vec<(String, String)> = Vec::new();
         loop {
             let s = sample(&src, started_at, &mut cached_devices).await;
@@ -278,15 +284,30 @@ pub fn spawn(src: Sources) -> tokio::task::JoinHandle<()> {
                 }
                 _ => {}
             }
-            // Also rewrite at once when the Feishu link changes, so `ut status` is never a period behind.
+            // Also rewrite at once when the Feishu link or Tailscale direct listener changes,
+            // so `ut status` is never a period behind.
             match feishu_rx.as_mut() {
                 Some(rx) => {
                     tokio::select! {
                         _ = rx.changed() => {}
+                        res = direct_rx.changed(), if direct_open => {
+                            if res.is_err() {
+                                direct_open = false;
+                            }
+                        }
                         () = tokio::time::sleep(EVERY) => {}
                     }
                 }
-                None => tokio::time::sleep(EVERY).await,
+                None => {
+                    tokio::select! {
+                        res = direct_rx.changed(), if direct_open => {
+                            if res.is_err() {
+                                direct_open = false;
+                            }
+                        }
+                        () = tokio::time::sleep(EVERY) => {}
+                    }
+                }
             }
         }
     })

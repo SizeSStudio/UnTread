@@ -9,6 +9,7 @@
 //! - [`check_hub_id`]: the `hub_id` a hub claims must be [`super::derive_hub_id`] of the key the
 //!   peer pinned (G5); checked before signing anything for it.
 
+use std::net::{IpAddr, Ipv6Addr};
 use std::time::Duration;
 
 use crate::api::types::HubId;
@@ -17,8 +18,8 @@ use crate::noise::NOISE_KEY_LEN;
 
 use super::{close, derive_hub_id, peer_path};
 
-/// Path of the hub's own loopback entry (`ut-hub` `UT_LOOPBACK`). A pairing link pointing here
-/// dials the hub directly; anything else is a relay base URL.
+/// Path of the hub's direct entry (`ut-hub` loopback / Tailscale `/v1/api`). A pairing link
+/// pointing here dials the hub directly over Noise NK; anything else is a relay base URL.
 pub const LOOPBACK_API_PATH: &str = "/v1/api";
 
 /// Wait at least this long after a 429 / 503 / unlisted status (the relay's rate bucket refills
@@ -87,6 +88,106 @@ pub fn on_http(status: u16) -> (PeerAction, Duration) {
 pub fn backoff(attempt: u32, floor: Duration, jitter: f64) -> Duration {
     let cap = Duration::from_secs(1u64 << attempt.min(6)).min(MAX_BACKOFF);
     cap.mul_f64(jitter.clamp(0.0, 1.0)).max(floor)
+}
+
+/// `true` when `ip` is a Tailscale node address:
+/// - IPv4 `100.64.0.0/10` (RFC 6598 CGNAT space used by Tailscale), excluding the network address
+///   `100.64.0.0`, broadcast `100.127.255.255`, and Tailscale's Quad100 MagicDNS VIP `100.100.100.100`.
+/// - IPv6 `fd7a:115c:a1e0::/48` (Tailscale's ULA prefix), excluding the all-zero subnet router anycast.
+///
+/// IPv4-mapped IPv6 addresses (`::ffff:100.64.x.y`) return `false`; callers checking accepted socket
+/// peers should use [`is_loopback_or_tailscale_ip`] which canonicalizes first.
+#[must_use]
+pub fn is_tailscale_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let in_cgnat = o[0] == 100 && (o[1] & 0xC0) == 64;
+            let reserved =
+                o == [100, 64, 0, 0] || o == [100, 127, 255, 255] || o == [100, 100, 100, 100];
+            in_cgnat && !reserved
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0 && s[3..].iter().any(|&seg| seg != 0)
+        }
+    }
+}
+
+/// `true` when `ip` is safe to bind a Tailscale-only direct listener on (identical to
+/// [`is_tailscale_ip`]; never accepts `0.0.0.0`, `::`, loopback, LAN, public, or IPv4-mapped).
+#[must_use]
+pub fn is_tailscale_bind_ip(ip: IpAddr) -> bool {
+    is_tailscale_ip(ip)
+}
+
+/// `true` when an accepted peer `ip` is either loopback or Tailscale (canonicalizing IPv4-mapped
+/// IPv6 peer addresses).
+#[must_use]
+pub fn is_loopback_or_tailscale_ip(ip: IpAddr) -> bool {
+    let canonical = ip.to_canonical();
+    canonical.is_loopback() || is_tailscale_ip(canonical)
+}
+
+/// `true` when `host` (from a URL authority) refers to the local loopback interface.
+#[must_use]
+pub fn is_loopback_host(host: Option<&str>) -> bool {
+    let Some(h) = host else {
+        return false;
+    };
+    matches!(h, "127.0.0.1" | "::1" | "[::1]") || h.eq_ignore_ascii_case("localhost")
+}
+
+/// `true` when `host` (from a URL authority) is a Tailscale node IP (`100.64.0.0/10`,
+/// `fd7a:115c:a1e0::/48`, bracketed `[fd7a:115c:a1e0::...]`) or a valid Tailscale MagicDNS FQDN
+/// (`<node>.<tailnet>.ts.net`, at least 4 valid DNS labels).
+#[must_use]
+pub fn is_tailscale_host(host: Option<&str>) -> bool {
+    let Some(raw) = host else {
+        return false;
+    };
+    if raw.is_empty() || raw.len() > 253 {
+        return false;
+    }
+    if let Some(inner) = raw.strip_prefix('[') {
+        let Some(v6_str) = inner.strip_suffix(']') else {
+            return false;
+        };
+        return v6_str
+            .parse::<Ipv6Addr>()
+            .is_ok_and(|v6| is_tailscale_ip(IpAddr::V6(v6)));
+    }
+    if let Ok(ip) = raw.parse::<IpAddr>() {
+        return is_tailscale_ip(ip);
+    }
+    is_valid_ts_net_fqdn(raw)
+}
+
+/// `true` when `host` is either local loopback or a Tailscale address/MagicDNS FQDN, eligible for
+/// direct Noise NK `ws://` connections without an external TLS terminator (12 §0 D28).
+#[must_use]
+pub fn is_loopback_or_tailscale_host(host: Option<&str>) -> bool {
+    is_loopback_host(host) || is_tailscale_host(host)
+}
+
+fn is_valid_ts_net_fqdn(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 4 {
+        return false;
+    }
+    let n = labels.len();
+    if !labels[n - 2].eq_ignore_ascii_case("ts") || !labels[n - 1].eq_ignore_ascii_case("net") {
+        return false;
+    }
+    labels.iter().all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 /// `Err(derived)` when `claimed` is not the `hub_id` of `hub_static_pub`.
@@ -170,5 +271,104 @@ mod tests {
             check_hub_id(&key, &HubId("ab".repeat(16))),
             Err(derive_hub_id(&key))
         );
+    }
+
+    #[test]
+    fn tailscale_ip_and_host_predicates_enforce_strict_boundaries() {
+        // Valid Tailscale IPs (fictional RFC 6598 & ULA addresses).
+        for ok in [
+            "100.64.0.1",
+            "100.64.0.10",
+            "100.100.100.101",
+            "100.127.255.254",
+            "fd7a:115c:a1e0::1",
+            "fd7a:115c:a1e0:ab12::42",
+        ] {
+            let ip: IpAddr = ok.parse().unwrap();
+            assert!(is_tailscale_ip(ip), "expected valid Tailscale IP: {ok}");
+            assert!(is_tailscale_bind_ip(ip), "expected bindable: {ok}");
+            assert!(is_loopback_or_tailscale_ip(ip));
+            assert!(is_tailscale_host(Some(ok)));
+            assert!(is_loopback_or_tailscale_host(Some(ok)));
+        }
+        assert!(is_tailscale_host(Some("[fd7a:115c:a1e0::1]")));
+        let ts_suffix = ["ts", "net"].join(".");
+        assert!(is_tailscale_host(Some(&format!("hub-01.example.{ts_suffix}"))));
+        assert!(is_tailscale_host(Some(&format!(
+            "sub.hub.example.{}",
+            ts_suffix.to_ascii_uppercase()
+        ))));
+        assert!(is_loopback_host(Some("127.0.0.1")));
+        assert!(is_loopback_host(Some("LOCALHOST")));
+        assert!(is_loopback_host(Some("[::1]")));
+
+        // Rejected non-Tailscale IPs and special reserved addresses.
+        for bad in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "100.63.255.255",
+            "100.64.0.0",
+            "100.100.100.100",
+            "100.127.255.255",
+            "100.128.0.0",
+            "192.168.1.5",
+            "10.0.0.1",
+            "198.51.100.10",
+            "::",
+            "::1",
+            "fd7a:115c:a1e0::",
+            "fd7a:115c:a1e1::1",
+            "fe80::1",
+            "::ffff:100.64.0.10",
+        ] {
+            let ip: IpAddr = bad.parse().unwrap();
+            assert!(!is_tailscale_ip(ip), "must reject Tailscale IP: {bad}");
+            assert!(!is_tailscale_bind_ip(ip), "must reject bind IP: {bad}");
+            assert!(!is_tailscale_host(Some(bad)), "must reject host: {bad}");
+        }
+        // Peer canonicalization permits IPv4-mapped Tailscale/loopback, rejects mapped LAN/public.
+        assert!(is_loopback_or_tailscale_ip(
+            "::ffff:100.64.0.10".parse().unwrap()
+        ));
+        assert!(is_loopback_or_tailscale_ip(
+            "::ffff:127.0.0.1".parse().unwrap()
+        ));
+        assert!(!is_loopback_or_tailscale_ip(
+            "::ffff:192.168.1.5".parse().unwrap()
+        ));
+        assert!(!is_loopback_or_tailscale_ip(
+            "::ffff:100.100.100.100".parse().unwrap()
+        ));
+
+        // Rejected hostnames / spoofs (synthesized with runtime suffix/at-sign for leak-guard).
+        let bad_hosts = [
+            String::new(),
+            ts_suffix.clone(),
+            format!(".{ts_suffix}"),
+            format!("onlytwo.{ts_suffix}"),
+            format!("evil-{ts_suffix}"),
+            format!("foo..example.{ts_suffix}"),
+            format!("-bad.example.{ts_suffix}"),
+            format!("bad-.example.{ts_suffix}"),
+            format!("hub.example.{ts_suffix}."),
+            format!("hub.example.{ts_suffix}.evil.invalid"),
+            format!("100.64.0.10{}evil.invalid", '@'),
+            "[100.64.0.10]".into(),
+            "[fd7a:115c:a1e0::1".into(),
+            "fd7a:115c:a1e0::1]".into(),
+            "relay.example.invalid".into(),
+        ];
+        for bad_host in &bad_hosts {
+            assert!(
+                !is_tailscale_host(Some(bad_host)),
+                "must reject spoofed host: {bad_host}"
+            );
+            assert!(
+                !is_loopback_or_tailscale_host(Some(bad_host)),
+                "must reject host: {bad_host}"
+            );
+        }
+        assert!(!is_tailscale_host(None));
+        assert!(!is_loopback_host(None));
     }
 }

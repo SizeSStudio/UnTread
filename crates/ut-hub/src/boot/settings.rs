@@ -101,6 +101,23 @@ pub struct HubFile {
     /// Android FCM push toggle (default off per DESIGN §底线 & 12 §5.2; requires `secrets.env` FCM credentials).
     #[serde(default)]
     pub fcm: FcmFile,
+    /// Optional Tailscale-only direct `/v1/api` listener (12 §0 D28; default `"auto"`).
+    #[serde(default, skip_serializing_if = "TailscaleFile::is_empty")]
+    pub tailscale: TailscaleFile,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TailscaleFile {
+    /// `"auto"` (default), `"off"`, or an explicit Tailscale IP / `ip:port`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direct: Option<String>,
+}
+
+impl TailscaleFile {
+    pub fn is_empty(&self) -> bool {
+        self.direct.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -255,6 +272,14 @@ impl Settings {
                 msg: format!("feishu.domain: {msg}"),
             })?;
         }
+        if let Some(ts) = &hub.tailscale.direct {
+            crate::api::loopback::TailscaleDirectMode::parse(ts).map_err(|msg| {
+                SettingsError::Parse {
+                    path: hub_path.clone(),
+                    msg: format!("tailscale.direct: {msg}"),
+                }
+            })?;
+        }
         let owner = people.owner.unwrap_or_default();
         let owner_name = owner
             .name
@@ -374,6 +399,11 @@ impl Settings {
     /// Whether `hub.yaml` explicitly enabled FCM push delivery (defaults to `false`).
     pub fn fcm_enabled(&self) -> bool {
         self.hub.fcm.enabled.unwrap_or(false)
+    }
+
+    /// Configured `tailscale.direct` mode in `hub.yaml`, if present (`auto`, `off`, or Tailscale IP).
+    pub fn tailscale_direct(&self) -> Option<&str> {
+        self.hub.tailscale.direct.as_deref()
     }
 
     pub fn lark_cli_bin(&self) -> PathBuf {
@@ -668,5 +698,28 @@ mod tests {
         let (_d, home) = home_with(&[("hub.yaml", "feishu:\n  domian: http://x\n")]);
         let e = Settings::load(&home).unwrap_err().to_string();
         assert!(e.contains("hub.yaml"), "{e}");
+    }
+
+    #[test]
+    fn tailscale_direct_setting_validates_strictly() {
+        for (val, ok) in [
+            ("auto", true),
+            ("off", true),
+            ("100.64.0.10", true),
+            ("100.64.0.10:17860", true),
+            ("[fd7a:115c:a1e0::1]:17860", true),
+            ("0.0.0.0:17860", false),
+            ("127.0.0.1:17860", false),
+            ("192.168.1.5:17860", false),
+            ("100.100.100.100:17860", false),
+        ] {
+            let (_d, home) =
+                home_with(&[("hub.yaml", &format!("tailscale:\n  direct: \"{val}\"\n"))]);
+            let r = Settings::load(&home);
+            assert_eq!(r.is_ok(), ok, "{val}: {r:?}");
+            if ok {
+                assert_eq!(r.unwrap().tailscale_direct(), Some(val));
+            }
+        }
     }
 }

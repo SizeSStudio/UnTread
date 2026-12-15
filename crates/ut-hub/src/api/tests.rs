@@ -1069,6 +1069,28 @@ async fn loopback_refuses_a_non_loopback_address() {
 }
 
 #[tokio::test]
+async fn tailscale_serve_refuses_non_tailscale_addresses() {
+    let h = hub().await;
+    for bad in [
+        "0.0.0.0:0",
+        "127.0.0.1:0",
+        "192.168.1.5:0",
+        "100.100.100.100:0",
+        "100.63.255.255:0",
+        "[::]:0",
+        "[::1]:0",
+    ] {
+        let e = loopback::serve_tailscale(h.api.clone(), bad.parse().unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(e, loopback::LoopbackError::NotTailscale(_)),
+            "expected NotTailscale for {bad}, got {e:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn unauthenticated_peers_cannot_grow_the_audit_table() {
     let h = hub().await;
     let before = count(&h.api, "SELECT count(*) FROM device_audit").await;
