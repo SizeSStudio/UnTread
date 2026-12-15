@@ -4067,6 +4067,16 @@ impl FakeHub {
                         "该角色会读取 self/ 个人档案，只能运行在主端节点（hub）",
                     ));
                 }
+                let session_role = matches!(
+                    role,
+                    RoleName::Main | RoleName::Fallback | RoleName::Review | RoleName::Patrol
+                );
+                if session_role && matches!(parsed_node, Some(NodeSel::Keyword(NodeKeyword::Hub))) {
+                    return Err(api_err(
+                        ErrorCode::BadRequest,
+                        "会话型角色不能运行在主端节点（hub），请选择 seat 或 any",
+                    ));
+                }
                 let choice = if agent_t == "other_than_producer" {
                     if role != RoleName::Review {
                         return Err(api_err(

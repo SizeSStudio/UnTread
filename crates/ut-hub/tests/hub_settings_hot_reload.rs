@@ -573,6 +573,24 @@ async fn hub_settings_security_boundaries_jobs_and_roles_hot_swap() {
         assert!(!after_unmute.contains("oc_keep_1"));
         assert!(after_unmute.contains("oc_hidden_no_name"));
 
+        // 4d2. Comment-only hub.yaml and roles.yaml parse cleanly instead of failing deserialization.
+        fs::write(home.config_dir().join("hub.yaml"), "# comment-only hub config\n").unwrap();
+        let after_comment = handle
+            .apply_patch(&HubSettingsPatch {
+                triage_enabled: Some(true),
+                ..HubSettingsPatch::default()
+            })
+            .await
+            .unwrap();
+        assert!(after_comment.triage.enabled);
+
+        fs::write(home.config_dir().join("roles.yaml"), "# comment-only roles config\n").unwrap();
+        let after_roles = handle
+            .update_role_binding(RoleName::Title, "claude-agent-acp", None, Some("any"))
+            .await
+            .unwrap();
+        assert!(after_roles.roles.contains_key(&RoleName::Title));
+
         // 4e. Symlink config files are refused (never overwritten or followed).
         let target = dir.path().join("outside.yaml");
         fs::write(&target, "untouched: true\n").unwrap();

@@ -344,7 +344,7 @@ impl Boot {
         );
         deps.api.attach_runtime_settings(rt_handle.clone());
 
-        let observer_on = if settings.feishu_observer_available(feishu.is_ok()) {
+        let observer_on = if settings.feishu_observer_can_spawn() {
             let obs_cfg = settings.feishu_observer_base(&clock);
             let observer = Arc::new(crate::feishu::observer::FeishuUserObserver::new(
                 deps.store.clone(),
@@ -356,13 +356,16 @@ impl Boot {
                 rt_handle.subscribe(),
                 shutdown_tx.subscribe(),
             ));
+            let active = settings.feishu_observer_available(feishu.is_ok())
+                && (settings.feishu_observe || settings.feishu_dm);
             tracing::info!(
+                available = settings.feishu_observer_available(feishu.is_ok()),
                 observe_groups = settings.feishu_observe,
                 observe_dm = settings.feishu_dm,
                 muted = settings.feishu_mute_chats.len(),
                 "feishu user observer ready (hot-reload)"
             );
-            settings.feishu_observe || settings.feishu_dm
+            active
         } else {
             false
         };

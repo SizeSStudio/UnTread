@@ -378,14 +378,19 @@ impl Settings {
 
     /// Whether the Feishu user observer is eligible to run on this hub (even if both `observe`
     /// and `dm` start off, so hot-enabling via Settings wakes it immediately).
+    /// Whether the Feishu user-observer background task can be spawned at boot (sleeping silently
+    /// until `feishu_observer_available && (feishu_observe || feishu_dm)` becomes true via hot-reload).
+    pub fn feishu_observer_can_spawn(&self) -> bool {
+        self.feishu_mode != FeishuMode::Shadow && cli_bin_available(&self.lark_cli_bin())
+    }
+
+    /// Whether the Feishu user-observer subsystem is available on this host (non-shadow, Feishu
+    /// configured or bot active, and `lark-cli` resolvable).
     pub fn feishu_observer_available(&self, feishu_bot_on: bool) -> bool {
-        if self.feishu_mode == FeishuMode::Shadow {
+        if !self.feishu_observer_can_spawn() {
             return false;
         }
-        if !feishu_bot_on && !self.feishu_configured {
-            return false;
-        }
-        cli_bin_available(&self.lark_cli_bin())
+        feishu_bot_on || self.feishu_configured
     }
 
     /// Base config for [`FeishuUserObserver`] regardless of initial `observe`/`dm` toggle state.
