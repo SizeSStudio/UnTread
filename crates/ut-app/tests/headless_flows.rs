@@ -699,7 +699,7 @@ fn pairing_screen_surfaces_g5_wrong_hub_refusal_without_silent_fallback() -> Res
     let mut app = start_desktop_with_demo_controls();
     app.press("id:nav-pairing")?;
     app.press("id:sim-wrong-hub-btn")?;
-    app.wait_for("text:/G5 防脑裂：绝不静默改连别的主/")?;
+    app.wait_for("text:/目标主端与本机已配对主端不一致/")?;
     app.wait_for("text:/99999999999999999999999999999999/")?;
     app.wait_for("主不匹配")?;
     Ok(())
@@ -1566,8 +1566,10 @@ fn seat_modal_floats_over_the_page_with_three_tabs() -> Result<(), String> {
     // The page under the modal stays as it is.
     app.press("id:project-proj-harbor-roster")?;
     app.wait_for("id:project-dossier")?;
-    app.press("id:nav-seat")?;
+    // The seat capsule opens Settings now; `配对` still opens the modal.
+    app.press("id:nav-pairing")?;
     app.wait_for("id:seat-modal-overlay")?;
+    app.press("id:seat-modal-tab-seat")?;
     app.wait_for("id:seat-modal-title")?;
     app.wait_for("席位 · 配对 · 规则 · 技能")?;
     assert!(app.screen().selected("id:seat-modal-tab-seat")?);
@@ -2078,7 +2080,7 @@ fn mention_popover_and_files_tab_add_removable_chips_sent_as_references() -> Res
 fn settings_skills_tab_lists_skills_and_mcp_and_inserts_into_the_composer() -> Result<(), String> {
     let mut app = start_desktop();
     app.press("id:nav-main-chat")?;
-    app.press("id:nav-seat")?;
+    app.press("id:nav-pairing")?;
     app.wait_for("id:seat-modal-overlay")?;
     app.press("id:seat-modal-tab-skills")?;
     assert!(app.screen().selected("id:seat-modal-tab-skills")?);

@@ -148,10 +148,11 @@ pub(crate) fn seat_panel(store: AppStore, embedded: bool) -> impl IntoElement {
                                                     AgentSlot::Primary => "主席位",
                                                     AgentSlot::Fallback => "兜底期",
                                                 };
+                                                // The epoch is a hub-internal fencing counter, not
+                                                // something the user acts on.
                                                 SharedString::from(format!(
-                                                    "{slot} · {} · epoch {}",
+                                                    "{slot} · {}",
                                                     format_seat_phase(s.phase),
-                                                    s.epoch
                                                 ))
                                             })
                                         },
@@ -289,7 +290,7 @@ pub(crate) fn seat_panel(store: AppStore, embedded: bool) -> impl IntoElement {
                         },
                     )))
                     // Component health lights
-                    .child(section_label("组件实测状态灯（12 §4.5）"))
+                    .child(section_label("组件运行状态"))
                     .child(view().flex_row().flex_wrap().gap_2().child(each(
                         components,
                         |c: &ComponentStatus| c.name.clone(),

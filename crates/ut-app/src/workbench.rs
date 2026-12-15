@@ -812,6 +812,21 @@ fn create_project_modal_overlay(store: AppStore) -> impl IntoElement {
     let creating_new_group =
         computed(move || store.read(|app| app.create_project_modal.creating_new_group));
     let error = computed(move || store.read(|app| app.create_project_modal.error.clone()));
+    // Why `创建项目` is greyed out, said next to it instead of only after a failed press.
+    let submit_blocker = computed(move || {
+        store.read(|app| {
+            let m = &app.create_project_modal;
+            if app.is_unpaired() {
+                Some("本机尚未配对，暂不能新建项目")
+            } else if m.name.trim().is_empty() && m.path.trim().is_empty() {
+                Some("填写项目名称，或选择一个已有目录")
+            } else if m.creating_new_group && m.new_group_name.trim().is_empty() {
+                Some("请输入新分组名称")
+            } else {
+                None
+            }
+        })
+    });
 
     view()
         .test_id("create-project-modal")
@@ -1064,6 +1079,25 @@ fn create_project_modal_overlay(store: AppStore) -> impl IntoElement {
                                 .items_center()
                                 .justify_end()
                                 .gap_2()
+                                .child(when(
+                                    move || submit_blocker.with(Option::is_some),
+                                    move || {
+                                        view()
+                                            .test_id("create-project-submit-hint")
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .child(
+                                                text(move || {
+                                                    SharedString::from(
+                                                        submit_blocker.get().unwrap_or(""),
+                                                    )
+                                                })
+                                                .number_of_lines(1)
+                                                .text_xs()
+                                                .text_color(ui::muted_fg),
+                                            )
+                                    },
+                                ))
                                 .child(quiet_button(
                                     "create-project-cancel-btn",
                                     "取消",
@@ -1075,7 +1109,7 @@ fn create_project_modal_overlay(store: AppStore) -> impl IntoElement {
                                     "create-project-submit-btn",
                                     "创建项目",
                                     true,
-                                    move || store.read(|app| app.is_unpaired()),
+                                    move || submit_blocker.with(Option::is_some),
                                     move || store.submit_create_project(),
                                 )),
                         ),
@@ -1182,6 +1216,27 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
         },
         move |_| store.toggle_inspector_shortcut(),
     );
+    // `⌘,` (`Ctrl+,`): Settings, back to where you were on the second press.
+    on_key_with(
+        "mod+,",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| store.toggle_settings(),
+    );
+    // `⌘Enter` (`Ctrl+Enter`) sends from whichever composer has the focus; in `⌘Enter 发送` mode
+    // plain Enter is the field's line break.
+    on_key_with(
+        "mod+enter",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| {
+            let _ = ui::composer::submit_focused_field();
+        },
+    );
     on_key_with(
         "escape",
         KeyOptions {
@@ -1189,7 +1244,7 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
             ..Default::default()
         },
         move |_| {
-            let (cmdk_open, create_open, modal_open, pop_open, insp_open) =
+            let (cmdk_open, create_open, modal_open, pop_open, insp_open, in_settings) =
                 store.read_untracked(|app| {
                     (
                         app.command_palette_open,
@@ -1197,6 +1252,7 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
                         app.seat_modal_open,
                         app.running_popover_open,
                         app.inspector.is_some(),
+                        matches!(app.route, DesktopRoute::Settings(_)),
                     )
                 });
             if cmdk_open {
@@ -1211,6 +1267,8 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
                 store.toggle_running_popover();
             } else if insp_open {
                 store.close_inspector();
+            } else if in_settings {
+                store.close_settings();
             }
         },
     );
