@@ -565,7 +565,19 @@ pub(crate) fn chart_view(store: AppStore) -> AnyElement {
             "bazi"
         },
     );
-    let chart = computed(move || store.read(|a| a.owner_chart.clone()));
+    let chart = computed(move || {
+        store.read(|a| {
+            // Do not expose a prior hub's personal snapshot while this hub is loading.
+            if a.session.connection.state().is_connected()
+                && !a.owner_chart_loading
+                && a.owner_chart_error.is_none()
+            {
+                a.owner_chart.clone()
+            } else {
+                None
+            }
+        })
+    });
     let busy = computed(move || store.read(|a| a.owner_chart_loading || a.owner_chart_saving));
     let offline = computed(move || store.read(|a| !a.session.connection.state().is_connected()));
     let bazi_cache = stored(None);

@@ -214,9 +214,22 @@ fn ring_card(store: AppStore, row: ReadSignal<FiveRingSlotView>) -> impl IntoEle
 
 pub(crate) fn five_rings_view(store: AppStore) -> AnyElement {
     let focus = signal(None::<String>);
-    let rings = computed(move || {
+    // A route can open before its first reply, with the previous hub's snapshot still present.
+    let snapshot = computed(move || {
         store.read(|app| {
-            app.five_rings
+            if app.session.connection.state().is_connected()
+                && !app.five_rings_loading
+                && app.five_rings_error.is_none()
+            {
+                app.five_rings.clone()
+            } else {
+                None
+            }
+        })
+    });
+    let rings = computed(move || {
+        snapshot.with(|summary| {
+            summary
                 .as_ref()
                 .map(|v| v.rings.clone())
                 .unwrap_or_default()

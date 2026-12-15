@@ -139,14 +139,22 @@ fn chart_view_shows_privacy_badge_bazi_palaces_self_page_and_profile_save() -> R
     app.press("id:self-page-self-reviews-2026-12-md")?;
     app.wait_for("id:self-page-reader")?;
     app.wait_for("id:self-page-reader >> text:2026-12 月度复盘（演示）")?;
-    assert!(app.screen().selected("id:self-page-self-reviews-2026-12-md")?);
+    assert!(
+        app.screen()
+            .selected("id:self-page-self-reviews-2026-12-md")?
+    );
 
     app.press("id:chart-tab-profile")?;
     app.wait_for("id:chart-profile-form")?;
     app.clear("id:chart-input-date")?;
+    assert!(!app.screen().enabled("id:chart-save-profile-btn")?);
+    app.wait_for("text:请填写出生日期和出生时间。")?;
     app.type_text("id:chart-input-date", "1992-06-15")?;
     app.clear("id:chart-input-time")?;
+    assert!(!app.screen().enabled("id:chart-save-profile-btn")?);
     app.type_text("id:chart-input-time", "09:30")?;
+    app.press("id:chart-gender-female")?;
+    assert!(app.screen().selected("id:chart-gender-female")?);
     app.press("id:chart-gender-male")?;
     app.clear("id:chart-input-timezone")?;
     app.type_text("id:chart-input-timezone", "UTC+8")?;
@@ -154,8 +162,9 @@ fn chart_view_shows_privacy_badge_bazi_palaces_self_page_and_profile_save() -> R
     app.type_text("id:chart-input-place", "虚构示例城")?;
     assert!(app.screen().enabled("id:chart-save-profile-btn")?);
     app.press("id:chart-save-profile-btn")?;
-    app.wait_for("id:chart-tab-bazi")?;
-    app.wait_for("text:四柱八字")?;
-    app.wait_for("id:chart-summary")?;
+    app.wait_for("text:公历 1992-06-15 09:30 · 农历 壬申年七月十七 巳时 · 生肖 猴")?;
+    app.wait_for("id:chart-pillar-0")?;
+    assert!(app.screen().selected("id:chart-tab-bazi")?);
+    assert!(!app.screen().matches("id:chart-error")?);
     Ok(())
 }
