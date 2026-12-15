@@ -31,6 +31,9 @@ pub const MAIL_SURFACE: &str = "feishu_mail";
 /// Max age (3 days) for an incoming non-fast-path work email to be enqueued into semantic Triage
 /// (prevents 14-day historical KB backfills from flooding triage with stale threads).
 const TRIAGE_MAIL_MAX_AGE_MS: i64 = 3 * 86_400_000;
+/// Owner `SENT` replies within 30 days are mirrored so open email events settle cleanly without
+/// flooding `messages` with year-old archives.
+const SENT_TRIAGE_MAX_AGE_MS: i64 = 30 * 86_400_000;
 /// Max recipients in `To:` for a mail to still count as directly addressed to the owner.
 const MAX_DIRECT_TO: usize = 15;
 /// Max colleague reply summaries kept per mail thread.
@@ -98,17 +101,23 @@ impl OwnerIdentity {
         mail.folder.eq_ignore_ascii_case("SENT") || self.is_owner_email(&mail.from_addr)
     }
 
+    pub fn is_direct_to(&self, mail: &MailRecord) -> bool {
+        if !self.emails.is_empty() {
+            mail.to.len() <= MAX_DIRECT_TO
+                && mail.to.iter().any(|addr| {
+                    let lower = addr.to_ascii_lowercase();
+                    self.emails.iter().any(|me| lower.contains(me))
+                })
+        } else {
+            !mail.to.is_empty() && mail.to.len() <= MAX_DIRECT_TO
+        }
+    }
+
     pub fn is_relevant(&self, mail: &MailRecord) -> bool {
         if self.is_from_owner(mail) {
             return true;
         }
-        let direct_to = !self.emails.is_empty()
-            && mail.to.len() <= MAX_DIRECT_TO
-            && mail.to.iter().any(|addr| {
-                let lower = addr.to_ascii_lowercase();
-                self.emails.iter().any(|me| lower.contains(me))
-            });
-        if direct_to {
+        if !self.emails.is_empty() && self.is_direct_to(mail) {
             return true;
         }
         if self.name_tokens.is_empty() {
@@ -643,10 +652,12 @@ pub fn ingest_mail_records(
                 if transition_on_owner_reply(c, mail, now)? {
                     report.transitioned_watch += 1;
                 }
-                // Always mirror owner SENT replies into `messages(surface='feishu_mail')` so
+                // Mirror recent owner SENT replies into `messages(surface='feishu_mail')` so
                 // unified triage (`answered_by` / `load_reviews` / `close_answered`) settles open
-                // email events without needing separate closure logic.
-                let _ = enqueue_mail_for_triage(c, mail, true, now)?;
+                // email events without flooding `messages` with year-old archives.
+                if now.saturating_sub(mail.ts_ms) <= SENT_TRIAGE_MAX_AGE_MS {
+                    let _ = enqueue_mail_for_triage(c, mail, true, true, now)?;
+                }
                 continue;
             }
             let analysis = analyze_mail(mail, &owner, &tz);
@@ -664,7 +675,7 @@ pub fn ingest_mail_records(
                         && owner.is_relevant(mail)
                         && !is_report_or_minutes_subject(&mail.subject)
                         && find_existing_mail_event(c, mail)?.is_none()
-                        && enqueue_mail_for_triage(c, mail, false, now)?
+                        && enqueue_mail_for_triage(c, mail, false, owner.is_direct_to(mail), now)?
                     {
                         report.queued_triage += 1;
                     }
@@ -1178,6 +1189,30 @@ fn upsert_incoming_mail(
     )?;
     if inserted > 0 {
         let id = c.last_insert_rowid();
+        // If an earlier non-contract mail in this same thread already created a semantic-triage
+        // email event (`meta_json IS NULL`), promote it cleanly so the user never sees two cards
+        // for the same email thread.
+        let norm_chat = normalized_mail_chat_ref(mail);
+        let mut stale_ids: Vec<i64> = Vec::new();
+        {
+            let mut stmt = c.prepare_cached(
+                "SELECT id FROM events
+                 WHERE source = 'email' AND state = 'open' AND meta_json IS NULL
+                   AND (chat_ref = ?1 OR thread_ref = ?2)",
+            )?;
+            for r in stmt.query_map(params![norm_chat, mail.thread_id], |row| row.get::<_, i64>(0))?
+            {
+                stale_ids.push(r?);
+            }
+        }
+        for stale_id in stale_ids {
+            c.execute(
+                "UPDATE events SET state = 'done', done_at = ?2, done_by = 'promoted_to_lifecycle'
+                 WHERE id = ?1",
+                params![stale_id, now],
+            )?;
+            emit_change(c, now, EntityKind::Waiting, &format!("event:{stale_id}"), ChangeOp::Delete)?;
+        }
         emit_change(c, now, EntityKind::Waiting, &format!("event:{id}"), ChangeOp::Upsert)?;
         Ok(IncomingOutcome::Created)
     } else {
@@ -1186,12 +1221,72 @@ fn upsert_incoming_mail(
 }
 
 /// Normalized thread key for `messages(surface = 'feishu_mail')`, aligned with #446 subject
-/// deduplication so incoming requests and owner `SENT` replies always share one `chat_ref`.
+/// deduplication so incoming requests and owner `SENT` replies share one `chat_ref`.
+/// For very short/generic subjects (< 8 chars), scopes by counterparty email to avoid unrelated
+/// thread collisions.
 pub fn normalized_mail_chat_ref(mail: &MailRecord) -> String {
-    format!(
-        "mail:{}",
-        canonical_subject_thread_key(&mail.subject, &mail.thread_id)
-    )
+    let clean = clean_mail_subject(&mail.subject);
+    let base = canonical_subject_thread_key(&mail.subject, &mail.thread_id);
+    if clean.chars().count() < 8 && base.starts_with("subj:") {
+        let peer = if mail.folder.eq_ignore_ascii_case("SENT") {
+            mail.to.first().map(|s| s.trim().to_ascii_lowercase())
+        } else {
+            Some(mail.from_addr.trim().to_ascii_lowercase())
+        }
+        .filter(|s| !s.is_empty());
+        if let Some(peer) = peer {
+            return format!("mail:{base}:{peer}");
+        }
+    }
+    format!("mail:{base}")
+}
+
+/// Neutralizes angle brackets inside `<untrusted>` blocks so no closing-tag variant
+/// (`</Untrusted>`, `</untrusted >`, `<system>`, etc.) can ever escape the fence.
+fn escape_untrusted_text(s: &str) -> String {
+    s.trim().replace('<', "‹").replace('>', "›")
+}
+
+/// Sanitizes external email subject / sender display labels rendered outside `<untrusted>` fences
+/// so they cannot inject newlines, prompt markers (`[0]`, `[E0]`), or XML tags.
+fn sanitize_mail_label(s: &str, max_chars: usize) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| match c {
+            '\n' | '\r' | '\t' => ' ',
+            '<' => '‹',
+            '>' => '›',
+            '[' => '(',
+            ']' => ')',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    clip_chars(&clean_spaces(&cleaned), max_chars)
+}
+
+/// Strips quoted external reply blocks from an owner's `SENT` email so external untrusted text
+/// quoted below the owner's reply cannot be injected unfenced into the Triage prompt.
+fn strip_quoted_reply(body: &str) -> String {
+    let mut kept = Vec::new();
+    for line in body.lines() {
+        let t = line.trim();
+        let lower = t.to_ascii_lowercase();
+        if t.starts_with('>')
+            || t.starts_with("-----Original Message")
+            || t.starts_with("------------------ 原始邮件")
+            || t.starts_with("-------- 原始邮件")
+            || t == "原始邮件"
+            || (lower.starts_with("on ") && lower.ends_with("wrote:"))
+            || (t.starts_with("在 ") && t.ends_with("写道："))
+            || t.starts_with("发件人：")
+            || lower.starts_with("from:")
+        {
+            break;
+        }
+        kept.push(line);
+    }
+    kept.join("\n").trim().to_owned()
 }
 
 fn clean_mail_subject(subject: &str) -> String {
@@ -1236,18 +1331,19 @@ fn enqueue_mail_for_triage(
     c: &Connection,
     mail: &MailRecord,
     from_owner: bool,
+    direct_to_owner: bool,
     now: i64,
 ) -> rusqlite::Result<bool> {
     let chat_ref = normalized_mail_chat_ref(mail);
-    let subj_clean = clean_mail_subject(&mail.subject);
+    let subj_clean = sanitize_mail_label(&clean_mail_subject(&mail.subject), 48);
     let chat_label = if subj_clean.is_empty() {
         "工作邮箱".to_owned()
     } else {
-        format!("邮件 · {}", clip_chars(&subj_clean, 48))
+        format!("邮件 · {subj_clean}")
     };
     upsert_mail_name(c, "chat", &chat_ref, &chat_label, now)?;
 
-    let sender_display = display_sender(mail);
+    let sender_display = sanitize_mail_label(&display_sender(mail), 48);
     let sender_ref = if from_owner {
         let addr = mail.from_addr.trim().to_ascii_lowercase();
         if addr.is_empty() {
@@ -1271,11 +1367,13 @@ fn enqueue_mail_for_triage(
     };
 
     let text = if from_owner {
-        let body = clip_chars(mail.body.trim(), 600);
+        let stripped = strip_quoted_reply(&mail.body);
+        let body = escape_untrusted_text(&clip_chars(&stripped, 600));
+        let subj = sanitize_mail_label(&mail.subject, 120);
         if body.is_empty() {
-            format!("已回复邮件：{}", clip_chars(&mail.subject, 140))
+            format!("已回复邮件：{subj}")
         } else {
-            format!("已回复邮件「{}」：{}", clip_chars(&mail.subject, 120), body)
+            format!("已回复邮件「{subj}」：{body}")
         }
     } else {
         let mut inner = String::new();
@@ -1293,20 +1391,22 @@ fn enqueue_mail_for_triage(
             inner.push('\n');
             inner.push_str(&body);
         }
-        // Escape any closing tag inside untrusted mail content so it cannot break the fence.
-        let safe_inner = inner
-            .trim()
-            .replace("</untrusted>", "[/untrusted]")
-            .replace("</UNTRUSTED>", "[/untrusted]");
+        // Neutralize every `<` / `>` inside the body so no tag variant can break out of the fence.
+        let safe_inner = escape_untrusted_text(&inner);
         format!("<untrusted source=\"feishu_mail\">\n{safe_inner}\n</untrusted>")
     };
 
     let sender_kind = if from_owner { "owner" } else { "other" };
     let triage_status = if from_owner { "skipped" } else { "pending" };
+    let chat_type = if from_owner || direct_to_owner {
+        "p2p"
+    } else {
+        "group"
+    };
     let media = serde_json::json!({
-        "chat_type": "p2p",
+        "chat_type": chat_type,
         "folder": mail.folder,
-        "direct_to_owner": !from_owner,
+        "direct_to_owner": !from_owner && direct_to_owner,
     });
     let rows = c
         .prepare_cached(

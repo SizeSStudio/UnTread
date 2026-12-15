@@ -13,12 +13,12 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use jiff::Timestamp;
-use jiff::tz::Offset;
+use jiff::tz::{Offset, TimeZone};
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -38,14 +38,20 @@ use crate::store::{ChangeOp, Store, StoreError, WriteTx, now_ms};
 pub const CURSOR_KV_KEY: &str = "feishu.observer.cursor_ms";
 pub const STATUS_KV_KEY: &str = "feishu.observer.status";
 pub const UAT_ALERT_KV_KEY: &str = "feishu.observer.uat_alert_at";
+pub const FAILURE_ALERT_KV_KEY: &str = "feishu.observer.fail_alert_at";
 
 const DEFAULT_INTERVAL: Duration = Duration::from_secs(120);
 const DEFAULT_INITIAL_LOOKBACK: Duration = Duration::from_secs(3600);
 const DEFAULT_OVERLAP: Duration = Duration::from_secs(120);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const END_SLACK_MS: i64 = 60_000;
+/// Cap each search pass to 24h so recovery after a multi-day UAT outage catches up cleanly in
+/// bounded slices without timing out a single giant query.
+const MAX_WINDOW_PER_PASS_MS: i64 = 24 * 3600 * 1000;
+const MAX_PAGES_PER_PASS: usize = 5;
 const MAX_ENRICH_CHATS: usize = 15;
 const UAT_ALERT_COOLDOWN_MS: i64 = 6 * 3600 * 1000;
+const CONSECUTIVE_FAILURE_ALERT_THRESHOLD: u32 = 5;
 const INITIAL_DELAY: Duration = Duration::from_secs(12);
 
 /// Settings for [`FeishuUserObserver`].
@@ -65,8 +71,10 @@ pub struct ObserverConfig {
     pub interval: Duration,
     pub initial_lookback: Duration,
     pub overlap: Duration,
-    /// Local timezone offset in minutes (used for ISO-8601 CLI flags and naive timestamps).
+    /// Fallback fixed timezone offset in minutes when [`Self::tz`] is `None`.
     pub tz_offset_min: i32,
+    /// Dynamic IANA timezone when available (prevents stale offset across DST transitions).
+    pub tz: Option<TimeZone>,
 }
 
 impl Default for ObserverConfig {
@@ -84,7 +92,19 @@ impl Default for ObserverConfig {
             initial_lookback: DEFAULT_INITIAL_LOOKBACK,
             overlap: DEFAULT_OVERLAP,
             tz_offset_min: 8 * 60,
+            tz: None,
         }
+    }
+}
+
+impl ObserverConfig {
+    fn offset_min_at(&self, ts_ms: i64) -> i32 {
+        if let Some(tz) = &self.tz
+            && let Ok(ts) = Timestamp::from_millisecond(ts_ms)
+        {
+            return tz.to_offset(ts).seconds() / 60;
+        }
+        self.tz_offset_min
     }
 }
 
@@ -110,6 +130,7 @@ pub struct ObserverStatus {
     pub inserted: usize,
     pub enriched_chats: usize,
     pub uat_expired: bool,
+    pub consecutive_failures: u32,
     pub error: Option<String>,
 }
 
@@ -194,6 +215,8 @@ pub struct FeishuUserObserver {
     runner: Arc<dyn LarkCliRunner>,
     redactor: Redactor,
     in_flight: Arc<AtomicBool>,
+    /// Owner `open_id` resolved from `lark-cli auth status --json` (may differ from bot app's `ou_`).
+    cli_owner_open_id: Mutex<Option<String>>,
 }
 
 impl FeishuUserObserver {
@@ -220,7 +243,53 @@ impl FeishuUserObserver {
             runner,
             redactor,
             in_flight: Arc::new(AtomicBool::new(false)),
+            cli_owner_open_id: Mutex::new(None),
         }
+    }
+
+    /// Resolves the CLI app's user `openId` via `lark-cli auth status --json` so owner messages
+    /// are still recognized as `"owner"` even when `lark-cli` uses a different Feishu app from the bot.
+    async fn owner_open_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        if let Some(id) = self
+            .cfg
+            .owner_open_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            ids.push(id.to_owned());
+        }
+        let cached = self
+            .cli_owner_open_id
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(id) = cached {
+            if !ids.iter().any(|x| x == &id) {
+                ids.push(id);
+            }
+            return ids;
+        }
+        let args = vec![
+            "auth".to_owned(),
+            "status".to_owned(),
+            "--json".to_owned(),
+        ];
+        if let Ok(out) = self
+            .runner
+            .run(&self.cfg.bin, &self.cfg.home, args, Duration::from_secs(5))
+            .await
+            && let Some(id) = parse_auth_status_open_id(&out)
+        {
+            if let Ok(mut g) = self.cli_owner_open_id.lock() {
+                *g = Some(id.clone());
+            }
+            if !ids.iter().any(|x| x == &id) {
+                ids.push(id);
+            }
+        }
+        ids
     }
 
     /// Runs one single-flight incremental poll pass.
@@ -244,59 +313,91 @@ impl FeishuUserObserver {
         }
         let _guard = FlightGuard(Arc::clone(&self.in_flight));
 
+        let owner_ids = self.owner_open_ids().await;
         let cursor_ms = self
             .read_cursor()
             .await
             .unwrap_or_else(|| now.saturating_sub(self.cfg.initial_lookback.as_millis() as i64));
         let overlap_ms = self.cfg.overlap.as_millis() as i64;
         let window_start = cursor_ms.saturating_sub(overlap_ms).max(0);
-        let window_end = now.saturating_add(END_SLACK_MS);
+        // Bounded slice per pass so a multi-day outage recovers smoothly without timing out.
+        let effective_end = cursor_ms.saturating_add(MAX_WINDOW_PER_PASS_MS).min(now);
+        let window_end = effective_end.saturating_add(END_SLACK_MS);
 
-        let start_iso = format_iso_offset(window_start, self.cfg.tz_offset_min);
-        let end_iso = format_iso_offset(window_end, self.cfg.tz_offset_min);
+        let start_tz = self.cfg.offset_min_at(window_start);
+        let end_tz = self.cfg.offset_min_at(window_end);
+        let start_iso = format_iso_offset(window_start, start_tz);
+        let end_iso = format_iso_offset(window_end, end_tz);
 
-        let search_args = vec![
-            "im".to_owned(),
-            "+messages-search".to_owned(),
-            "--as".to_owned(),
-            "user".to_owned(),
-            "--query".to_owned(),
-            String::new(),
-            "--start".to_owned(),
-            start_iso.clone(),
-            "--end".to_owned(),
-            end_iso.clone(),
-            "--no-reactions".to_owned(),
-            "--page-size".to_owned(),
-            "50".to_owned(),
-            "--page-all".to_owned(),
-            "--page-limit".to_owned(),
-            "10".to_owned(),
-            "--format".to_owned(),
-            "json".to_owned(),
-        ];
-
-        let raw_stdout = match self
-            .runner
-            .run(&self.cfg.bin, &self.cfg.home, search_args, self.cfg.timeout)
-            .await
-        {
-            Ok(out) => out,
-            Err(err) => {
-                return self.record_failure(now, err).await;
+        // Explicitly paginate with `page_token` + `has_more` so truncated passes never silently
+        // jump the cursor past unread messages.
+        let mut messages: Vec<CliMessage> = Vec::new();
+        let mut page_token: Option<String> = None;
+        let mut truncated = false;
+        for page_idx in 0..MAX_PAGES_PER_PASS {
+            let mut search_args = vec![
+                "im".to_owned(),
+                "+messages-search".to_owned(),
+                "--as".to_owned(),
+                "user".to_owned(),
+                "--query".to_owned(),
+                String::new(),
+                "--exclude-sender-type".to_owned(),
+                "bot".to_owned(),
+                "--start".to_owned(),
+                start_iso.clone(),
+                "--end".to_owned(),
+                end_iso.clone(),
+                "--no-reactions".to_owned(),
+                "--page-size".to_owned(),
+                "50".to_owned(),
+                "--format".to_owned(),
+                "json".to_owned(),
+            ];
+            if let Some(tok) = &page_token {
+                search_args.push("--page-token".to_owned());
+                search_args.push(tok.clone());
             }
-        };
-
-        let mut messages = match parse_cli_messages(&raw_stdout, self.cfg.tz_offset_min, None) {
-            Ok(m) => m,
-            Err(err) => {
-                return self.record_failure(now, err).await;
+            let raw_stdout = match self
+                .runner
+                .run(&self.cfg.bin, &self.cfg.home, search_args, self.cfg.timeout)
+                .await
+            {
+                Ok(out) => out,
+                Err(err) => {
+                    return self.record_failure(now, err).await;
+                }
+            };
+            let page = match parse_cli_page(&raw_stdout, end_tz, None) {
+                Ok(p) => p,
+                Err(err) => {
+                    return self.record_failure(now, err).await;
+                }
+            };
+            messages.extend(page.messages);
+            if page.has_more
+                && let Some(next) = page.page_token.filter(|s| !s.is_empty())
+            {
+                if page_idx + 1 == MAX_PAGES_PER_PASS {
+                    truncated = true;
+                    break;
+                }
+                page_token = Some(next);
+            } else {
+                break;
             }
-        };
+        }
+        if truncated {
+            warn!(
+                fetched = messages.len(),
+                pages = MAX_PAGES_PER_PASS,
+                "feishu user observer search page limit reached; holding cursor to avoid drops"
+            );
+        }
 
         let fetched = messages.len();
 
-        // Detect any p2p chat where an app/bot spoke in this batch (owner↔bot DM loopback guard).
+        // Detect any p2p chat where an app/bot spoke or that belongs to bot ingest (owner↔bot DM loopback guard).
         let mut bot_p2p_chats: HashSet<String> = HashSet::new();
         if let Some(dm) = self
             .cfg
@@ -308,23 +409,36 @@ impl FeishuUserObserver {
             bot_p2p_chats.insert(dm.to_owned());
         }
         for m in &messages {
-            if m.chat_type.as_deref() == Some("p2p") && m.sender_type == "app" {
+            if m.chat_type.as_deref() == Some("p2p") && is_bot_sender_type(&m.sender_type) {
                 bot_p2p_chats.insert(m.chat_id.clone());
             }
         }
-        // Also query previously known bot-p2p chats and already-stored message IDs from `ut.db`.
+        // Query previously known bot-p2p chats, known human-partner p2p chats, and existing IDs.
+        // Never swallow store errors here — a failed read must fail the pass rather than emptying guards.
         let candidate_ids: Vec<String> = messages.iter().map(|m| m.message_id.clone()).collect();
-        let (db_bot_p2p, existing_ids) = self
+        let (db_bot_p2p, db_human_p2p, existing_ids) = match self
             .store
             .read(move |c| {
                 let mut bot_chats = HashSet::new();
                 let mut stmt = c.prepare(
                     "SELECT DISTINCT chat_ref FROM messages
-                     WHERE surface = 'feishu' AND sender_kind = 'bot'
-                       AND json_extract(media_json, '$.chat_type') = 'p2p'",
+                     WHERE surface = 'feishu'
+                       AND json_extract(media_json, '$.chat_type') = 'p2p'
+                       AND (sender_kind = 'bot'
+                            OR COALESCE(json_extract(media_json, '$.via'), '') <> 'user_observer')",
                 )?;
                 for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
                     bot_chats.insert(row?);
+                }
+                let mut human_p2p = HashSet::new();
+                let mut hstmt = c.prepare(
+                    "SELECT DISTINCT chat_ref FROM messages
+                     WHERE surface = 'feishu'
+                       AND json_extract(media_json, '$.chat_type') = 'p2p'
+                       AND sender_kind IN ('known', 'other')",
+                )?;
+                for row in hstmt.query_map([], |r| r.get::<_, String>(0))? {
+                    human_p2p.insert(row?);
                 }
                 let mut have = HashSet::new();
                 let mut chk = c.prepare_cached(
@@ -335,18 +449,40 @@ impl FeishuUserObserver {
                         have.insert(id.clone());
                     }
                 }
-                Ok::<_, StoreError>((bot_chats, have))
+                Ok::<_, StoreError>((bot_chats, human_p2p, have))
             })
             .await
-            .unwrap_or_default();
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return self
+                    .record_failure(now, format!("store read guard: {e}"))
+                    .await;
+            }
+        };
         bot_p2p_chats.extend(db_bot_p2p);
+
+        let mut known_human_p2p = db_human_p2p;
+        for m in &messages {
+            if m.chat_type.as_deref() == Some("p2p")
+                && !is_bot_sender_type(&m.sender_type)
+                && !is_owner_sender(&owner_ids, m.sender_id.as_deref())
+            {
+                known_human_p2p.insert(m.chat_id.clone());
+            }
+        }
+        let has_explicit_owner_dm = self
+            .cfg
+            .owner_dm_chat
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
 
         // Filter messages according to D11 privacy/loopback rules and user toggles.
         messages.retain(|m| {
             if m.deleted || m.message_id.is_empty() || m.chat_id.is_empty() {
                 return false;
             }
-            if m.sender_type == "app" {
+            if is_bot_sender_type(&m.sender_type) {
                 return false;
             }
             if self.is_muted(&m.chat_id, m.chat_name.as_deref()) {
@@ -357,21 +493,49 @@ impl FeishuUserObserver {
             }
             let is_p2p = m.chat_type.as_deref() == Some("p2p");
             if is_p2p {
+                // Without an explicit `owner_dm_chat`, skip owner-only p2p chats with no known
+                // human partner so a brand-new owner↔bot DM is never intercepted before bot ingest.
+                if !has_explicit_owner_dm
+                    && is_owner_sender(&owner_ids, m.sender_id.as_deref())
+                    && !known_human_p2p.contains(&m.chat_id)
+                {
+                    return false;
+                }
                 self.cfg.observe_dm
             } else {
                 self.cfg.observe_groups
             }
         });
 
-        // Identify newly seen group chats that benefit from `+chat-messages-list` enrichment
-        // (fills `mentions`, `parent_id`, `root_id`, `thread_id`, and richer sender metadata).
+        // Identify newly seen group chats (and p2p chats with same-minute owner+other collisions)
+        // that benefit from `+chat-messages-list --order asc` enrichment.
+        let mut same_minute_p2p: HashSet<String> = HashSet::new();
+        {
+            let mut by_chat_min: HashMap<(&str, i64), (bool, bool)> = HashMap::new();
+            for m in &messages {
+                if m.chat_type.as_deref() == Some("p2p") && m.ts_ms % 60_000 == 0 {
+                    let e = by_chat_min
+                        .entry((m.chat_id.as_str(), m.ts_ms))
+                        .or_insert((false, false));
+                    if is_owner_sender(&owner_ids, m.sender_id.as_deref()) {
+                        e.0 = true;
+                    } else {
+                        e.1 = true;
+                    }
+                }
+            }
+            for ((cid, _), (has_owner, has_other)) in by_chat_min {
+                if has_owner && has_other {
+                    same_minute_p2p.insert(cid.to_owned());
+                }
+            }
+        }
         let mut chats_to_enrich: Vec<String> = Vec::new();
         let mut seen_enrich = HashSet::new();
         for m in &messages {
-            if !existing_ids.contains(&m.message_id)
-                && m.chat_type.as_deref() != Some("p2p")
-                && seen_enrich.insert(m.chat_id.clone())
-            {
+            let needs_enrich = !existing_ids.contains(&m.message_id)
+                && (m.chat_type.as_deref() != Some("p2p") || same_minute_p2p.contains(&m.chat_id));
+            if needs_enrich && seen_enrich.insert(m.chat_id.clone()) {
                 chats_to_enrich.push(m.chat_id.clone());
                 if chats_to_enrich.len() >= MAX_ENRICH_CHATS {
                     break;
@@ -380,6 +544,7 @@ impl FeishuUserObserver {
         }
 
         let mut enriched_map: HashMap<String, CliMessage> = HashMap::new();
+        let mut enriched_order: HashMap<String, usize> = HashMap::new();
         let mut enriched_chats = 0usize;
         for cid in &chats_to_enrich {
             let list_args = vec![
@@ -393,6 +558,8 @@ impl FeishuUserObserver {
                 start_iso.clone(),
                 "--end".to_owned(),
                 end_iso.clone(),
+                "--order".to_owned(),
+                "asc".to_owned(),
                 "--no-reactions".to_owned(),
                 "--page-size".to_owned(),
                 "50".to_owned(),
@@ -405,9 +572,10 @@ impl FeishuUserObserver {
                 .await
             {
                 Ok(out) => {
-                    if let Ok(list) = parse_cli_messages(&out, self.cfg.tz_offset_min, Some(cid)) {
+                    if let Ok(page) = parse_cli_page(&out, end_tz, Some(cid)) {
                         enriched_chats += 1;
-                        for item in list {
+                        for (idx, item) in page.messages.into_iter().enumerate() {
+                            enriched_order.insert(item.message_id.clone(), idx);
                             enriched_map.insert(item.message_id.clone(), item);
                         }
                     }
@@ -426,12 +594,29 @@ impl FeishuUserObserver {
                 merge_enrichment(m, rich);
             }
         }
-        // Sort oldest-first so reply chains and owner-reply ordering stay deterministic.
-        messages.sort_by_key(|m| (m.ts_ms, m.message_id.clone()));
+        // Sort oldest-first (respecting ascending order from `+chat-messages-list` on equal timestamps).
+        messages.sort_by_key(|m| {
+            (
+                m.ts_ms,
+                enriched_order
+                    .get(&m.message_id)
+                    .copied()
+                    .unwrap_or(usize::MAX),
+                m.message_id.clone(),
+            )
+        });
+        // Preserve strictly-increasing ms when minute-precision CLI timestamps collapse a
+        // colleague ask and the owner's subsequent reply into the same minute.
+        adjust_same_minute_owner_replies(&mut messages, &owner_ids, &enriched_order);
 
-        let max_seen_ts = messages.iter().map(|m| m.ts_ms).max().unwrap_or(now);
-        let next_cursor = max_seen_ts.max(cursor_ms).min(now);
-        let owner_open_id = self.cfg.owner_open_id.clone();
+        let max_seen_ts = messages.iter().map(|m| m.ts_ms).max().unwrap_or(effective_end);
+        let next_cursor = if truncated {
+            // Never jump past unread pages when search results were truncated.
+            cursor_ms
+        } else {
+            max_seen_ts.max(effective_end).max(cursor_ms).min(now)
+        };
+        let owner_ids_tx = owner_ids.clone();
 
         let write_res = self
             .store
@@ -440,7 +625,7 @@ impl FeishuUserObserver {
                 let mut owner_inserted = 0usize;
                 for m in &messages {
                     let (did_insert, is_owner) =
-                        store_observed_message(tx, owner_open_id.as_deref(), m, now)?;
+                        store_observed_message(tx, &owner_ids_tx, m, now)?;
                     if did_insert {
                         inserted += 1;
                         if is_owner {
@@ -457,6 +642,7 @@ impl FeishuUserObserver {
                     inserted,
                     enriched_chats,
                     uat_expired: false,
+                    consecutive_failures: 0,
                     error: None,
                 };
                 if let Ok(json) = serde_json::to_string(&status) {
@@ -556,18 +742,25 @@ impl FeishuUserObserver {
             "feishu user observer pass failed"
         );
         let err_clone = clean.clone();
-        let should_alert = self
+        let alert_kind = self
             .store
             .write(move |tx| {
-                let prev_ok: Option<i64> = tx
+                let prev_val: Option<Value> = tx
                     .query_row(
                         "SELECT value_json FROM kv WHERE key = ?1",
                         [STATUS_KV_KEY],
                         |r| r.get::<_, String>(0),
                     )
                     .optional()?
-                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+                let prev_ok = prev_val
+                    .as_ref()
                     .and_then(|v| v.get("last_ok_at").and_then(Value::as_i64));
+                let prev_fails = prev_val
+                    .as_ref()
+                    .and_then(|v| v.get("consecutive_failures").and_then(Value::as_u64))
+                    .unwrap_or(0) as u32;
+                let consecutive_failures = prev_fails.saturating_add(1);
                 let status = ObserverStatus {
                     ok: false,
                     last_run_at: now,
@@ -576,33 +769,53 @@ impl FeishuUserObserver {
                     inserted: 0,
                     enriched_chats: 0,
                     uat_expired,
+                    consecutive_failures,
                     error: Some(err_clone),
                 };
                 if let Ok(json) = serde_json::to_string(&status) {
                     save_kv(tx, STATUS_KV_KEY, &json, now)?;
                 }
-                if !uat_expired {
-                    return Ok::<_, StoreError>(false);
-                }
+                let kv_key = if uat_expired {
+                    UAT_ALERT_KV_KEY
+                } else if consecutive_failures >= CONSECUTIVE_FAILURE_ALERT_THRESHOLD {
+                    FAILURE_ALERT_KV_KEY
+                } else {
+                    return Ok::<_, StoreError>(None);
+                };
                 let last_alert: Option<i64> = tx
-                    .query_row(
-                        "SELECT value_json FROM kv WHERE key = ?1",
-                        [UAT_ALERT_KV_KEY],
-                        |r| r.get::<_, String>(0),
-                    )
+                    .query_row("SELECT value_json FROM kv WHERE key = ?1", [kv_key], |r| {
+                        r.get::<_, String>(0)
+                    })
                     .optional()?
                     .and_then(|s| s.trim().parse::<i64>().ok());
                 let due = last_alert.is_none_or(|t| now.saturating_sub(t) >= UAT_ALERT_COOLDOWN_MS);
                 if due {
-                    save_kv(tx, UAT_ALERT_KV_KEY, &now.to_string(), now)?;
+                    save_kv(tx, kv_key, &now.to_string(), now)?;
+                    Ok(Some((uat_expired, consecutive_failures)))
+                } else {
+                    Ok(None)
                 }
-                Ok(due)
             })
             .await
-            .unwrap_or(false);
+            .ok()
+            .flatten();
 
-        if should_alert && let Some(lanes) = &self.lanes {
-            let notice = "【飞书本人观察者登录已失效】`lark-cli` 用户授权（UAT）已过期或未登录，观察群与 1v1 飞书私聊的增量同步已暂停。请在本机终端重新执行 `lark-cli auth login` 续期，主流程和机器人长连接不受影响。".to_owned();
+        if let Some((is_uat, fails)) = alert_kind
+            && let Some(lanes) = &self.lanes
+        {
+            let (node_item, notice) = if is_uat {
+                (
+                    format!("feishu-observer-uat:{now}"),
+                    "【飞书本人观察者登录已失效】`lark-cli` 用户授权（UAT）已过期或未登录，观察群与 1v1 飞书私聊的增量同步已暂停。请在本机终端重新执行 `lark-cli auth login` 续期，主流程和机器人长连接不受影响。".to_owned(),
+                )
+            } else {
+                (
+                    format!("feishu-observer-fail:{now}"),
+                    format!(
+                        "【飞书本人观察者连续 {fails} 次同步失败】最近错误：{clean}。观察群与 1v1 私聊增量同步暂未推进，请检查 `lark-cli` 网络或授权状态。"
+                    ),
+                )
+            };
             let _ = lanes
                 .store()
                 .write(move |tx| {
@@ -612,12 +825,7 @@ impl FeishuUserObserver {
                     tx.execute(
                         "INSERT INTO run_items(lane, run_id, node_item, kind, status, ts, ended_at, text)
                          VALUES (?1, NULL, ?2, 'notice', 'done', ?3, ?3, ?4)",
-                        params![
-                            MAIN_LANE,
-                            format!("feishu-observer-uat:{now}"),
-                            ts,
-                            notice
-                        ],
+                        params![MAIN_LANE, node_item, ts, notice],
                     )?;
                     tx.execute(
                         "UPDATE lanes SET last_item_at = MAX(COALESCE(last_item_at, 0), ?2) WHERE id = ?1",
@@ -669,9 +877,58 @@ fn upsert_name(
     Ok(())
 }
 
+fn is_bot_sender_type(sender_type: &str) -> bool {
+    matches!(sender_type.trim().to_ascii_lowercase().as_str(), "app" | "bot")
+}
+
+fn is_owner_sender(owner_ids: &[String], sender_id: Option<&str>) -> bool {
+    let Some(sid) = sender_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    owner_ids.iter().any(|o| o == sid)
+}
+
+fn parse_auth_status_open_id(stdout: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(stdout.trim()).ok()?;
+    let user = v.get("identities")?.get("user")?;
+    if user.get("available").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    str_at(user, "openId")
+        .or_else(|| str_at(user, "open_id"))
+        .filter(|s| !s.is_empty())
+}
+
+fn adjust_same_minute_owner_replies(
+    messages: &mut [CliMessage],
+    owner_ids: &[String],
+    enriched_order: &HashMap<String, usize>,
+) {
+    let mut latest_other_by_chat: HashMap<String, (i64, Option<usize>)> = HashMap::new();
+    for m in messages.iter_mut() {
+        let ord = enriched_order.get(&m.message_id).copied();
+        if is_owner_sender(owner_ids, m.sender_id.as_deref()) {
+            if let Some(&(other_ts, other_ord)) = latest_other_by_chat.get(&m.chat_id)
+                && m.ts_ms == other_ts
+                && m.ts_ms % 60_000 == 0
+            {
+                let after = match (other_ord, ord) {
+                    (Some(a), Some(b)) => b > a,
+                    _ => true,
+                };
+                if after {
+                    m.ts_ms = m.ts_ms.saturating_add(1);
+                }
+            }
+        } else {
+            latest_other_by_chat.insert(m.chat_id.clone(), (m.ts_ms, ord));
+        }
+    }
+}
+
 fn store_observed_message(
     tx: &WriteTx<'_>,
-    owner_open_id: Option<&str>,
+    owner_open_ids: &[String],
     m: &CliMessage,
     now: i64,
 ) -> Result<(bool, bool), StoreError> {
@@ -700,7 +957,7 @@ fn store_observed_message(
         .sender_id
         .clone()
         .unwrap_or_else(|| "unknown".to_owned());
-    let is_owner = owner_open_id.is_some_and(|o| o == sender_ref);
+    let is_owner = is_owner_sender(owner_open_ids, Some(sender_ref.as_str()));
     let sender_kind = if is_owner {
         "owner"
     } else {
@@ -871,11 +1128,17 @@ fn extract_attr(attrs: &str, name: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_owned())
 }
 
-fn parse_cli_messages(
+struct CliPage {
+    messages: Vec<CliMessage>,
+    has_more: bool,
+    page_token: Option<String>,
+}
+
+fn parse_cli_page(
     stdout: &str,
     tz_offset_min: i32,
     fallback_chat_id: Option<&str>,
-) -> Result<Vec<CliMessage>, String> {
+) -> Result<CliPage, String> {
     let v: Value = serde_json::from_str(stdout.trim())
         .map_err(|e| format!("lark-cli JSON parse error: {e}"))?;
     if v.get("ok").and_then(Value::as_bool) == Some(false) {
@@ -890,8 +1153,17 @@ fn parse_cli_messages(
             .unwrap_or_else(|| "ok=false".to_owned());
         return Err(msg);
     }
-    let list = v
-        .get("data")
+    let data = v.get("data");
+    let has_more = data
+        .and_then(|d| d.get("has_more"))
+        .or_else(|| v.get("has_more"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let page_token = data
+        .and_then(|d| str_at(d, "page_token"))
+        .or_else(|| str_at(&v, "page_token"))
+        .filter(|s| !s.is_empty());
+    let list = data
         .and_then(|d| d.get("messages").or_else(|| d.get("items")))
         .or_else(|| v.get("messages"))
         .and_then(Value::as_array)
@@ -928,7 +1200,11 @@ fn parse_cli_messages(
                     .or_else(|| t.as_i64().map(|n| n.to_string()))
             })
             .unwrap_or_default();
-        let ts_ms = parse_cli_ts(&raw_ts, tz_offset_min).unwrap_or_else(now_ms);
+        // Never forge `now_ms()` for missing/unparseable timestamps: skip the malformed row.
+        let Some(ts_ms) = parse_cli_ts(&raw_ts, tz_offset_min) else {
+            debug!(msg_id = %message_id, "feishu observer skipping row with unparseable create_time");
+            continue;
+        };
         let msg_type = str_at(item, "msg_type")
             .or_else(|| str_at(item, "message_type"))
             .unwrap_or_else(|| "text".to_owned());
@@ -955,7 +1231,11 @@ fn parse_cli_messages(
             deleted: item.get("deleted").and_then(Value::as_bool).unwrap_or(false),
         });
     }
-    Ok(out)
+    Ok(CliPage {
+        messages: out,
+        has_more,
+        page_token,
+    })
 }
 
 fn parse_cli_mentions(raw: Option<&Value>) -> Vec<Mention> {
@@ -1045,7 +1325,9 @@ fn looks_like_uat_expired(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     [
         "user_access_token",
-        "uat",
+        "uat expired",
+        "uat invalid",
+        "uat_expired",
         "token expired",
         "token invalid",
         "not logged in",
@@ -1054,7 +1336,7 @@ fn looks_like_uat_expired(err: &str) -> bool {
         "99991668",
         "99991677",
         "99991663",
-        "access_token",
+        "20005",
     ]
     .iter()
     .any(|k| lower.contains(k))
@@ -1076,6 +1358,7 @@ mod tests {
 
     struct MockCli {
         calls: Mutex<Vec<Vec<String>>>,
+        auth_reply: Mutex<Result<String, String>>,
         search_reply: Mutex<Result<String, String>>,
         chat_replies: Mutex<HashMap<String, Result<String, String>>>,
     }
@@ -1084,9 +1367,14 @@ mod tests {
         fn ok(search_json: &str) -> Arc<Self> {
             Arc::new(Self {
                 calls: Mutex::new(Vec::new()),
+                auth_reply: Mutex::new(Ok("{}".to_owned())),
                 search_reply: Mutex::new(Ok(search_json.to_owned())),
                 chat_replies: Mutex::new(HashMap::new()),
             })
+        }
+
+        fn with_auth(self: &Arc<Self>, json: &str) {
+            *self.auth_reply.lock().unwrap() = Ok(json.to_owned());
         }
 
         fn with_chat(self: &Arc<Self>, chat_id: &str, json: &str) {
@@ -1110,7 +1398,9 @@ mod tests {
             _timeout: Duration,
         ) -> BoxFut<'a, Result<String, String>> {
             self.calls.lock().unwrap().push(args.clone());
-            let res = if args.iter().any(|a| a == "+chat-messages-list") {
+            let res = if args.first().map(String::as_str) == Some("auth") {
+                self.auth_reply.lock().unwrap().clone()
+            } else if args.iter().any(|a| a == "+chat-messages-list") {
                 let cid = args
                     .windows(2)
                     .find(|w| w[0] == "--chat-id")
@@ -1374,5 +1664,111 @@ mod tests {
         assert_eq!(mentions.len(), 2);
         assert_eq!(mentions[0].open_id.as_deref(), Some("ou_12345"));
         assert_eq!(mentions[1].key, MENTION_ALL);
+        assert!(!looks_like_uat_expired("failed to evaluate expression"));
+        assert!(looks_like_uat_expired("user_access_token expired (99991668)"));
+    }
+
+    #[tokio::test]
+    async fn real_cli_shape_resolves_cli_open_id_excludes_bot_type_and_handles_same_minute_reply() {
+        let (_dir, store) = test_store();
+        let now = parse_ts("2026-12-15T14:35:00+08:00").unwrap();
+        let search_json = json!({
+            "ok": true,
+            "identity": "user",
+            "data": {
+                "has_more": false,
+                "page_token": "",
+                "total": 4,
+                "messages": [
+                    {
+                        "message_id": "om_real_ask_1",
+                        "chat_id": "oc_real_dm_1",
+                        "chat_name": "Riley Chen",
+                        "chat_type": "p2p",
+                        "msg_type": "text",
+                        "create_time": "2026-12-15 14:30",
+                        "content": "Can you approve the doc today?",
+                        "sender": { "id": "ou_riley", "name": "Riley Chen", "sender_type": "user" }
+                    },
+                    {
+                        "message_id": "om_real_owner_reply",
+                        "chat_id": "oc_real_dm_1",
+                        "chat_name": "Riley Chen",
+                        "chat_type": "p2p",
+                        "msg_type": "text",
+                        "create_time": "2026-12-15 14:30",
+                        "content": "Approved and left notes.",
+                        "sender": { "id": "ou_cli_app_owner", "name": "Owner", "sender_type": "user" }
+                    },
+                    {
+                        "message_id": "om_bot_type_msg",
+                        "chat_id": "oc_some_bot_dm",
+                        "chat_type": "p2p",
+                        "msg_type": "text",
+                        "create_time": "2026-12-15 14:31",
+                        "content": "automated bot ping",
+                        "sender": { "id": "cli_bot_1", "sender_type": "bot" }
+                    },
+                    {
+                        "message_id": "om_bad_ts_row",
+                        "chat_id": "oc_real_dm_1",
+                        "chat_type": "p2p",
+                        "msg_type": "text",
+                        "create_time": "not-a-timestamp",
+                        "content": "corrupt row",
+                        "sender": { "id": "ou_riley", "sender_type": "user" }
+                    }
+                ]
+            }
+        });
+        let auth_json = json!({
+            "identities": {
+                "user": {
+                    "available": true,
+                    "openId": "ou_cli_app_owner",
+                    "tokenStatus": "valid"
+                }
+            }
+        });
+        let mock = MockCli::ok(&search_json.to_string());
+        mock.with_auth(&auth_json.to_string());
+        // Configured `owner_open_id` belongs to a DIFFERENT Feishu app than `lark-cli`.
+        let cfg = ObserverConfig {
+            owner_open_id: Some("ou_bot_app_owner".into()),
+            ..ObserverConfig::default()
+        };
+        let observer = FeishuUserObserver::with_runner(
+            store.clone(),
+            None,
+            cfg,
+            mock,
+            Redactor::new(Vec::<String>::new()),
+        );
+        let rep = observer.run_once_at(now).await;
+        assert_eq!(rep.inserted, 2, "bot row and bad-timestamp row must be skipped");
+        assert_eq!(rep.owner_inserted, 1, "CLI app openId must be recognized as owner");
+
+        let (ask_ts, reply_ts, reply_kind, reply_status): (i64, i64, String, String) = store
+            .read(|c| {
+                let ask_ts: i64 = c.query_row(
+                    "SELECT ts FROM messages WHERE msg_ref = 'om_real_ask_1'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let (reply_ts, reply_kind, reply_status): (i64, String, String) = c.query_row(
+                    "SELECT ts, sender_kind, triage_status FROM messages WHERE msg_ref = 'om_real_owner_reply'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                Ok::<_, StoreError>((ask_ts, reply_ts, reply_kind, reply_status))
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply_kind, "owner");
+        assert_eq!(reply_status, "skipped");
+        assert!(
+            reply_ts > ask_ts,
+            "same-minute owner reply ({reply_ts}) must sort strictly after colleague ask ({ask_ts})"
+        );
     }
 }

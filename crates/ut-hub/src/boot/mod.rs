@@ -333,7 +333,7 @@ impl Boot {
             }
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let observer_on = if let Some(obs_cfg) = settings.feishu_observer(&clock) {
+        let observer_on = if let Some(obs_cfg) = settings.feishu_observer(&clock, feishu.is_ok()) {
             let observer = Arc::new(crate::feishu::observer::FeishuUserObserver::new(
                 deps.store.clone(),
                 Some(deps.lanes.clone()),
