@@ -6,13 +6,14 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
-use ut_protocol::api::types::DeviceId;
+use ut_protocol::api::types::{DeviceId, ProjectId};
 use ut_protocol::api::views::NodeView;
 use ut_protocol::api::views::{
     ApprovalStatus, ApprovalsPage, BrowserMcpStatusView, ExternalSourceStatusView, FiveRingSlotView,
     FiveRingsView, HubDiagnosticsView, OutboxPage, OwnerChartView, ProjectEventsReply,
-    ProjectsPage, ReviewsPage, RingHighlightView, SelfPageContentView, SelfPageSummaryView,
-    SourcesStatusReply, TasksPage, ThreadsPage, TodayBriefingReply,
+    ProjectViewContentView, ProjectViewHealthView, ProjectsPage, ReviewsPage, RingHighlightView,
+    SelfPageContentView, SelfPageSummaryView, SourcesStatusReply, TasksPage, ThreadsPage,
+    TodayBriefingReply,
 };
 use ut_protocol::api::{ApiError, Bootstrap, ErrorCode, ItemsPage, Query, QueryResult, Reply};
 
@@ -152,6 +153,12 @@ pub(crate) async fn query(api: &Api, q: Query) -> Reply {
                 "hub home directory is not configured for hub settings",
             )),
         };
+    }
+    if let Query::ProjectViewContent { project, view_id } = q {
+        return project_view_content_reply(api, &project, &view_id).await;
+    }
+    if let Query::ProjectViewHealth { project, view_id } = q {
+        return project_view_health_reply(api, &project, &view_id).await;
     }
     let roles = api.roles().current();
     let nodes = api.nodes().clone();
@@ -906,13 +913,230 @@ fn run(
         | Query::OwnerSelfPage { .. }
         | Query::FiveRingsSummary
         | Query::BrowserMcpStatus
-        | Query::HubSettings => {
+        | Query::HubSettings
+        | Query::ProjectViewContent { .. }
+        | Query::ProjectViewHealth { .. } => {
             return Err(QErr::Api(Box::new(api_error(
                 ErrorCode::BadRequest,
                 "unexpected",
             ))));
         }
     })
+}
+
+const MAX_PROJECT_VIEW_HTML_BYTES: u64 = 10 * 1024 * 1024;
+const PROJECT_VIEW_HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn project_view_content_reply(api: &Api, project: &ProjectId, view_id: &str) -> Reply {
+    let pid = project.0.clone();
+    let vid = view_id.to_owned();
+    let loaded = api
+        .store()
+        .read(move |c| -> Result<Option<(String, Option<String>)>, StoreError> {
+            c.prepare_cached(
+                "SELECT root_path, config_json FROM projects WHERE id = ?1 AND archived_at IS NULL",
+            )?
+            .query_row([&pid], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .map_err(StoreError::from)
+        })
+        .await;
+    let (root_path, config_json) = match loaded {
+        Ok(Some(v)) => v,
+        Ok(None) => return Reply::Error(not_found("project")),
+        Err(e) => return Reply::Error(internal(e)),
+    };
+    let Some(file) = config_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<ut_protocol::api::project::ProjectFile>(s).ok())
+    else {
+        return Reply::Error(not_found("project view"));
+    };
+    let Some((title, rel_path)) = file.views.iter().find_map(|v| match v {
+        ut_protocol::api::project::ProjectViewSpec::HtmlFile {
+            id, title, path, ..
+        } if id == &vid => Some((title.clone(), path.clone())),
+        _ => None,
+    }) else {
+        return Reply::Error(not_found("html_file project view"));
+    };
+    if let Err(reason) = crate::config::project::validate_html_view_path(&rel_path) {
+        return Reply::Error(api_error(ErrorCode::Forbidden, reason));
+    }
+
+    let project_id = project.clone();
+    let view_id_owned = vid.clone();
+    let task = tokio::task::spawn_blocking(move || -> Result<ProjectViewContentView, Box<ApiError>> {
+        let root = std::fs::canonicalize(&root_path).map_err(|_| {
+            Box::new(api_error(
+                ErrorCode::NotFound,
+                "项目根目录在当前主端主机上不可访问",
+            ))
+        })?;
+        let candidate = root.join(rel_path.trim());
+        let canonical = std::fs::canonicalize(&candidate).map_err(|_| {
+            Box::new(api_error(
+                ErrorCode::NotFound,
+                format!("视图文件尚未生成或不存在：{rel_path}"),
+            ))
+        })?;
+        if !canonical.starts_with(&root) {
+            return Err(Box::new(api_error(
+                ErrorCode::Forbidden,
+                "视图文件超出项目根目录边界（已拦截符号链接逃逸）",
+            )));
+        }
+        let meta = std::fs::metadata(&canonical)
+            .map_err(|e| Box::new(api_error(ErrorCode::NotFound, format!("无法读取视图文件：{e}"))))?;
+        if !meta.is_file() {
+            return Err(Box::new(api_error(ErrorCode::BadRequest, "视图路径不是常规文件")));
+        }
+        if meta.len() > MAX_PROJECT_VIEW_HTML_BYTES {
+            return Err(Box::new(api_error(
+                ErrorCode::BadRequest,
+                "视图 HTML 超过 10 MiB 限制，请改用系统浏览器打开",
+            )));
+        }
+        let bytes = std::fs::read(&canonical)
+            .map_err(|e| Box::new(api_error(ErrorCode::Unavailable, format!("读取视图失败：{e}"))))?;
+        let html = String::from_utf8(bytes)
+            .map_err(|_| Box::new(api_error(ErrorCode::BadRequest, "视图文件不是有效的 UTF-8 文本")))?;
+        use sha2::{Digest as _, Sha256};
+        let sha256 = hex::encode(Sha256::digest(html.as_bytes()));
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64);
+        Ok(ProjectViewContentView {
+            project_id,
+            view_id: view_id_owned,
+            title,
+            resolved_path: canonical.to_string_lossy().into_owned(),
+            html,
+            sha256,
+            mtime_ms,
+        })
+    });
+
+    match task.await {
+        Ok(Ok(view)) => Reply::Ok {
+            result: QueryResult::ProjectViewContent(view),
+        },
+        Ok(Err(e)) => Reply::Error(*e),
+        Err(e) => Reply::Error(internal(e)),
+    }
+}
+
+async fn project_view_health_reply(api: &Api, project: &ProjectId, view_id: &str) -> Reply {
+    let pid = project.0.clone();
+    let vid = view_id.to_owned();
+    let loaded = api
+        .store()
+        .read(move |c| -> Result<Option<Option<String>>, StoreError> {
+            c.prepare_cached(
+                "SELECT config_json FROM projects WHERE id = ?1 AND archived_at IS NULL",
+            )?
+            .query_row([&pid], |r| r.get(0))
+            .optional()
+            .map_err(StoreError::from)
+        })
+        .await;
+    let config_json = match loaded {
+        Ok(Some(v)) => v,
+        Ok(None) => return Reply::Error(not_found("project")),
+        Err(e) => return Reply::Error(internal(e)),
+    };
+    let Some(file) = config_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<ut_protocol::api::project::ProjectFile>(s).ok())
+    else {
+        return Reply::Error(not_found("project view"));
+    };
+    let Some((base_url, health_path)) = file.views.iter().find_map(|v| match v {
+        ut_protocol::api::project::ProjectViewSpec::LoopbackApp {
+            id,
+            url,
+            health_path,
+            ..
+        } if id == &vid => Some((url.clone(), health_path.clone())),
+        _ => None,
+    }) else {
+        return Reply::Error(not_found("loopback_app project view"));
+    };
+    let mut probe_url = match crate::config::project::validate_loopback_view_url(&base_url) {
+        Ok(u) => u,
+        Err(reason) => return Reply::Error(api_error(ErrorCode::Forbidden, reason)),
+    };
+    if let Some(hp) = health_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Err(reason) = crate::config::project::validate_loopback_health_path(hp) {
+            return Reply::Error(api_error(ErrorCode::Forbidden, reason));
+        }
+        if let Ok(joined) = probe_url.join(hp) {
+            // Re-check host & scheme after join so path cannot escape loopback.
+            if crate::config::project::validate_loopback_view_url(joined.as_str()).is_ok() {
+                probe_url = joined;
+            }
+        }
+    }
+
+    let checked_at = crate::store::now_ms();
+    let client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(PROJECT_VIEW_HEALTH_TIMEOUT)
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return Reply::Ok {
+                result: QueryResult::ProjectViewHealth(ProjectViewHealthView {
+                    project_id: project.clone(),
+                    view_id: vid,
+                    url: base_url,
+                    online: false,
+                    status_code: None,
+                    detail: Some(format!("健康探测初始化失败：{e}")),
+                    checked_at,
+                }),
+            };
+        }
+    };
+
+    let (online, status_code, detail) = match client.get(probe_url).send().await {
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            let ok = resp.status().is_success() || resp.status().is_redirection();
+            let msg = if ok {
+                format!("本地服务在线（HTTP {code}）")
+            } else {
+                format!("本地服务返回 HTTP {code}")
+            };
+            (ok, Some(code), Some(msg))
+        }
+        Err(e) => {
+            let msg = if e.is_connect() {
+                "本地服务未启动或仅在目标节点本机可用".to_owned()
+            } else if e.is_timeout() {
+                "本地服务探测超时（2 秒）".to_owned()
+            } else {
+                "无法连接本地回环服务".to_owned()
+            };
+            (false, None, Some(msg))
+        }
+    };
+
+    Reply::Ok {
+        result: QueryResult::ProjectViewHealth(ProjectViewHealthView {
+            project_id: project.clone(),
+            view_id: vid,
+            url: base_url,
+            online,
+            status_code,
+            detail,
+            checked_at,
+        }),
+    }
 }
 
 fn kb_overview(api: &Api) -> Result<ut_protocol::api::views::KbOverviewView, QErr> {

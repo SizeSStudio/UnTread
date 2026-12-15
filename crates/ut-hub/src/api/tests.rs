@@ -2737,3 +2737,281 @@ async fn s3_owner_chart_five_rings_and_browser_mcp_queries() {
     };
     assert!(!bmcp.opt_in_note.is_empty());
 }
+
+#[tokio::test]
+async fn issue464_views_content_loopback_health_and_outbox_revision_restore_e2e() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let dir = TempDir::new().unwrap();
+    let proj_root = dir.path().join("proj");
+    std::fs::create_dir_all(proj_root.join("site")).unwrap();
+    std::fs::write(
+        proj_root.join("site/index.html"),
+        "<!doctype html><html><body><h1>Demo Matrix</h1></body></html>",
+    )
+    .unwrap();
+    let outside = dir.path().join("secret.html");
+    std::fs::write(&outside, "<html><body>OUTSIDE-SECRET</body></html>").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, proj_root.join("site/escape.html")).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        }
+    });
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+
+    let script = r#"cat <<'EOF' > "$UT_OUTBOX_DRAFTS_FILE"
+{"outbound_id":"gl_review","body":"第一版 MR 详审意见","reply_to":"mr!2","idem_key":"mr2-e2e-1"}
+EOF"#;
+    let yaml = format!(
+        r#"
+version: 1
+name: 协作仓
+sources:
+  - kind: gitlab
+    id: gl
+    host: gitlab.example.com
+    project: plan/ops
+automations:
+  - id: check_mr
+    title: 生成草稿
+    every: 30m
+    command: {script_json}
+views:
+  - id: overview
+    title: 总览看板
+    kind: html_file
+    path: site/index.html
+  - id: escape
+    title: 越界链接
+    kind: html_file
+    path: site/escape.html
+  - id: live_ops
+    title: 在线台
+    kind: loopback_app
+    url: http://127.0.0.1:{port}
+    health_path: /api/health
+  - id: dead_ops
+    title: 离线台
+    kind: loopback_app
+    url: http://127.0.0.1:{dead_port}
+    health_path: /api/health
+outbound:
+  - as: owner
+    id: gl_review
+    channel: {{ kind: gitlab_comment, source: gl }}
+"#,
+        script_json = serde_json::to_string(script).unwrap()
+    );
+    let parsed = crate::config::project::parse_project(&yaml).unwrap();
+    let cfg_json = serde_json::to_string(&parsed.file).unwrap();
+
+    let store = Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap();
+    let lanes = Lanes::new(store.clone());
+    lanes.ensure(LaneSpec::main()).await.unwrap();
+    let outbox = crate::outbox::Outbox::new(store.clone());
+    let mut opts = ApiOptions::new(dir.path().join("blobs"));
+    opts.invite_url = Some("ws://127.0.0.1:7840/v1/api".into());
+    let api = Api::builder(
+        store.clone(),
+        lanes,
+        RolesHandle::fixed(RoleTable::defaults()),
+        HubKeys::generate().unwrap(),
+        opts,
+    )
+    .hooks(Arc::new(crate::outbox::OutboxHooks::new(outbox.clone())))
+    .build();
+    let (addr, _task) = loopback::serve(api.clone(), "127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+
+    store
+        .write({
+            let root = proj_root.to_string_lossy().into_owned();
+            let cfg = cfg_json.clone();
+            move |tx| -> Result<(), StoreError> {
+                tx.execute(
+                    "INSERT INTO projects(id, slug, name, root_path, config_json, default_role, created_at, updated_at)
+                     VALUES ('pj_464', 'p464', '协作仓', ?1, ?2, 'main', 1765000000000, 1765000000000)",
+                    rusqlite::params![root, cfg],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+    // Run deterministic script automation to enqueue gitlab_comment draft.
+    let runner = Arc::new(
+        crate::boot::automations::AutomationRunner::new(store.clone(), dir.path().to_path_buf())
+            .with_outbox(outbox),
+    );
+    runner
+        .execute(ProjectId("pj_464".into()), "check_mr".into())
+        .await;
+
+    let h = Hub {
+        _dir: dir,
+        api,
+        addr,
+    };
+    let (mut c, _, _) = ready(&h).await;
+
+    // 1. ProjectViewContent reads valid html_file and refuses symlink escape.
+    let Reply::Ok {
+        result: QueryResult::ProjectViewContent(view),
+    } = c
+        .query(Query::ProjectViewContent {
+            project: ProjectId("pj_464".into()),
+            view_id: "overview".into(),
+        })
+        .await
+    else {
+        panic!("expected ProjectViewContent");
+    };
+    assert_eq!(view.title, "总览看板");
+    assert!(view.html.contains("Demo Matrix"));
+
+    #[cfg(unix)]
+    {
+        let esc = c
+            .query(Query::ProjectViewContent {
+                project: ProjectId("pj_464".into()),
+                view_id: "escape".into(),
+            })
+            .await;
+        assert!(matches!(esc, Reply::Error(e) if e.code == ErrorCode::Forbidden));
+    }
+
+    // 2. ProjectViewHealth detects live (HTTP 200) and offline loopback ports.
+    let Reply::Ok {
+        result: QueryResult::ProjectViewHealth(live),
+    } = c
+        .query(Query::ProjectViewHealth {
+            project: ProjectId("pj_464".into()),
+            view_id: "live_ops".into(),
+        })
+        .await
+    else {
+        panic!("expected ProjectViewHealth");
+    };
+    assert!(live.online);
+    assert_eq!(live.status_code, Some(200));
+    server.await.unwrap();
+
+    let Reply::Ok {
+        result: QueryResult::ProjectViewHealth(dead),
+    } = c
+        .query(Query::ProjectViewHealth {
+            project: ProjectId("pj_464".into()),
+            view_id: "dead_ops".into(),
+        })
+        .await
+    else {
+        panic!("expected ProjectViewHealth");
+    };
+    assert!(!dead.online);
+
+    // 3. GitlabComment preflight + OutboxEdit v1->v2 + OutboxRestoreRevision v1->v3.
+    let Reply::Ok {
+        result: QueryResult::OutboxList(page),
+    } = c
+        .query(Query::OutboxList {
+            project: Some(ProjectId("pj_464".into())),
+            status: None,
+            before: None,
+            limit: Some(10),
+        })
+        .await
+    else {
+        panic!("expected OutboxList");
+    };
+    assert_eq!(page.outbox.len(), 1);
+    let ob = &page.outbox[0];
+    assert_eq!(ob.channel, ut_protocol::api::views::ChannelKind::GitlabComment);
+    assert_eq!(ob.revisions.len(), 1);
+    let ob_id = ob.id.clone();
+    let v1_hash = ob.content_hash.clone();
+
+    let ack = written(
+        c.write(
+            "op_pf_464",
+            Command::OutboxPreflight {
+                outbox: ob_id.clone(),
+                draft_version: 1,
+            },
+        )
+        .await,
+    );
+    let WriteResult::Preflight(pf_res) = ack.result else {
+        panic!("expected Preflight");
+    };
+    assert!(pf_res.ok, "gitlab_comment preflight must pass: {:?}", pf_res.checks);
+
+    let _ = written(
+        c.write(
+            "op_edit_464",
+            Command::OutboxEdit {
+                outbox: ob_id.clone(),
+                draft_version: 1,
+                text: "第二版修改后意见".into(),
+            },
+        )
+        .await,
+    );
+
+    let _ = written(
+        c.write(
+            "op_restore_464",
+            Command::OutboxRestoreRevision {
+                outbox: ob_id.clone(),
+                draft_version: 2,
+                restore_version: 1,
+            },
+        )
+        .await,
+    );
+
+    let Reply::Ok {
+        result: QueryResult::OutboxGet(restored),
+    } = c
+        .query(Query::OutboxGet {
+            outbox: ob_id.clone(),
+        })
+        .await
+    else {
+        panic!("expected OutboxGet");
+    };
+    assert_eq!(restored.draft_version, 3);
+    assert_eq!(restored.text, "第一版 MR 详审意见");
+    assert_eq!(restored.content_hash, v1_hash);
+    assert_eq!(restored.revisions.len(), 3);
+    assert!(restored.preflight.is_none());
+
+    // Stale restore returns Conflict with latest Outbox.
+    let stale = c
+        .write(
+            "op_restore_stale_464",
+            Command::OutboxRestoreRevision {
+                outbox: ob_id,
+                draft_version: 2,
+                restore_version: 1,
+            },
+        )
+        .await;
+    assert!(matches!(
+        stale,
+        Reply::Error(e) if e.code == ErrorCode::Conflict && matches!(e.latest, Some(EntityView::Outbox(_)))
+    ));
+}

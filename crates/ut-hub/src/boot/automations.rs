@@ -40,6 +40,7 @@ const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MAX_TIMEOUT_SECS: u64 = 600;
 const MIN_TIMEOUT_SECS: u64 = 10;
 const MAX_OUTPUT_BYTES: usize = 512 * 1024;
+const MAX_DRAFTS_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_LOG_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_SUMMARY_CHARS: usize = 160;
 const CREATED_BY: &str = "project.automations";
@@ -345,6 +346,7 @@ pub fn clear_stale_running_in_tx(tx: &WriteTx<'_>) -> Result<usize, StoreError> 
 pub struct AutomationRunner {
     store: Store,
     home: PathBuf,
+    outbox: Option<crate::outbox::Outbox>,
     in_flight: Mutex<HashSet<(String, String)>>,
     runtime: OnceLock<tokio::runtime::Handle>,
 }
@@ -358,9 +360,17 @@ impl AutomationRunner {
         Self {
             store,
             home,
+            outbox: None,
             in_flight: Mutex::new(HashSet::new()),
             runtime,
         }
+    }
+
+    /// Attaches the hub's [`crate::outbox::Outbox`] so script-ingested drafts immediately wake
+    /// Feishu approval cards and the sender loop.
+    pub fn with_outbox(mut self, outbox: crate::outbox::Outbox) -> Self {
+        self.outbox = Some(outbox);
+        self
     }
 
     /// Binds a Tokio runtime handle so timer callbacks running on the SQLite writer OS thread can
@@ -475,12 +485,19 @@ impl AutomationRunner {
             .timeout_secs
             .unwrap_or(DEFAULT_TIMEOUT_SECS)
             .clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS);
+        let drafts_path = self.drafts_file_path(&slug, &spec.id);
+        if let Some(parent) = drafts_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::remove_file(&drafts_path);
+
         let outcome = run_shell_command(
             command,
             &cwd,
             &self.home,
             &project_id.0,
             &spec.id,
+            &drafts_path,
             Duration::from_secs(timeout_secs),
         )
         .await;
@@ -488,21 +505,50 @@ impl AutomationRunner {
         let finished_at = now_ms();
         append_log(&log_path, &spec.title, &outcome);
 
-        let (ok, summary, notable_event) = summarize_outcome(&spec.title, &outcome, timeout_secs);
-        let _ = self
+        let (ok, mut summary, notable_event) = summarize_outcome(&spec.title, &outcome, timeout_secs);
+        let parsed_drafts = if ok {
+            read_and_cleanup_drafts_file(&drafts_path)
+        } else {
+            let _ = fs::remove_file(&drafts_path);
+            Ok(Vec::new())
+        };
+        let (draft_entries, draft_parse_err) = match parsed_drafts {
+            Ok(v) => (v, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
+
+        let ingested = self
             .store
             .write({
                 let pid = project_id.0.clone();
                 let aid = automation_id.clone();
                 let lp = log_path_str.clone();
-                let sum = summary.clone();
                 let ev = notable_event;
-                move |tx| -> Result<(), StoreError> {
+                move |tx| -> Result<crate::outbox::ScriptDraftIngestReport, StoreError> {
+                    let mut ingest_report = crate::outbox::ScriptDraftIngestReport::default();
+                    if let Some(err) = draft_parse_err {
+                        ingest_report.rejected.push(err);
+                    } else if !draft_entries.is_empty() {
+                        ingest_report = crate::outbox::ingest_script_drafts_in_tx(
+                            tx,
+                            &pid,
+                            &aid,
+                            &draft_entries,
+                        )?;
+                    }
+                    if ingest_report.queued > 0 {
+                        summary = format!("{summary} · 已入队 {} 条发件箱草稿", ingest_report.queued);
+                    } else if !ingest_report.rejected.is_empty() {
+                        summary = format!(
+                            "{summary} · 草稿入队拒绝 {} 条",
+                            ingest_report.rejected.len()
+                        );
+                    }
                     let st = AutomationRuntimeState {
                         running: false,
                         last_at: Some(finished_at),
                         last_ok: Some(ok),
-                        last_summary: Some(sum),
+                        last_summary: Some(summary),
                         log_path: Some(lp.clone()),
                     };
                     save_runtime_state(tx, &pid, &aid, &st)?;
@@ -538,10 +584,39 @@ impl AutomationRunner {
                         ])?;
                     }
                     tx.emit(EntityKind::Project, &pid, ChangeOp::Upsert)?;
-                    Ok(())
+                    Ok(ingest_report)
                 }
             })
             .await;
+
+        if let Ok(report) = ingested
+            && report.queued > 0
+            && let Some(outbox) = &self.outbox
+        {
+            outbox.cards_changed();
+            outbox.kick_sender();
+        }
+    }
+
+    fn drafts_file_path(&self, slug: &str, automation_id: &str) -> PathBuf {
+        let safe = |s: &str| -> String {
+            s.chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect()
+        };
+        let run_tag = ids::new_id("drf");
+        self.home.join("logs").join("automations").join(format!(
+            ".drafts-{}-{}-{}.jsonl",
+            safe(slug),
+            safe(automation_id),
+            run_tag
+        ))
     }
 
     fn log_file_path(&self, slug: &str, automation_id: &str) -> PathBuf {
@@ -634,12 +709,34 @@ fn resolve_cwd(root_path: &str, cwd: Option<&str>) -> PathBuf {
     }
 }
 
+fn read_and_cleanup_drafts_file(
+    path: &Path,
+) -> Result<Vec<crate::outbox::ScriptDraftEntry>, String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("读取草稿文件失败：{e}")),
+    };
+    if !meta.file_type().is_file() {
+        let _ = fs::remove_file(path);
+        return Err("草稿文件不是常规文件（禁止符号链接）".into());
+    }
+    if meta.len() > MAX_DRAFTS_FILE_BYTES {
+        let _ = fs::remove_file(path);
+        return Err("草稿文件超过 1 MiB 上限".into());
+    }
+    let raw = fs::read_to_string(path).map_err(|e| format!("读取草稿文件失败：{e}"));
+    let _ = fs::remove_file(path);
+    crate::outbox::parse_script_drafts(&raw?)
+}
+
 async fn run_shell_command(
     command: &str,
     cwd: &Path,
     ut_home: &Path,
     project_id: &str,
     automation_id: &str,
+    drafts_path: &Path,
     timeout: Duration,
 ) -> RunOutcome {
     let mut cmd = Command::new("/bin/sh");
@@ -667,6 +764,7 @@ async fn run_shell_command(
     cmd.env("UT_HOME", ut_home)
         .env("UT_PROJECT_ID", project_id)
         .env("UT_AUTOMATION_ID", automation_id)
+        .env("UT_OUTBOX_DRAFTS_FILE", drafts_path)
         .arg("-c")
         .arg(command)
         .stdin(Stdio::null())
@@ -1027,6 +1125,7 @@ mod tests {
                 timeout_secs: Some(30),
                 enabled: true,
             }],
+            views: vec![],
             roles: None,
             outbound: vec![],
         };

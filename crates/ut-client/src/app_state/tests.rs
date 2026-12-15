@@ -2413,6 +2413,7 @@
                     actions: Vec::new(),
                     sources: Vec::new(),
                     automations: Vec::new(),
+                    views: Vec::new(),
                     default_role: RoleName::Main,
                     outbox_pending: 0,
                     summary: None,
@@ -4492,4 +4493,71 @@
         assert!(app.job_running.is_empty());
         assert!(app.role_saving.is_none());
         assert!(app.node_settings_saving.is_empty());
+    }
+
+    #[test]
+    fn issue464_project_views_and_outbox_revision_restore_roundtrip() {
+        let mut app = DesktopAppState::new_connected_demo();
+        let harbor = app
+            .session
+            .store
+            .projects
+            .values()
+            .find(|p| p.views.len() >= 2)
+            .expect("demo project should expose declarative views")
+            .id
+            .clone();
+
+        // 1. Open html_file view -> inspector opens & loads HTML content.
+        assert!(app.open_project_view(harbor.clone(), "overview".to_owned()));
+        assert_eq!(
+            app.inspector,
+            Some(InspectorState::ProjectView {
+                project_id: harbor.clone(),
+                view_id: "overview".to_owned(),
+            })
+        );
+        assert!(!app.project_view_loading);
+        let content = app
+            .project_view_content
+            .as_ref()
+            .expect("html_file content loaded");
+        assert!(content.html.contains("总览看板"));
+
+        // 2. Open loopback_app view -> probes health cleanly.
+        assert!(app.open_project_view(harbor.clone(), "ops_console".to_owned()));
+        let health = app
+            .project_view_health
+            .get(&(harbor, "ops_console".to_owned()))
+            .expect("loopback health probed");
+        assert!(health.online);
+        assert_eq!(health.status_code, Some(200));
+
+        // 3. Outbox edit v1 -> v2, then restore v1 -> v3 with 3 revisions preserved.
+        let ob_id = app
+            .session
+            .store
+            .outbox
+            .values()
+            .find(|o| o.status == OutboxStatus::QueuedUnsent)
+            .expect("queued outbox item")
+            .id
+            .clone();
+        let v1_text = app.session.store.outbox[&ob_id].text.clone();
+        app.set_outbox_draft(ob_id.clone(), "已修改的第二版".to_owned());
+        app.save_outbox_edit(ob_id.clone());
+        assert_eq!(app.session.store.outbox[&ob_id].draft_version, 2);
+        assert_eq!(app.session.store.outbox[&ob_id].revisions.len(), 2);
+
+        assert!(app.restore_outbox_revision(ob_id.clone(), 1));
+        let restored = &app.session.store.outbox[&ob_id];
+        assert_eq!(restored.draft_version, 3);
+        assert_eq!(restored.text, v1_text);
+        assert_eq!(restored.revisions.len(), 3);
+        assert_eq!(restored.revisions[0].draft_version, 3);
+
+        // 4. Reset wipes per-hub project view caches.
+        app.reset_per_hub_ui_state();
+        assert!(app.project_view_content.is_none());
+        assert!(app.project_view_health.is_empty());
     }

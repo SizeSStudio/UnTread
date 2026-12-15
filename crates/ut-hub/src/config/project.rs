@@ -9,7 +9,7 @@ use std::time::Duration;
 use super::roles::hub_only;
 use super::{ConfigError, looks_like_internal_id, sha256_hex};
 use ut_protocol::api::project::{
-    ActionRun, BotChannelSpec, ChannelSpec, OutboundSpec, ProjectFile, SourceSpec,
+    ActionRun, BotChannelSpec, ChannelSpec, OutboundSpec, ProjectFile, ProjectViewSpec, SourceSpec,
 };
 
 /// A parsed, validated project file plus what the hub stores alongside it.
@@ -215,11 +215,157 @@ pub fn validate_project(f: &ProjectFile) -> Result<Option<PatrolCadence>, Config
         }
     }
 
+    let mut automation_ids = BTreeSet::new();
+    for auto in &f.automations {
+        if !auto.id.trim().is_empty() {
+            automation_ids.insert(auto.id.as_str());
+        }
+    }
+
+    let mut view_ids = BTreeSet::new();
+    for v in &f.views {
+        match v {
+            ProjectViewSpec::HtmlFile {
+                id,
+                title,
+                path,
+                refresh_action,
+            } => {
+                if let Err(e) = crate::mcp::validate_safe_config_id("view id", id) {
+                    issues.push(e);
+                }
+                if !view_ids.insert(id.as_str()) {
+                    issues.push(format!("view id `{id}` is used twice"));
+                }
+                check_display(&mut issues, &format!("view `{id}`"), title);
+                if let Err(e) = validate_html_view_path(path) {
+                    issues.push(format!("view `{id}`: {e}"));
+                }
+                if let Some(act) = refresh_action.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    && !action_ids.contains(act)
+                    && !automation_ids.contains(act)
+                {
+                    issues.push(format!(
+                        "view `{id}`: refresh_action `{act}` matches no action or automation"
+                    ));
+                }
+            }
+            ProjectViewSpec::LoopbackApp {
+                id,
+                title,
+                url,
+                health_path,
+                start_action,
+            } => {
+                if let Err(e) = crate::mcp::validate_safe_config_id("view id", id) {
+                    issues.push(e);
+                }
+                if !view_ids.insert(id.as_str()) {
+                    issues.push(format!("view id `{id}` is used twice"));
+                }
+                check_display(&mut issues, &format!("view `{id}`"), title);
+                if let Err(e) = validate_loopback_view_url(url) {
+                    issues.push(format!("view `{id}`: {e}"));
+                }
+                if let Some(hp) = health_path.as_deref()
+                    && let Err(e) = validate_loopback_health_path(hp)
+                {
+                    issues.push(format!("view `{id}`: {e}"));
+                }
+                if let Some(act) = start_action.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    && !action_ids.contains(act)
+                    && !automation_ids.contains(act)
+                {
+                    issues.push(format!(
+                        "view `{id}`: start_action `{act}` matches no action or automation"
+                    ));
+                }
+            }
+        }
+    }
+
     if issues.is_empty() {
         Ok(patrol)
     } else {
         Err(ConfigError::Invalid(issues))
     }
+}
+
+/// Validates a relative `html_file` view path (forbids absolute paths, traversal, backslashes,
+/// control characters, internal IDs, and non-HTML extensions).
+pub fn validate_html_view_path(raw: &str) -> Result<(), String> {
+    let p = raw.trim();
+    if p.is_empty() {
+        return Err("html_file path is empty".into());
+    }
+    if p.chars().any(char::is_control) || p.contains('\\') {
+        return Err("html_file path contains forbidden characters".into());
+    }
+    if crate::feishu::internal_id::contains_internal_id(p) {
+        return Err("html_file path looks like an internal id".into());
+    }
+    let path = std::path::Path::new(p);
+    if path.is_absolute() || p.starts_with('/') {
+        return Err("html_file path must be relative to the project root".into());
+    }
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Normal(_) | std::path::Component::CurDir => {}
+            _ => return Err("html_file path cannot climb out of the project root".into()),
+        }
+    }
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    if !matches!(ext.as_deref(), Some("html" | "htm")) {
+        return Err("html_file path must end with .html or .htm".into());
+    }
+    Ok(())
+}
+
+/// Validates a `loopback_app` URL: strictly `http://` on `127.0.0.1`, `localhost`, or `[::1]`
+/// with no credentials or control characters (SSRF & `file:` guard).
+pub fn validate_loopback_view_url(raw: &str) -> Result<url::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("loopback_app url is empty or contains whitespace/control chars".into());
+    }
+    if crate::feishu::internal_id::contains_internal_id(trimmed) {
+        return Err("loopback_app url looks like an internal id".into());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("invalid url: {e}"))?;
+    if parsed.scheme() != "http" {
+        return Err("loopback_app url must use http://".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("loopback_app url must not contain credentials".into());
+    }
+    let allowed_host = match parsed.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
+        None => false,
+    };
+    if !allowed_host {
+        return Err("loopback_app url must target 127.0.0.1, localhost, or [::1]".into());
+    }
+    Ok(parsed)
+}
+
+/// Validates an optional `health_path` on a `loopback_app` view.
+pub fn validate_loopback_health_path(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if !trimmed.starts_with('/') || trimmed.starts_with("//") {
+        return Err("health_path must start with a single `/`".into());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) || trimmed.contains("..") {
+        return Err("health_path contains invalid characters or `..`".into());
+    }
+    Ok(())
 }
 
 enum ChannelRefs<'a> {

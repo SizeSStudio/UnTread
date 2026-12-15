@@ -153,6 +153,7 @@ impl WriteQueue {
                 | Command::OutboxEdit { .. }
                 | Command::OutboxPreflight { .. }
                 | Command::OutboxAiRevise { .. }
+                | Command::OutboxRestoreRevision { .. }
                 | Command::OutboxRetry { .. }
                 | Command::OutboxDiscard { .. }
         )
@@ -582,6 +583,7 @@ impl WriteQueue {
                     | Command::OutboxEdit { outbox, .. }
                     | Command::OutboxPreflight { outbox, .. }
                     | Command::OutboxAiRevise { outbox, .. }
+                    | Command::OutboxRestoreRevision { outbox, .. }
                     if outbox == outbox_id
             )
         })
@@ -615,6 +617,7 @@ impl WriteQueue {
                     | Command::OutboxEdit { outbox, .. }
                     | Command::OutboxPreflight { outbox, .. }
                     | Command::OutboxAiRevise { outbox, .. }
+                    | Command::OutboxRestoreRevision { outbox, .. }
                     if outbox == outbox_id
             ))
         });

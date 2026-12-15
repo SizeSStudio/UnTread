@@ -33,6 +33,10 @@ pub enum AuthProblem {
     Expired,
     /// Logged in, but the token lacks a scope this send needs.
     ScopeMissing,
+    /// `gh` / `glab` CLI is not installed on the hub.
+    GitCliMissing,
+    /// GitHub / GitLab CLI login is missing or expired.
+    GitAuthExpired,
 }
 
 impl AuthProblem {
@@ -42,6 +46,8 @@ impl AuthProblem {
             Self::Missing => "user_auth_missing",
             Self::Expired => "user_auth_expired",
             Self::ScopeMissing => "user_scope_missing",
+            Self::GitCliMissing => "git_cli_missing",
+            Self::GitAuthExpired => "git_auth_expired",
         }
     }
 
@@ -58,6 +64,8 @@ impl AuthProblem {
             Self::Missing => "飞书个人身份没登录：在主上运行 lark-cli auth login，登录后自动补发",
             Self::Expired => "飞书个人身份授权过期：重新授权（lark-cli auth login）后自动补发",
             Self::ScopeMissing => "飞书个人身份缺发消息权限：重新授权并勾选消息权限后自动补发",
+            Self::GitCliMissing => "主上没装 gh / glab CLI：安装并完成后重新登录即可补发评论",
+            Self::GitAuthExpired => "GitHub / GitLab CLI 登录已失效：在主上重新登录后点击重试",
         }
     }
 }
@@ -118,14 +126,29 @@ pub trait Transport: Send + Sync {
     fn renew<'a>(&'a self, identity: Identity) -> BoxFut<'a, AuthState>;
 }
 
-/// Picks the transport by identity.
+/// Picks the transport by channel and identity: GitHub / GitLab comments go through
+/// `git_comment` (if configured), Feishu channels route by identity (`owner` vs `bot`).
 pub struct Router {
     pub owner: Arc<dyn Transport>,
     pub bot: Arc<dyn Transport>,
+    pub git_comment: Option<Arc<dyn Transport>>,
 }
 
 impl Transport for Router {
     fn send<'a>(&'a self, msg: &'a OutboundMessage) -> BoxFut<'a, Result<String, SendError>> {
+        if matches!(
+            msg.channel,
+            ChannelKind::GithubComment | ChannelKind::GitlabComment
+        ) {
+            return match &self.git_comment {
+                Some(t) => t.send(msg),
+                None => Box::pin(async {
+                    Err(SendError::Permanent(
+                        "git comment transport is not configured".into(),
+                    ))
+                }),
+            };
+        }
         match msg.identity {
             Identity::Owner => self.owner.send(msg),
             Identity::Bot => self.bot.send(msg),

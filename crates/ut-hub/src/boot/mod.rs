@@ -262,13 +262,14 @@ impl Boot {
                 .await
                 .map_err(|e| BootError::Start(format!("seeding the owner's name: {e}")))?;
         }
+        let outbox = Outbox::new(store.clone()).with_owner(self.settings.owner_feishu.clone());
         Ok(Core {
-            outbox: Outbox::new(store.clone()).with_owner(self.settings.owner_feishu.clone()),
+            automations: Arc::new(
+                automations::AutomationRunner::new(store.clone(), self.home.root().to_path_buf())
+                    .with_outbox(outbox.clone()),
+            ),
+            outbox,
             memory,
-            automations: Arc::new(automations::AutomationRunner::new(
-                store.clone(),
-                self.home.root().to_path_buf(),
-            )),
         })
     }
 

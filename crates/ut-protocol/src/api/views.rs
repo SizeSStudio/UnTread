@@ -515,6 +515,16 @@ pub struct OutboxMeta {
     pub feishu_card: Option<FeishuCardSpec>,
 }
 
+/// 发件箱历史修订版本快照（`outbox_revisions` 表，支持活页回看与一键恢复）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OutboxRevisionView {
+    pub draft_version: u32,
+    pub text: String,
+    pub content_hash: String,
+    pub by_kind: String,
+    pub ts: TsMs,
+}
+
 /// 一条外发。`OutboxEdit` 在同一行原地升版：`draft_version` 加一、重算 `content_hash`、
 /// 清掉预检和 `send_by`；已批的回到 `queued_unsent`。审批卡换一张新卡（新的 approval id，不带旧卡的过期时间），
 /// 旧卡标 `superseded`，旧卡上的点击不生效：一个 approval id 只对应一版文本。
@@ -548,6 +558,9 @@ pub struct OutboxView {
     pub sent_at: Option<TsMs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<DeliveryError>,
+    /// 最近修订快照（倒序，最多 20 条）；用于活页对比与一键恢复为新版草稿。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revisions: Vec<OutboxRevisionView>,
     pub created_at: TsMs,
     pub updated_at: TsMs,
 }
@@ -775,6 +788,59 @@ pub struct ProjectAutomationView {
     pub controllable: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectViewKind {
+    HtmlFile,
+    LoopbackApp,
+}
+
+/// 项目卷宗里声明的高密度视图入口（`ut-project.yaml views:`，Issue #464）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectViewEntry {
+    pub id: String,
+    pub title: String,
+    pub kind: ProjectViewKind,
+    /// 相对路径（`html_file`）或回环 URL（`loopback_app`）。
+    pub target: String,
+    /// 主端解析后的绝对路径（仅 `html_file` 且存在时填写，供系统浏览器打开）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_action: Option<String>,
+}
+
+/// `Query::ProjectViewContent` 的响应：经过防穿越与大小校验的静态 HTML 视图内容。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectViewContentView {
+    pub project_id: ProjectId,
+    pub view_id: String,
+    pub title: String,
+    pub resolved_path: String,
+    pub html: String,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_ms: Option<TsMs>,
+}
+
+/// `Query::ProjectViewHealth` 的响应：回环 Web 应用的轻量健康探测结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectViewHealthView {
+    pub project_id: ProjectId,
+    pub view_id: String,
+    pub url: String,
+    pub online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub checked_at: TsMs,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectView {
     pub id: ProjectId,
@@ -790,6 +856,9 @@ pub struct ProjectView {
     pub sources: Vec<SourceView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automations: Vec<ProjectAutomationView>,
+    /// 声明式项目高密度视图（Issue #464）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<ProjectViewEntry>,
     pub default_role: RoleName,
     #[serde(default)]
     pub outbox_pending: u32,

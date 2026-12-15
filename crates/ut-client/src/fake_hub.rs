@@ -265,6 +265,28 @@ impl FakeHub {
                     failures: 0,
                     controllable: true,
                 }],
+                views: vec![
+                    ut_protocol::api::views::ProjectViewEntry {
+                        id: "overview".to_owned(),
+                        title: "总览看板".to_owned(),
+                        kind: ut_protocol::api::views::ProjectViewKind::HtmlFile,
+                        target: "site/index.html".to_owned(),
+                        resolved_path: Some("/workspace/harbor-roster/site/index.html".to_owned()),
+                        health_path: None,
+                        refresh_action: Some("test".to_owned()),
+                        start_action: None,
+                    },
+                    ut_protocol::api::views::ProjectViewEntry {
+                        id: "ops_console".to_owned(),
+                        title: "本地运维台".to_owned(),
+                        kind: ut_protocol::api::views::ProjectViewKind::LoopbackApp,
+                        target: "http://127.0.0.1:18765".to_owned(),
+                        resolved_path: None,
+                        health_path: Some("/api/health".to_owned()),
+                        refresh_action: None,
+                        start_action: Some("test".to_owned()),
+                    },
+                ],
             },
         );
         projects.insert(
@@ -306,6 +328,7 @@ impl FakeHub {
                 activity_7d: vec![0, 1, 0, 2, 1, 0, 1],
                 archived: false,
                 automations: Vec::new(),
+                views: Vec::new(),
             },
         );
 
@@ -805,7 +828,7 @@ impl FakeHub {
                 text: vendor_body.to_owned(),
                 meta: vendor_meta,
                 draft_version: 1,
-                content_hash: vendor_hash,
+                content_hash: vendor_hash.clone(),
                 status: OutboxStatus::QueuedUnsent,
                 confirm_required: true,
                 preflight: None,
@@ -814,6 +837,13 @@ impl FakeHub {
                 send_by: Some(base_ts + 7_200_000),
                 sent_at: None,
                 error: None,
+                revisions: vec![ut_protocol::api::views::OutboxRevisionView {
+                    draft_version: 1,
+                    text: vendor_body.to_owned(),
+                    content_hash: vendor_hash,
+                    by_kind: "patrol".to_owned(),
+                    ts: base_ts - 900_000,
+                }],
                 created_at: base_ts - 900_000,
                 updated_at: base_ts - 900_000,
             },
@@ -837,7 +867,7 @@ impl FakeHub {
                 text: team_body.to_owned(),
                 meta: OutboxMeta::default(),
                 draft_version: 1,
-                content_hash: team_hash,
+                content_hash: team_hash.clone(),
                 status: OutboxStatus::QueuedUnsent,
                 confirm_required: true,
                 preflight: None,
@@ -846,6 +876,13 @@ impl FakeHub {
                 send_by: None,
                 sent_at: None,
                 error: None,
+                revisions: vec![ut_protocol::api::views::OutboxRevisionView {
+                    draft_version: 1,
+                    text: team_body.to_owned(),
+                    content_hash: team_hash,
+                    by_kind: "patrol".to_owned(),
+                    ts: base_ts - 600_000,
+                }],
                 created_at: base_ts - 600_000,
                 updated_at: base_ts - 600_000,
             },
@@ -869,7 +906,7 @@ impl FakeHub {
                 text: auth_body.to_owned(),
                 meta: OutboxMeta::default(),
                 draft_version: 1,
-                content_hash: auth_hash,
+                content_hash: auth_hash.clone(),
                 status: OutboxStatus::AwaitingAuth,
                 confirm_required: true,
                 preflight: None,
@@ -881,6 +918,13 @@ impl FakeHub {
                     reason: "飞书 user 令牌已过期".to_owned(),
                     action_hint: Some("settings:connectors".to_owned()),
                 }),
+                revisions: vec![ut_protocol::api::views::OutboxRevisionView {
+                    draft_version: 1,
+                    text: auth_body.to_owned(),
+                    content_hash: auth_hash,
+                    by_kind: "owner".to_owned(),
+                    ts: base_ts - 1_500_000,
+                }],
                 created_at: base_ts - 1_500_000,
                 updated_at: base_ts - 1_400_000,
             },
@@ -904,7 +948,7 @@ impl FakeHub {
                 text: unknown_body.to_owned(),
                 meta: OutboxMeta::default(),
                 draft_version: 1,
-                content_hash: unknown_hash,
+                content_hash: unknown_hash.clone(),
                 status: OutboxStatus::Unknown,
                 confirm_required: false,
                 preflight: None,
@@ -916,6 +960,13 @@ impl FakeHub {
                     reason: "请求超时，无法确认对方是否已收到；禁止自动重发".to_owned(),
                     action_hint: None,
                 }),
+                revisions: vec![ut_protocol::api::views::OutboxRevisionView {
+                    draft_version: 1,
+                    text: unknown_body.to_owned(),
+                    content_hash: unknown_hash,
+                    by_kind: "patrol".to_owned(),
+                    ts: base_ts - 2_000_000,
+                }],
                 created_at: base_ts - 2_000_000,
                 updated_at: base_ts - 1_900_000,
             },
@@ -2322,6 +2373,61 @@ impl FakeHub {
             Query::HubSettings => Reply::Ok {
                 result: QueryResult::HubSettings(Box::new(self.hub_settings.clone())),
             },
+            Query::ProjectViewContent { project, view_id } => {
+                let Some(proj) = self.projects.get(&project) else {
+                    return Reply::Error(*api_err(ErrorCode::NotFound, "找不到项目"));
+                };
+                let Some(v) = proj.views.iter().find(|v| {
+                    v.id == view_id
+                        && v.kind == ut_protocol::api::views::ProjectViewKind::HtmlFile
+                }) else {
+                    return Reply::Error(*api_err(ErrorCode::NotFound, "找不到项目静态视图"));
+                };
+                let html = format!(
+                    "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title></head><body><h1>{}</h1><p>项目演示总览视图（{}）</p></body></html>",
+                    v.title, v.title, v.target
+                );
+                Reply::Ok {
+                    result: QueryResult::ProjectViewContent(
+                        ut_protocol::api::views::ProjectViewContentView {
+                            project_id: project,
+                            view_id,
+                            title: v.title.clone(),
+                            resolved_path: v
+                                .resolved_path
+                                .clone()
+                                .unwrap_or_else(|| v.target.clone()),
+                            sha256: format!("demo-sha-{}", html.len()),
+                            mtime_ms: Some(self.now_ms),
+                            html,
+                        },
+                    ),
+                }
+            }
+            Query::ProjectViewHealth { project, view_id } => {
+                let Some(proj) = self.projects.get(&project) else {
+                    return Reply::Error(*api_err(ErrorCode::NotFound, "找不到项目"));
+                };
+                let Some(v) = proj.views.iter().find(|v| {
+                    v.id == view_id
+                        && v.kind == ut_protocol::api::views::ProjectViewKind::LoopbackApp
+                }) else {
+                    return Reply::Error(*api_err(ErrorCode::NotFound, "找不到项目本地回环视图"));
+                };
+                Reply::Ok {
+                    result: QueryResult::ProjectViewHealth(
+                        ut_protocol::api::views::ProjectViewHealthView {
+                            project_id: project,
+                            view_id,
+                            url: v.target.clone(),
+                            online: true,
+                            status_code: Some(200),
+                            detail: Some("本地服务在线（HTTP 200 · 演示）".to_owned()),
+                            checked_at: self.now_ms,
+                        },
+                    ),
+                }
+            }
         }
     }
 
@@ -3065,6 +3171,17 @@ impl FakeHub {
                     updated.status = OutboxStatus::QueuedUnsent;
                 }
                 updated.updated_at = ts;
+                updated.revisions.insert(
+                    0,
+                    ut_protocol::api::views::OutboxRevisionView {
+                        draft_version: updated.draft_version,
+                        text: updated.text.clone(),
+                        content_hash: updated.content_hash.clone(),
+                        by_kind: "owner".to_owned(),
+                        ts,
+                    },
+                );
+                updated.revisions.truncate(20);
                 let appr_id = updated.approval_id.clone();
                 self.outbox.insert(outbox, updated.clone());
                 events.push(self.emit_durable(Change::Upsert {
@@ -3260,6 +3377,17 @@ impl FakeHub {
                     updated.status = OutboxStatus::QueuedUnsent;
                 }
                 updated.updated_at = ts;
+                updated.revisions.insert(
+                    0,
+                    ut_protocol::api::views::OutboxRevisionView {
+                        draft_version: updated.draft_version,
+                        text: updated.text.clone(),
+                        content_hash: updated.content_hash.clone(),
+                        by_kind: "agent".to_owned(),
+                        ts,
+                    },
+                );
+                updated.revisions.truncate(20);
                 let next_version = updated.draft_version;
                 let appr_id = updated.approval_id.clone();
                 self.outbox.insert(outbox.clone(), updated.clone());
@@ -3285,6 +3413,81 @@ impl FakeHub {
                     },
                     None,
                 ))
+            }
+            Command::OutboxRestoreRevision {
+                outbox,
+                draft_version,
+                restore_version,
+            } => {
+                let Some(ob) = self.outbox.get(&outbox).cloned() else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该发件箱草稿"));
+                };
+                if ob.draft_version != draft_version {
+                    return Err(Box::new(ApiError {
+                        code: ErrorCode::Conflict,
+                        message: format!(
+                            "发件箱草稿版本冲突（当前 v{}，提交 v{}）",
+                            ob.draft_version, draft_version
+                        ),
+                        latest: Some(EntityView::Outbox(ob)),
+                    }));
+                }
+                let Some(target_rev) = ob
+                    .revisions
+                    .iter()
+                    .find(|r| r.draft_version == restore_version)
+                    .cloned()
+                else {
+                    return Err(api_err(
+                        ErrorCode::NotFound,
+                        format!("找不到历史版本 v{restore_version}"),
+                    ));
+                };
+                let ts = self.tick();
+                let mut updated = ob;
+                updated.draft_version += 1;
+                updated.text = target_rev.text;
+                updated.content_hash = compute_outbox_hash(
+                    updated.identity,
+                    updated.channel,
+                    &updated.target.display,
+                    &updated.meta,
+                    &updated.text,
+                );
+                updated.preflight = None;
+                if updated.confirm_required || updated.approval_id.is_some() {
+                    updated.status = OutboxStatus::QueuedUnsent;
+                }
+                updated.updated_at = ts;
+                updated.revisions.insert(
+                    0,
+                    ut_protocol::api::views::OutboxRevisionView {
+                        draft_version: updated.draft_version,
+                        text: updated.text.clone(),
+                        content_hash: updated.content_hash.clone(),
+                        by_kind: "owner".to_owned(),
+                        ts,
+                    },
+                );
+                updated.revisions.truncate(20);
+                let appr_id = updated.approval_id.clone();
+                self.outbox.insert(outbox, updated.clone());
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Outbox(updated.clone())),
+                }));
+                if let Some(aid) = appr_id
+                    && let Some(appr) = self.approvals.get_mut(&aid)
+                {
+                    appr.draft_version = updated.draft_version;
+                    appr.detail = updated.text;
+                    appr.status = ApprovalStatus::Pending;
+                    let appr_clone = appr.clone();
+                    events.push(self.emit_durable(Change::Upsert {
+                        data: Box::new(EntityView::Approval(appr_clone)),
+                    }));
+                }
+                events.extend(self.sync_waiting_events());
+                Ok((WriteResult::Done, None))
             }
             Command::OutboxRetry {
                 outbox,
@@ -3460,6 +3663,7 @@ impl FakeHub {
                     activity_7d: Vec::new(),
                     archived: false,
                     automations: Vec::new(),
+                    views: Vec::new(),
                 };
                 self.projects.insert(id.clone(), project.clone());
                 events.push(self.emit_durable(Change::Upsert {
@@ -3799,6 +4003,7 @@ impl FakeHub {
                     actions: Vec::new(),
                     sources: Vec::new(),
                     automations: Vec::new(),
+                    views: Vec::new(),
                     default_role: RoleName::Main,
                     outbox_pending: 0,
                     summary: None,

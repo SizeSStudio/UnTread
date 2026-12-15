@@ -548,6 +548,50 @@ impl DesktopAppState {
         }
     }
 
+    /// Restores a prior revision of an outbox draft (`Command::OutboxRestoreRevision`, Issue #464 P2),
+    /// creating a new draft version, recomputing `content_hash`, and superseding any prior approval card.
+    pub fn restore_outbox_revision(&mut self, id: OutboxId, restore_version: u32) -> bool {
+        if self.is_unpaired() {
+            self.push_toast("本机已解除配对，请重新配对后再操作", ToastTone::Danger);
+            return false;
+        }
+        let Some(base_version) = self.outbox_rendered_version(&id) else {
+            return false;
+        };
+        if base_version == restore_version {
+            return false;
+        }
+        self.session
+            .write_queue
+            .clear_failed_or_unknown_for_outbox(&id);
+        match self.session.send_command(Command::OutboxRestoreRevision {
+            outbox: id.clone(),
+            draft_version: base_version,
+            restore_version,
+        }) {
+            Ok(op_id) => {
+                self.pending_actions.insert(
+                    op_id.clone(),
+                    PendingWriteAction::RestoreOutboxRevision {
+                        outbox_id: id.clone(),
+                        restore_version,
+                    },
+                );
+                self.poll_events();
+                let failed_now = self
+                    .session
+                    .write_queue
+                    .latest_failed_or_unknown_for_outbox(&id)
+                    .is_some_and(|e| e.op_id == op_id);
+                !failed_now
+            }
+            Err(err) => {
+                self.push_toast(err.to_string(), ToastTone::Danger);
+                false
+            }
+        }
+    }
+
     /// Sets or clears a project's sidebar group (`Command::ProjectGroupSet`) via `WriteQueue`.
     pub fn set_project_group(&mut self, project: ProjectId, group: Option<String>) -> bool {
         if self.is_unpaired() {

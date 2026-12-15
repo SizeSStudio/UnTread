@@ -506,6 +506,7 @@ fn event_promote_project_in_tx(
         patrol: None,
         actions: Vec::new(),
         automations: Vec::new(),
+        views: Vec::new(),
         roles: None,
         outbound: Vec::new(),
     };

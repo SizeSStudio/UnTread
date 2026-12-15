@@ -2314,6 +2314,35 @@
           "type": "object"
         },
         {
+          "description": "从历史修订版本一键恢复为新版草稿（递增 `draft_version`、重算哈希锁、作废旧审批卡）。",
+          "properties": {
+            "cmd": {
+              "const": "outbox_restore_revision",
+              "type": "string"
+            },
+            "draft_version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "outbox": {
+              "$ref": "#/$defs/OutboxId"
+            },
+            "restore_version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "cmd",
+            "outbox",
+            "draft_version",
+            "restore_version"
+          ],
+          "type": "object"
+        },
+        {
           "description": "允许手动重试的状态由 [`policy::outbox_retryable`] 唯一定义（`failed | expired | awaiting_auth | unknown`；\n`unknown` 绝不自动重发，仅允许用户核实卡片上「可能已发出」提示后手动重试）。\n客户端必须携带当前确认过的 `draft_version`；旧客户端不带（`None`）时主侧按拒绝处理。\n要确认的行只有当前版已获批才能重试（没批的过期行先改稿，开新卡）；`unknown` 的重试必须带\n`confirm_maybe_sent = true`（本人核实过「可能已发出」），缺省 `false` 时主侧拒绝。",
           "properties": {
             "cmd": {
@@ -6816,6 +6845,37 @@
       ],
       "type": "object"
     },
+    "OutboxRevisionView": {
+      "description": "发件箱历史修订版本快照（`outbox_revisions` 表，支持活页回看与一键恢复）。",
+      "properties": {
+        "by_kind": {
+          "type": "string"
+        },
+        "content_hash": {
+          "type": "string"
+        },
+        "draft_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "text": {
+          "type": "string"
+        },
+        "ts": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "draft_version",
+        "text",
+        "content_hash",
+        "by_kind",
+        "ts"
+      ],
+      "type": "object"
+    },
     "OutboxStatus": {
       "oneOf": [
         {
@@ -6944,6 +7004,13 @@
               "type": "null"
             }
           ]
+        },
+        "revisions": {
+          "description": "最近修订快照（倒序，最多 20 条）；用于活页对比与一键恢复为新版草稿。",
+          "items": {
+            "$ref": "#/$defs/OutboxRevisionView"
+          },
+          "type": "array"
         },
         "send_by": {
           "format": "int64",
@@ -7762,6 +7829,13 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "views": {
+          "description": "项目级高密度可视化视图（静态 HTML 看板或本地回环 Web 台，Issue #464）。",
+          "items": {
+            "$ref": "#/$defs/ProjectViewSpec"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -7991,6 +8065,13 @@
             "string",
             "null"
           ]
+        },
+        "views": {
+          "description": "声明式项目高密度视图（Issue #464）。",
+          "items": {
+            "$ref": "#/$defs/ProjectViewEntry"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -8002,6 +8083,224 @@
         "default_role"
       ],
       "type": "object"
+    },
+    "ProjectViewContentView": {
+      "description": "`Query::ProjectViewContent` 的响应：经过防穿越与大小校验的静态 HTML 视图内容。",
+      "properties": {
+        "html": {
+          "type": "string"
+        },
+        "mtime_ms": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "project_id": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "resolved_path": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "view_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "view_id",
+        "title",
+        "resolved_path",
+        "html",
+        "sha256"
+      ],
+      "type": "object"
+    },
+    "ProjectViewEntry": {
+      "description": "项目卷宗里声明的高密度视图入口（`ut-project.yaml views:`，Issue #464）。",
+      "properties": {
+        "health_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/ProjectViewKind"
+        },
+        "refresh_action": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resolved_path": {
+          "description": "主端解析后的绝对路径（仅 `html_file` 且存在时填写，供系统浏览器打开）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "start_action": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "description": "相对路径（`html_file`）或回环 URL（`loopback_app`）。",
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "kind",
+        "target"
+      ],
+      "type": "object"
+    },
+    "ProjectViewHealthView": {
+      "description": "`Query::ProjectViewHealth` 的响应：回环 Web 应用的轻量健康探测结果。",
+      "properties": {
+        "checked_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "online": {
+          "type": "boolean"
+        },
+        "project_id": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "status_code": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "url": {
+          "type": "string"
+        },
+        "view_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "view_id",
+        "url",
+        "online",
+        "checked_at"
+      ],
+      "type": "object"
+    },
+    "ProjectViewKind": {
+      "enum": [
+        "html_file",
+        "loopback_app"
+      ],
+      "type": "string"
+    },
+    "ProjectViewSpec": {
+      "description": "项目级受控高密度视图（Issue #464）：零 JS 桥、零宿主凭证注入。",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "项目产出的静态 HTML 文件（相对项目根目录，禁止路径穿越）。",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "html_file",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "refresh_action": {
+              "description": "可选：视图顶部一键触发的刷新动作（`actions[].id` 或 `automations[].id`）。",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "title",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "项目自带的本机回环 Web 控制台（仅允许 `http://127.0.0.1` / `http://localhost` / `http://[::1]`）。",
+          "properties": {
+            "health_path": {
+              "description": "可选：健康探测相对路径（如 `/api/health`）。",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "loopback_app",
+              "type": "string"
+            },
+            "start_action": {
+              "description": "可选：未启动时一键拉起的动作（`actions[].id` 或 `automations[].id`）。",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "title": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "title",
+            "url"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "ProjectsPage": {
       "description": "项目列表查询页（含归档视图）。",
@@ -8665,6 +8964,48 @@
             "q"
           ],
           "type": "object"
+        },
+        {
+          "description": "读取项目声明式 `html_file` 视图的内容（防路径穿越与符号链接逃逸，Issue #464）。",
+          "properties": {
+            "project": {
+              "$ref": "#/$defs/ProjectId"
+            },
+            "q": {
+              "const": "project_view_content",
+              "type": "string"
+            },
+            "view_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "q",
+            "project",
+            "view_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "探测项目声明式 `loopback_app` 视图的本机回环健康态（仅允许 127.0.0.1 / localhost / ::1，Issue #464）。",
+          "properties": {
+            "project": {
+              "$ref": "#/$defs/ProjectId"
+            },
+            "q": {
+              "const": "project_view_health",
+              "type": "string"
+            },
+            "view_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "q",
+            "project",
+            "view_id"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -9052,6 +9393,32 @@
           "properties": {
             "q": {
               "const": "hub_settings",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ProjectViewContentView",
+          "properties": {
+            "q": {
+              "const": "project_view_content",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ProjectViewHealthView",
+          "properties": {
+            "q": {
+              "const": "project_view_health",
               "type": "string"
             }
           },

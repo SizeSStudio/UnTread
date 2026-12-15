@@ -191,6 +191,11 @@ impl DesktopAppState {
             browser_mcp_status: None,
             browser_mcp_loading: false,
             terminal_open: false,
+            project_view_content: None,
+            project_view_loading: false,
+            project_view_error: None,
+            project_view_health: HashMap::new(),
+            project_view_health_loading: BTreeSet::new(),
             user_navigated_since_startup: false,
         };
         app.hydrate_initial_views_from_session();
@@ -2612,6 +2617,11 @@ impl DesktopAppState {
         self.job_running.clear();
         self.role_saving = None;
         self.node_settings_saving.clear();
+        self.project_view_content = None;
+        self.project_view_loading = false;
+        self.project_view_error = None;
+        self.project_view_health.clear();
+        self.project_view_health_loading.clear();
     }
 
     /// Clears transient query `*_loading` flags while disconnected so refresh controls never stay
@@ -2628,13 +2638,89 @@ impl DesktopAppState {
             &mut self.diagnostics_loading,
             &mut self.hub_settings_loading,
             &mut self.archived_loading,
+            &mut self.project_view_loading,
         ] {
             if *flag {
                 *flag = false;
                 changed = true;
             }
         }
+        if !self.project_view_health_loading.is_empty() {
+            self.project_view_health_loading.clear();
+            changed = true;
+        }
         changed
+    }
+
+    /// Opens a declarative project view (`ut-project.yaml views:`, Issue #464) in the Inspector
+    /// and immediately loads its HTML content (`html_file`) or probes its loopback health
+    /// (`loopback_app`).
+    pub fn open_project_view(&mut self, project_id: ProjectId, view_id: String) -> bool {
+        let Some(entry) = self
+            .session
+            .store
+            .projects
+            .get(&project_id)
+            .and_then(|p| p.views.iter().find(|v| v.id == view_id).cloned())
+        else {
+            return false;
+        };
+        self.inspector = Some(InspectorState::ProjectView {
+            project_id: project_id.clone(),
+            view_id: view_id.clone(),
+        });
+        match entry.kind {
+            ut_protocol::api::views::ProjectViewKind::HtmlFile => {
+                self.project_view_error = None;
+                self.project_view_loading = true;
+                if self
+                    .project_view_content
+                    .as_ref()
+                    .is_some_and(|c| c.project_id != project_id || c.view_id != view_id)
+                {
+                    self.project_view_content = None;
+                }
+                if let Err(err) = self.session.load_project_view_content(project_id, view_id) {
+                    self.project_view_loading = false;
+                    self.project_view_error = Some(err.to_string());
+                } else {
+                    self.poll_events();
+                }
+            }
+            ut_protocol::api::views::ProjectViewKind::LoopbackApp => {
+                self.probe_project_view_health(project_id, view_id);
+            }
+        }
+        true
+    }
+
+    /// Reloads the currently open project view (HTML content or loopback health).
+    pub fn refresh_open_project_view(&mut self) -> bool {
+        let Some(InspectorState::ProjectView {
+            project_id,
+            view_id,
+        }) = self.inspector.clone()
+        else {
+            return false;
+        };
+        self.open_project_view(project_id, view_id)
+    }
+
+    /// Probes loopback health (`Query::ProjectViewHealth`) for a `loopback_app` project view.
+    pub fn probe_project_view_health(&mut self, project_id: ProjectId, view_id: String) -> bool {
+        let key = (project_id.clone(), view_id.clone());
+        self.project_view_health_loading.insert(key.clone());
+        match self.session.load_project_view_health(project_id, view_id) {
+            Ok(()) => {
+                self.poll_events();
+                true
+            }
+            Err(err) => {
+                self.project_view_health_loading.remove(&key);
+                self.project_view_error = Some(err.to_string());
+                false
+            }
+        }
     }
 
     /// Creates a new thread inside the currently active project and focuses it once confirmed.

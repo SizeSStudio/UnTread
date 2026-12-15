@@ -526,6 +526,19 @@ impl DesktopAppState {
                         }
                     }
                     (
+                        Some(PendingWriteAction::RestoreOutboxRevision {
+                            outbox_id,
+                            restore_version,
+                        }),
+                        _,
+                    ) => {
+                        self.outbox_drafts.remove(&outbox_id);
+                        self.push_toast(
+                            format!("已恢复 v{restore_version} 为新版草稿，请核对后重新确认"),
+                            ToastTone::Positive,
+                        );
+                    }
+                    (
                         Some(PendingWriteAction::AiReviseOutbox {
                             outbox_id,
                             base_version,
@@ -861,6 +874,24 @@ impl DesktopAppState {
                         );
                     } else {
                         self.push_toast(format!("预检失败：{}", error.message), ToastTone::Danger);
+                    }
+                }
+                Some(PendingWriteAction::RestoreOutboxRevision { .. }) => {
+                    if error.code == ErrorCode::Conflict
+                        && let Some(EntityView::Outbox(latest)) = error.latest
+                    {
+                        let ob_id = latest.id.clone();
+                        let v = latest.draft_version;
+                        if should_apply_conflict_outbox(self.session.store.outbox.get(&ob_id), &latest)
+                        {
+                            self.session.store.outbox.insert(ob_id, latest);
+                        }
+                        self.push_toast(
+                            format!("恢复失败：草稿已更新至 v{v}，请重新查看后再操作"),
+                            ToastTone::Danger,
+                        );
+                    } else {
+                        self.push_toast(format!("恢复历史版本失败：{}", error.message), ToastTone::Danger);
                     }
                 }
                 Some(PendingWriteAction::AiReviseOutbox { outbox_id, .. }) => {
