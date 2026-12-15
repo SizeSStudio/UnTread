@@ -372,6 +372,7 @@ async fn boot(t: &Timing) -> Stack {
     let hub_env = |cmd: &mut Command, loopback: u16| {
         cmd.env("UT_HOME", &ut_home)
             .env("UT_LOOPBACK", format!("127.0.0.1:{loopback}"))
+            .env("UT_TAILSCALE_DIRECT", "off")
             .env("UT_TZ", "UTC")
             .env("UT_HEARTBEAT_MS", t.heartbeat_ms.to_string())
             .env("UT_LEASE_MS", t.lease_ms.to_string())

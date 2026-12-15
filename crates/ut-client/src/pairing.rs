@@ -18,7 +18,9 @@ use ut_protocol::api::types::{
 use ut_protocol::api::{ClientFrame, Command, HubFrame, Reply};
 
 use crate::HubProfileKind;
-use crate::connection::{ConnectionError, HubEndpoint, HubProfile, is_loopback_host};
+use crate::connection::{
+    ConnectionError, HubEndpoint, HubProfile, is_loopback_or_tailscale_host,
+};
 use crate::keystore::{DeviceKeyStore, DeviceKeypair, KeystoreError};
 use crate::session::{HubTransport, default_desktop_version};
 use crate::store::{CacheError, HubCacheStore, is_valid_hub_id};
@@ -94,7 +96,7 @@ pub struct PairedDevice {
 }
 
 /// Parses a pairing link of the form:
-/// `untread://pair?hub=<32-hex-hub_id>&relay=<wss://... or loopback ws://...>&pub=<base64_32B>#<secret>`
+/// `untread://pair?hub=<32-hex-hub_id>&relay=<wss://... or loopback/Tailscale ws://...>&pub=<base64_32B>#<secret>`
 ///
 /// Requires `pub` (the hub's 32-byte X25519 static public key) unconditionally so Noise NK trust
 /// anchoring is never bypassed.
@@ -142,13 +144,13 @@ pub fn parse_invite_link(raw: &str) -> Result<ParsedInviteLink, PairingError> {
         .map_err(|_| PairingError::InvalidHubPublicKey("must be 32 bytes".to_owned()))?;
 
     let target_url = Url::parse(&url_str).map_err(|e| PairingError::InvalidLink(e.to_string()))?;
-    let is_loopback = is_loopback_host(target_url.host_str());
+    let is_local_or_tailscale = is_loopback_or_tailscale_host(target_url.host_str());
 
     let endpoint = HubEndpoint::Relay {
         url: url_str,
         hub_static_pub: key,
     };
-    let kind = if is_loopback {
+    let kind = if is_local_or_tailscale {
         HubProfileKind::LocalSelfHosted
     } else {
         HubProfileKind::RemoteCloud
@@ -429,7 +431,7 @@ mod tests {
             Err(PairingError::InvalidHubId(_))
         ));
 
-        // Plaintext ws:// to non-loopback host fails.
+        // Plaintext ws:// to non-loopback/non-Tailscale host fails.
         let insecure = format!(
             "untread://pair?hub={hub_hex}&relay=ws://relay.example.invalid/v1/channel/00&pub={pub_b64}#sec"
         );
@@ -439,6 +441,20 @@ mod tests {
                 _
             )))
         ));
+
+        // Direct Tailscale ws:// links (IPv4, bracketed IPv6, MagicDNS) parse cleanly as LocalSelfHosted.
+        let ts_fqdn_url = format!("ws://hub-01.example.{}.{}:17860/v1/api", "ts", "net");
+        for ts_url in [
+            "ws://100.64.0.10:17860/v1/api",
+            "ws://[fd7a:115c:a1e0::1]:17860/v1/api",
+            ts_fqdn_url.as_str(),
+        ] {
+            let link = format!("untread://pair?hub={hub_hex}&relay={ts_url}&pub={pub_b64}#sec");
+            let parsed = parse_invite_link(&link).expect("valid Tailscale direct invite");
+            assert_eq!(parsed.hub_id, HubId::from(hub_hex));
+            assert_eq!(parsed.kind, HubProfileKind::LocalSelfHosted);
+            assert_eq!(parsed.endpoint.url(), ts_url);
+        }
     }
 
     /// Regression #2: a failed or rejected re-pairing attempt MUST NEVER overwrite or delete an

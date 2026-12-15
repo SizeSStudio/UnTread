@@ -1,6 +1,7 @@
-//! `/node/v1` Noise NK + WebSocket transport over `ut-relay` (12 §1, §7.2 G3/G5).
+//! `/node/v1` Noise NK + WebSocket transport over direct Tailscale/loopback or `ut-relay` (12 §0 D28, §1, §7.2 G3/G5).
 //!
-//! - Connects only over `wss://` or loopback `ws://` (`127.0.0.1` / `localhost` / `[::1]`).
+//! - Connects only over `wss://`, loopback `ws://` (`127.0.0.1` / `localhost` / `[::1]`), or
+//!   Tailscale `ws://` (`100.64.0.0/10`, `[fd7a:115c:a1e0::/48]`, `*.ts.net`).
 //! - Runs Noise NK initiator handshake (`ut_protocol::noise::NoiseHandshake`) wrapped in
 //!   `ut_protocol::frame::Envelope` frames, then enters authenticated, fragmented, replay-protected
 //!   [`SecureChannel`] transport.
@@ -42,7 +43,7 @@ use crate::journal::EventJournal;
 
 #[derive(Debug, thiserror::Error)]
 pub enum LinkError {
-    #[error("insecure relay URL (only wss:// or loopback ws:// allowed): {0}")]
+    #[error("insecure relay URL (only wss://, loopback ws://, or Tailscale ws:// allowed): {0}")]
     InsecureUrl(String),
     #[error("websocket error: {0}")]
     WebSocket(#[from] Box<tokio_tungstenite::tungstenite::Error>),
@@ -210,10 +211,10 @@ impl NodeIdentity {
     }
 }
 
-/// Validate that `url` uses `wss://` or loopback `ws://`.
+/// Validate that `url` uses `wss://`, loopback `ws://`, or Tailscale `ws://` (12 §0 D28).
 ///
-/// Rejects userinfo (`@`) in `ws://` authorities so a URL with a loopback prefix before `@`
-/// cannot spoof a loopback host.
+/// Rejects userinfo (`@`) in `ws://` authorities so a URL with a loopback or Tailscale prefix
+/// before `@` cannot spoof an allowed host.
 pub fn validate_relay_url(url: &str) -> Result<(), LinkError> {
     if url.starts_with("wss://") {
         return Ok(());
@@ -223,11 +224,20 @@ pub fn validate_relay_url(url: &str) -> Result<(), LinkError> {
         if authority.contains('@') {
             return Err(LinkError::InsecureUrl(url.to_string()));
         }
+        let valid_port = |port: &str| {
+            !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok()
+        };
         let host = if let Some(bracketed) = authority.strip_prefix('[') {
             let Some((addr, after)) = bracketed.split_once(']') else {
                 return Err(LinkError::InsecureUrl(url.to_string()));
             };
-            if !after.is_empty() && !after.starts_with(':') {
+            if let Some(port) = after.strip_prefix(':') {
+                if !valid_port(port) {
+                    return Err(LinkError::InsecureUrl(url.to_string()));
+                }
+            } else if !after.is_empty() {
                 return Err(LinkError::InsecureUrl(url.to_string()));
             }
             format!("[{addr}]")
@@ -235,7 +245,7 @@ pub fn validate_relay_url(url: &str) -> Result<(), LinkError> {
             let mut parts = authority.split(':');
             let h = parts.next().unwrap_or("");
             if let Some(port) = parts.next()
-                && (port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()))
+                && !valid_port(port)
             {
                 return Err(LinkError::InsecureUrl(url.to_string()));
             }
@@ -244,7 +254,7 @@ pub fn validate_relay_url(url: &str) -> Result<(), LinkError> {
             }
             h.to_string()
         };
-        if matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
+        if dial::is_loopback_or_tailscale_host(Some(&host)) {
             return Ok(());
         }
     }
@@ -752,16 +762,30 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn validate_relay_url_allows_wss_and_loopback_ws_only() {
+    fn validate_relay_url_allows_wss_loopback_and_tailscale_ws_only() {
         assert!(validate_relay_url("wss://relay.example.invalid/v1/channel/aa").is_ok());
         assert!(validate_relay_url("ws://127.0.0.1:7840/v1/channel/aa").is_ok());
         assert!(validate_relay_url("ws://localhost:7840/v1/channel/aa").is_ok());
         assert!(validate_relay_url("ws://[::1]:7840/v1/channel/aa").is_ok());
+        assert!(validate_relay_url("ws://100.64.0.10:17860/v1/api").is_ok());
+        assert!(validate_relay_url("ws://[fd7a:115c:a1e0::1]:17860/v1/api").is_ok());
+        let ts_fqdn_url = format!("ws://hub-01.example.{}.{}:17860/v1/api", "ts", "net");
+        assert!(validate_relay_url(&ts_fqdn_url).is_ok());
         assert!(validate_relay_url("ws://192.168.1.5:7840/v1/channel/aa").is_err());
+        assert!(validate_relay_url("ws://100.63.255.255:17860/v1/api").is_err());
+        assert!(validate_relay_url("ws://100.100.100.100:17860/v1/api").is_err());
+        assert!(validate_relay_url("ws://100.128.0.1:17860/v1/api").is_err());
+        assert!(validate_relay_url("ws://evil-ts.net:17860/v1/api").is_err());
+        assert!(validate_relay_url("ws://onlytwo.ts.net:17860/v1/api").is_err());
+        assert!(validate_relay_url("ws://[fd7a:115c:a1e0::1]:/v1/api").is_err());
+        assert!(validate_relay_url("ws://[fd7a:115c:a1e0::1]:abc/v1/api").is_err());
+        assert!(validate_relay_url("ws://100.64.0.10:99999/v1/api").is_err());
         let spoof1 = format!("ws://localhost:80{}evil.invalid/v1/channel/aa", '@');
         let spoof2 = format!("ws://127.0.0.1{}evil.invalid/v1/channel/aa", '@');
+        let spoof3 = format!("ws://100.64.0.10{}evil.invalid/v1/api", '@');
         assert!(validate_relay_url(&spoof1).is_err());
         assert!(validate_relay_url(&spoof2).is_err());
+        assert!(validate_relay_url(&spoof3).is_err());
         assert!(validate_relay_url("http://127.0.0.1:7840/v1/channel/aa").is_err());
     }
 

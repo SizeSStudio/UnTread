@@ -35,7 +35,8 @@ pub const DEFAULT_MAX_CONSECUTIVE_UNKNOWN_REFUSALS: u32 = 5;
 pub enum HubEndpoint {
     /// Local loopback WebSocket (`ws://127.0.0.1:<port>/...` or `ws://localhost:<port>/...`).
     Loopback { url: String },
-    /// Remote `ut-relay` WebSocket carrying Noise NK ciphertext (`wss://...` or loopback `ws://`).
+    /// Noise NK WebSocket carrying encrypted envelopes (`wss://` relay, loopback `ws://`, or
+    /// Tailscale direct `ws://`, 12 §0 D28).
     Relay {
         url: String,
         /// 32-byte X25519 responder static public key of the hub (trust anchor from pairing).
@@ -48,7 +49,7 @@ pub enum HubEndpoint {
 pub enum ConnectionError {
     #[error("无效的连接地址：{0}")]
     InvalidUrl(String),
-    #[error("非本机回环地址只允许 wss://：{0}")]
+    #[error("非本机或 Tailscale 地址只允许 wss://：{0}")]
     InsecureRemoteUrl(String),
     #[error("本机直连只允许回环地址（127.0.0.1 / ::1 / localhost）：{0}")]
     NonLoopbackDirectUrl(String),
@@ -57,13 +58,18 @@ pub enum ConnectionError {
 }
 
 impl HubEndpoint {
-    /// Validates scheme and loopback rules (ws:// only permitted on loopback; remote relay must use wss://).
+    /// Validates scheme and host rules: `ws://` is permitted only on loopback or Tailscale
+    /// addresses/MagicDNS FQDNs (`12 §0 D28`, always under Noise NK + Ed25519); public/LAN hosts
+    /// must use `wss://`. Userinfo (`user@host`) is always rejected.
     pub fn validate(&self) -> Result<(), ConnectionError> {
         match self {
             Self::Loopback { url } => {
                 let parsed =
                     Url::parse(url).map_err(|e| ConnectionError::InvalidUrl(e.to_string()))?;
-                if !matches!(parsed.scheme(), "ws" | "wss") {
+                if !matches!(parsed.scheme(), "ws" | "wss")
+                    || !parsed.username().is_empty()
+                    || parsed.password().is_some()
+                {
                     return Err(ConnectionError::InvalidUrl(url.clone()));
                 }
                 if !is_loopback_host(parsed.host_str()) {
@@ -74,9 +80,12 @@ impl HubEndpoint {
             Self::Relay { url, .. } => {
                 let parsed =
                     Url::parse(url).map_err(|e| ConnectionError::InvalidUrl(e.to_string()))?;
+                if !parsed.username().is_empty() || parsed.password().is_some() {
+                    return Err(ConnectionError::InvalidUrl(url.clone()));
+                }
                 match parsed.scheme() {
                     "wss" => Ok(()),
-                    "ws" if is_loopback_host(parsed.host_str()) => Ok(()),
+                    "ws" if is_loopback_or_tailscale_host(parsed.host_str()) => Ok(()),
                     "ws" => Err(ConnectionError::InsecureRemoteUrl(url.clone())),
                     _ => Err(ConnectionError::InvalidUrl(url.clone())),
                 }
@@ -92,10 +101,9 @@ impl HubEndpoint {
     }
 }
 
-/// Returns `true` if `host` refers to the local loopback interface.
-pub fn is_loopback_host(host: Option<&str>) -> bool {
-    matches!(host, Some("127.0.0.1" | "localhost" | "::1" | "[::1]"))
-}
+pub use ut_protocol::relay_deploy::dial::{
+    is_loopback_host, is_loopback_or_tailscale_host, is_tailscale_host,
+};
 
 /// Persisted connection profile bound to one explicit `hub_id` (12 §7.2 G5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1061,6 +1069,70 @@ mod tests {
             .validate()
             .is_ok()
         );
+        // Tailscale direct endpoints (Noise NK over ws://) are permitted on HubEndpoint::Relay.
+        let ts_fqdn_url = format!("ws://hub-01.example.{}.{}:17860/v1/api", "ts", "net");
+        for ok_ts in [
+            "ws://100.64.0.10:17860/v1/api",
+            "ws://[fd7a:115c:a1e0::1]:17860/v1/api",
+            ts_fqdn_url.as_str(),
+        ] {
+            assert!(
+                HubEndpoint::Relay {
+                    url: ok_ts.to_owned(),
+                    hub_static_pub: [1u8; 32],
+                }
+                .validate()
+                .is_ok(),
+                "expected valid Tailscale endpoint: {ok_ts}"
+            );
+        }
+        // HubEndpoint::Loopback remains strictly loopback-only even for Tailscale IPs.
+        assert!(matches!(
+            HubEndpoint::Loopback {
+                url: "ws://100.64.0.10:17860/v1/api".to_owned()
+            }
+            .validate(),
+            Err(ConnectionError::NonLoopbackDirectUrl(_))
+        ));
+        // LAN, non-Tailscale CGNAT neighbors, Quad100 VIP, spoofed .ts.net and userinfo must fail.
+        for bad_remote in [
+            "ws://192.168.1.9:17860/v1/api",
+            "ws://100.63.255.255:17860/v1/api",
+            "ws://100.100.100.100:17860/v1/api",
+            "ws://100.128.0.1:17860/v1/api",
+            "ws://evil-ts.net:17860/v1/api",
+            "ws://onlytwo.ts.net:17860/v1/api",
+        ] {
+            assert!(
+                matches!(
+                    HubEndpoint::Relay {
+                        url: bad_remote.to_owned(),
+                        hub_static_pub: [1u8; 32],
+                    }
+                    .validate(),
+                    Err(ConnectionError::InsecureRemoteUrl(_))
+                ),
+                "must reject insecure ws:// {bad_remote}"
+            );
+        }
+        let spoof_userinfo = format!("ws://100.64.0.10{}evil.invalid:17860/v1/api", '@');
+        assert!(matches!(
+            HubEndpoint::Relay {
+                url: spoof_userinfo,
+                hub_static_pub: [1u8; 32],
+            }
+            .validate(),
+            Err(ConnectionError::InvalidUrl(_))
+        ));
+        let ts_userinfo = format!("ws://user{}100.64.0.10:17860/v1/api", '@');
+        assert!(matches!(
+            HubEndpoint::Relay {
+                url: ts_userinfo,
+                hub_static_pub: [1u8; 32],
+            }
+            .validate(),
+            Err(ConnectionError::InvalidUrl(_))
+        ));
     }
 
     #[test]

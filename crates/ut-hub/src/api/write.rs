@@ -795,10 +795,10 @@ fn apply(
             WriteResult::Done
         }
         Command::PairInvite { role } => {
-            let Some(url) = api.opts().invite_url.clone() else {
+            let Some(url) = api.invite_url() else {
                 return Err(err(
                     ErrorCode::Unavailable,
-                    "no relay or loopback address configured for pairing links",
+                    "no relay, Tailscale, or loopback address configured for pairing links",
                 ));
             };
             let (secret, expires_at) = create_invite(tx, *role, &ctx.device)?;

@@ -8,6 +8,9 @@
 //! - `UT_HOME`: data dir (`ut.db`, `hub.key`, `keys/bridge.key`, `agent-home/`, `blobs/`, `config/`);
 //!   an empty directory is fine: everything is created on first start.
 //! - `UT_LOOPBACK`: loopback listen address, default `127.0.0.1:7840` (loopback only).
+//! - `UT_TAILSCALE_DIRECT`: optional Tailscale-only `/v1/api` listener (`auto` default when
+//!   `UT_LOOPBACK` uses a non-zero port, `off`, or an explicit Tailscale `<ip>` / `<ip>:<port>`;
+//!   also configurable via `hub.yaml tailscale.direct`; 12 §0 D28).
 //! - `UT_RELAY_URL`: relay base URL (`wss://…`); the token is read from `$UT_HOME/config/relay.token`.
 //! - `UT_HEARTBEAT_MS`, `UT_LEASE_MS`, `UT_SEAT_TAKEOVER_MS`: node heartbeat, node self-fence lease and
 //!   seat takeover (defaults 15 s / 45 s / 60 s, seat-state-machine.md). Must keep
@@ -142,6 +145,19 @@ async fn main() -> ExitCode {
         Err(e) => return fail(format!("UT_LOOPBACK: {e}")),
     };
     let relay_url = std::env::var("UT_RELAY_URL").ok().filter(|v| !v.is_empty());
+    let tailscale_raw = std::env::var("UT_TAILSCALE_DIRECT")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let tailscale_mode = match tailscale_raw
+        .as_deref()
+        .or_else(|| boot.settings.tailscale_direct())
+    {
+        Some(raw) => match loopback::TailscaleDirectMode::parse(raw) {
+            Ok(mode) => mode,
+            Err(e) => return fail(format!("UT_TAILSCALE_DIRECT / tailscale.direct: {e}")),
+        },
+        None => loopback::TailscaleDirectMode::Auto,
+    };
 
     let lanes = Lanes::new(store.clone());
     if let Err(e) = lanes.ensure(LaneSpec::main()).await {
@@ -172,7 +188,8 @@ async fn main() -> ExitCode {
     {
         return fail(format!("runtime.fcm_enabled: {e}"));
     }
-    // Pairing links point at the relay when there is one, else at this machine's loopback entry.
+    // Pairing links prefer relay when configured, else Tailscale direct (updated once bound),
+    // else this machine's loopback entry.
     opts.invite_url = Some(
         relay_url
             .clone()
@@ -246,6 +263,51 @@ async fn main() -> ExitCode {
         Ok(x) => x,
         Err(e) => return fail(format!("loopback {loopback_addr}: {e}")),
     };
+    let tailscale_direct = match tailscale_mode {
+        loopback::TailscaleDirectMode::Off => None,
+        loopback::TailscaleDirectMode::Auto => {
+            // Skip auto-bind when loopback uses ephemeral port 0 (e.g. isolated local tests)
+            // so test runs never touch the host's live Tailscale interface.
+            if loopback_addr.port() == 0 {
+                None
+            } else if let Some(ip) = loopback::detect_local_tailscale_ip() {
+                let ts_addr = SocketAddr::new(ip, bound.port());
+                match loopback::serve_tailscale(api.clone(), ts_addr).await {
+                    Ok(x) => Some(x),
+                    Err(e) => {
+                        tracing::warn!(
+                            addr = %ts_addr,
+                            error = %e,
+                            "Tailscale direct listener unavailable; continuing on loopback"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        }
+        loopback::TailscaleDirectMode::Explicit { ip, port } => {
+            let ts_addr = SocketAddr::new(ip, port.unwrap_or_else(|| bound.port()));
+            match loopback::serve_tailscale(api.clone(), ts_addr).await {
+                Ok(x) => Some(x),
+                Err(e) => return fail(format!("tailscale direct {ts_addr}: {e}")),
+            }
+        }
+    };
+    let (ts_bound, _tailscale_task) = match tailscale_direct {
+        Some((addr, task)) => (Some(addr), Some(task)),
+        None => (None, None),
+    };
+    if let Some(ts_addr) = ts_bound {
+        let ts_url = format!("ws://{ts_addr}/v1/api");
+        api.set_direct_url(Some(ts_url.clone()));
+        if relay_url.is_none() {
+            api.set_invite_url(Some(ts_url));
+        }
+    } else if relay_url.is_none() {
+        api.set_invite_url(Some(format!("ws://{bound}/v1/api")));
+    }
     let _relay = match relay_url {
         Some(url) => match relay::RelayConfig::from_file(url, &home.relay_token()) {
             Ok(cfg) => Some(relay::spawn(api.clone(), cfg)),
@@ -272,14 +334,25 @@ async fn main() -> ExitCode {
         }
     };
 
-    println!(
-        "hub up (ut-hub v{}, protocol v{}, schema v{}, roles {}, hub {}, loopback {bound})",
-        env!("CARGO_PKG_VERSION"),
-        ut_protocol::PROTOCOL_VERSION,
-        ut_hub::store::SCHEMA_VERSION,
-        roles.current().snapshot_id.as_deref().unwrap_or("defaults"),
-        keys.hub_id(),
-    );
+    if let Some(ts_addr) = ts_bound {
+        println!(
+            "hub up (ut-hub v{}, protocol v{}, schema v{}, roles {}, hub {}, loopback {bound}, tailscale {ts_addr})",
+            env!("CARGO_PKG_VERSION"),
+            ut_protocol::PROTOCOL_VERSION,
+            ut_hub::store::SCHEMA_VERSION,
+            roles.current().snapshot_id.as_deref().unwrap_or("defaults"),
+            keys.hub_id(),
+        );
+    } else {
+        println!(
+            "hub up (ut-hub v{}, protocol v{}, schema v{}, roles {}, hub {}, loopback {bound})",
+            env!("CARGO_PKG_VERSION"),
+            ut_protocol::PROTOCOL_VERSION,
+            ut_hub::store::SCHEMA_VERSION,
+            roles.current().snapshot_id.as_deref().unwrap_or("defaults"),
+            keys.hub_id(),
+        );
+    }
     shutdown_signal().await;
     tracing::info!("stopping");
     // Close frame to Feishu, the sender's pass finished, `run/status.json` gone; then the rest drops.

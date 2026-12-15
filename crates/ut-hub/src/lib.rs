@@ -9,6 +9,7 @@ pub mod chart;
 pub mod config;
 pub mod deliveries;
 pub mod feishu;
+mod ffi;
 pub mod home;
 pub mod kb;
 pub mod lane;

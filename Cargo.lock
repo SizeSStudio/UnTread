@@ -6684,6 +6684,7 @@ dependencies = [
  "hex",
  "hmac 0.13.0",
  "jiff 1.1.0",
+ "libc",
  "proptest",
  "prost",
  "reqwest",

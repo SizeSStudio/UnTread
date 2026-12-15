@@ -605,6 +605,9 @@ fn print_live(home: &UtHome) {
     );
     println!("feishu   {}", s.feishu);
     println!("relay    {}", s.relay);
+    if let Some(direct) = &s.direct {
+        println!("direct   {direct} (tailscale, Noise NK)");
+    }
     let nodes = if s.nodes.is_empty() {
         "none paired".to_owned()
     } else {

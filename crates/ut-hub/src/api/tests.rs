@@ -1069,6 +1069,44 @@ async fn loopback_refuses_a_non_loopback_address() {
 }
 
 #[tokio::test]
+async fn tailscale_serve_refuses_non_tailscale_addresses() {
+    let h = hub().await;
+    for bad in [
+        "0.0.0.0:0",
+        "127.0.0.1:0",
+        "192.168.1.5:0",
+        "100.100.100.100:0",
+        "100.63.255.255:0",
+        "[::]:0",
+        "[::1]:0",
+    ] {
+        let e = loopback::serve_tailscale(h.api.clone(), bad.parse().unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(e, loopback::LoopbackError::NotTailscale(_)),
+            "expected NotTailscale for {bad}, got {e:?}"
+        );
+    }
+    // `set_direct_url` must persist via `send_replace` even when no watch receiver is subscribed,
+    // and surface the `tailscale` health component.
+    assert_eq!(h.api.direct_url(), None);
+    h.api
+        .set_direct_url(Some("ws://100.64.0.10:17860/v1/api".into()));
+    assert_eq!(
+        h.api.direct_url().as_deref(),
+        Some("ws://100.64.0.10:17860/v1/api")
+    );
+    assert!(
+        h.api
+            .status(0)
+            .components
+            .iter()
+            .any(|c| c.name == "tailscale" && c.state == ut_protocol::api::views::ComponentState::Ok)
+    );
+}
+
+#[tokio::test]
 async fn unauthenticated_peers_cannot_grow_the_audit_table() {
     let h = hub().await;
     let before = count(&h.api, "SELECT count(*) FROM device_audit").await;

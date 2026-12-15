@@ -72,6 +72,8 @@ lark_cli:
   bin: lark-cli
   home: /srv/ut/lark
   timeout_s: 60
+tailscale:
+  direct: auto                     # auto（默认，自动检测本机 Tailscale 接口并同端口监听）/ off / 显式 Tailscale IP[:port]（D28）
 ```
 
 ## `install.sh --replace-ts` 的数据检查
