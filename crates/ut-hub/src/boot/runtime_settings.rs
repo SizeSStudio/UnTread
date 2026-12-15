@@ -322,14 +322,21 @@ impl RuntimeSettingsHandle {
 
         let home = self.home.clone();
         let patch_clone = patch.clone();
-        let prev_tz = self.current().tz_name();
+        let current_rt = self.current();
+        let prev_tz = current_rt.tz_name();
+        let tz_overridden_by_env = current_rt.tz_overridden_by_env;
 
         let (new_settings, touched_sources) = tokio::task::spawn_blocking(move || {
             let hub_path = home.config_dir().join("hub.yaml");
             let sources_path = home.root().join(crate::sources::config::FILE_NAME);
 
             // Phase 1: Prepare & schema-validate ALL affected YAML documents before touching disk.
-            let prepared_hub = prepare_hub_yaml_patch(&hub_path, &patch_clone, &chat_names)?;
+            let prepared_hub = prepare_hub_yaml_patch(
+                &hub_path,
+                &patch_clone,
+                &chat_names,
+                tz_overridden_by_env,
+            )?;
             let want_sources = patch_clone.mail_enabled.is_some()
                 || patch_clone.mail_interval_secs.is_some()
                 || !patch_clone.mail_accounts.is_empty()
@@ -391,12 +398,14 @@ impl RuntimeSettingsHandle {
                 return Err(err(ErrorCode::NotFound, "jobs.yaml 不存在"));
             };
             let mut root: serde_yaml_ng::Mapping =
-                serde_yaml_ng::from_str(&raw_text).map_err(|e| {
-                    err(
-                        ErrorCode::BadRequest,
-                        format!("jobs.yaml 格式无效：{}", redact_err_text(&e.to_string())),
-                    )
-                })?;
+                serde_yaml_ng::from_str::<Option<serde_yaml_ng::Mapping>>(&raw_text)
+                    .map_err(|e| {
+                        err(
+                            ErrorCode::BadRequest,
+                            format!("jobs.yaml 格式无效：{}", redact_err_text(&e.to_string())),
+                        )
+                    })?
+                    .unwrap_or_default();
             let key = serde_yaml_ng::Value::String(name_owned.clone());
             let Some(entry) = root.get_mut(&key).and_then(serde_yaml_ng::Value::as_mapping_mut)
             else {
@@ -551,12 +560,14 @@ impl RuntimeSettingsHandle {
         let agent_owned = agent_trimmed.to_owned();
         let yaml = tokio::task::spawn_blocking(move || {
             let mut file = match read_yaml_checked(&roles_path)? {
-                Some(raw) => serde_yaml_ng::from_str(&raw).map_err(|e| {
-                    err(
-                        ErrorCode::BadRequest,
-                        format!("roles.yaml 格式无效：{}", redact_err_text(&e.to_string())),
-                    )
-                })?,
+                Some(raw) => serde_yaml_ng::from_str::<Option<_>>(&raw)
+                    .map_err(|e| {
+                        err(
+                            ErrorCode::BadRequest,
+                            format!("roles.yaml 格式无效：{}", redact_err_text(&e.to_string())),
+                        )
+                    })?
+                    .unwrap_or_else(|| existing_table.file.clone()),
                 None => existing_table.file.clone(),
             };
             let existing_binding = file.roles.get(&role).cloned();
@@ -858,6 +869,7 @@ fn prepare_hub_yaml_patch(
     path: &Path,
     patch: &HubSettingsPatch,
     chat_names: &BTreeMap<String, String>,
+    tz_overridden_by_env: bool,
 ) -> Result<Option<String>, Box<ApiError>> {
     let wants_hub = patch.tz.is_some()
         || patch.feishu_observe.is_some()
@@ -876,21 +888,23 @@ fn prepare_hub_yaml_patch(
     }
 
     let mut root: serde_yaml_ng::Mapping = match read_yaml_checked(path)? {
-        Some(raw) if raw.trim().is_empty() => serde_yaml_ng::Mapping::new(),
-        Some(raw) => serde_yaml_ng::from_str(&raw).map_err(|e| {
-            err(
-                ErrorCode::BadRequest,
-                format!("hub.yaml 格式无效：{}", redact_err_text(&e.to_string())),
-            )
-        })?,
+        Some(raw) => serde_yaml_ng::from_str::<Option<serde_yaml_ng::Mapping>>(&raw)
+            .map_err(|e| {
+                err(
+                    ErrorCode::BadRequest,
+                    format!("hub.yaml 格式无效：{}", redact_err_text(&e.to_string())),
+                )
+            })?
+            .unwrap_or_default(),
         None => serde_yaml_ng::Mapping::new(),
     };
 
     if let Some(tz) = &patch.tz {
         root.insert(yaml_key("tz"), serde_yaml_ng::Value::String(tz.trim().to_owned()));
-        if let Some(triage) = root
-            .get_mut(yaml_key("triage"))
-            .and_then(serde_yaml_ng::Value::as_mapping_mut)
+        if !tz_overridden_by_env
+            && let Some(triage) = root
+                .get_mut(yaml_key("triage"))
+                .and_then(serde_yaml_ng::Value::as_mapping_mut)
         {
             triage.remove(yaml_key("tz_offset_min"));
         }
