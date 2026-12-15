@@ -592,33 +592,28 @@ impl AppStore {
         self.mutate(DesktopAppState::refresh_hub_diagnostics);
     }
 
-    #[allow(dead_code)]
     pub(crate) fn refresh_hub_settings(self) {
         self.mutate(DesktopAppState::refresh_hub_settings);
     }
 
-    #[allow(dead_code)]
     pub(crate) fn update_hub_settings(self, patch: HubSettingsPatch) {
         self.mutate(|app| {
             let _ = app.update_hub_settings(patch);
         });
     }
 
-    #[allow(dead_code)]
     pub(crate) fn toggle_scheduled_job(self, name: String, enabled: bool) {
         self.mutate(|app| {
             let _ = app.toggle_scheduled_job(name, enabled);
         });
     }
 
-    #[allow(dead_code)]
     pub(crate) fn run_scheduled_job_now(self, name: String) {
         self.mutate(|app| {
             let _ = app.run_scheduled_job_now(name);
         });
     }
 
-    #[allow(dead_code)]
     pub(crate) fn update_role_binding(
         self,
         role: RoleName,
@@ -631,7 +626,6 @@ impl AppStore {
         });
     }
 
-    #[allow(dead_code)]
     pub(crate) fn update_node_settings(
         self,
         device: DeviceId,
