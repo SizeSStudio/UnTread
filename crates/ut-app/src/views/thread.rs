@@ -117,7 +117,7 @@ fn tool_call_section(store: AppStore, item: ReadSignal<TimelineItem>) -> impl In
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .min_h(px(24.0))
+                .min_h(px(32.0))
                 .child(text("›").text_xs().text_color(ui::muted_fg))
                 .child(
                     text(move || {
@@ -146,10 +146,10 @@ fn tool_call_section(store: AppStore, item: ReadSignal<TimelineItem>) -> impl In
                 .child(when(
                     move || first_local.with(Option::is_some),
                     move || {
-                        quiet_button(
+                        action_button(
                             &open_file_test_id,
                             "打开文件",
-                            || false,
+                            false,
                             || false,
                             move || {
                                 if let Some(p) = first_local.get_untracked() {
@@ -159,7 +159,7 @@ fn tool_call_section(store: AppStore, item: ReadSignal<TimelineItem>) -> impl In
                         )
                     },
                 ))
-                .child(quiet_button(
+                .child(action_button(
                     &toggle_test_id,
                     move || {
                         if is_expanded.get() {
@@ -168,7 +168,7 @@ fn tool_call_section(store: AppStore, item: ReadSignal<TimelineItem>) -> impl In
                             SharedString::from("详情")
                         }
                     },
-                    move || is_expanded.get(),
+                    false,
                     || false,
                     move || store.toggle_tool_expanded(id_for_toggle.clone()),
                 )),
@@ -188,8 +188,8 @@ fn tool_call_section(store: AppStore, item: ReadSignal<TimelineItem>) -> impl In
                 let chip_prefix = file_chip_prefix.clone();
 
                 view()
-                    .p_3()
-                    .gap_2()
+                    .p_4()
+                    .gap_3()
                     .rounded(ui::radius)
                     .bg(ui::card_bg)
                     .border_1()
@@ -201,12 +201,13 @@ fn tool_call_section(store: AppStore, item: ReadSignal<TimelineItem>) -> impl In
                                     .tool
                                     .as_ref()
                                     .and_then(|t| t.input_summary.as_deref())
-                                    .unwrap_or("无参数摘要");
+                                    .unwrap_or("工具未提供输入摘要");
                                 SharedString::from(format!("输入：{}", tidy_paths(input)))
                             })
                         })
-                        .text_xs()
-                        .text_color(ui::muted_fg),
+                        .text_sm()
+                        .line_height(px(22.0))
+                        .text_color(ui::fg),
                     )
                     .child(
                         text(move || {
@@ -259,7 +260,7 @@ fn tool_call_section(store: AppStore, item: ReadSignal<TimelineItem>) -> impl In
                             let target = first_file.clone();
                             action_button(
                                 &diff_btn_id,
-                                "在右侧活页看 Diff",
+                                "查看代码变更",
                                 true,
                                 || false,
                                 move || store.open_diff_inspector(target.clone()),
@@ -394,9 +395,9 @@ pub(crate) fn timeline_item_card(
             ItemKind::User => SharedString::from("我"),
             ItemKind::Assistant => {
                 if let Some(author) = &i.author {
-                    SharedString::from(format!("Agent · {}", author.agent))
+                    SharedString::from(format!("助手 · {}", author.agent))
                 } else {
-                    SharedString::from("Agent")
+                    SharedString::from("助手")
                 }
             }
             ItemKind::Tool => {
@@ -534,6 +535,7 @@ pub(crate) fn timeline_item_card(
                     .test_id(&toggle_id)
                     .role(AccessibilityRole::Button)
                     .label("展开或收起思考过程")
+                    .min_h(px(32.0))
                     .on_press(move || open.update(|o| *o = !*o))
                     .flex_row()
                     .items_center()
@@ -1007,7 +1009,9 @@ fn composer_left_bar(
                                 ))
                             })
                         },
-                        move || store.read(|app| app.is_unpaired() || app.active_thread().is_none()),
+                        move || {
+                            store.read(|app| app.is_unpaired() || app.active_thread().is_none())
+                        },
                         move |v: &str| store.set_active_thread_model_value(v),
                     ))
                     .child(menu_select(
@@ -1016,7 +1020,9 @@ fn composer_left_bar(
                         move || {
                             store.read(|app| {
                                 SharedString::from(
-                                    match app.active_thread_agent_override().and_then(|s| s.thinking)
+                                    match app
+                                        .active_thread_agent_override()
+                                        .and_then(|s| s.thinking)
                                     {
                                         Some(t) => format!("思考 · {}", thinking_label(&t)),
                                         None => "思考 · 默认".to_owned(),
@@ -1044,7 +1050,9 @@ fn composer_left_bar(
                                 )
                             })
                         },
-                        move || store.read(|app| app.is_unpaired() || app.active_thread().is_none()),
+                        move || {
+                            store.read(|app| app.is_unpaired() || app.active_thread().is_none())
+                        },
                         move |v: &str| store.set_active_thread_thinking(v),
                     ))
                     .child(view().w(px(1.0)).h(px(14.0)).mx_0p5().bg(ui::border_color))
@@ -1066,7 +1074,7 @@ fn composer_left_bar(
                                 .child(icon_button(
                                     "toggle-progress-btn",
                                     Icon::Pulse,
-                                    "进度",
+                                    "协作与进度",
                                     move || progress_open.get(),
                                     || false,
                                     move || store.toggle_progress(),
@@ -1101,8 +1109,8 @@ fn composer_left_bar(
                                 .child(icon_label_button(
                                     "toggle-progress-btn",
                                     Icon::Pulse,
-                                    "进度",
-                                    "",
+                                    "协作",
+                                    "查看项目线程与当前进度",
                                     ButtonTone::Quiet,
                                     move || progress_open.get(),
                                     || false,
@@ -1144,7 +1152,7 @@ fn composer_left_bar(
                                 .gap_0p5()
                                 .child(quiet_button(
                                     "stream-sim-btn",
-                                    "流式探针",
+                                    "演示逐字回复",
                                     || false,
                                     || false,
                                     move || store.simulate_live_stream(),
@@ -1306,7 +1314,7 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                             items.with(|list| list.is_empty())
                                 && unsent_items.with(|list| list.is_empty())
                         },
-                        || empty_state("暂无消息，直接发一句开始"),
+                        || empty_state("这里会显示本线程的对话。在下方发一条消息开始。"),
                     ))
                     .child(each(
                         items,
@@ -1340,8 +1348,8 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                         .items_center()
                         .gap_1()
                         .px_3()
-                        .h(px(28.0))
-                        .rounded(px(14.0))
+                        .h(px(32.0))
+                        .rounded(px(16.0))
                         .border_1()
                         .border_color(ui::border_color)
                         .bg(ui::surface_bg)
@@ -1431,7 +1439,7 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                                     )
                                 } else {
                                     SharedString::from(
-                                        "席位受阻：当前席位线程只读，等待首选节点或主 agent 恢复",
+                                        "席位受阻：当前席位线程只读，等待首选节点或主助手恢复",
                                     )
                                 }
                             })

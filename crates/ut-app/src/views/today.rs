@@ -296,11 +296,16 @@ fn failed_outbox_row(store: AppStore, ob: ReadSignal<OutboxView>) -> impl IntoEl
                     view()
                         .flex_1()
                         .min_w(px(0.0))
-                        .gap_0p5()
+                        .gap_1p5()
                         .child(
                             text(move || {
                                 ob.with(|o| {
-                                    SharedString::from(format!("发送失败：{}", o.target.display))
+                                    let state = if o.status == OutboxStatus::Unknown {
+                                        "送达情况待核实"
+                                    } else {
+                                        "发送失败"
+                                    };
+                                    SharedString::from(format!("{state} · {}", o.target.display))
                                 })
                             })
                             .text_sm()
@@ -342,7 +347,15 @@ fn failed_outbox_row(store: AppStore, ob: ReadSignal<OutboxView>) -> impl IntoEl
                         ))
                         .child(action_button(
                             &format!("today-retry-{clean}"),
-                            "重试",
+                            move || {
+                                ob.with(|o| {
+                                    if o.status == OutboxStatus::Unknown {
+                                        "重试（可能重复）"
+                                    } else {
+                                        "重试"
+                                    }
+                                })
+                            },
                             true,
                             move || !store.read(|app| app.can_retry_outbox(&id_can)),
                             move || store.retry_outbox(id_retry.clone()),
@@ -460,11 +473,8 @@ fn waiting_row(store: AppStore, w_sig: ReadSignal<WaitingView>) -> impl IntoElem
                                     {
                                         parts.push(p.name.clone());
                                     }
-                                    if let Some(detail) = w
-                                        .detail
-                                        .as_deref()
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
+                                    if let Some(detail) =
+                                        w.detail.as_deref().map(str::trim).filter(|s| !s.is_empty())
                                     {
                                         parts.push(detail.to_owned());
                                     }
@@ -510,9 +520,10 @@ fn waiting_row(store: AppStore, w_sig: ReadSignal<WaitingView>) -> impl IntoElem
                                         move || store.read(|app| app.is_unpaired()),
                                         move || {
                                             let w = w_sig.get_untracked();
-                                            if let (Some(eid), Some(name)) =
-                                                (parse_mail_event_id(&w), w.suggested_project.clone())
-                                            {
+                                            if let (Some(eid), Some(name)) = (
+                                                parse_mail_event_id(&w),
+                                                w.suggested_project.clone(),
+                                            ) {
                                                 store.promote_event_project(eid, name, None);
                                             }
                                         },
@@ -564,9 +575,9 @@ fn waiting_row(store: AppStore, w_sig: ReadSignal<WaitingView>) -> impl IntoElem
                                         },
                                         move || {
                                             let w = w_sig.get_untracked();
-                                            if let Some(ob_id) = store
-                                                .read_untracked(|app| resolve_waiting_outbox(app, &w))
-                                            {
+                                            if let Some(ob_id) = store.read_untracked(|app| {
+                                                resolve_waiting_outbox(app, &w)
+                                            }) {
                                                 store.discard_outbox(ob_id);
                                             }
                                         },
@@ -589,9 +600,9 @@ fn waiting_row(store: AppStore, w_sig: ReadSignal<WaitingView>) -> impl IntoElem
                                     match resolve_waiting_outbox(app, &w)
                                         .and_then(|id| app.session.store.outbox.get(&id))
                                     {
-                                        Some(ob) if ob.draft_version > 1 => {
-                                            SharedString::from(format!("核对 v{} →", ob.draft_version))
-                                        }
+                                        Some(ob) if ob.draft_version > 1 => SharedString::from(
+                                            format!("核对 v{} →", ob.draft_version),
+                                        ),
                                         Some(_) => SharedString::from("核对并发出 →"),
                                         None => SharedString::from("处理 →"),
                                     }
@@ -703,7 +714,7 @@ fn decision_band(store: AppStore) -> impl IntoElement {
         .child(when(
             move || groups.with(Vec::is_empty),
             || {
-                text("今日待定夺与待回事项已全部清空。")
+                text("今天没有待确认或待回复的事项。往下看早报了解项目进展。")
                     .test_id("today-decisions-empty")
                     .text_sm()
                     .text_color(ui::muted_fg)
@@ -983,7 +994,7 @@ fn briefing_band(store: AppStore) -> impl IntoElement {
                     .justify_between()
                     .gap_3()
                     .child(
-                        text("今天还没有早报。生成后会汇总卡点、待回和外发。")
+                        text("点「生成早报」，汇总今天的卡点、待回复和外发事项。")
                             .test_id("briefing-empty")
                             .text_sm()
                             .text_color(ui::muted_fg),
@@ -1011,7 +1022,7 @@ fn briefing_band(store: AppStore) -> impl IntoElement {
 
 /// Only projects with something to say get a dot: red failure, amber waiting on me, green running.
 fn project_dot(app: &DesktopAppState, p: &ProjectView) -> Option<AdaptiveColor> {
-    match app.project_signal(p) {
+    match app.project_health_label(p).1 {
         ProjectSignal::Danger => Some(ui::status_danger_color()),
         ProjectSignal::Attention => Some(ui::status_pending_color()),
         ProjectSignal::Running => Some(ui::status_online_color()),
@@ -1249,10 +1260,10 @@ fn project_board_row(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                     .test_id(&line_id)
                     .flex_1()
                     .min_w(px(0.0))
-                    .text_xs()
-                    .line_height(px(18.0))
+                    .text_sm()
+                    .line_height(px(21.0))
                     .number_of_lines(2)
-                    .text_color(ui::muted_fg)
+                    .text_color(ui::fg)
                 },
             ))
             .child(when(
@@ -1270,6 +1281,7 @@ fn project_board_row(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                                     .test_id(&blocker_id)
                                     .role(AccessibilityRole::Button)
                                     .label("在活页看卡点")
+                                    .min_h(px(32.0))
                                     .flex_row()
                                     .items_center()
                                     .gap_1p5()
@@ -1374,28 +1386,30 @@ fn project_band(store: AppStore) -> impl IntoElement {
         groups
     });
 
-    let head =
-        band_head(
-            "项目",
-            Some(total),
-            view().flex_row().items_center().gap_1p5().children(
-                TodayProjectTab::ALL.into_iter().map(move |t| {
-                    filter_pill(
-                        t.test_id(),
-                        move || {
-                            store.read(|app| {
-                                SharedString::from(match app.today_tab_count(t) {
-                                    Some(n) => format!("{} {n}", t.label()),
-                                    None => t.label().to_owned(),
-                                })
+    let head = band_head(
+        "项目",
+        Some(total),
+        view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .children(TodayProjectTab::ALL.into_iter().map(move |t| {
+                filter_pill(
+                    t.test_id(),
+                    move || {
+                        store.read(|app| {
+                            SharedString::from(match app.today_tab_count(t) {
+                                Some(n) => format!("{} {n}", t.label()),
+                                None => t.label().to_owned(),
                             })
-                        },
-                        move || tab.get() == t,
-                        move || store.set_today_board_tab(t),
-                    )
-                }),
-            ),
-        );
+                        })
+                    },
+                    move || tab.get() == t,
+                    move || store.set_today_board_tab(t),
+                )
+            })),
+    );
 
     let body = view()
         .child(when(
@@ -1403,9 +1417,13 @@ fn project_band(store: AppStore) -> impl IntoElement {
             move || {
                 text(move || {
                     SharedString::from(match tab.get() {
-                        TodayProjectTab::Attention => "当前没有需要特别关注的项目。",
-                        TodayProjectTab::ActiveToday => "今天还没有项目有动静。",
-                        _ => "还没有项目。",
+                        TodayProjectTab::Attention => {
+                            "暂时没有需要关注的项目。点「全部项目」查看所有进展。"
+                        }
+                        TodayProjectTab::ActiveToday => {
+                            "今天还没有项目更新。点「全部项目」查看最近进展。"
+                        }
+                        _ => "还没有项目。点「新建项目」添加第一个项目。",
                     })
                 })
                 .test_id("today-board-empty")
@@ -1502,13 +1520,13 @@ fn misc_band(store: AppStore) -> impl IntoElement {
     let head = band_head(
         "未归项事件",
         Some(count),
-        eyebrow_text("巡检未强行归项，可归入项目或点不归项收起"),
+        eyebrow_text("选择所属项目，或点「不归项」收起事件"),
     );
     let body = view()
         .child(when(
             move || events.with(Vec::is_empty),
             move || {
-                text("没有未归项事件。")
+                text("目前没有待归类的事件。可到项目时间线查看已归类的记录。")
                 .test_id("misc-empty")
                 .text_sm()
                 .text_color(ui::muted_fg)
@@ -1629,22 +1647,35 @@ pub(crate) fn today_view(store: AppStore) -> impl IntoElement {
                     .child(when(
                         move || store.read(|app| app.kb_overview.is_some()),
                         move || {
-                            eyebrow_text(move || {
-                                store.read(|app| {
-                                    SharedString::from(
+                            let mobile = cfg!(target_os = "android") || os() == Os::Android;
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_3()
+                                .child(eyebrow_text(move || {
+                                    store.read(|app| {
                                         app.kb_overview
                                             .as_ref()
                                             .map(|o| {
-                                                format!(
-                                                    "知识库 {} 篇文档 · {} · ⌘K 搜索",
+                                                SharedString::from(format!(
+                                                    "知识库 · {} 篇文档 · {}",
                                                     o.documents,
                                                     format_kb_freshness(&o.freshness)
-                                                )
+                                                ))
                                             })
-                                            .unwrap_or_default(),
-                                    )
+                                            .unwrap_or_default()
+                                    })
+                                }))
+                                .when(!mobile, |v| {
+                                    v.child(action_button(
+                                        "today-open-knowledge",
+                                        "搜索知识库",
+                                        false,
+                                        || false,
+                                        move || store.open_knowledge(),
+                                    ))
                                 })
-                            })
                         },
                     )),
             ),

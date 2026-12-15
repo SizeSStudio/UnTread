@@ -13,17 +13,20 @@
 
 use nsh_core::prelude::*;
 use ut_client::app_state::{
-    INSPECTOR_MIN_WIDTH, InspectorState, InspectorWidthPreset, ThreadArtifactTab, civil_from_days,
-    event_distinct_summary, event_headline, format_channel, format_clock, format_event_category,
-    format_event_source, format_identity, format_kb_engine, format_kb_freshness,
-    format_kb_updated_at, format_outbox_status, local_day,
+    DesktopAppState, INSPECTOR_MIN_WIDTH, InspectorState, InspectorWidthPreset, ThreadArtifactTab,
+    agent_spec_label, civil_from_days, event_distinct_summary, event_headline, format_channel,
+    format_clock, format_event_category, format_event_source, format_identity, format_kb_engine,
+    format_kb_freshness, format_kb_updated_at, format_outbox_status, format_role_binding,
+    format_thread_status, local_day, outbox_mentions_attachment,
 };
 use ut_client::diff_parser::ParsedFileDiff;
+use ut_client::store::PendingActionKind;
 use ut_client::workbench::DiffViewMode;
-use ut_protocol::api::types::{ApprovalId, OutboxId, ProjectId};
+use ut_protocol::api::types::{ApprovalId, LaneId, OutboxId, ProjectId};
 use ut_protocol::api::views::{
     ChannelKind, FeishuCardAction, FeishuCardField, FeishuCardSpec, Identity, KbHitView,
-    OutboxStatus, PreflightCheck, ProjectEventCategory, ProjectEventView,
+    OutboxStatus, PreflightCheck, ProgressView, ProjectEventCategory, ProjectEventView,
+    ThreadStatus,
 };
 
 use crate::store::AppStore;
@@ -247,7 +250,6 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
     let id_save = outbox_id.clone();
     let id_pf = outbox_id.clone();
     let id_send = outbox_id.clone();
-    let id_send_dis = outbox_id.clone();
     let id_reject = outbox_id.clone();
     let id_retry = outbox_id.clone();
     let id_retry_dis = outbox_id.clone();
@@ -336,6 +338,20 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                 .is_some_and(|o| o.status == OutboxStatus::QueuedUnsent && o.approval_id.is_some())
         })
     };
+    let is_busy = computed(move || {
+        ob_memo.with(|opt| {
+            let Some(o) = opt else { return false };
+            let Some(aid) = o.approval_id.as_ref() else { return false };
+            store.read(|app| {
+                // A single send starts with preflight, before approval enters the queue.
+                app.is_approval_busy(aid) || app.session.restored_pending_actions().iter().any(|intent| {
+                    matches!(&intent.kind, PendingActionKind::OneClickSend {
+                        outbox_id, approval_id, draft_version, ..
+                    } if outbox_id == &o.id && approval_id == aid && *draft_version == o.draft_version)
+                })
+            })
+        })
+    });
     let is_retryable = move || {
         ob_memo.with(|opt| {
             opt.as_ref()
@@ -385,7 +401,6 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                 let id_chip_soft = id_chip_soft.clone();
                 let id_chip_deadline = id_chip_deadline.clone();
                 let id_send = id_send.clone();
-                let id_send_dis = id_send_dis.clone();
                 let id_save = id_save.clone();
                 let id_pf = id_pf.clone();
                 let id_reject = id_reject.clone();
@@ -728,7 +743,7 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                                             .len()
                                                                             .min(12)];
                                                                     SharedString::from(format!(
-                                                                        "sha256 {short}"
+                                                                        "校验码 {short}"
                                                                     ))
                                                                 })
                                                             })
@@ -740,9 +755,9 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                 .child(
                                                     text(move || {
                                                         if feishu_card.with(Option::is_some) {
-                                                            "卡片元数据已锁入哈希"
+                                                            "校验范围包含卡片内容"
                                                         } else {
-                                                            "改稿后重算哈希"
+                                                            "保存修改后会更新校验码"
                                                         }
                                                     })
                                                     .text_xs()
@@ -962,7 +977,7 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                 let short = &o.content_hash
                                                     [..o.content_hash.len().min(8)];
                                                 SharedString::from(format!(
-                                                    "哈希锁 #{short} · v{}",
+                                                    "草稿 v{} · 校验码 {short}",
                                                     o.draft_version
                                                 ))
                                             })
@@ -972,16 +987,26 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                     )
                                     .child(
                                         text(move || {
-                                            if has_unsaved.get() {
-                                                "有未保存手改"
+                                            if !is_pending_send() {
+                                                ""
+                                            } else if has_unsaved.get() {
+                                                "有未保存的修改，保存后请再次确认发送"
                                             } else {
-                                                "点击即完成预检与哈希锁校验并发出"
+                                                "发送前会自动检查收件人和草稿版本"
                                             }
                                         })
                                         .text_xs()
                                         .text_color(ui::muted_fg),
                                     ),
                             )
+                            .child(when(
+                                move || ob_memo.with(|opt| opt.as_ref().is_some_and(|o| o.status == OutboxStatus::QueuedUnsent))
+                                    && card_body_memo.with(|body| outbox_mentions_attachment(body)),
+                                || view().test_id("outbox-attachment-reminder")
+                                    .px_3().py_2().rounded(ui::radius).bg(ui::status_pending_soft)
+                                    .child(text("正文提到了附件：当前外发通道仅发送文本内容，请确认是否需要先补充链接或另行附上文件。")
+                                        .text_xs().line_height(px(18.0)).text_color(ui::fg)),
+                            ))
                             .child(
                                 view()
                                     .flex_row()
@@ -990,7 +1015,6 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                     .gap_2()
                                     .child(when(is_pending_send, move || {
                                         let isnd = id_send.clone();
-                                        let isnd_dis = id_send_dis.clone();
                                         let isv = id_save.clone();
                                         let ipf = id_pf.clone();
                                         let isim_outer = id_sim.clone();
@@ -1003,6 +1027,9 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                             .child(action_button(
                                                 "outbox-one-click-send",
                                                 move || {
+                                                    if is_busy.get() {
+                                                        return SharedString::from("正在发送…");
+                                                    }
                                                     ob_memo.with(|opt| match opt {
                                                         Some(o) if o.identity == Identity::Owner => {
                                                             SharedString::from("以我名义发出")
@@ -1012,22 +1039,8 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                 },
                                                 true,
                                                 move || {
-                                                    store.read(|app| {
-                                                        app.is_unpaired()
-                                                            || app.outbox_is_stale(&isnd_dis)
-                                                            || app
-                                                                .outbox_ai_pending
-                                                                .contains(&isnd_dis)
-                                                            || app
-                                                                .session
-                                                                .store
-                                                                .outbox
-                                                                .get(&isnd_dis)
-                                                                .and_then(|o| o.approval_id.as_ref())
-                                                                .is_some_and(|aid| {
-                                                                    app.is_approval_busy(aid)
-                                                                })
-                                                    })
+                                                    is_busy.get() || is_stale.get() || ai_pending.get()
+                                                        || store.read(|app| app.is_unpaired())
                                                 },
                                                 move || store.one_click_send_outbox(isnd.clone()),
                                             ))
@@ -1037,7 +1050,7 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                     let isv_inner = isv.clone();
                                                     action_button(
                                                         "inspector-outbox-save-btn",
-                                                        "保存手改",
+                                                        "保存修改",
                                                         false,
                                                         || false,
                                                         move || {
@@ -1052,7 +1065,7 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                 "inspector-outbox-preflight-btn",
                                                 "预检",
                                                 || false,
-                                                move || ai_pending.get(),
+                                                move || is_busy.get() || ai_pending.get(),
                                                 move || store.run_outbox_preflight(ipf.clone()),
                                             ))
                                             .child(when(
@@ -1104,7 +1117,7 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                     let isv_inner = isv_retry.clone();
                                                     action_button(
                                                         "inspector-outbox-save-btn",
-                                                        "保存手改",
+                                                        "保存修改",
                                                         false,
                                                         || false,
                                                         move || {
@@ -1147,7 +1160,7 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                 ob_memo.with(|opt| match opt {
                                                     Some(o) if o.status == OutboxStatus::Sent => {
                                                         SharedString::from(
-                                                            "已锁定哈希发出，审计记录已回写发起线程",
+                                                            "已发出，可在原线程查看发送记录",
                                                         )
                                                     }
                                                     _ => SharedString::from("已删除，不会发出"),
@@ -1191,6 +1204,7 @@ fn thread_artifact_inspector_body(store: AppStore) -> impl IntoElement {
         .child(
             view()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap_1()
                 .px_4()
@@ -1234,7 +1248,7 @@ fn thread_artifact_inspector_body(store: AppStore) -> impl IntoElement {
                 ))
                 .child(tab_button(
                     "inspector-tab-progress",
-                    "进度",
+                    "协作",
                     move || matches!(active_tab.get(), Some(ThreadArtifactTab::Progress)),
                     move || store.open_progress_inspector(),
                 )),
@@ -1439,44 +1453,257 @@ fn thread_artifact_inspector_body(store: AppStore) -> impl IntoElement {
         // Progress tab
         .child(when(
             move || matches!(active_tab.get(), Some(ThreadArtifactTab::Progress)),
-            move || {
-                scroll().flex_1().child(
-                    view()
-                        .p_4()
-                        .gap_3()
-                        .child(section_label("进度记录（12 §4.7）"))
-                        .child(
-                            view()
-                                .p_4()
-                                .rounded(ui::radius)
-                                .border_1()
-                                .border_color(ui::border_color)
-                                .bg(ui::card_bg)
-                                .child(
-                                    text(move || {
-                                        store.read(|app| {
-                                            let Some(p) = app
-                                                .session
-                                                .store
-                                                .progress_by_lane
-                                                .get(&app.active_lane)
-                                            else {
-                                                return SharedString::from("当前线程暂无进度记录");
-                                            };
-                                            SharedString::from(format!(
-                                                "目标：{}\n已完成：{}\n下一步：{}\n约束：{}",
-                                                p.goal, p.done, p.next, p.constraints
-                                            ))
-                                        })
-                                    })
-                                    .test_id("progress-summary")
-                                    .text_sm()
-                                    .text_color(ui::fg),
-                                ),
-                        ),
+            move || progress_board(store),
+        ))
+}
+
+#[derive(Clone, PartialEq)]
+struct Sibling {
+    id: LaneId,
+    title: String,
+    agent: String,
+    age: String,
+    status: &'static str,
+    signal: SiblingSignal,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SiblingSignal {
+    Running,
+    Review,
+    Unread,
+    Quiet,
+}
+
+fn siblings(app: &DesktopAppState) -> Vec<Sibling> {
+    let Some(pid) = app.active_thread().and_then(|t| t.project_id.as_ref()) else {
+        return vec![];
+    };
+    let active: std::collections::HashSet<_> = app
+        .running_and_review_threads()
+        .into_iter()
+        .map(|t| &t.id)
+        .collect();
+    let now = app.timeline_now_ms();
+    let data = &app.session.store;
+    data.threads_for_project(pid)
+        .into_iter()
+        .filter(|t| t.id != app.active_lane)
+        .map(|t| {
+            let (signal, status) = if t.current_run.is_some() || t.status == ThreadStatus::Running {
+                (SiblingSignal::Running, "运行中")
+            } else if active.contains(&t.id) {
+                (SiblingSignal::Review, "待复核")
+            } else if app.is_thread_unread(&t.id) {
+                (SiblingSignal::Unread, "未读")
+            } else {
+                (SiblingSignal::Quiet, format_thread_status(t.status))
+            };
+            let agent = t
+                .current_run
+                .as_ref()
+                .and_then(|id| data.runs.get(id))
+                .map(|r| &r.agent)
+                .or(t.agent_override.as_ref())
+                .map(|spec| agent_spec_label(Some(spec)))
+                .or_else(|| {
+                    data.roles
+                        .as_ref()?
+                        .roles
+                        .get(&t.role)
+                        .map(format_role_binding)
+                })
+                .unwrap_or_else(|| "跟随角色默认模型".to_owned());
+            let minutes = now.saturating_sub(t.last_item_at.unwrap_or(t.created_at)) / 60_000;
+            let age = match minutes {
+                ..=0 => "刚刚".into(),
+                1..60 => format!("{minutes} 分钟前"),
+                60..1440 => format!("{} 小时前", minutes / 60),
+                _ => format!("{} 天前", minutes / 1440),
+            };
+            Sibling {
+                id: t.id.clone(),
+                title: t
+                    .title
+                    .clone()
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| "未命名线程".into()),
+                agent,
+                age,
+                status,
+                signal,
+            }
+        })
+        .collect()
+}
+
+fn sibling_row(store: AppStore, row: ReadSignal<Sibling>) -> impl IntoElement {
+    let id = row.with_untracked(|t| t.id.clone());
+    view()
+        .test_id(&format!("sibling-{}", id.0))
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .py_3()
+        .border_b_1()
+        .border_color(ui::border_color)
+        .child(
+            view()
+                .flex_1()
+                .min_w_0()
+                .gap_1p5()
+                .child(
+                    text(move || row.with(|t| SharedString::from(t.title.clone())))
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .number_of_lines(2)
+                        .text_color(ui::fg),
                 )
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .child(status_dot(move || {
+                            row.with(|t| match t.signal {
+                                SiblingSignal::Running => ui::status_online_color(),
+                                SiblingSignal::Review => ui::status_pending_color(),
+                                SiblingSignal::Unread => ui::status_unread_color(),
+                                SiblingSignal::Quiet => ui::muted_fg(),
+                            })
+                        }))
+                        .child(
+                            text(move || row.with(|t| t.status))
+                                .text_xs()
+                                .text_color(ui::fg),
+                        )
+                        .child(
+                            text(move || row.with(|t| SharedString::from(t.age.clone())))
+                                .text_xs()
+                                .tabular_nums()
+                                .text_color(ui::muted_fg),
+                        )
+                        .child(pill_badge(
+                            move || row.with(|t| SharedString::from(t.agent.clone())),
+                            false,
+                        )),
+                ),
+        )
+        .child(action_button(
+            &format!("sibling-switch-{}", id.0),
+            "切换",
+            false,
+            || false,
+            move || store.select_thread(id.clone()),
+        ))
+}
+
+fn progress_card(
+    id: &str,
+    label: &'static str,
+    progress: Memo<Option<ProgressView>>,
+    field: fn(&ProgressView) -> &str,
+) -> impl IntoElement + use<> {
+    view()
+        .test_id(id)
+        .p_3()
+        .gap_1p5()
+        .rounded(ui::radius)
+        .border_1()
+        .border_color(ui::border_color)
+        .bg(ui::card_bg)
+        .child(section_label(label))
+        .child(
+            text(move || {
+                progress.with(|p| {
+                    let body = p
+                        .as_ref()
+                        .map(field)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty());
+                    SharedString::from(body.unwrap_or("尚未记录").to_owned())
+                })
+            })
+            .text_sm()
+            .line_height(px(22.0))
+            .text_color(ui::fg),
+        )
+}
+
+fn progress_board(store: AppStore) -> impl IntoElement {
+    let rows = computed(move || store.read(siblings));
+    let progress = computed(move || {
+        store.read(|app| {
+            app.session
+                .store
+                .progress_by_lane
+                .get(&app.active_lane)
+                .cloned()
+        })
+    });
+    let board = when(
+        move || store.read(|app| app.active_thread().is_some_and(|t| t.project_id.is_some())),
+        move || {
+            view()
+                .test_id("project-siblings")
+                .gap_1()
+                .child(section_label("项目线程协作板"))
+                .child(when(
+                    move || rows.with(Vec::is_empty),
+                    || {
+                        text("这个项目只有当前线程。到项目页点「新线程」即可并行处理其他工作。")
+                            .text_sm()
+                            .line_height(px(22.0))
+                            .text_color(ui::muted_fg)
+                    },
+                ))
+                .child(each(
+                    rows,
+                    |row| row.id.clone(),
+                    move |row, _| sibling_row(store, row),
+                ))
+        },
+    );
+    let summary = view()
+        .test_id("progress-summary")
+        .gap_3()
+        .child(section_label("当前线程进度记录"))
+        .child(when(
+            move || progress.with(Option::is_none),
+            || {
+                text("当前线程暂无进度记录。请在对话中让助手整理进度，目标与下一步会显示在这里。")
+                    .test_id("progress-empty")
+                    .text_sm()
+                    .line_height(px(22.0))
+                    .text_color(ui::muted_fg)
             },
         ))
+        .child(when(
+            move || progress.with(Option::is_some),
+            move || {
+                view()
+                    .gap_3()
+                    .child(progress_card("progress-goal", "目标", progress, |p| {
+                        &p.goal
+                    }))
+                    .child(progress_card("progress-done", "已完成", progress, |p| {
+                        &p.done
+                    }))
+                    .child(progress_card("progress-next", "下一步", progress, |p| {
+                        &p.next
+                    }))
+                    .child(progress_card(
+                        "progress-constraints",
+                        "约束边界",
+                        progress,
+                        |p| &p.constraints,
+                    ))
+            },
+        ));
+    scroll()
+        .flex_1()
+        .child(view().p_4().gap_5().child(board).child(summary))
 }
 
 // ---------------------------------------------------------------- Mode 4: Event evidence card
@@ -1564,22 +1791,19 @@ fn event_inspector_body(store: AppStore, event: ReadSignal<ProjectEventView>) ->
             .child(when(
                 move || event.with(|e| event_distinct_summary(e).is_some()),
                 move || {
-                    view()
-                        .gap_1()
-                        .child(section_label("内容摘要"))
-                        .child(
-                            text(move || {
-                                event.with(|e| {
-                                    SharedString::from(
-                                        event_distinct_summary(e).unwrap_or_default().to_owned(),
-                                    )
-                                })
+                    view().gap_1().child(section_label("内容摘要")).child(
+                        text(move || {
+                            event.with(|e| {
+                                SharedString::from(
+                                    event_distinct_summary(e).unwrap_or_default().to_owned(),
+                                )
                             })
-                            .test_id("inspector-event-summary")
-                            .text_sm()
-                            .line_height(px(22.0))
-                            .text_color(ui::fg),
-                        )
+                        })
+                        .test_id("inspector-event-summary")
+                        .text_sm()
+                        .line_height(px(22.0))
+                        .text_color(ui::fg),
+                    )
                 },
             ))
             .child(when(
@@ -1597,9 +1821,7 @@ fn event_inspector_body(store: AppStore, event: ReadSignal<ProjectEventView>) ->
                                 .border_color(ui::border_color)
                                 .bg(ui::card_bg)
                                 .child(streaming_markdown_view(
-                                    move || {
-                                        event.with(|e| e.quote.clone().unwrap_or_default())
-                                    },
+                                    move || event.with(|e| e.quote.clone().unwrap_or_default()),
                                     || false,
                                 )),
                         )
@@ -1664,54 +1886,48 @@ fn event_inspector_body(store: AppStore, event: ReadSignal<ProjectEventView>) ->
             .child(when(
                 move || event.with(|e| e.project_id.is_none() && e.outbox_id.is_none()),
                 move || {
-                    view()
-                        .gap_1p5()
-                        .child(section_label("归属处理"))
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .flex_wrap()
-                                .gap_2()
-                                .child(menu_select(
-                                    "inspector-event-assign-menu",
-                                    "归入项目",
-                                    "归入项目…",
-                                    176.0,
-                                    move || {
-                                        store.read(|app| {
-                                            app.grouped_projects()
-                                                .into_iter()
-                                                .flat_map(|(group, list)| {
-                                                    list.into_iter().map(move |p| {
-                                                        MenuOption::new(
-                                                            p.id.0.clone(),
-                                                            p.name.clone(),
-                                                        )
+                    view().gap_1p5().child(section_label("归属处理")).child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(menu_select(
+                                "inspector-event-assign-menu",
+                                "归入项目",
+                                "归入项目…",
+                                176.0,
+                                move || {
+                                    store.read(|app| {
+                                        app.grouped_projects()
+                                            .into_iter()
+                                            .flat_map(|(group, list)| {
+                                                list.into_iter().map(move |p| {
+                                                    MenuOption::new(p.id.0.clone(), p.name.clone())
                                                         .group(group.clone())
-                                                    })
                                                 })
-                                                .collect()
-                                        })
-                                    },
-                                    || None,
-                                    move || store.read(|app| app.is_unpaired()),
-                                    move |pid: &str| {
-                                        let ev_id = event.with_untracked(|e| e.id.clone());
-                                        store.assign_misc_event(ev_id, ProjectId::from(pid));
-                                    },
-                                ))
-                                .child(quiet_button(
-                                    "inspector-event-dismiss",
-                                    "不归项",
-                                    || false,
-                                    move || store.read(|app| app.is_unpaired()),
-                                    move || {
-                                        let ev_id = event.with_untracked(|e| e.id.clone());
-                                        store.dismiss_misc_event(ev_id);
-                                    },
-                                )),
-                        )
+                                            })
+                                            .collect()
+                                    })
+                                },
+                                || None,
+                                move || store.read(|app| app.is_unpaired()),
+                                move |pid: &str| {
+                                    let ev_id = event.with_untracked(|e| e.id.clone());
+                                    store.assign_misc_event(ev_id, ProjectId::from(pid));
+                                },
+                            ))
+                            .child(quiet_button(
+                                "inspector-event-dismiss",
+                                "不归项",
+                                || false,
+                                move || store.read(|app| app.is_unpaired()),
+                                move || {
+                                    let ev_id = event.with_untracked(|e| e.id.clone());
+                                    store.dismiss_misc_event(ev_id);
+                                },
+                            )),
+                    )
                 },
             ))
             // Footer only when it has an action, so no orphan divider is drawn.
@@ -1734,7 +1950,7 @@ fn event_inspector_body(store: AppStore, event: ReadSignal<ProjectEventView>) ->
                             move || {
                                 action_button(
                                     "inspector-event-jump-thread",
-                                    "跳原线程",
+                                    "回到原线程",
                                     false,
                                     || false,
                                     move || {
@@ -1792,8 +2008,7 @@ fn event_inspector_body(store: AppStore, event: ReadSignal<ProjectEventView>) ->
 
 // ---------------------------------------------------------------- Mode 5: KB hit quote card
 
-fn kb_hit_inspector_body(store: AppStore, hit: KbHitView) -> impl IntoElement {
-    let hit = signal(hit);
+fn kb_hit_inspector_body(store: AppStore, hit: ReadSignal<KbHitView>) -> impl IntoElement {
     scroll().flex_1().child(
         view()
             .test_id("inspector-kb-hit")
@@ -1805,15 +2020,14 @@ fn kb_hit_inspector_body(store: AppStore, hit: KbHitView) -> impl IntoElement {
                     .items_center()
                     .gap_1p5()
                     .child(pill_badge(
-                        move || hit.with(|h| SharedString::from(h.domain.clone())),
+                        move || hit.with(|h| SharedString::from(super::knowledge::source_label(h))),
                         false,
                     ))
                     .child(
                         text(move || {
                             hit.with(|h| {
                                 SharedString::from(format!(
-                                    "{} · 更新于 {}",
-                                    h.kind,
+                                    "更新于 {}",
                                     format_kb_updated_at(&h.updated_at)
                                 ))
                             })
@@ -1833,7 +2047,7 @@ fn kb_hit_inspector_body(store: AppStore, hit: KbHitView) -> impl IntoElement {
             .child(when(
                 move || hit.with(|h| !h.heading.trim().is_empty()),
                 move || {
-                    text(move || hit.with(|h| SharedString::from(format!("§ {}", h.heading))))
+                    text(move || hit.with(|h| SharedString::from(h.heading.clone())))
                         .test_id("inspector-kb-heading")
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
@@ -1992,7 +2206,7 @@ fn inspector_panel_inner(store: AppStore, mobile: bool) -> impl IntoElement {
                                     )) => SharedString::from("活页 · Diff"),
                                     Some(InspectorState::ThreadArtifact(
                                         ThreadArtifactTab::Progress,
-                                    )) => SharedString::from("活页 · 进度"),
+                                    )) => SharedString::from("协作与进度"),
                                     Some(InspectorState::ThreadArtifact(
                                         ThreadArtifactTab::Files,
                                     )) => SharedString::from("活页 · 产物与文件"),
@@ -2065,8 +2279,9 @@ fn inspector_panel_inner(store: AppStore, mobile: bool) -> impl IntoElement {
                                         },
                                         || false,
                                         move || {
-                                            store
-                                                .set_inspector_width(InspectorWidthPreset::TwoThirds);
+                                            store.set_inspector_width(
+                                                InspectorWidthPreset::TwoThirds,
+                                            );
                                         },
                                     ))
                             },
@@ -2119,6 +2334,64 @@ fn inspector_panel_inner(store: AppStore, mobile: bool) -> impl IntoElement {
         .child(each(
             kb_slot,
             |hit: &KbHitView| format!("{}#{}", hit.artifact_id, hit.heading),
-            move |hit_sig, _| kb_hit_inspector_body(store, hit_sig.get_untracked()),
+            move |hit_sig, _| kb_hit_inspector_body(store, hit_sig),
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::element::desktop::window as app_window;
+    use nsh_engine::{EngineConfig, Points, Root, Size};
+    use nsh_testing::Headless;
+
+    #[component]
+    fn DeferredOutbox() -> impl IntoElement {
+        app_window().id("main").title("UnTread").content(|| {
+            let mut state = DesktopAppState::new_connected_demo();
+            state.open_outbox_inspector(OutboxId::from("ob_harbor_vendor_2"));
+            state
+                .session
+                .transport
+                .fake_mut()
+                .unwrap()
+                .set_deferred(true);
+            let store = AppStore::from_state(state);
+            view()
+                .flex_1()
+                .child(inspector_panel_mobile(store))
+                .child(action_button(
+                    "deliver",
+                    "处理下一批回执",
+                    false,
+                    || false,
+                    move || {
+                        store.mutate(|app| {
+                            app.session.transport.fake_mut().unwrap().deliver_all();
+                            app.poll_events();
+                        });
+                    },
+                ))
+        })
+    }
+
+    #[test]
+    fn send_stays_disabled_through_preflight_and_approval() -> Result<(), String> {
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(Points(500.0), Points(820.0)),
+            ..EngineConfig::new(Root::of::<DeferredOutbox>())
+        })
+        .unwrap();
+        let send = "id:outbox-one-click-send";
+        app.wait_for(send)?;
+        app.press(send)?;
+        for _ in 0..2 {
+            app.wait_for("id:outbox-one-click-send >> text:正在发送…")?;
+            assert!(!app.screen().enabled(send)?);
+            app.press("id:deliver")?;
+        }
+        app.wait_for("text:/已批待发/")?;
+        assert!(!app.screen().matches(send)?);
+        Ok(())
+    }
 }

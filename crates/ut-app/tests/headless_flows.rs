@@ -251,7 +251,7 @@ fn project_one_click_actions_handle_direct_and_confirm_flows() -> Result<(), Str
 
     // Confirm-gated action (`sync-docs`) asks first, then runs and opens its action thread.
     app.press("id:action-run-sync-docs")?;
-    app.wait_for("text:/confirm: true/")?;
+    app.wait_for("text:/确认执行「同步文档站」/")?;
     app.press("id:action-confirm-btn")?;
     app.wait_for("动作：同步文档站")?;
     app.wait_for("text:/已在目标节点执行一键动作「同步文档站」/")?;

@@ -17,7 +17,7 @@ use ut_client::app_state::{
     format_event_category, format_event_source, format_identity, format_outbox_status,
     format_patrol_status, format_role_name, local_day, progress_sync_prompt,
 };
-use ut_protocol::api::types::RoleName;
+use ut_protocol::api::types::{ProjectId, RoleName};
 use ut_protocol::api::views::{
     ActionView, Identity, OutboxStatus, OutboxView, PatrolStatus, ProjectAutomationStatus,
     ProjectAutomationView, ProjectEventCategory, ProjectEventView, ProjectStatusSnapshot,
@@ -29,10 +29,9 @@ use crate::ui::{
     self,
     composer::{glass_capsule, multiline_field},
     controls::{
-        ButtonTone, MenuOption, accent_row, action_button, autofocus_text_field, chip_button,
-        clickable_row, danger_button, eyebrow_text, filter_pill, focused_ime_input_field,
-        hinted_row, icon_button, icon_label_button, menu_select, pill_badge, quiet_button,
-        section_heading, status_dot,
+        ButtonTone, MenuOption, accent_row, action_button, autofocus_text_field, clickable_row,
+        danger_button, eyebrow_text, filter_pill, focused_ime_input_field, hinted_row, icon_button,
+        icon_label_button, menu_select, pill_badge, quiet_button, section_heading, status_dot,
     },
     icons::{Icon, icon},
     markdown::streaming_markdown_view,
@@ -49,18 +48,13 @@ const FOLIO_MAX_W: f32 = 840.0;
 
 // ---------------------------------------------------------------- Shared helpers
 
-fn health_of(app: &DesktopAppState, p: &ProjectView) -> (&'static str, AdaptiveColor) {
-    if p.patrol.status == PatrolStatus::Failed || p.config.error.is_some() {
-        ("异常", ui::status_danger_color())
-    } else if !app.pending_outbox_for_project(&p.id).is_empty()
-        || app
-            .events_for_project(&p.id)
-            .iter()
-            .any(|e| e.category == ProjectEventCategory::Blocker)
-    {
-        ("需关注", ui::status_pending_color())
-    } else {
-        ("推进中", ui::status_online_color())
+fn health_color(signal: ut_client::app_state::ProjectSignal) -> AdaptiveColor {
+    use ut_client::app_state::ProjectSignal;
+    match signal {
+        ProjectSignal::Danger => ui::status_danger_color(),
+        ProjectSignal::Attention => ui::status_pending_color(),
+        ProjectSignal::Running => ui::status_online_color(),
+        ProjectSignal::Idle => ui::muted_fg(),
     }
 }
 
@@ -81,7 +75,9 @@ fn header_bar(left: impl IntoElement, right: impl IntoElement) -> impl IntoEleme
         .flex_row()
         .items_center()
         .justify_between()
-        .style_when(is_mobile, |s| s.flex_wrap().gap_2().px_3().py_1p5().min_h(px(44.0)))
+        .style_when(is_mobile, |s| {
+            s.flex_wrap().gap_2().px_3().py_1p5().min_h(px(44.0))
+        })
         .style_when(!is_mobile, |s| s.gap_3().px_5().h(px(48.0)))
         .flex_shrink_0()
         .border_b_1()
@@ -117,11 +113,26 @@ fn action_confirm_banner(store: AppStore) -> impl IntoElement {
                 .border_color(ui::status_pending_color)
                 .bg(ui::status_pending_soft)
                 .child(
-                    text("该动作配置了 confirm: true，确认在目标节点执行？")
-                        .test_id("action-confirm-prompt")
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ui::fg),
+                    text(move || {
+                        store.read(|app| {
+                            let title = app
+                                .active_project()
+                                .and_then(|p| {
+                                    app.confirming_action.as_ref().and_then(|(_, action_id)| {
+                                        p.actions.iter().find(|a| &a.id == action_id)
+                                    })
+                                })
+                                .map(|a| a.title.as_str())
+                                .unwrap_or("这项动作");
+                            SharedString::from(format!(
+                                "确认执行「{title}」？将在目标节点上运行并记录输出到新线程。"
+                            ))
+                        })
+                    })
+                    .test_id("action-confirm-prompt")
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ui::fg),
                 )
                 .child(
                     view()
@@ -149,6 +160,12 @@ fn action_confirm_banner(store: AppStore) -> impl IntoElement {
 // ---------------------------------------------------------------- Dossier header
 
 fn dossier_header(store: AppStore) -> impl IntoElement {
+    let patrolling = computed(move || {
+        store.read(|app| {
+            app.active_project()
+                .is_some_and(|p| p.patrol.status == PatrolStatus::Running)
+        })
+    });
     let actions = computed(move || {
         store.read(|app| {
             app.active_project()
@@ -177,36 +194,45 @@ fn dossier_header(store: AppStore) -> impl IntoElement {
         .flex_wrap()
         .items_center()
         .gap_1()
-        .child(view().flex_row().flex_wrap().items_center().gap_0p5().child(each(
-            actions,
-            |a: &ActionView| a.id.0.clone(),
-            move |act, _| {
-                let act_id = act.get_untracked().id;
-                let btn_id = format!("action-run-{}", act_id.0);
-                icon_label_button(
-                    &btn_id,
-                    Icon::Play,
-                    move || {
-                        act.with(|a| {
-                            SharedString::from(if a.confirm {
-                                format!("{}…", a.title)
-                            } else {
-                                a.title.clone()
-                            })
-                        })
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_0p5()
+                .child(each(
+                    actions,
+                    |a: &ActionView| a.id.0.clone(),
+                    move |act, _| {
+                        let act_id = act.get_untracked().id;
+                        let btn_id = format!("action-run-{}", act_id.0);
+                        icon_label_button(
+                            &btn_id,
+                            Icon::Play,
+                            move || {
+                                act.with(|a| {
+                                    SharedString::from(if a.confirm {
+                                        format!("{}…", a.title)
+                                    } else {
+                                        a.title.clone()
+                                    })
+                                })
+                            },
+                            "",
+                            ButtonTone::Quiet,
+                            || false,
+                            move || store.read(|app| app.is_unpaired()),
+                            move || {
+                                if let Some(pid) =
+                                    store.read_untracked(|app| app.active_project_id())
+                                {
+                                    store.request_action(pid, act_id.clone());
+                                }
+                            },
+                        )
                     },
-                    "",
-                    ButtonTone::Quiet,
-                    || false,
-                    move || store.read(|app| app.is_unpaired()),
-                    move || {
-                        if let Some(pid) = store.read_untracked(|app| app.active_project_id()) {
-                            store.request_action(pid, act_id.clone());
-                        }
-                    },
-                )
-            },
-        )))
+                )),
+        )
         .child(when(
             move || actions.with(|a| !a.is_empty()),
             || view().w(px(1.0)).h(px(16.0)).mx_1().bg(ui::border_color),
@@ -214,11 +240,17 @@ fn dossier_header(store: AppStore) -> impl IntoElement {
         .child(icon_label_button(
             "patrol-now-btn",
             Icon::Refresh,
-            "巡检",
-            "读一遍各来源，更新现状判断",
+            move || {
+                SharedString::from(if patrolling.get() {
+                    "巡检中…"
+                } else {
+                    "巡检"
+                })
+            },
+            "检查项目来源，更新现状判断",
             ButtonTone::Quiet,
             || false,
-            move || store.read(|app| app.is_unpaired()),
+            move || patrolling.get() || store.read(|app| app.is_unpaired()),
             move || {
                 if let Some(pid) = store.read_untracked(|app| app.active_project_id()) {
                     store.trigger_patrol(pid);
@@ -295,6 +327,13 @@ fn definition_section(store: AppStore) -> impl IntoElement {
     let editing_group = signal(false);
     let group_draft = signal(String::new());
     let show_archived = signal(false);
+    // Project switches can reuse the same mounted dossier.
+    let archive_target = signal(None::<ProjectId>);
+    let project_id = computed(move || store.read(DesktopAppState::active_project_id));
+    effect(move || {
+        let _ = project_id.get();
+        archive_target.set(None);
+    });
 
     let archived_threads = computed(move || {
         store.read(|app| {
@@ -332,7 +371,7 @@ fn definition_section(store: AppStore) -> impl IntoElement {
                 .child(status_dot(move || {
                     store.read(|app| {
                         app.active_project()
-                            .map(|p| health_of(app, p).1)
+                            .map(|p| health_color(app.project_health_label(p).1))
                             .unwrap_or_else(ui::muted_fg)
                     })
                 }))
@@ -342,7 +381,7 @@ fn definition_section(store: AppStore) -> impl IntoElement {
                             let Some(p) = app.active_project() else {
                                 return SharedString::default();
                             };
-                            let health = health_of(app, p).0;
+                            let health = app.project_health_label(p).0;
                             let patrol = match p.patrol.last_at {
                                 Some(ts) => format!(
                                     "巡检于 {}",
@@ -365,8 +404,8 @@ fn definition_section(store: AppStore) -> impl IntoElement {
                 view()
                     .flex_row()
                     .items_center()
-                    .gap_0p5()
-                    .child(quiet_button(
+                    .gap_2()
+                    .child(action_button(
                         "dossier-def-collapse-btn",
                         move || {
                             SharedString::from(if collapsed.get() {
@@ -375,14 +414,14 @@ fn definition_section(store: AppStore) -> impl IntoElement {
                                 "收起背景"
                             })
                         },
-                        || false,
+                        false,
                         || false,
                         move || collapsed.update(|c| *c = !*c),
                     ))
-                    .child(quiet_button(
+                    .child(action_button(
                         "dossier-def-edit-btn",
                         "编辑",
-                        || false,
+                        false,
                         move || store.read(|app| app.is_unpaired()),
                         move || {
                             draft.set(summary.get_untracked().unwrap_or_default());
@@ -496,10 +535,10 @@ fn definition_section(store: AppStore) -> impl IntoElement {
                         move |v| group_draft.set(v.to_owned()),
                         move |v| commit(v.to_owned()),
                     ))
-                    .child(quiet_button(
+                    .child(action_button(
                         "project-group-save-btn",
                         "保存",
-                        || false,
+                        false,
                         || false,
                         move || commit(group_draft.get_untracked()),
                     ))
@@ -555,6 +594,16 @@ fn definition_section(store: AppStore) -> impl IntoElement {
                 )
             },
         ))
+        .child(action_button(
+            "project-archive-btn",
+            "归档项目",
+            false,
+            move || {
+                archive_target.with(Option::is_some)
+                    || store.read(|app| app.is_unpaired() || app.active_project().is_none())
+            },
+            move || archive_target.set(project_id.get_untracked()),
+        ))
         // Bound directories open in Finder; read sources stay plain labels.
         .child(each(
             computed(move || {
@@ -606,7 +655,7 @@ fn definition_section(store: AppStore) -> impl IntoElement {
                     .child(when(
                         move || summary.with(Option::is_none),
                         || {
-                            text("还没有项目定义。写两三句背景与边界，巡检和派活都会参考它。")
+                            text("还没有项目定义。点「编辑」写下背景和边界，巡检和派活时会参考这些信息。")
                                 .test_id("dossier-def-empty")
                                 .text_sm()
                                 .text_color(ui::muted_fg)
@@ -697,6 +746,8 @@ fn definition_section(store: AppStore) -> impl IntoElement {
                                     .min_w(px(0.0))
                                     .role(AccessibilityRole::Button)
                                     .label("打开已归档线程")
+                                    .min_h(px(32.0))
+                                    .justify_center()
                                     .on_press(move || store.select_thread(lane_open.clone()))
                                     .child(
                                         text(move || {
@@ -713,10 +764,10 @@ fn definition_section(store: AppStore) -> impl IntoElement {
                                         .text_color(ui::muted_fg),
                                     ),
                             )
-                            .child(quiet_button(
+                            .child(action_button(
                                 &restore_id,
                                 "恢复",
-                                || false,
+                                false,
                                 move || store.read(|app| app.is_unpaired()),
                                 move || store.set_thread_archived(lane_restore.clone(), false),
                             ))
@@ -727,13 +778,60 @@ fn definition_section(store: AppStore) -> impl IntoElement {
 
     view()
         .test_id("dossier-definition")
-        .gap_3()
+        .gap_4()
         .pb_6()
         .border_b_1()
         .border_color(ui::border_color)
         .child(eyebrow)
         .child(title)
         .child(meta)
+        .child(when(
+            move || archive_target.with(Option::is_some),
+            move || {
+                view()
+                    .test_id("project-archive-confirm-bar")
+                    .gap_2()
+                    .p_3()
+                    .rounded(ui::radius)
+                    .border_1()
+                    .border_color(ui::border_color)
+                    .bg(ui::card_bg)
+                    .child(
+                        text("归档后项目将从侧栏隐藏，随时可在「设置 → 已归档」恢复。")
+                            .text_sm()
+                            .line_height(px(22.0))
+                            .text_color(ui::fg),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .gap_2()
+                            .child(action_button(
+                                "project-archive-confirm-btn",
+                                "确认归档",
+                                true,
+                                move || store.read(|app| app.is_unpaired()),
+                                move || {
+                                    let target = archive_target.get_untracked();
+                                    archive_target.set(None);
+                                    if let Some(pid) = target
+                                        && store.read_untracked(|app| app.active_project_id())
+                                            == Some(pid.clone())
+                                    {
+                                        store.archive_project(pid, true);
+                                    }
+                                },
+                            ))
+                            .child(action_button(
+                                "project-archive-cancel-btn",
+                                "取消",
+                                false,
+                                || false,
+                                move || archive_target.set(None),
+                            )),
+                    )
+            },
+        ))
         .child(archived_panel)
         .child(prose)
 }
@@ -778,7 +876,7 @@ fn automation_row(
         .justify_between()
         .gap_3()
         .px_3()
-        .py_2p5()
+        .py_3()
         .border_b_1()
         .border_color(ui::border_color)
         .child(
@@ -832,9 +930,11 @@ fn automation_row(
                                             })
                                         })
                                         .text_xs()
-                                        .text_color(move || {
-                                            auto_sig.with(|a| automation_status_color(a.status))
-                                        }),
+                                        .text_color(
+                                            move || {
+                                                auto_sig.with(|a| automation_status_color(a.status))
+                                            },
+                                        ),
                                     )
                             },
                         )),
@@ -889,11 +989,11 @@ fn automation_row(
                         view()
                             .flex_row()
                             .items_center()
-                            .gap_1()
-                            .child(quiet_button(
+                            .gap_2()
+                            .child(action_button(
                                 &run_tid,
-                                "立即跑",
-                                || false,
+                                "立即运行",
+                                false,
                                 move || {
                                     store.read(|app| app.is_unpaired())
                                         || auto_sig
@@ -907,7 +1007,7 @@ fn automation_row(
                                     }
                                 },
                             ))
-                            .child(quiet_button(
+                            .child(action_button(
                                 &toggle_tid,
                                 move || {
                                     auto_sig.with(|a| {
@@ -920,13 +1020,12 @@ fn automation_row(
                                         )
                                     })
                                 },
-                                || false,
+                                false,
                                 move || store.read(|app| app.is_unpaired()),
                                 move || {
-                                    let resume = auto_sig
-                                        .with_untracked(|a| {
-                                            a.status == ProjectAutomationStatus::Paused
-                                        });
+                                    let resume = auto_sig.with_untracked(|a| {
+                                        a.status == ProjectAutomationStatus::Paused
+                                    });
                                     if let Some(pid) =
                                         store.read_untracked(|app| app.active_project_id())
                                     {
@@ -943,10 +1042,10 @@ fn automation_row(
                 .child(when(
                     move || auto_sig.with(|a| a.log_path.is_some()),
                     move || {
-                        quiet_button(
+                        action_button(
                             &log_tid,
                             "日志",
-                            || false,
+                            false,
                             || false,
                             move || {
                                 if let Some(path) = auto_sig.with_untracked(|a| a.log_path.clone())
@@ -993,10 +1092,7 @@ fn automations_section(store: AppStore) -> impl IntoElement {
                                             )
                                         })
                                         .count();
-                                    SharedString::from(format!(
-                                        "{active}/{} 运行中",
-                                        list.len()
-                                    ))
+                                    SharedString::from(format!("{active}/{} 运行中", list.len()))
                                 })
                             })
                             .text_xs()
@@ -1234,7 +1330,7 @@ fn dir_chip(store: AppStore, test_id: &str, dir: ReadSignal<String>) -> impl Int
             .items_center()
             .gap_1()
             .px_2()
-            .py_0p5()
+            .min_h(px(32.0))
             .rounded(px(6.0))
             .bg(ui::muted_bg)
             .child(icon(Icon::Folder, 12.0, ui::muted_fg))
@@ -1329,7 +1425,7 @@ fn verdict_section(store: AppStore) -> impl IntoElement {
                     |e: &ProjectEventView| e.id.clone(),
                     move |ev, _| {
                         let tid = format!("verdict-ref-{}", ev.get_untracked().id);
-                        chip_button(
+                        action_button(
                             &tid,
                             move || {
                                 ev.with(|e| {
@@ -1340,6 +1436,7 @@ fn verdict_section(store: AppStore) -> impl IntoElement {
                                     ))
                                 })
                             },
+                            false,
                             || false,
                             move || store.open_event_inspector(ev.get_untracked()),
                         )
@@ -1423,7 +1520,7 @@ fn status_snapshots_strip(store: AppStore) -> impl IntoElement {
                         .items_center()
                         .justify_between()
                         .child(eyebrow_text("工程与现场现状 · 数据快照"))
-                        .child(eyebrow_text("不刷时间线 · 点击可查完整源文")),
+                        .child(eyebrow_text("查看来源了解详情")),
                 )
                 .child(view().gap_1p5().child(each(
                     snapshots,
@@ -1451,7 +1548,9 @@ fn status_snapshots_strip(store: AppStore) -> impl IntoElement {
                                             .gap_2()
                                             .child(
                                                 text(move || {
-                                                    snap.with(|s| SharedString::from(s.label.clone()))
+                                                    snap.with(|s| {
+                                                        SharedString::from(s.label.clone())
+                                                    })
                                                 })
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
@@ -1485,13 +1584,11 @@ fn status_snapshots_strip(store: AppStore) -> impl IntoElement {
                             )
                             .child(when(
                                 move || {
-                                    snap.with(|s| {
-                                        s.source_path.is_some() || s.source_url.is_some()
-                                    })
+                                    snap.with(|s| s.source_path.is_some() || s.source_url.is_some())
                                 },
                                 move || {
                                     let open_tid = open_tid.clone();
-                                    quiet_button(
+                                    action_button(
                                         &open_tid,
                                         move || {
                                             snap.with(|s| {
@@ -1502,7 +1599,7 @@ fn status_snapshots_strip(store: AppStore) -> impl IntoElement {
                                                 }
                                             })
                                         },
-                                        || false,
+                                        false,
                                         || false,
                                         move || {
                                             let s = snap.get_untracked();
@@ -1558,8 +1655,8 @@ fn timeline_event_row(store: AppStore, ev: ReadSignal<ProjectEventView>) -> impl
         move || store.open_event_inspector(ev.get_untracked()),
         view()
             .px_3()
-            .py_2p5()
-            .gap_1()
+            .py_3()
+            .gap_1p5()
             .child(
                 text(move || ev.with(|e| SharedString::from(event_headline(e))))
                     .text_sm()
@@ -1667,9 +1764,9 @@ fn timeline_section(store: AppStore) -> impl IntoElement {
                 text(move || {
                     store.read(|app| {
                         SharedString::from(if app.timeline_filter == ProjectTimelineFilter::All {
-                            "还没有事件。巡检、外发和你记下的决定都会出现在这里。"
+                            "巡检、外发和决定都会出现在这里。点「记一笔决定」添加第一条记录。"
                         } else {
-                            "当前筛选条件下没有匹配事件。"
+                            "没有符合条件的事件。点「全部」查看完整时间线。"
                         })
                     })
                 })
@@ -1762,7 +1859,11 @@ fn dossier_composer(store: AppStore) -> impl IntoElement {
         .gap_1()
         .child(filter_pill(
             "dossier-intent-thread",
-            if is_mobile { "派活" } else { "派活开线程" },
+            if is_mobile {
+                "派活"
+            } else {
+                "派活开线程"
+            },
             move || mode.get() == DossierComposerMode::SpawnThread,
             move || {
                 store.set_dossier_composer_mode(DossierComposerMode::SpawnThread);
@@ -1773,7 +1874,11 @@ fn dossier_composer(store: AppStore) -> impl IntoElement {
         ))
         .child(filter_pill(
             "dossier-intent-note",
-            if is_mobile { "记决定" } else { "记一笔决定" },
+            if is_mobile {
+                "记决定"
+            } else {
+                "记一笔决定"
+            },
             move || matches!(mode.get(), DossierComposerMode::RecordNote { .. }),
             move || {
                 if !matches!(mode.get_untracked(), DossierComposerMode::RecordNote { .. }) {
