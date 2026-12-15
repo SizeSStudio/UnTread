@@ -202,6 +202,9 @@ impl DesktopAppState {
             learned_loading: false,
             dream_history: Vec::new(),
             dream_loading: false,
+            life_workbench: None,
+            life_workbench_loading: false,
+            last_liuyao_cast: None,
             user_navigated_since_startup: false,
         };
         app.hydrate_initial_views_from_session();
@@ -2636,6 +2639,9 @@ impl DesktopAppState {
         self.learned_loading = false;
         self.dream_history.clear();
         self.dream_loading = false;
+        self.life_workbench = None;
+        self.life_workbench_loading = false;
+        self.last_liuyao_cast = None;
     }
 
     /// Clears transient query `*_loading` flags while disconnected so refresh controls never stay
@@ -2656,6 +2662,7 @@ impl DesktopAppState {
             &mut self.soul_loading,
             &mut self.learned_loading,
             &mut self.dream_loading,
+            &mut self.life_workbench_loading,
         ] {
             if *flag {
                 *flag = false;
@@ -2912,6 +2919,265 @@ impl DesktopAppState {
         } else {
             false
         }
+    }
+
+    // ---------------------------------------------------------------- Wave 3 Five-Rings Life Workbench
+
+    /// Loads the owner-only Wave 3 life workbench (`Query::LifeWorkbench`).
+    pub fn refresh_life_workbench(&mut self, limit: Option<u32>) -> bool {
+        self.life_workbench_loading = true;
+        match self.session.load_life_workbench(limit) {
+            Ok(()) => {
+                self.poll_events();
+                true
+            }
+            Err(_) => {
+                self.life_workbench_loading = false;
+                false
+            }
+        }
+    }
+
+    fn send_life_command(&mut self, command: Command, action: PendingWriteAction) -> bool {
+        if !self.require_paired_for_write() {
+            return false;
+        }
+        match self.session.send_command(command) {
+            Ok(op_id) => {
+                self.pending_actions.insert(op_id, action);
+                self.poll_events();
+                true
+            }
+            Err(err) => {
+                self.push_toast(err.to_string(), ToastTone::Danger);
+                false
+            }
+        }
+    }
+
+    pub fn cast_liuyao_reading(
+        &mut self,
+        question: String,
+        method: String,
+        numbers: Option<[u32; 3]>,
+        coins: Option<[u8; 6]>,
+        matter_id: Option<String>,
+    ) -> bool {
+        self.send_life_command(
+            Command::ReadingCastLiuyao {
+                question,
+                method,
+                numbers,
+                coins,
+                matter_id,
+            },
+            PendingWriteAction::LifeCastLiuyao,
+        )
+    }
+
+    pub fn revisit_reading(
+        &mut self,
+        id: String,
+        feeling: ut_protocol::api::views::RevisitFeelingView,
+        owner_words: String,
+    ) -> bool {
+        self.send_life_command(
+            Command::ReadingRevisit {
+                id,
+                feeling,
+                owner_words,
+            },
+            PendingWriteAction::LifeRevisit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_crosscheck(
+        &mut self,
+        kind: String,
+        question: String,
+        sources: ut_protocol::api::views::CrosscheckSourcesView,
+        agreements: String,
+        divergences: String,
+        blind_spots: String,
+        suggestion: String,
+    ) -> bool {
+        self.send_life_command(
+            Command::CrosscheckCreate {
+                kind,
+                question,
+                sources,
+                agreements,
+                divergences,
+                blind_spots,
+                suggestion,
+            },
+            PendingWriteAction::LifeCrosscheckCreate,
+        )
+    }
+
+    pub fn revisit_crosscheck(
+        &mut self,
+        id: String,
+        feeling: ut_protocol::api::views::RevisitFeelingView,
+        owner_words: String,
+    ) -> bool {
+        self.send_life_command(
+            Command::CrosscheckRevisit {
+                id,
+                feeling,
+                owner_words,
+            },
+            PendingWriteAction::LifeRevisit,
+        )
+    }
+
+    pub fn create_outlook(
+        &mut self,
+        horizon: ut_protocol::api::views::OutlookHorizonView,
+        period: String,
+        intention_words: String,
+        items: Vec<ut_protocol::api::views::OutlookItemView>,
+        reading_ids: Vec<String>,
+    ) -> bool {
+        self.send_life_command(
+            Command::OutlookCreate {
+                horizon,
+                period,
+                intention_words,
+                items,
+                reading_ids,
+            },
+            PendingWriteAction::LifeOutlookCreate,
+        )
+    }
+
+    pub fn revisit_outlook(
+        &mut self,
+        id: String,
+        item_index: Option<u32>,
+        feeling: ut_protocol::api::views::RevisitFeelingView,
+        owner_words: String,
+    ) -> bool {
+        self.send_life_command(
+            Command::OutlookRevisit {
+                id,
+                item_index,
+                feeling,
+                owner_words,
+            },
+            PendingWriteAction::LifeRevisit,
+        )
+    }
+
+    pub fn submit_personal_review(
+        &mut self,
+        id: Option<String>,
+        kind: ut_protocol::api::views::PersonalReviewKindView,
+        period: String,
+        draft_facts: Option<String>,
+        owner_reflection: Option<String>,
+        status: Option<ut_protocol::api::views::PersonalReviewStatusView>,
+    ) -> bool {
+        self.send_life_command(
+            Command::PersonalReviewSubmit {
+                id,
+                kind,
+                period,
+                draft_facts,
+                owner_reflection,
+                status,
+            },
+            PendingWriteAction::LifeReviewSubmit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_self_item(
+        &mut self,
+        id: Option<String>,
+        kind: ut_protocol::api::views::SelfItemKindView,
+        polarity: ut_protocol::api::views::SelfItemPolarityView,
+        title: String,
+        detail: String,
+        status: Option<ut_protocol::api::views::SelfItemStatusView>,
+        owner_words: Option<String>,
+    ) -> bool {
+        self.send_life_command(
+            Command::SelfItemSave {
+                id,
+                kind,
+                polarity,
+                title,
+                detail,
+                status,
+                owner_words,
+            },
+            PendingWriteAction::LifeSelfItemSave,
+        )
+    }
+
+    pub fn record_noticing(
+        &mut self,
+        self_item_id: String,
+        first_by_owner: bool,
+        prompted: bool,
+        owner_words: Option<String>,
+        ref_note: Option<String>,
+    ) -> bool {
+        self.send_life_command(
+            Command::NoticingRecord {
+                self_item_id,
+                first_by_owner,
+                prompted,
+                owner_words,
+                ref_note,
+            },
+            PendingWriteAction::LifeNoticingRecord,
+        )
+    }
+
+    pub fn add_life_note(
+        &mut self,
+        text: String,
+        domain: Option<ut_protocol::api::views::LearningDomainView>,
+        surface: Option<String>,
+        matter_id: Option<String>,
+    ) -> bool {
+        self.send_life_command(
+            Command::LifeNoteAdd {
+                text,
+                domain,
+                surface,
+                matter_id,
+            },
+            PendingWriteAction::LifeNoteAdd,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_body_entry(
+        &mut self,
+        date: Option<String>,
+        kind: ut_protocol::api::views::BodyEntryKindView,
+        summary: String,
+        sleep_minutes: Option<u32>,
+        energy_level: Option<u8>,
+        steps: Option<u32>,
+        note: Option<String>,
+    ) -> bool {
+        self.send_life_command(
+            Command::BodyEntryAdd {
+                date,
+                kind,
+                summary,
+                sleep_minutes,
+                energy_level,
+                steps,
+                note,
+            },
+            PendingWriteAction::LifeBodyEntryAdd,
+        )
     }
 
     /// Creates a new thread inside the currently active project and focuses it once confirmed.

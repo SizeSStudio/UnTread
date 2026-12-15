@@ -594,6 +594,11 @@ pub fn drain_due_soul_events_in_tx(tx: &WriteTx<'_>, tz: &TimeZone) -> Result<us
     )?
     .execute([retention_cutoff])?;
 
+    // 4. Wave 3 life maintenance: auto-close overdue unanswered reviews as `not_discussed` (never
+    //    ghostwritten by AI, §觉4) and fade stale confirmed habits untouched for 180d (§寸4).
+    woke += crate::life::sweep_overdue_reviews_in_tx(tx).unwrap_or(0);
+    woke += crate::life::fade_stale_self_items_in_tx(tx, None).unwrap_or(0);
+
     Ok(woke)
 }
 
@@ -1187,6 +1192,15 @@ pub async fn owner_forget_line(
 pub fn soul_status_view(conn: &Connection, now: i64, tz: &TimeZone) -> SoulStatusView {
     let wl = get_water_level(conn);
     let latest_dream = list_dream_runs(conn, 1).ok().and_then(|mut v| v.pop());
+    let rest_nourish_titles = if wl.is_rest() {
+        crate::life::pick_rest_nourish_items(conn, 2)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|i| i.title)
+            .collect()
+    } else {
+        Vec::new()
+    };
     SoulStatusView {
         water_level: water_level_view(&wl, now, tz),
         latest_dream,
@@ -1194,5 +1208,6 @@ pub fn soul_status_view(conn: &Connection, now: i64, tz: &TimeZone) -> SoulStatu
         buffered_morning_count: buffered_morning_count(conn),
         proactive_sent_today: proactive_sent_today(conn, now, tz),
         daily_cap: PushConfig::default().daily_cap,
+        rest_nourish_titles,
     }
 }

@@ -116,8 +116,9 @@ impl WriteQueue {
     }
 
     /// Returns a copy of this queue safe for disk persistence (`cache.json`): strips owner-only
-    /// personal commands (`OwnerSelfProfileSave`, `MemoryForget`) so birth info and `self/` text
-    /// never land on disk (DESIGN §触6.4 / §读5.1), and drops ephemeral presence heartbeats.
+    /// personal commands (`OwnerSelfProfileSave`, `MemoryForget`, and all Wave 3 `self/`/life
+    /// ledger writes) so birth info, body data, readings, reviews, and quick notes never land on
+    /// disk (DESIGN §触6.4 / §读5.1 / §读5.2), and drops ephemeral presence heartbeats.
     pub fn without_sensitive_commands(&self) -> Self {
         let mut filtered = self.clone();
         filtered.entries.retain(|e| {
@@ -126,6 +127,17 @@ impl WriteQueue {
                 Command::OwnerSelfProfileSave { .. }
                     | Command::MemoryForget { .. }
                     | Command::PresenceHeartbeat { .. }
+                    | Command::ReadingCastLiuyao { .. }
+                    | Command::ReadingRevisit { .. }
+                    | Command::CrosscheckCreate { .. }
+                    | Command::CrosscheckRevisit { .. }
+                    | Command::OutlookCreate { .. }
+                    | Command::OutlookRevisit { .. }
+                    | Command::PersonalReviewSubmit { .. }
+                    | Command::SelfItemSave { .. }
+                    | Command::NoticingRecord { .. }
+                    | Command::LifeNoteAdd { .. }
+                    | Command::BodyEntryAdd { .. }
             )
         });
         filtered
@@ -1044,7 +1056,28 @@ mod tests {
             },
             1_001,
         );
-        q.enqueue(Command::WaterLevelSet { rest: true }, 1_002);
+        q.enqueue(
+            Command::LifeNoteAdd {
+                text: "私密随手记".to_owned(),
+                domain: None,
+                surface: None,
+                matter_id: None,
+            },
+            1_002,
+        );
+        q.enqueue(
+            Command::BodyEntryAdd {
+                date: None,
+                kind: ut_protocol::api::views::BodyEntryKindView::DailySummary,
+                summary: "睡眠偏少".to_owned(),
+                sleep_minutes: Some(330),
+                energy_level: Some(2),
+                steps: None,
+                note: None,
+            },
+            1_003,
+        );
+        q.enqueue(Command::WaterLevelSet { rest: true }, 1_004);
 
         let sanitized = q.without_sensitive_commands();
         assert_eq!(sanitized.entries().len(), 1);
@@ -1056,5 +1089,7 @@ mod tests {
         assert!(!json.contains("私人功课原话"));
         assert!(!json.contains("self/practice.md"));
         assert!(!json.contains("presence_heartbeat"));
+        assert!(!json.contains("私密随手记"));
+        assert!(!json.contains("睡眠偏少"));
     }
 }

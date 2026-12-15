@@ -12,6 +12,7 @@ pub mod home;
 pub mod kb;
 pub mod lane;
 pub mod learn;
+pub mod life;
 pub mod mcp;
 pub mod memory;
 pub mod node;

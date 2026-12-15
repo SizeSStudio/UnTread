@@ -701,6 +701,27 @@ async fn five_rings_reply(api: &Api) -> FiveRingsView {
         });
     }
 
+    // Wave 3 real counts for rear 3 rings (参/觉/改) & life notes.
+    let (readings_cnt, crosschecks_cnt, outlooks_cnt, reviews_cnt, self_items_cnt, life_notes_cnt) =
+        api.store()
+            .read(|c| -> Result<_, StoreError> {
+                let q = |sql: &str| -> u64 {
+                    c.query_row(sql, [], |r| r.get::<_, i64>(0))
+                        .map(|v| v.max(0) as u64)
+                        .unwrap_or(0)
+                };
+                Ok((
+                    q("SELECT COUNT(*) FROM readings"),
+                    q("SELECT COUNT(*) FROM crosschecks"),
+                    q("SELECT COUNT(*) FROM outlooks"),
+                    q("SELECT COUNT(*) FROM personal_reviews"),
+                    q("SELECT COUNT(*) FROM self_items WHERE status IN ('confirmed', 'see_off', 'candidate')"),
+                    q("SELECT COUNT(*) FROM life_notes"),
+                ))
+            })
+            .await
+            .unwrap_or((0, 0, 0, 0, 0, 0));
+
     FiveRingsView {
         generated_at: now,
         rings: vec![
@@ -715,7 +736,7 @@ async fn five_rings_reply(api: &Api) -> FiveRingsView {
             FiveRingSlotView {
                 id: "read".into(),
                 name: "读".into(),
-                summary: format!("知识库 {kb_docs} 篇 · 外部来源 {enabled_sources} 路 · 记忆 {memory_pages} 篇"),
+                summary: format!("知识库 {kb_docs} 篇 · 外部来源 {enabled_sources} 路 · 记忆 {memory_pages} 篇 · 随手记 {life_notes_cnt} 条"),
                 metric_label: "知识库".into(),
                 metric_value: kb_docs,
                 highlights: read_highlights,
@@ -723,29 +744,31 @@ async fn five_rings_reply(api: &Api) -> FiveRingsView {
             FiveRingSlotView {
                 id: "cross".into(),
                 name: "参".into(),
-                summary: if chart_configured {
+                summary: if readings_cnt + crosschecks_cnt > 0 {
+                    format!("{readings_cnt} 条单门解读 · {crosschecks_cnt} 次多视角互参")
+                } else if chart_configured {
                     "多源事件与个人命盘已接入，支持交叉对照".into()
                 } else {
-                    format!("近 7 天汇总 {recent_events_7d} 条多源事件，可补充本命盘视角")
+                    format!("近 7 天汇总 {recent_events_7d} 条多源事件，可补充本命盘与六爻视角")
                 },
-                metric_label: "7 日脉络".into(),
-                metric_value: recent_events_7d,
+                metric_label: "解读与互参".into(),
+                metric_value: (readings_cnt + crosschecks_cnt).max(recent_events_7d),
                 highlights: cross_highlights,
             },
             FiveRingSlotView {
                 id: "aware".into(),
                 name: "觉".into(),
-                summary: format!("{} 篇复盘/前瞻 · {} 项定时节律", review_pages.len(), active_timers),
-                metric_label: "复盘档案".into(),
-                metric_value: review_pages.len() as u64,
+                summary: format!("{outlooks_cnt} 份前瞻 · {} 篇复盘", reviews_cnt + review_pages.len() as u64),
+                metric_label: "前瞻与复盘".into(),
+                metric_value: outlooks_cnt + reviews_cnt + review_pages.len() as u64,
                 highlights: aware_highlights,
             },
             FiveRingSlotView {
                 id: "change".into(),
                 name: "改".into(),
-                summary: format!("最近 {} 条记忆/规则演化 · {} 项自动化在轨", recent_commits.len(), active_timers),
-                metric_label: "演化记录".into(),
-                metric_value: recent_commits.len() as u64,
+                summary: format!("{self_items_cnt} 条习气/节律 · 最近 {} 条记忆演化", recent_commits.len()),
+                metric_label: "习气与演化".into(),
+                metric_value: self_items_cnt + recent_commits.len() as u64,
                 highlights: change_highlights,
             },
         ],
@@ -927,6 +950,24 @@ fn run(
         Query::DreamHistory { limit: l } => {
             let cap = l.unwrap_or(20).clamp(1, 100) as usize;
             QueryResult::DreamHistory(crate::soul::list_dream_runs(c, cap)?)
+        }
+        Query::LifeWorkbench { limit: l } => {
+            let tz = api.timezone();
+            let cap = l.unwrap_or(30).clamp(5, 100) as usize;
+            QueryResult::LifeWorkbench(Box::new(crate::life::life_workbench_view(
+                c,
+                crate::store::now_ms(),
+                &tz,
+                cap,
+            )?))
+        }
+        Query::WeeklyWorkCheckup => {
+            let tz = api.timezone();
+            QueryResult::WeeklyWorkCheckup(crate::life::weekly_work_checkup(
+                c,
+                crate::store::now_ms(),
+                &tz,
+            ))
         }
         // Handled before the read transaction.
         Query::BlobRead { .. }

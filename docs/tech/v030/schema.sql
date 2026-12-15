@@ -923,3 +923,142 @@ CREATE TABLE learned_items (
 ) STRICT;
 CREATE INDEX learned_items_domain_status ON learned_items(domain, status, created_at DESC);
 CREATE INDEX learned_items_recipient ON learned_items(recipient_key, status, created_at DESC);
+
+-- @migration 13：Wave 3 五环后三环与生活深化（单门解读账本 readings、独立互参账本 crosschecks、月/周/日前瞻 outlooks、个人复盘 personal_reviews、习气节律耗/养 self_items、谁先看见 noticings、随手记 life_notes、身体档案 body_entries；全部仅限本人会话，与工作区与 ut-kb 严格隔离）。
+PRAGMA user_version = 13;
+
+CREATE TABLE readings (
+  id              TEXT PRIMARY KEY,
+  ts              INTEGER NOT NULL,
+  matter_id       TEXT,
+  outlook_id      TEXT,
+  source          TEXT NOT NULL,            -- lens|agent
+  lens            TEXT NOT NULL,            -- liuyao|bazi|ziwei|mirror
+  method          TEXT NOT NULL,            -- time|coins|numbers|chart|auto
+  profile_version TEXT,
+  question        TEXT NOT NULL,
+  reading_ref     TEXT,
+  claim           TEXT NOT NULL,
+  revisit_at      INTEGER,
+  look_for        TEXT NOT NULL DEFAULT '',
+  frozen_hash     TEXT NOT NULL,
+  status          TEXT NOT NULL DEFAULT 'frozen', -- frozen|revisited
+  feeling         TEXT,                     -- resonant|neutral|not_yet
+  owner_words     TEXT,
+  evidence_refs   TEXT,
+  revisited_at    INTEGER
+) STRICT;
+CREATE INDEX readings_time ON readings(ts DESC);
+CREATE INDEX readings_lens_time ON readings(lens, ts DESC);
+
+CREATE TABLE crosschecks (
+  id              TEXT PRIMARY KEY,
+  ts              INTEGER NOT NULL,
+  kind            TEXT NOT NULL,            -- matter|outlook|review|habit|relation|body|ad_hoc
+  matter_id       TEXT,
+  outlook_id      TEXT,
+  person_id       TEXT,
+  question        TEXT NOT NULL,
+  prompt_version  TEXT NOT NULL DEFAULT 'v1',
+  sources_json    TEXT NOT NULL DEFAULT '{}',
+  reading_ids     TEXT NOT NULL DEFAULT '[]',
+  agreements      TEXT NOT NULL DEFAULT '',
+  divergences     TEXT NOT NULL DEFAULT '',
+  blind_spots     TEXT NOT NULL DEFAULT '',
+  suggestion      TEXT NOT NULL DEFAULT '',
+  frozen_hash     TEXT NOT NULL,
+  status          TEXT NOT NULL DEFAULT 'frozen', -- frozen|revisited
+  feeling         TEXT,                     -- resonant|neutral|not_yet
+  owner_words     TEXT,
+  revisited_at    INTEGER
+) STRICT;
+CREATE INDEX crosschecks_time ON crosschecks(ts DESC);
+
+CREATE TABLE outlooks (
+  id              TEXT PRIMARY KEY,
+  horizon         TEXT NOT NULL,            -- month|week|day
+  period          TEXT NOT NULL,            -- 2026-12 | 2026-W50 | 2026-12-15
+  lane            TEXT NOT NULL DEFAULT 'console:main',
+  parent_id       TEXT,
+  intention_words TEXT NOT NULL DEFAULT '',
+  items_json      TEXT NOT NULL DEFAULT '[]',
+  reading_ids     TEXT NOT NULL DEFAULT '[]',
+  frozen_hash     TEXT NOT NULL,
+  status          TEXT NOT NULL DEFAULT 'drafted', -- drafted|sent|discussed|revisited
+  review_id       TEXT,
+  created_at      INTEGER NOT NULL,
+  revisited_at    INTEGER
+) STRICT;
+CREATE INDEX outlooks_horizon_period ON outlooks(horizon, period, created_at DESC);
+
+CREATE TABLE personal_reviews (
+  id                TEXT PRIMARY KEY,
+  kind              TEXT NOT NULL,          -- matter|daily|weekly|monthly
+  matter_id         TEXT,
+  outlook_id        TEXT,
+  period            TEXT NOT NULL,
+  draft_facts       TEXT NOT NULL DEFAULT '',
+  owner_reflection  TEXT,
+  status            TEXT NOT NULL DEFAULT 'drafted', -- drafted|in_dialogue|done|not_discussed
+  delivery          TEXT,                   -- sent|replied|not_sent
+  deadline_at       INTEGER,
+  started_at        INTEGER NOT NULL,
+  ended_at          INTEGER
+) STRICT;
+CREATE INDEX personal_reviews_time ON personal_reviews(started_at DESC);
+CREATE INDEX personal_reviews_open_deadline ON personal_reviews(status, deadline_at)
+  WHERE deadline_at IS NOT NULL;
+
+CREATE TABLE self_items (
+  id                  TEXT PRIMARY KEY,
+  kind                TEXT NOT NULL,        -- habit|rhythm
+  polarity            TEXT NOT NULL DEFAULT 'neutral', -- drain|nourish|neutral
+  title               TEXT NOT NULL,
+  detail              TEXT NOT NULL DEFAULT '',
+  status              TEXT NOT NULL DEFAULT 'candidate', -- candidate|confirmed|see_off|conflicted|faded|dropped
+  evidence_runs_json  TEXT NOT NULL DEFAULT '[]',
+  owner_words         TEXT,
+  last_evidence_at    INTEGER NOT NULL,
+  created_at          INTEGER NOT NULL,
+  updated_at          INTEGER NOT NULL
+) STRICT;
+CREATE INDEX self_items_status_kind ON self_items(status, kind, updated_at DESC);
+
+CREATE TABLE noticings (
+  id              TEXT PRIMARY KEY,
+  ts              INTEGER NOT NULL,
+  self_item_id    TEXT NOT NULL,
+  kind            TEXT NOT NULL,            -- habit|rhythm
+  first_by        TEXT NOT NULL,            -- owner|agent
+  prompted        INTEGER NOT NULL DEFAULT 0,
+  review_id       TEXT,
+  matter_id       TEXT,
+  owner_words     TEXT,
+  ref_note        TEXT
+) STRICT;
+CREATE INDEX noticings_item_time ON noticings(self_item_id, ts DESC);
+CREATE INDEX noticings_time ON noticings(ts DESC);
+
+CREATE TABLE life_notes (
+  id              TEXT PRIMARY KEY,
+  ts              INTEGER NOT NULL,
+  surface         TEXT NOT NULL DEFAULT 'desktop', -- desktop|android|feishu
+  text            TEXT NOT NULL,
+  domain          TEXT NOT NULL DEFAULT 'personal', -- personal|work
+  matter_id       TEXT
+) STRICT;
+CREATE INDEX life_notes_time ON life_notes(ts DESC);
+
+CREATE TABLE body_entries (
+  id              TEXT PRIMARY KEY,
+  ts              INTEGER NOT NULL,
+  date            TEXT NOT NULL,            -- YYYY-MM-DD
+  kind            TEXT NOT NULL,            -- daily_summary|checkup|symptom|note
+  summary         TEXT NOT NULL,
+  metrics_json    TEXT,
+  source          TEXT NOT NULL DEFAULT 'owner_chat', -- owner_chat|upload|device_sync
+  raw_ref         TEXT,
+  confirmed       INTEGER NOT NULL DEFAULT 1,
+  note            TEXT
+) STRICT;
+CREATE INDEX body_entries_date_time ON body_entries(date DESC, ts DESC);

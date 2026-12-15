@@ -712,6 +712,15 @@ enum PendingWriteAction {
     LearnedVeto {
         id: String,
     },
+    LifeCastLiuyao,
+    LifeRevisit,
+    LifeCrosscheckCreate,
+    LifeOutlookCreate,
+    LifeReviewSubmit,
+    LifeSelfItemSave,
+    LifeNoticingRecord,
+    LifeNoteAdd,
+    LifeBodyEntryAdd,
     SetProjectGroup {
         group: Option<String>,
     },
@@ -1063,6 +1072,10 @@ pub struct DesktopAppState {
     pub learned_loading: bool,
     pub dream_history: Vec<ut_protocol::api::views::DreamRunView>,
     pub dream_loading: bool,
+    /// Wave 3: owner-only five-rings life workbench (参/觉/改, 随手记, 身体, 周度办事体检).
+    pub life_workbench: Option<ut_protocol::api::views::LifeWorkbenchView>,
+    pub life_workbench_loading: bool,
+    pub last_liuyao_cast: Option<ut_protocol::api::views::LiuyaoCastView>,
     /// Set once the user navigates explicitly after startup so late Bootstrap does not jump them.
     pub(crate) user_navigated_since_startup: bool,
 }

@@ -1932,4 +1932,352 @@ pub struct SoulStatusView {
     #[serde(default)]
     pub proactive_sent_today: u32,
     pub daily_cap: u32,
+    /// 切至省心时翻出的 1–2 条本人认可的「养」条目（DESIGN §寸6）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rest_nourish_titles: Vec<String>,
+}
+
+// ---- Wave 3 五环后三环（参 / 觉 / 改）与生活深化（仅限本人，DESIGN §参 / §觉 / §改 / §读5.2-5.3） ----
+
+/// 冻结解读 / 互参 / 前瞻的追加回看体感（以本人原话为准，DESIGN §参1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RevisitFeelingView {
+    Resonant,
+    Neutral,
+    NotYet,
+}
+
+/// 单门镜头解读账本条目（写入即冻结，之后只能追加回看，DESIGN §参1）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReadingView {
+    pub id: String,
+    pub ts: TsMs,
+    pub lens: String,
+    pub method: String,
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading_ref: Option<String>,
+    pub claim: String,
+    #[serde(default)]
+    pub look_for: String,
+    pub frozen_hash: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feeling: Option<RevisitFeelingView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_words: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revisit_at: Option<TsMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revisited_at: Option<TsMs>,
+}
+
+/// 六爻单爻明细（自下而上 1..=6 爻）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LiuyaoLineView {
+    pub index: u8,
+    pub yao_kind: String,
+    pub moving: bool,
+    pub stem_branch: String,
+    pub six_relative: String,
+    pub six_god: String,
+    pub is_shi: bool,
+    pub is_ying: bool,
+}
+
+/// 内置离线确定性六爻排盘结果（零外网，DESIGN §参1 / 12 §7.1）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LiuyaoCastView {
+    pub primary_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transformed_name: Option<String>,
+    pub palace: String,
+    pub element: String,
+    pub month_branch: String,
+    pub day_stem_branch: String,
+    pub void_branches: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moving_lines: Vec<u8>,
+    pub lines: Vec<LiuyaoLineView>,
+    pub summary: String,
+}
+
+/// 互参 6 处可选视角槽位（手头有什么参什么，不硬凑，DESIGN §参2）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CrosscheckSourcesView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facts: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_reasoning: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reading_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub others_words: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_words: Option<String>,
+}
+
+/// 独立互参账本条目（写入即冻结，高亮对不上的地方，DESIGN §参2）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CrosscheckView {
+    pub id: String,
+    pub ts: TsMs,
+    pub kind: String,
+    pub question: String,
+    pub sources: CrosscheckSourcesView,
+    #[serde(default)]
+    pub agreements: String,
+    #[serde(default)]
+    pub divergences: String,
+    #[serde(default)]
+    pub blind_spots: String,
+    #[serde(default)]
+    pub suggestion: String,
+    pub frozen_hash: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feeling: Option<RevisitFeelingView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_words: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revisited_at: Option<TsMs>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OutlookHorizonView {
+    Month,
+    Week,
+    Day,
+}
+
+/// 前瞻单条建议（月/周 ≤ 3 条，日 ≤ 1 条，写入即冻结，回看只追加，DESIGN §觉2 / §寸1）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OutlookItemView {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub why_refs: Vec<String>,
+    #[serde(default)]
+    pub look_for: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revisit_at: Option<TsMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_words: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feeling: Option<RevisitFeelingView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OutlookView {
+    pub id: String,
+    pub horizon: OutlookHorizonView,
+    pub period: String,
+    #[serde(default)]
+    pub intention_words: String,
+    pub items: Vec<OutlookItemView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reading_ids: Vec<String>,
+    pub frozen_hash: String,
+    pub status: String,
+    pub created_at: TsMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revisited_at: Option<TsMs>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PersonalReviewKindView {
+    Matter,
+    Daily,
+    Weekly,
+    Monthly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PersonalReviewStatusView {
+    Drafted,
+    InDialogue,
+    Done,
+    NotDiscussed,
+}
+
+/// 个人复盘记录（未聊到期由代码写 `not_discussed`，绝不由 AI 代写，DESIGN §觉4）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PersonalReviewView {
+    pub id: String,
+    pub kind: PersonalReviewKindView,
+    pub period: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matter_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outlook_id: Option<String>,
+    #[serde(default)]
+    pub draft_facts: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_reflection: Option<String>,
+    pub status: PersonalReviewStatusView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_at: Option<TsMs>,
+    pub started_at: TsMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<TsMs>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SelfItemKindView {
+    Habit,
+    Rhythm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SelfItemPolarityView {
+    Drain,
+    Nourish,
+    Neutral,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SelfItemStatusView {
+    Candidate,
+    Confirmed,
+    SeeOff,
+    Conflicted,
+    Faded,
+    Dropped,
+}
+
+/// 习气与节律条目（耗 / 养，只描述行为与时间，不贴标签，DESIGN §改1 / §寸3 / §寸4）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SelfItemView {
+    pub id: String,
+    pub kind: SelfItemKindView,
+    pub polarity: SelfItemPolarityView,
+    pub title: String,
+    #[serde(default)]
+    pub detail: String,
+    pub status: SelfItemStatusView,
+    #[serde(default)]
+    pub evidence_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_words: Option<String>,
+    #[serde(default)]
+    pub owner_first_count: u32,
+    #[serde(default)]
+    pub agent_first_count: u32,
+    pub last_evidence_at: TsMs,
+    pub updated_at: TsMs,
+}
+
+/// 「谁先看见」记录（只作镜子，不作 KPI，DESIGN §寸3）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NoticingView {
+    pub id: String,
+    pub ts: TsMs,
+    pub self_item_id: String,
+    pub kind: SelfItemKindView,
+    pub first_by: String,
+    pub prompted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_words: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_note: Option<String>,
+}
+
+/// 3 秒随手记条目（仅限本人，DESIGN §读5.3）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LifeNoteView {
+    pub id: String,
+    pub ts: TsMs,
+    pub surface: String,
+    pub text: String,
+    pub domain: LearningDomainView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matter_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BodyEntryKindView {
+    DailySummary,
+    Checkup,
+    Symptom,
+    Note,
+}
+
+/// 身体档案条目（与 `self/` 同级隔离，不进 `events` 或 `ut-kb`，DESIGN §读5.2）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BodyEntryView {
+    pub id: String,
+    pub ts: TsMs,
+    pub date: String,
+    pub kind: BodyEntryKindView,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleep_minutes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy_level: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u32>,
+    pub source: String,
+    pub confirmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// 统一本人生活时间线条目（DESIGN §读5.3 / 09-base）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PersonalTimelineItemView {
+    pub ts: TsMs,
+    pub kind: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub ref_id: String,
+}
+
+/// 周度办事体检卡（只呈指标，不出自动提案，DESIGN §进2.4）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WeeklyWorkCheckupView {
+    pub period_label: String,
+    pub generated_at: TsMs,
+    pub tasks_done: u32,
+    pub outbox_approved: u32,
+    pub outbox_edited: u32,
+    pub outbox_rejected: u32,
+    pub open_risks: u32,
+    pub waiting_pending: u32,
+    pub proactive_sent_today: u32,
+    pub daily_cap: u32,
+    pub summary_line: String,
+}
+
+/// 五环后三环与生活深化聚合工作台视图（严格仅限本人客户端，DESIGN §参 / §觉 / §改 / §读5）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LifeWorkbenchView {
+    pub readings: Vec<ReadingView>,
+    pub crosschecks: Vec<CrosscheckView>,
+    pub outlooks: Vec<OutlookView>,
+    pub personal_reviews: Vec<PersonalReviewView>,
+    pub self_items: Vec<SelfItemView>,
+    pub noticings_month_owner_first: u32,
+    pub noticings_month_total: u32,
+    pub life_notes: Vec<LifeNoteView>,
+    pub body_entries: Vec<BodyEntryView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_decline_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rest_nourish_cards: Vec<SelfItemView>,
+    pub timeline: Vec<PersonalTimelineItemView>,
+    pub weekly_checkup: WeeklyWorkCheckupView,
 }

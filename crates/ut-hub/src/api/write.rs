@@ -816,6 +816,200 @@ fn apply(
             }
             WriteResult::LearnedVetoed { id: id.clone() }
         }
+        Command::ReadingCastLiuyao {
+            question,
+            method,
+            numbers,
+            coins,
+            matter_id,
+        } => {
+            let tz = api.timezone();
+            let (reading, cast) = crate::life::cast_liuyao_and_record_in_tx(
+                tx,
+                question,
+                method,
+                *numbers,
+                *coins,
+                matter_id.as_deref(),
+                &tz,
+            )
+            .map_err(|msg| err(ErrorCode::BadRequest, msg))?;
+            WriteResult::ReadingCreated {
+                reading: Box::new(reading),
+                cast: Box::new(cast),
+            }
+        }
+        Command::ReadingRevisit {
+            id,
+            feeling,
+            owner_words,
+        } => {
+            let view = crate::life::revisit_reading_in_tx(tx, id, *feeling, owner_words)
+                .map_err(|msg| err(ErrorCode::BadRequest, msg))?;
+            WriteResult::ReadingRevisited(Box::new(view))
+        }
+        Command::CrosscheckCreate {
+            kind,
+            question,
+            sources,
+            agreements,
+            divergences,
+            blind_spots,
+            suggestion,
+        } => {
+            let view = crate::life::create_crosscheck_in_tx(
+                tx,
+                kind,
+                question,
+                sources,
+                agreements,
+                divergences,
+                blind_spots,
+                suggestion,
+            )
+            .map_err(|msg| err(ErrorCode::BadRequest, msg))?;
+            WriteResult::CrosscheckCreated(Box::new(view))
+        }
+        Command::CrosscheckRevisit {
+            id,
+            feeling,
+            owner_words,
+        } => {
+            let view = crate::life::revisit_crosscheck_in_tx(tx, id, *feeling, owner_words)
+                .map_err(|msg| err(ErrorCode::BadRequest, msg))?;
+            WriteResult::CrosscheckRevisited(Box::new(view))
+        }
+        Command::OutlookCreate {
+            horizon,
+            period,
+            intention_words,
+            items,
+            reading_ids,
+        } => {
+            let view = crate::life::create_outlook_in_tx(
+                tx,
+                *horizon,
+                period,
+                intention_words,
+                items,
+                reading_ids,
+            )
+            .map_err(|msg| err(ErrorCode::BadRequest, msg))?;
+            WriteResult::OutlookCreated(Box::new(view))
+        }
+        Command::OutlookRevisit {
+            id,
+            item_index,
+            feeling,
+            owner_words,
+        } => {
+            let view = crate::life::revisit_outlook_in_tx(tx, id, *item_index, *feeling, owner_words)
+                .map_err(|msg| err(ErrorCode::BadRequest, msg))?;
+            WriteResult::OutlookRevisited(Box::new(view))
+        }
+        Command::PersonalReviewSubmit {
+            id,
+            kind,
+            period,
+            draft_facts,
+            owner_reflection,
+            status,
+        } => {
+            let view = crate::life::submit_personal_review_in_tx(
+                tx,
+                id.as_deref(),
+                *kind,
+                period,
+                draft_facts.as_deref(),
+                owner_reflection.as_deref(),
+                *status,
+            )
+            .map_err(|msg| err(ErrorCode::BadRequest, msg))?;
+            WriteResult::PersonalReviewSaved(Box::new(view))
+        }
+        Command::SelfItemSave {
+            id,
+            kind,
+            polarity,
+            title,
+            detail,
+            status,
+            owner_words,
+        } => {
+            let view = crate::life::save_self_item_in_tx(
+                tx,
+                id.as_deref(),
+                *kind,
+                *polarity,
+                title,
+                detail,
+                *status,
+                owner_words.as_deref(),
+            )
+            .map_err(|msg| err(ErrorCode::BadRequest, msg))?;
+            WriteResult::SelfItemSaved(Box::new(view))
+        }
+        Command::NoticingRecord {
+            self_item_id,
+            first_by_owner,
+            prompted,
+            owner_words,
+            ref_note,
+        } => {
+            let (noticing, item_status) = crate::life::record_noticing_in_tx(
+                tx,
+                self_item_id,
+                *first_by_owner,
+                *prompted,
+                owner_words.as_deref(),
+                ref_note.as_deref(),
+            )
+            .map_err(|msg| err(ErrorCode::BadRequest, msg))?;
+            WriteResult::NoticingRecorded {
+                noticing: Box::new(noticing),
+                item_status,
+            }
+        }
+        Command::LifeNoteAdd {
+            text,
+            domain,
+            surface,
+            matter_id,
+        } => {
+            let view = crate::life::add_life_note_in_tx(
+                tx,
+                text,
+                domain.unwrap_or(ut_protocol::api::views::LearningDomainView::Personal),
+                surface.as_deref(),
+                matter_id.as_deref(),
+            )
+            .map_err(|msg| err(ErrorCode::BadRequest, msg))?;
+            WriteResult::LifeNoteAdded(Box::new(view))
+        }
+        Command::BodyEntryAdd {
+            date,
+            kind,
+            summary,
+            sleep_minutes,
+            energy_level,
+            steps,
+            note,
+        } => {
+            let tz = api.timezone();
+            let view = crate::life::add_body_entry_in_tx(
+                tx,
+                date.as_deref(),
+                *kind,
+                summary,
+                *sleep_minutes,
+                *energy_level,
+                *steps,
+                note.as_deref(),
+                &tz,
+            )
+            .map_err(|msg| err(ErrorCode::BadRequest, msg))?;
+            WriteResult::BodyEntryAdded(Box::new(view))
+        }
         Command::BlobPut { .. }
         | Command::OutboxAiRevise { .. }
         | Command::SourcesSync { .. }

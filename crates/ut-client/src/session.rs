@@ -291,6 +291,8 @@ pub const fn is_view_query(query: &Query) -> bool {
             | Query::SoulStatus
             | Query::LearnedList { .. }
             | Query::DreamHistory { .. }
+            | Query::LifeWorkbench { .. }
+            | Query::WeeklyWorkCheckup
     )
 }
 
@@ -631,6 +633,16 @@ impl<T: HubTransport> ClientSession<T> {
     /// Queries nightly `dream` run history (`Query::DreamHistory`).
     pub fn load_dream_history(&mut self, limit: Option<u32>) -> Result<(), SessionError> {
         self.query(Query::DreamHistory { limit })
+    }
+
+    /// Queries the Wave 3 owner-only five-rings life workbench bundle (`Query::LifeWorkbench`).
+    pub fn load_life_workbench(&mut self, limit: Option<u32>) -> Result<(), SessionError> {
+        self.query(Query::LifeWorkbench { limit })
+    }
+
+    /// Queries the weekly work health checkup card (`Query::WeeklyWorkCheckup`).
+    pub fn load_weekly_work_checkup(&mut self) -> Result<(), SessionError> {
+        self.query(Query::WeeklyWorkCheckup)
     }
 
     /// Takes the `(active_project_id, active_thread_id)` restored from `cache.json` once.

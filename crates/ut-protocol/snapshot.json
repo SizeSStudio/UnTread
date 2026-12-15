@@ -1276,6 +1276,83 @@
       "description": "内容寻址的大载荷：`blob:<sha256>`。",
       "type": "string"
     },
+    "BodyEntryKindView": {
+      "enum": [
+        "daily_summary",
+        "checkup",
+        "symptom",
+        "note"
+      ],
+      "type": "string"
+    },
+    "BodyEntryView": {
+      "description": "身体档案条目（与 `self/` 同级隔离，不进 `events` 或 `ut-kb`，DESIGN §读5.2）。",
+      "properties": {
+        "confirmed": {
+          "type": "boolean"
+        },
+        "date": {
+          "type": "string"
+        },
+        "energy_level": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/BodyEntryKindView"
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sleep_minutes": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "source": {
+          "type": "string"
+        },
+        "steps": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "summary": {
+          "type": "string"
+        },
+        "ts": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "ts",
+        "date",
+        "kind",
+        "summary",
+        "source",
+        "confirmed"
+      ],
+      "type": "object"
+    },
     "Bootstrap": {
       "properties": {
         "active_runs": {
@@ -3135,6 +3212,458 @@
             "id"
           ],
           "type": "object"
+        },
+        {
+          "description": "Wave 3：内置确定性六爻起卦并写入冻结解读账本（仅限本人，DESIGN §参1）。",
+          "properties": {
+            "cmd": {
+              "const": "reading_cast_liuyao",
+              "type": "string"
+            },
+            "coins": {
+              "items": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 6,
+              "minItems": 6,
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "matter_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "method": {
+              "description": "`time` | `numbers` | `coins`",
+              "type": "string"
+            },
+            "numbers": {
+              "items": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "question": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "question",
+            "method"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Wave 3：对冻结的单门解读追加回看体感与本人原话（DESIGN §参1）。",
+          "properties": {
+            "cmd": {
+              "const": "reading_revisit",
+              "type": "string"
+            },
+            "feeling": {
+              "$ref": "#/$defs/RevisitFeelingView"
+            },
+            "id": {
+              "type": "string"
+            },
+            "owner_words": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "id",
+            "feeling",
+            "owner_words"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Wave 3：写入冻结的多视角互参账本（DESIGN §参2）。",
+          "properties": {
+            "agreements": {
+              "default": "",
+              "type": "string"
+            },
+            "blind_spots": {
+              "default": "",
+              "type": "string"
+            },
+            "cmd": {
+              "const": "crosscheck_create",
+              "type": "string"
+            },
+            "divergences": {
+              "default": "",
+              "type": "string"
+            },
+            "kind": {
+              "type": "string"
+            },
+            "question": {
+              "type": "string"
+            },
+            "sources": {
+              "$ref": "#/$defs/CrosscheckSourcesView"
+            },
+            "suggestion": {
+              "default": "",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "kind",
+            "question",
+            "sources"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Wave 3：对冻结互参记录追加回看体感与本人原话（DESIGN §参2）。",
+          "properties": {
+            "cmd": {
+              "const": "crosscheck_revisit",
+              "type": "string"
+            },
+            "feeling": {
+              "$ref": "#/$defs/RevisitFeelingView"
+            },
+            "id": {
+              "type": "string"
+            },
+            "owner_words": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "id",
+            "feeling",
+            "owner_words"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Wave 3：写入冻结月/周/日前瞻（月/周 ≤ 3 条，日 ≤ 1 条，DESIGN §觉2 / §寸1）。",
+          "properties": {
+            "cmd": {
+              "const": "outlook_create",
+              "type": "string"
+            },
+            "horizon": {
+              "$ref": "#/$defs/OutlookHorizonView"
+            },
+            "intention_words": {
+              "default": "",
+              "type": "string"
+            },
+            "items": {
+              "items": {
+                "$ref": "#/$defs/OutlookItemView"
+              },
+              "type": "array"
+            },
+            "period": {
+              "type": "string"
+            },
+            "reading_ids": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "cmd",
+            "horizon",
+            "period",
+            "items"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Wave 3：对冻结前瞻条目追加回看（DESIGN §觉2）。",
+          "properties": {
+            "cmd": {
+              "const": "outlook_revisit",
+              "type": "string"
+            },
+            "feeling": {
+              "$ref": "#/$defs/RevisitFeelingView"
+            },
+            "id": {
+              "type": "string"
+            },
+            "item_index": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "owner_words": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "id",
+            "feeling",
+            "owner_words"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Wave 3：创建或提交本人个人复盘（DESIGN §觉4）。",
+          "properties": {
+            "cmd": {
+              "const": "personal_review_submit",
+              "type": "string"
+            },
+            "draft_facts": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "$ref": "#/$defs/PersonalReviewKindView"
+            },
+            "owner_reflection": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "period": {
+              "type": "string"
+            },
+            "status": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PersonalReviewStatusView"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "cmd",
+            "kind",
+            "period"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Wave 3：新建或调整习气/节律条目（耗 / 养，认可 / 放下 / 对不上，DESIGN §改1 / §寸4）。",
+          "properties": {
+            "cmd": {
+              "const": "self_item_save",
+              "type": "string"
+            },
+            "detail": {
+              "default": "",
+              "type": "string"
+            },
+            "id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "$ref": "#/$defs/SelfItemKindView"
+            },
+            "owner_words": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "polarity": {
+              "$ref": "#/$defs/SelfItemPolarityView"
+            },
+            "status": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SelfItemStatusView"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "kind",
+            "polarity",
+            "title"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Wave 3：记录一条「谁先看见」（本人连续 3 次先看见自动进入「送一程」，DESIGN §寸3）。",
+          "properties": {
+            "cmd": {
+              "const": "noticing_record",
+              "type": "string"
+            },
+            "first_by_owner": {
+              "type": "boolean"
+            },
+            "owner_words": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "prompted": {
+              "default": false,
+              "type": "boolean"
+            },
+            "ref_note": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "self_item_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "self_item_id",
+            "first_by_owner"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Wave 3：3 秒随手记（仅限本人，不落客户端缓存盘，DESIGN §读5.3）。",
+          "properties": {
+            "cmd": {
+              "const": "life_note_add",
+              "type": "string"
+            },
+            "domain": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LearningDomainView"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "matter_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "surface": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Wave 3：身体档案录入（与 `self/` 同级隔离，DESIGN §读5.2）。",
+          "properties": {
+            "cmd": {
+              "const": "body_entry_add",
+              "type": "string"
+            },
+            "date": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "energy_level": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "kind": {
+              "$ref": "#/$defs/BodyEntryKindView"
+            },
+            "note": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sleep_minutes": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "steps": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "summary": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "kind",
+            "summary"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -3463,6 +3992,124 @@
       "required": [
         "name",
         "state"
+      ],
+      "type": "object"
+    },
+    "CrosscheckSourcesView": {
+      "description": "互参 6 处可选视角槽位（手头有什么参什么，不硬凑，DESIGN §参2）。",
+      "properties": {
+        "ai_reasoning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "body": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "facts": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "others_words": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "owner_words": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reading_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "CrosscheckView": {
+      "description": "独立互参账本条目（写入即冻结，高亮对不上的地方，DESIGN §参2）。",
+      "properties": {
+        "agreements": {
+          "default": "",
+          "type": "string"
+        },
+        "blind_spots": {
+          "default": "",
+          "type": "string"
+        },
+        "divergences": {
+          "default": "",
+          "type": "string"
+        },
+        "feeling": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RevisitFeelingView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "frozen_hash": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "owner_words": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "question": {
+          "type": "string"
+        },
+        "revisited_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sources": {
+          "$ref": "#/$defs/CrosscheckSourcesView"
+        },
+        "status": {
+          "type": "string"
+        },
+        "suggestion": {
+          "default": "",
+          "type": "string"
+        },
+        "ts": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "ts",
+        "kind",
+        "question",
+        "sources",
+        "frozen_hash",
+        "status"
       ],
       "type": "object"
     },
@@ -5981,6 +6628,234 @@
       ],
       "type": "string"
     },
+    "LifeNoteView": {
+      "description": "3 秒随手记条目（仅限本人，DESIGN §读5.3）。",
+      "properties": {
+        "domain": {
+          "$ref": "#/$defs/LearningDomainView"
+        },
+        "id": {
+          "type": "string"
+        },
+        "matter_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "surface": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "ts": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "ts",
+        "surface",
+        "text",
+        "domain"
+      ],
+      "type": "object"
+    },
+    "LifeWorkbenchView": {
+      "description": "五环后三环与生活深化聚合工作台视图（严格仅限本人客户端，DESIGN §参 / §觉 / §改 / §读5）。",
+      "properties": {
+        "body_decline_hint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "body_entries": {
+          "items": {
+            "$ref": "#/$defs/BodyEntryView"
+          },
+          "type": "array"
+        },
+        "crosschecks": {
+          "items": {
+            "$ref": "#/$defs/CrosscheckView"
+          },
+          "type": "array"
+        },
+        "life_notes": {
+          "items": {
+            "$ref": "#/$defs/LifeNoteView"
+          },
+          "type": "array"
+        },
+        "noticings_month_owner_first": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "noticings_month_total": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "outlooks": {
+          "items": {
+            "$ref": "#/$defs/OutlookView"
+          },
+          "type": "array"
+        },
+        "personal_reviews": {
+          "items": {
+            "$ref": "#/$defs/PersonalReviewView"
+          },
+          "type": "array"
+        },
+        "readings": {
+          "items": {
+            "$ref": "#/$defs/ReadingView"
+          },
+          "type": "array"
+        },
+        "rest_nourish_cards": {
+          "items": {
+            "$ref": "#/$defs/SelfItemView"
+          },
+          "type": "array"
+        },
+        "self_items": {
+          "items": {
+            "$ref": "#/$defs/SelfItemView"
+          },
+          "type": "array"
+        },
+        "timeline": {
+          "items": {
+            "$ref": "#/$defs/PersonalTimelineItemView"
+          },
+          "type": "array"
+        },
+        "weekly_checkup": {
+          "$ref": "#/$defs/WeeklyWorkCheckupView"
+        }
+      },
+      "required": [
+        "readings",
+        "crosschecks",
+        "outlooks",
+        "personal_reviews",
+        "self_items",
+        "noticings_month_owner_first",
+        "noticings_month_total",
+        "life_notes",
+        "body_entries",
+        "timeline",
+        "weekly_checkup"
+      ],
+      "type": "object"
+    },
+    "LiuyaoCastView": {
+      "description": "内置离线确定性六爻排盘结果（零外网，DESIGN §参1 / 12 §7.1）。",
+      "properties": {
+        "day_stem_branch": {
+          "type": "string"
+        },
+        "element": {
+          "type": "string"
+        },
+        "lines": {
+          "items": {
+            "$ref": "#/$defs/LiuyaoLineView"
+          },
+          "type": "array"
+        },
+        "month_branch": {
+          "type": "string"
+        },
+        "moving_lines": {
+          "items": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "palace": {
+          "type": "string"
+        },
+        "primary_name": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "transformed_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "void_branches": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "primary_name",
+        "palace",
+        "element",
+        "month_branch",
+        "day_stem_branch",
+        "void_branches",
+        "lines",
+        "summary"
+      ],
+      "type": "object"
+    },
+    "LiuyaoLineView": {
+      "description": "六爻单爻明细（自下而上 1..=6 爻）。",
+      "properties": {
+        "index": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "is_shi": {
+          "type": "boolean"
+        },
+        "is_ying": {
+          "type": "boolean"
+        },
+        "moving": {
+          "type": "boolean"
+        },
+        "six_god": {
+          "type": "string"
+        },
+        "six_relative": {
+          "type": "string"
+        },
+        "stem_branch": {
+          "type": "string"
+        },
+        "yao_kind": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "index",
+        "yao_kind",
+        "moving",
+        "stem_branch",
+        "six_relative",
+        "six_god",
+        "is_shi",
+        "is_ying"
+      ],
+      "type": "object"
+    },
     "LiveSession": {
       "description": "节点上一条活着的会话。",
       "properties": {
@@ -6940,6 +7815,57 @@
       ],
       "type": "object"
     },
+    "NoticingView": {
+      "description": "「谁先看见」记录（只作镜子，不作 KPI，DESIGN §寸3）。",
+      "properties": {
+        "first_by": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/SelfItemKindView"
+        },
+        "owner_words": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prompted": {
+          "type": "boolean"
+        },
+        "ref_note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "review_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "self_item_id": {
+          "type": "string"
+        },
+        "ts": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "ts",
+        "self_item_id",
+        "kind",
+        "first_by",
+        "prompted"
+      ],
+      "type": "object"
+    },
     "OneShot": {
       "properties": {
         "agent": {
@@ -7362,6 +8288,115 @@
       ],
       "type": "object"
     },
+    "OutlookHorizonView": {
+      "enum": [
+        "month",
+        "week",
+        "day"
+      ],
+      "type": "string"
+    },
+    "OutlookItemView": {
+      "description": "前瞻单条建议（月/周 ≤ 3 条，日 ≤ 1 条，写入即冻结，回看只追加，DESIGN §觉2 / §寸1）。",
+      "properties": {
+        "feeling": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RevisitFeelingView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "look_for": {
+          "default": "",
+          "type": "string"
+        },
+        "owner_words": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revisit_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "text": {
+          "type": "string"
+        },
+        "why_refs": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "OutlookView": {
+      "properties": {
+        "created_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "frozen_hash": {
+          "type": "string"
+        },
+        "horizon": {
+          "$ref": "#/$defs/OutlookHorizonView"
+        },
+        "id": {
+          "type": "string"
+        },
+        "intention_words": {
+          "default": "",
+          "type": "string"
+        },
+        "items": {
+          "items": {
+            "$ref": "#/$defs/OutlookItemView"
+          },
+          "type": "array"
+        },
+        "period": {
+          "type": "string"
+        },
+        "reading_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "revisited_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "horizon",
+        "period",
+        "items",
+        "frozen_hash",
+        "status",
+        "created_at"
+      ],
+      "type": "object"
+    },
     "OwnerChartView": {
       "description": "`Query::OwnerChart` / `Command::OwnerSelfProfileSave` 返回：仅本人客户端可见的命盘与 `self/` 复盘索引。",
       "properties": {
@@ -7616,6 +8651,126 @@
       },
       "required": [
         "status"
+      ],
+      "type": "object"
+    },
+    "PersonalReviewKindView": {
+      "enum": [
+        "matter",
+        "daily",
+        "weekly",
+        "monthly"
+      ],
+      "type": "string"
+    },
+    "PersonalReviewStatusView": {
+      "enum": [
+        "drafted",
+        "in_dialogue",
+        "done",
+        "not_discussed"
+      ],
+      "type": "string"
+    },
+    "PersonalReviewView": {
+      "description": "个人复盘记录（未聊到期由代码写 `not_discussed`，绝不由 AI 代写，DESIGN §觉4）。",
+      "properties": {
+        "deadline_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "delivery": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "draft_facts": {
+          "default": "",
+          "type": "string"
+        },
+        "ended_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/PersonalReviewKindView"
+        },
+        "matter_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outlook_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "owner_reflection": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "period": {
+          "type": "string"
+        },
+        "started_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/PersonalReviewStatusView"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "period",
+        "status",
+        "started_at"
+      ],
+      "type": "object"
+    },
+    "PersonalTimelineItemView": {
+      "description": "统一本人生活时间线条目（DESIGN §读5.3 / 09-base）。",
+      "properties": {
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "type": "string"
+        },
+        "ref_id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "ts": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ts",
+        "kind",
+        "title",
+        "ref_id"
       ],
       "type": "object"
     },
@@ -9372,6 +10527,40 @@
             "q"
           ],
           "type": "object"
+        },
+        {
+          "description": "Wave 3 五环后三环与生活深化聚合工作台（仅限本人客户端，DESIGN §参 / §觉 / §改 / §读5）。",
+          "properties": {
+            "limit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "q": {
+              "const": "life_workbench",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "周度办事体检卡（纯指标，不含提案，DESIGN §进2.4）。",
+          "properties": {
+            "q": {
+              "const": "weekly_work_checkup",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -9835,6 +11024,32 @@
             "q"
           ],
           "type": "object"
+        },
+        {
+          "$ref": "#/$defs/LifeWorkbenchView",
+          "properties": {
+            "q": {
+              "const": "life_workbench",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/WeeklyWorkCheckupView",
+          "properties": {
+            "q": {
+              "const": "weekly_work_checkup",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -9845,6 +11060,87 @@
         "review"
       ],
       "type": "string"
+    },
+    "ReadingView": {
+      "description": "单门镜头解读账本条目（写入即冻结，之后只能追加回看，DESIGN §参1）。",
+      "properties": {
+        "claim": {
+          "type": "string"
+        },
+        "feeling": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RevisitFeelingView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "frozen_hash": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "lens": {
+          "type": "string"
+        },
+        "look_for": {
+          "default": "",
+          "type": "string"
+        },
+        "method": {
+          "type": "string"
+        },
+        "owner_words": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "question": {
+          "type": "string"
+        },
+        "reading_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revisit_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "revisited_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "status": {
+          "type": "string"
+        },
+        "ts": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "ts",
+        "lens",
+        "method",
+        "question",
+        "claim",
+        "frozen_hash",
+        "status"
+      ],
+      "type": "object"
     },
     "RefusalReason": {
       "oneOf": [
@@ -10091,6 +11387,15 @@
         "reviews"
       ],
       "type": "object"
+    },
+    "RevisitFeelingView": {
+      "description": "冻结解读 / 互参 / 前瞻的追加回看体感（以本人原话为准，DESIGN §参1）。",
+      "enum": [
+        "resonant",
+        "neutral",
+        "not_yet"
+      ],
+      "type": "string"
     },
     "RingHighlightView": {
       "description": "五环视图中单环内的一条真实高亮项。",
@@ -10669,6 +11974,98 @@
       "description": "只写不读的口令（桥令牌、配对一次性密钥）。`Debug` 打码，防止误入日志；\n丢弃时清零内存（底线「密钥只写不读」：不留在堆上等别人读）。",
       "type": "string"
     },
+    "SelfItemKindView": {
+      "enum": [
+        "habit",
+        "rhythm"
+      ],
+      "type": "string"
+    },
+    "SelfItemPolarityView": {
+      "enum": [
+        "drain",
+        "nourish",
+        "neutral"
+      ],
+      "type": "string"
+    },
+    "SelfItemStatusView": {
+      "enum": [
+        "candidate",
+        "confirmed",
+        "see_off",
+        "conflicted",
+        "faded",
+        "dropped"
+      ],
+      "type": "string"
+    },
+    "SelfItemView": {
+      "description": "习气与节律条目（耗 / 养，只描述行为与时间，不贴标签，DESIGN §改1 / §寸3 / §寸4）。",
+      "properties": {
+        "agent_first_count": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "detail": {
+          "default": "",
+          "type": "string"
+        },
+        "evidence_count": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/SelfItemKindView"
+        },
+        "last_evidence_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "owner_first_count": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "owner_words": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "polarity": {
+          "$ref": "#/$defs/SelfItemPolarityView"
+        },
+        "status": {
+          "$ref": "#/$defs/SelfItemStatusView"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updated_at": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "polarity",
+        "title",
+        "status",
+        "last_evidence_at",
+        "updated_at"
+      ],
+      "type": "object"
+    },
     "SelfPageContentView": {
       "description": "`Query::OwnerSelfPage` 返回：`self/` 下单篇文档全文（仅本人客户端可见）。",
       "properties": {
@@ -10901,6 +12298,13 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "rest_nourish_titles": {
+          "description": "切至省心时翻出的 1–2 条本人认可的「养」条目（DESIGN §寸6）。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "water_level": {
           "$ref": "#/$defs/WaterLevelView"
@@ -12206,6 +13610,75 @@
       ],
       "type": "object"
     },
+    "WeeklyWorkCheckupView": {
+      "description": "周度办事体检卡（只呈指标，不出自动提案，DESIGN §进2.4）。",
+      "properties": {
+        "daily_cap": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "generated_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "open_risks": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "outbox_approved": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "outbox_edited": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "outbox_rejected": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "period_label": {
+          "type": "string"
+        },
+        "proactive_sent_today": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "summary_line": {
+          "type": "string"
+        },
+        "tasks_done": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "waiting_pending": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "period_label",
+        "generated_at",
+        "tasks_done",
+        "outbox_approved",
+        "outbox_edited",
+        "outbox_rejected",
+        "open_risks",
+        "waiting_pending",
+        "proactive_sent_today",
+        "daily_cap",
+        "summary_line"
+      ],
+      "type": "object"
+    },
     "Welcome": {
       "properties": {
         "device_id": {
@@ -12647,6 +14120,164 @@
           "required": [
             "kind",
             "id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Wave 3 写回执。",
+          "properties": {
+            "cast": {
+              "$ref": "#/$defs/LiuyaoCastView"
+            },
+            "kind": {
+              "const": "reading_created",
+              "type": "string"
+            },
+            "reading": {
+              "$ref": "#/$defs/ReadingView"
+            }
+          },
+          "required": [
+            "kind",
+            "reading",
+            "cast"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ReadingView",
+          "properties": {
+            "kind": {
+              "const": "reading_revisited",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/CrosscheckView",
+          "properties": {
+            "kind": {
+              "const": "crosscheck_created",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/CrosscheckView",
+          "properties": {
+            "kind": {
+              "const": "crosscheck_revisited",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/OutlookView",
+          "properties": {
+            "kind": {
+              "const": "outlook_created",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/OutlookView",
+          "properties": {
+            "kind": {
+              "const": "outlook_revisited",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/PersonalReviewView",
+          "properties": {
+            "kind": {
+              "const": "personal_review_saved",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/SelfItemView",
+          "properties": {
+            "kind": {
+              "const": "self_item_saved",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "item_status": {
+              "$ref": "#/$defs/SelfItemStatusView"
+            },
+            "kind": {
+              "const": "noticing_recorded",
+              "type": "string"
+            },
+            "noticing": {
+              "$ref": "#/$defs/NoticingView"
+            }
+          },
+          "required": [
+            "kind",
+            "noticing",
+            "item_status"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/LifeNoteView",
+          "properties": {
+            "kind": {
+              "const": "life_note_added",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/BodyEntryView",
+          "properties": {
+            "kind": {
+              "const": "body_entry_added",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
           ],
           "type": "object"
         }

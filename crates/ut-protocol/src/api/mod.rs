@@ -257,6 +257,13 @@ pub enum Query {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
     },
+    /// Wave 3 五环后三环与生活深化聚合工作台（仅限本人客户端，DESIGN §参 / §觉 / §改 / §读5）。
+    LifeWorkbench {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    /// 周度办事体检卡（纯指标，不含提案，DESIGN §进2.4）。
+    WeeklyWorkCheckup,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -297,6 +304,8 @@ pub enum QueryResult {
     SoulStatus(Box<SoulStatusView>),
     LearnedList(Vec<LearnedItemView>),
     DreamHistory(Vec<DreamRunView>),
+    LifeWorkbench(Box<LifeWorkbenchView>),
+    WeeklyWorkCheckup(WeeklyWorkCheckupView),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -645,6 +654,125 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// Wave 3：内置确定性六爻起卦并写入冻结解读账本（仅限本人，DESIGN §参1）。
+    ReadingCastLiuyao {
+        question: String,
+        /// `time` | `numbers` | `coins`
+        method: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        numbers: Option<[u32; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coins: Option<[u8; 6]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        matter_id: Option<String>,
+    },
+    /// Wave 3：对冻结的单门解读追加回看体感与本人原话（DESIGN §参1）。
+    ReadingRevisit {
+        id: String,
+        feeling: RevisitFeelingView,
+        owner_words: String,
+    },
+    /// Wave 3：写入冻结的多视角互参账本（DESIGN §参2）。
+    CrosscheckCreate {
+        kind: String,
+        question: String,
+        sources: CrosscheckSourcesView,
+        #[serde(default)]
+        agreements: String,
+        #[serde(default)]
+        divergences: String,
+        #[serde(default)]
+        blind_spots: String,
+        #[serde(default)]
+        suggestion: String,
+    },
+    /// Wave 3：对冻结互参记录追加回看体感与本人原话（DESIGN §参2）。
+    CrosscheckRevisit {
+        id: String,
+        feeling: RevisitFeelingView,
+        owner_words: String,
+    },
+    /// Wave 3：写入冻结月/周/日前瞻（月/周 ≤ 3 条，日 ≤ 1 条，DESIGN §觉2 / §寸1）。
+    OutlookCreate {
+        horizon: OutlookHorizonView,
+        period: String,
+        #[serde(default)]
+        intention_words: String,
+        items: Vec<OutlookItemView>,
+        #[serde(default)]
+        reading_ids: Vec<String>,
+    },
+    /// Wave 3：对冻结前瞻条目追加回看（DESIGN §觉2）。
+    OutlookRevisit {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_index: Option<u32>,
+        feeling: RevisitFeelingView,
+        owner_words: String,
+    },
+    /// Wave 3：创建或提交本人个人复盘（DESIGN §觉4）。
+    PersonalReviewSubmit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        kind: PersonalReviewKindView,
+        period: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        draft_facts: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_reflection: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<PersonalReviewStatusView>,
+    },
+    /// Wave 3：新建或调整习气/节律条目（耗 / 养，认可 / 放下 / 对不上，DESIGN §改1 / §寸4）。
+    SelfItemSave {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        kind: SelfItemKindView,
+        polarity: SelfItemPolarityView,
+        title: String,
+        #[serde(default)]
+        detail: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<SelfItemStatusView>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_words: Option<String>,
+    },
+    /// Wave 3：记录一条「谁先看见」（本人连续 3 次先看见自动进入「送一程」，DESIGN §寸3）。
+    NoticingRecord {
+        self_item_id: String,
+        first_by_owner: bool,
+        #[serde(default)]
+        prompted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_words: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ref_note: Option<String>,
+    },
+    /// Wave 3：3 秒随手记（仅限本人，不落客户端缓存盘，DESIGN §读5.3）。
+    LifeNoteAdd {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        domain: Option<LearningDomainView>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        surface: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        matter_id: Option<String>,
+    },
+    /// Wave 3：身体档案录入（与 `self/` 同级隔离，DESIGN §读5.2）。
+    BodyEntryAdd {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        date: Option<String>,
+        kind: BodyEntryKindView,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sleep_minutes: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        energy_level: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        steps: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
 }
 
 /// 对一张卡的回答。卡上给了哪些选项，就只能答哪些。
@@ -745,6 +873,24 @@ pub enum WriteResult {
     LearnedVetoed {
         id: String,
     },
+    /// Wave 3 写回执。
+    ReadingCreated {
+        reading: Box<ReadingView>,
+        cast: Box<LiuyaoCastView>,
+    },
+    ReadingRevisited(Box<ReadingView>),
+    CrosscheckCreated(Box<CrosscheckView>),
+    CrosscheckRevisited(Box<CrosscheckView>),
+    OutlookCreated(Box<OutlookView>),
+    OutlookRevisited(Box<OutlookView>),
+    PersonalReviewSaved(Box<PersonalReviewView>),
+    SelfItemSaved(Box<SelfItemView>),
+    NoticingRecorded {
+        noticing: Box<NoticingView>,
+        item_status: SelfItemStatusView,
+    },
+    LifeNoteAdded(Box<LifeNoteView>),
+    BodyEntryAdded(Box<BodyEntryView>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
