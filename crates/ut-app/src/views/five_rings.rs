@@ -504,7 +504,7 @@ fn revisit_history(
 /// `追加回看`: a feeling plus the owner's own words. The frozen text above never changes.
 fn revisit_form(
     prefix: String,
-    on_submit: impl Fn(RevisitFeelingView, String) + 'static,
+    on_submit: impl Fn(RevisitFeelingView, String) -> bool + 'static,
 ) -> impl IntoElement {
     let open = signal(false);
     let feeling = signal("resonant");
@@ -515,10 +515,11 @@ fn revisit_form(
         if w.is_empty() {
             return;
         }
-        on_submit(feeling_from(feeling.get_untracked()), w);
-        words.set(String::new());
-        feeling.set("resonant");
-        open.set(false);
+        if on_submit(feeling_from(feeling.get_untracked()), w) {
+            words.set(String::new());
+            feeling.set("resonant");
+            open.set(false);
+        }
     });
     let toggle_id = format!("{prefix}-revisit-toggle");
     view()
@@ -699,9 +700,9 @@ fn life_notes_block(store: AppStore) -> impl IntoElement {
         if t.is_empty() {
             return;
         }
-        // Clear first so nothing lingers in the field while the write is in flight.
-        draft.set(String::new());
-        store.add_life_note(t, None, Some("desktop".into()), None);
+        if store.add_life_note(t, None, Some("desktop".into()), None) {
+            draft.set(String::new());
+        }
     };
     let notes = life_slice(store, |w| &w.life_notes);
     life_block(
@@ -786,10 +787,7 @@ fn body_block(store: AppStore) -> impl IntoElement {
         }
         let sleep_minutes = parse_sleep_minutes(&sleep.get_untracked());
         let energy_level = energy.get_untracked().parse::<u8>().ok();
-        summary.set(String::new());
-        sleep.set(String::new());
-        energy.set("");
-        store.add_body_entry(
+        if store.add_body_entry(
             None,
             BodyEntryKindView::DailySummary,
             s,
@@ -797,7 +795,11 @@ fn body_block(store: AppStore) -> impl IntoElement {
             energy_level,
             None,
             None,
-        );
+        ) {
+            summary.set(String::new());
+            sleep.set(String::new());
+            energy.set("");
+        }
     };
     let entries = life_slice(store, |w| &w.body_entries);
     let decline = move || {
@@ -894,9 +896,14 @@ fn body_block(store: AppStore) -> impl IntoElement {
                         .child(body_line(move || {
                             row.with(|e| SharedString::from(format!("{} · {}", e.date, e.summary)))
                         }))
-                        .child(muted_line(move || {
-                            row.with(|e| SharedString::from(body_entry_detail(e)))
-                        }))
+                        .child(when(
+                            move || row.with(|e| !body_entry_detail(e).is_empty()),
+                            move || {
+                                muted_line(move || {
+                                    row.with(|e| SharedString::from(body_entry_detail(e)))
+                                })
+                            },
+                        ))
                 },
             ))),
     )
@@ -1027,8 +1034,9 @@ fn liuyao_block(store: AppStore) -> impl IntoElement {
         if q.is_empty() || (m == "numbers" && nums.is_none()) || (m == "coins" && cs.is_none()) {
             return;
         }
-        question.set(String::new());
-        store.cast_liuyao_reading(q, m.to_owned(), nums, cs, None);
+        if store.cast_liuyao_reading(q, m.to_owned(), nums, cs, None) {
+            question.set(String::new());
+        }
     };
     let last = move || store.read(|app| app.last_liuyao_cast.clone());
     life_block(
@@ -1180,7 +1188,7 @@ fn reading_card(store: AppStore, row: ReadSignal<ReadingView>) -> impl IntoEleme
         .child(revisit_form(
             format!("reading-{id}"),
             move |feeling, words| {
-                store.revisit_reading(row.with(|r| r.id.clone()), feeling, words);
+                store.revisit_reading(row.with(|r| r.id.clone()), feeling, words)
             },
         ))
 }
@@ -1256,7 +1264,7 @@ fn crosscheck_card(store: AppStore, row: ReadSignal<CrosscheckView>) -> impl Int
         .child(revisit_form(
             format!("crosscheck-{id}"),
             move |feeling, words| {
-                store.revisit_crosscheck(row.with(|x| x.id.clone()), feeling, words);
+                store.revisit_crosscheck(row.with(|x| x.id.clone()), feeling, words)
             },
         ))
 }
@@ -1285,7 +1293,7 @@ fn crosscheck_form(store: AppStore) -> impl IntoElement {
             owner_words: opt(mine),
             ..CrosscheckSourcesView::default()
         };
-        store.create_crosscheck(
+        if store.create_crosscheck(
             "matter".to_owned(),
             q,
             sources,
@@ -1293,11 +1301,12 @@ fn crosscheck_form(store: AppStore) -> impl IntoElement {
             take(diverge),
             take(blind),
             take(suggest),
-        );
-        for s in [question, facts, mine, agree, diverge, blind, suggest] {
-            s.set(String::new());
+        ) {
+            for s in [question, facts, mine, agree, diverge, blind, suggest] {
+                s.set(String::new());
+            }
+            open.set(false);
         }
-        open.set(false);
     };
     let field = move |id: &'static str, placeholder: &'static str, sig: Signal<String>| {
         text_field(
@@ -1400,7 +1409,7 @@ fn outlook_item_row(
             move |feeling, words| {
                 let id = outlook.with(|o| o.id.clone());
                 let i = item.with(|(i, _)| *i as u32);
-                store.revisit_outlook(id, Some(i), feeling, words);
+                store.revisit_outlook(id, Some(i), feeling, words)
             },
         ))
 }
@@ -1470,15 +1479,16 @@ fn outlooks_block(store: AppStore) -> impl IntoElement {
             feeling: None,
             revisits: Vec::new(),
         };
-        store.create_outlook(
+        if store.create_outlook(
             h,
             p,
             intention.get_untracked().trim().to_owned(),
             vec![item],
             Vec::new(),
-        );
-        for s in [period, intention, item_text, look_for] {
-            s.set(String::new());
+        ) {
+            for s in [period, intention, item_text, look_for] {
+                s.set(String::new());
+            }
         }
     };
     let list = life_slice(store, |w| &w.outlooks);
@@ -1572,9 +1582,10 @@ fn reviews_block(store: AppStore) -> impl IntoElement {
             "monthly" => PersonalReviewKindView::Monthly,
             _ => PersonalReviewKindView::Weekly,
         };
-        period.set(String::new());
-        reflection.set(String::new());
-        store.submit_personal_review(None, k, p, None, Some(r), None);
+        if store.submit_personal_review(None, k, p, None, Some(r), None) {
+            period.set(String::new());
+            reflection.set(String::new());
+        }
     };
     let list = life_slice(store, |w| &w.personal_reviews);
     life_block(
@@ -1930,9 +1941,10 @@ fn self_items_block(store: AppStore) -> impl IntoElement {
             _ => SelfItemPolarityView::Drain,
         };
         let d = detail.get_untracked().trim().to_owned();
-        title.set(String::new());
-        detail.set(String::new());
-        store.save_self_item(None, k, p, t, d, None, None);
+        if store.save_self_item(None, k, p, t, d, None, None) {
+            title.set(String::new());
+            detail.set(String::new());
+        }
     };
     let list = life_slice(store, |w| &w.self_items);
     life_block(
@@ -2078,10 +2090,19 @@ pub(crate) fn five_rings_view(store: AppStore) -> AnyElement {
     let loading = computed(move || store.read(|app| app.five_rings_loading));
     let connected =
         computed(move || store.read(|app| app.session.connection.state().is_connected()));
+    let connected_hub = computed(move || {
+        store.read(|app| {
+            app.session
+                .connection
+                .state()
+                .is_connected()
+                .then(|| app.session.store.hub_id.0.clone())
+        })
+    });
     let failed = computed(move || store.read(|app| app.five_rings_error.is_some()));
-    // Auto-refresh once a live connection settles if the user opened Five Rings while offline.
+    // Auto-refresh once a live connection settles (or switches hub) if Five Rings is empty.
     effect(move || {
-        if connected.get()
+        if connected_hub.get().is_some()
             && store.read_untracked(|app| {
                 app.five_rings.is_none()
                     && !app.five_rings_loading
@@ -2091,19 +2112,19 @@ pub(crate) fn five_rings_view(store: AppStore) -> AnyElement {
             store.refresh_five_rings();
         }
     });
-    // Same for the life workbench. The client keeps no error for it, so try once per connection
-    // rather than retrying a failing query on every render.
-    let life_tried = signal(false);
+    // Same for the life workbench: keyed by connected `hub_id` so switching from connected Hub A
+    // to connected Hub B via the pairing modal triggers one load per hub without retry-looping.
+    let life_tried_hub = signal(None::<String>);
     effect(move || {
-        if !connected.get() {
-            life_tried.set(false);
+        let Some(hub_id) = connected_hub.get() else {
+            life_tried_hub.set(None);
             return;
-        }
-        if !life_tried.get_untracked()
+        };
+        if life_tried_hub.with_untracked(|tried| tried.as_deref() != Some(hub_id.as_str()))
             && store
                 .read_untracked(|app| app.life_workbench.is_none() && !app.life_workbench_loading)
         {
-            life_tried.set(true);
+            life_tried_hub.set(Some(hub_id));
             store.refresh_life_workbench(Some(LIFE_LIMIT));
         }
     });
@@ -2227,14 +2248,17 @@ pub(crate) fn five_rings_view(store: AppStore) -> AnyElement {
                     ))
                     .child(when(
                         move || {
-                            focus.with(Option::is_none)
+                            connected.get()
+                                && focus.with(Option::is_none)
                                 && store.read(|app| app.life_workbench.is_some())
                         },
                         move || weekly_preview(store, focus),
                     ))
                     .children(LIFE_RINGS.map(|ring| {
                         when(
-                            move || focus.with(|f| f.as_deref() == Some(ring)),
+                            move || {
+                                connected.get() && focus.with(|f| f.as_deref() == Some(ring))
+                            },
                             move || life_panel(store, ring),
                         )
                     })),

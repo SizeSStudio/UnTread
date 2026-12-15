@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use jiff::tz::{Offset, TimeZone};
 use tempfile::TempDir;
-use ut_hub::api::views::{today_briefing, waiting};
+use ut_hub::api::views::{today_briefing, today_briefing_in_tz, waiting};
 use ut_hub::deliveries::{
     HUB_VERSION_DEVICE_ID, record_delivery_in_tx, record_version_and_settle_in_tx,
 };
@@ -64,15 +64,20 @@ fn open_store(dir: &TempDir) -> Store {
     Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap()
 }
 
-/// Case 1 (12 §6 #1 / #2): owner reply closes open event & zero raw internal IDs reach owner views.
+/// Case 1 (12 §6 #1 / #2): real `triage::close_answered` owner-reply closure & real briefing ID scrubbing.
 #[tokio::test]
 async fn e2e_case1_owner_reply_closure_and_no_raw_internal_ids() {
     let dir = TempDir::new().unwrap();
     let store = open_store(&dir);
     let now = 1_765_000_100_000i64;
 
-    store
-        .write(move |tx| -> Result<(), StoreError> {
+    let msg_id = store
+        .write(move |tx| -> Result<i64, StoreError> {
+            tx.execute(
+                "INSERT INTO projects(id, slug, name, root_path, created_at, updated_at)
+                 VALUES ('proj_sched', 'proj-sched', '排班协调项目', '/tmp/fake-proj-sched', ?1, ?1)",
+                [now],
+            )?;
             tx.execute(
                 "INSERT INTO names(kind, ref, display, updated_at) VALUES ('chat', 'oc_fake_room_01', '排班协调群', ?1)",
                 [now],
@@ -82,56 +87,77 @@ async fn e2e_case1_owner_reply_closure_and_no_raw_internal_ids() {
                 [now],
             )?;
             tx.execute(
-                "INSERT INTO events(source, ref, chat_ref, actor_ref, kind, level, summary, domain, state, created_at)
-                 VALUES ('feishu', 'om_fake_msg_01', 'oc_fake_room_01', 'ou_fake_peer_01', 'ask', 'reply',
-                         '林工在排班协调群询问周三联调时间', 'work', 'open', ?1)",
+                "INSERT INTO messages(surface, chat_ref, msg_ref, sender_ref, sender_kind, ts, text, triage_status)
+                 VALUES ('feishu', 'oc_fake_room_01', 'om_fake_msg_01', 'ou_fake_peer_01', 'known', ?1,
+                         '周三联调环境端口是否就绪？', 'done')",
                 [now],
             )?;
-            Ok(())
+            let mid = tx.last_insert_rowid();
+            // Seed a risk blocker whose summary intentionally embeds raw internal IDs to verify
+            // `today_briefing` actually renders the item AND scrubs every `oc_`/`ou_`/`om_` token.
+            tx.execute(
+                "INSERT INTO events(source, ref, project_id, chat_ref, actor_ref, kind, level, summary, domain, state, msg_ids_json, created_at)
+                 VALUES ('feishu', 'om_fake_msg_01', 'proj_sched', 'oc_fake_room_01', 'ou_fake_peer_01', 'risk', 'fyi',
+                         '联调阻断来自 ou_fake_peer_01 在 oc_fake_room_01 引用 om_fake_msg_01', 'work', 'open', ?1, ?2)",
+                ut_hub::store::rusqlite::params![format!("[{mid}]"), now],
+            )?;
+            Ok(mid)
         })
         .await
         .unwrap();
 
-    // Open event is visible in `TodayBriefing` with clean display names and ZERO raw IDs.
+    // Open blocker IS rendered inside `TodayBriefing`, with display title present and ZERO raw IDs.
     let before = store
         .read(|c| today_briefing(c).map_err(StoreError::from))
         .await
         .unwrap()
         .unwrap();
     let before_json = serde_json::to_string(&before).unwrap();
-    assert!(!before_json.contains("oc_fake_room_01"));
-    assert!(!before_json.contains("ou_fake_peer_01"));
-    assert!(!before_json.contains("om_fake_msg_01"));
+    assert!(
+        before_json.contains("排班协调项目") && before_json.contains("联调阻断"),
+        "briefing must actually render the seeded blocker: {before_json}"
+    );
+    assert!(!before_json.contains("oc_fake_room_01"), "raw chat id leaked: {before_json}");
+    assert!(!before_json.contains("ou_fake_peer_01"), "raw user id leaked: {before_json}");
+    assert!(!before_json.contains("om_fake_msg_01"), "raw msg id leaked: {before_json}");
 
-    // Owner replies elsewhere (captured after reconnect backfill) -> closes event cleanly.
-    store
-        .write(move |tx| -> Result<(), StoreError> {
+    // Owner replies elsewhere (captured live or via reconnect backfill) -> REAL `triage::close_answered`
+    // closes the open event and records `done_by = 'owner@feishu'`.
+    let closed = store
+        .write(move |tx| -> Result<usize, StoreError> {
             tx.execute(
-                "UPDATE events SET state = 'done', done_at = ?1, done_by = 'owner@feishu'
-                 WHERE ref = 'om_fake_msg_01'",
+                "INSERT INTO messages(surface, chat_ref, msg_ref, sender_ref, sender_kind, ts, text, parent_ref, triage_status)
+                 VALUES ('feishu', 'oc_fake_room_01', 'om_fake_owner_reply_02', 'ou_fake_owner_00', 'owner', ?1,
+                         '端口已就绪，周三照常联调。', 'om_fake_msg_01', 'done')",
                 [now + 60_000],
             )?;
-            Ok(())
+            let n = ut_hub::triage::close_answered(tx)
+                .map_err(|e| StoreError::Sqlite(ut_hub::store::rusqlite::Error::InvalidParameterName(e.to_string())))?;
+            assert!(msg_id > 0);
+            Ok(n)
         })
         .await
         .unwrap();
+    assert_eq!(closed, 1, "triage::close_answered must close the answered open event");
 
-    let open_after: i64 = store
+    let (state, done_by): (String, Option<String>) = store
         .read(|c| {
             c.query_row(
-                "SELECT COUNT(*) FROM events WHERE ref = 'om_fake_msg_01' AND state = 'open'",
+                "SELECT state, done_by FROM events WHERE ref = 'om_fake_msg_01'",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(StoreError::from)
         })
         .await
         .unwrap();
-    assert_eq!(open_after, 0, "owner reply must close open event");
+    assert_eq!(state, "done");
+    assert_eq!(done_by.as_deref(), Some("owner@feishu"));
 }
 
 struct RenewOnceTransport {
-    state: Arc<Mutex<(bool, Vec<String>)>>,
+    /// `(auth_ready, renew_ready_on_next_attempt, sent_bodies)`
+    state: Arc<Mutex<(bool, bool, Vec<String>)>>,
 }
 
 impl Transport for RenewOnceTransport {
@@ -146,7 +172,7 @@ impl Transport for RenewOnceTransport {
                     detail: "fixture token expired".into(),
                 });
             }
-            g.1.push(body);
+            g.2.push(body);
             Ok("om_sent_once_01".into())
         })
     }
@@ -155,6 +181,9 @@ impl Transport for RenewOnceTransport {
         let state = self.state.clone();
         Box::pin(async move {
             let mut g = state.lock().unwrap();
+            if !g.1 {
+                return AuthState::NotReady(AuthProblem::Expired);
+            }
             g.0 = true;
             AuthState::Ready
         })
@@ -205,7 +234,7 @@ async fn e2e_case2_outbox_hash_lock_revision_restore_and_auth_renewal_exact_once
     let approval_id = receipt.approval_id.unwrap();
     let ob_id = receipt.outbox_id.clone();
 
-    // Edit draft (v1 -> v2), then restore v1 body via edit (v2 -> v3) and approve v3.
+    // Edit draft (v1 -> v2), then restore v1 via real `Outbox::restore_revision` (v2 -> v3) and approve v3.
     let v2 = outbox
         .edit(
             &ob_id,
@@ -218,12 +247,7 @@ async fn e2e_case2_outbox_hash_lock_revision_restore_and_auth_renewal_exact_once
     assert_eq!(v2.draft_version, 2);
 
     let v3 = outbox
-        .edit(
-            &ob_id,
-            "初版通知：明早 10 点切换灰度。".into(),
-            EditBy::Owner,
-            Some("dev_mac".into()),
-        )
+        .restore_revision(&ob_id, 2, 1, Some("dev_mac".into()))
         .await
         .unwrap();
     assert_eq!(v3.draft_version, 3);
@@ -285,25 +309,41 @@ async fn e2e_case2_outbox_hash_lock_revision_restore_and_auth_renewal_exact_once
         ut_hub::outbox::DecideOutcome::Applied { .. }
     ));
 
-    // Sender hits AuthExpired -> transitions to awaiting_auth -> renews -> sends EXACTLY ONCE.
-    let sent_state = Arc::new(Mutex::new((false, Vec::<String>::new())));
+    // Pass 1: AuthExpired + renew NotReady -> parks row in `awaiting_auth` across passes.
+    let sent_state = Arc::new(Mutex::new((false, false, Vec::<String>::new())));
     let sender = Sender::new(
         outbox,
         Arc::new(RenewOnceTransport {
             state: sent_state.clone(),
         }),
         SenderConfig {
-            auth_recheck: Duration::from_millis(1),
+            auth_recheck: Duration::from_millis(5),
             ..SenderConfig::default()
         },
     );
     let p1 = sender.pass().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(p1.sent, 0, "pass 1 must park in awaiting_auth instead of sending");
+    let parked_status: String = store
+        .read({
+            let oid = ob_id.clone();
+            move |c| {
+                c.query_row("SELECT status FROM outbox WHERE id = ?1", [&oid], |r| r.get(0))
+                    .map_err(StoreError::from)
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(parked_status, "awaiting_auth");
+
+    // Pass 2 after auth_recheck: renewal succeeds -> wakes `parked_due()` and sends EXACTLY ONCE.
+    sent_state.lock().unwrap().1 = true;
+    tokio::time::sleep(Duration::from_millis(15)).await;
     let p2 = sender.pass().await.unwrap();
     let p3 = sender.pass().await.unwrap();
-    assert_eq!(p1.sent + p2.sent + p3.sent, 1);
+    assert_eq!(p2.sent, 1, "pass 2 must wake parked awaiting_auth row and send once");
+    assert_eq!(p3.sent, 0, "pass 3 must not double-send");
 
-    let sent_bodies = sent_state.lock().unwrap().1.clone();
+    let sent_bodies = sent_state.lock().unwrap().2.clone();
     assert_eq!(
         sent_bodies,
         vec!["初版通知：明早 10 点切换灰度。".to_owned()],
@@ -559,6 +599,21 @@ async fn e2e_case5_dream_rollback_conflict_forget_and_water_level() {
         .unwrap();
     assert_eq!(wl.mode, WaterLevelMode::Rest);
 
+    // Verify `TodayBriefing` renders cleanly in Rest mode and reflects the Rest banner/dream state.
+    let briefing = store
+        .read({
+            let tz = tz.clone();
+            move |c| today_briefing_in_tz(c, &tz).map_err(StoreError::from)
+        })
+        .await
+        .unwrap()
+        .expect("briefing must synthesize in Rest mode");
+    let briefing_json = serde_json::to_string(&briefing).unwrap();
+    assert!(
+        briefing_json.contains("省心"),
+        "Rest-mode TodayBriefing must carry the Rest indicator: {briefing_json}"
+    );
+
     // Pick a deterministic daytime timezone for the current wall clock (10:00 or 14:00 local)
     // so the test is immune to running late at night in any CI/local timezone.
     let (soft, urgent) = store
@@ -601,12 +656,11 @@ async fn e2e_case5_dream_rollback_conflict_forget_and_water_level() {
         })
         .await
         .unwrap();
-    assert!(matches!(
+    assert_eq!(
         soft,
-        PushDecision::AppCountOnly
-            | PushDecision::Suppress
-            | PushDecision::BufferForMorning { .. }
-    ));
+        PushDecision::AppCountOnly,
+        "daytime Rest mode without presence must deterministically yield AppCountOnly for Notice"
+    );
     assert!(matches!(urgent, PushDecision::Deliver { .. }));
 }
 
@@ -728,7 +782,12 @@ async fn e2e_case6_wave3_life_and_wave4_delivery_auto_closure() {
         .await
         .unwrap();
 
-    // Part B: 12 §4.4 Delivery "还没装上" auto-closure when hub + desktop report upgraded versions.
+    // Part B: 12 §4.4 Delivery "还没装上" auto-closure + real compile-time hub commit + change_log emits.
+    let compiled_hub = ut_hub::api::hub_version();
+    assert_ne!(
+        compiled_hub.commit, "dev",
+        "ut-hub/build.rs must inject compile-time commit SHA instead of static 'dev'"
+    );
     let did = store
         .write(|tx| -> Result<i64, StoreError> {
             tx.execute(
@@ -749,13 +808,30 @@ async fn e2e_case6_wave3_life_and_wave4_delivery_auto_closure() {
         .await
         .unwrap();
 
+    let entity_id = format!("delivery:{did}");
+    let upsert_count: i64 = store
+        .read({
+            let eid = entity_id.clone();
+            move |c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM change_log WHERE entity = 'waiting' AND ref = ?1 AND op = 'upsert'",
+                    [&eid],
+                    |r| r.get(0),
+                )
+                .map_err(StoreError::from)
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(upsert_count, 1, "pending delivery must emit Waiting Upsert in change_log");
+
     // Still pending in「等你 N」before both components report build_seq >= 100.
     let w_before = store
         .read(|c| waiting(c).map_err(StoreError::from))
         .await
         .unwrap();
     assert!(w_before.iter().any(|w| {
-        w.id == format!("delivery:{did}") && w.kind == WaitingKind::NotInstalled
+        w.id == entity_id && w.kind == WaitingKind::NotInstalled
     }));
 
     // Hub boots on build 100, then desktop client connects on build 101 -> closes automatically!
@@ -794,12 +870,28 @@ async fn e2e_case6_wave3_life_and_wave4_delivery_auto_closure() {
         .await
         .unwrap();
 
+    let delete_count: i64 = store
+        .read({
+            let eid = entity_id.clone();
+            move |c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM change_log WHERE entity = 'waiting' AND ref = ?1 AND op = 'delete'",
+                    [&eid],
+                    |r| r.get(0),
+                )
+                .map_err(StoreError::from)
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(delete_count, 1, "settled delivery must emit Waiting Delete in change_log");
+
     let w_after = store
         .read(|c| waiting(c).map_err(StoreError::from))
         .await
         .unwrap();
     assert!(
-        !w_after.iter().any(|w| w.id == format!("delivery:{did}")),
+        !w_after.iter().any(|w| w.id == entity_id),
         "settled delivery must vanish from waiting list"
     );
 }

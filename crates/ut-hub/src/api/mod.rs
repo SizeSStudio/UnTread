@@ -363,15 +363,21 @@ impl ApiBuilder {
     }
 }
 
-/// This build's version report (CI sets `UT_BUILD_COMMIT` / `UT_BUILD_SEQ` at compile time).
+/// This build's version report (`build.rs` embeds `UT_BUILD_COMMIT` / `UT_BUILD_SEQ` / `UT_BUILT_AT`).
 pub fn hub_version() -> VersionReport {
     VersionReport {
         component: Component::Hub,
         version: env!("CARGO_PKG_VERSION").into(),
-        commit: option_env!("UT_BUILD_COMMIT").unwrap_or("dev").into(),
-        build_seq: option_env!("UT_BUILD_SEQ").and_then(|s| s.parse().ok()),
-        built_at: None,
-        target: None,
+        commit: option_env!("UT_BUILD_COMMIT").unwrap_or("unknown").into(),
+        build_seq: option_env!("UT_BUILD_SEQ")
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse().ok()),
+        built_at: option_env!("UT_BUILT_AT")
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse().ok()),
+        target: option_env!("UT_BUILD_TARGET")
+            .filter(|s| !s.is_empty() && *s != "unknown")
+            .map(str::to_owned),
         externals: Vec::new(),
     }
 }

@@ -1203,9 +1203,13 @@ pub fn default_desktop_version() -> VersionReport {
             Component::Desktop
         },
         version: env!("CARGO_PKG_VERSION").to_owned(),
-        commit: option_env!("UT_GIT_SHA").unwrap_or("dev-local").to_owned(),
-        build_seq: None,
-        built_at: None,
+        commit: option_env!("UT_GIT_SHA").unwrap_or("unknown").to_owned(),
+        build_seq: option_env!("UT_BUILD_SEQ")
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse().ok()),
+        built_at: option_env!("UT_BUILT_AT")
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse().ok()),
         target: Some(format!(
             "{}-{}",
             std::env::consts::ARCH,
