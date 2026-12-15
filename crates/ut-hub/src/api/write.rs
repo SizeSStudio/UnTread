@@ -1370,7 +1370,7 @@ async fn write_owner_self_profile_save(
         .write_page(target_path, &yaml, "update self profile")
         .await
     {
-        return Reply::Error(api_error(ErrorCode::Internal, e.to_string()));
+        return Reply::Error(internal(e));
     }
     let view = super::query::owner_chart_reply(api).await;
     Reply::Written(WriteAck {

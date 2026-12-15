@@ -31,9 +31,12 @@ pub fn rasterize_svg_to_png(svg_markup: &str, target_width: u32) -> Result<Vec<u
     let src_w = size.width().max(1.0);
     let src_h = size.height().max(1.0);
 
-    let out_w = target_width.clamp(64, 4096);
-    let scale = (out_w as f32) / src_w;
-    let out_h = ((src_h * scale).round() as u32).clamp(64, 4096);
+    let max_dim = 4096.0_f32;
+    let desired_w = (target_width.clamp(64, 4096)) as f32;
+    // Scale proportionally so neither width nor height exceeds 4096 px (no vertical cropping).
+    let scale = (desired_w / src_w).min(max_dim / src_h).max(1.0 / max_dim);
+    let out_w = ((src_w * scale).round() as u32).clamp(1, 4096);
+    let out_h = ((src_h * scale).round() as u32).clamp(1, 4096);
 
     let mut pixmap = tiny_skia::Pixmap::new(out_w, out_h)
         .ok_or_else(|| format!("无法分配 {out_w}x{out_h} 图像缓冲"))?;
@@ -49,11 +52,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rasterizes_minimal_svg_to_valid_png_signature() {
-        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100" viewBox="0 0 200 100"><rect x="4" y="4" width="192" height="92" rx="8" fill="#FAF9F7" stroke="#1F1E1C"/></svg>"##;
-        let png = rasterize_svg_to_png(svg, 400).expect("resvg renders valid PNG");
+    fn rasterizes_minimal_and_cjk_svg_to_valid_png_signature() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="760" height="410" viewBox="0 0 760 410"><rect x="4" y="4" width="752" height="402" rx="8" fill="#FAF9F7" stroke="#1F1E1C"/><text x="28" y="42" font-size="18" fill="#1F1E1C">四柱八字 · 十二宫盘</text></svg>"##;
+        let png = rasterize_svg_to_png(svg, 760).expect("resvg renders CJK SVG to PNG");
         assert!(png.len() > 64);
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+
+        // Tall SVG scales proportionally without cropping.
+        let tall = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="2000" viewBox="0 0 100 2000"><rect x="0" y="0" width="100" height="2000" fill="#FAF9F7"/></svg>"##;
+        let tall_png = rasterize_svg_to_png(tall, 1000).expect("tall SVG renders proportionally");
+        assert_eq!(&tall_png[..8], b"\x89PNG\r\n\x1a\n");
     }
 
     #[test]

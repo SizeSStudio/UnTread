@@ -2155,7 +2155,11 @@ impl FakeHub {
                 ))),
             },
             Query::OwnerSelfPage { path } => {
-                if !path.starts_with("self/") || path.contains("..") {
+                let normalized = path.trim().trim_start_matches('/');
+                if !normalized.starts_with("self/")
+                    || normalized.contains("..")
+                    || !normalized.ends_with(".md")
+                {
                     Reply::Error(ApiError {
                         code: ErrorCode::BadRequest,
                         message: "仅支持读取 self/ 目录下的 Markdown 页面".to_owned(),
@@ -2164,7 +2168,7 @@ impl FakeHub {
                 } else {
                     Reply::Ok {
                         result: QueryResult::OwnerSelfPage(SelfPageContentView {
-                            path: path.clone(),
+                            path: normalized.to_owned(),
                             title: "2026-12 月度复盘（演示）".to_owned(),
                             content: "# 2026-12 月度复盘（演示）\n\n- 节奏：重点收口核心工作流与稳定性。\n- 观察：先验证真实运行链路，再推进新模块。\n".to_owned(),
                         }),

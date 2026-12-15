@@ -159,6 +159,7 @@ impl TerminalSession {
             .filter(|p| p.is_dir())
             .map(Path::to_path_buf)
             .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("."));
         #[cfg(not(windows))]
         let args = vec!["-l".to_owned()];
@@ -215,7 +216,6 @@ impl TerminalSession {
         let revision = Arc::new(AtomicU64::new(1));
 
         let parser_bg = Arc::clone(&parser);
-        let exited_bg = Arc::clone(&exited);
         let rev_bg = Arc::clone(&revision);
         let reader_handle = std::thread::Builder::new()
             .name("ut-terminal-pty".into())
@@ -233,7 +233,7 @@ impl TerminalSession {
                         Err(_) => break,
                     }
                 }
-                exited_bg.store(true, Ordering::Release);
+                // Bump revision on EOF so UI polls `try_wait()` for the authoritative exit code.
                 rev_bg.fetch_add(1, Ordering::Release);
             })
             .map_err(|e| format!("启动终端读取线程失败：{e}"))?;
@@ -448,15 +448,23 @@ impl TerminalSession {
 impl Drop for TerminalSession {
     fn drop(&mut self) {
         let taken = self.child.lock().ok().and_then(|mut slot| slot.take());
-        if let Some(mut child) = taken {
-            let _ = child.kill();
-            // Try non-blocking reap first; if still tearing down, reap off the UI thread.
-            if matches!(child.try_wait(), Ok(None)) {
-                let _ = std::thread::Builder::new()
-                    .name("ut-terminal-reap".into())
-                    .spawn(move || {
+        if let Some(child) = taken {
+            // Move both `kill()` (which sleeps up to 200ms in portable-pty on Unix) and `wait()`
+            // onto a tiny detached reaper thread so dropping the terminal never stalls the UI.
+            let slot = Arc::new(Mutex::new(Some(child)));
+            let slot_bg = Arc::clone(&slot);
+            if std::thread::Builder::new()
+                .name("ut-terminal-reap".into())
+                .spawn(move || {
+                    if let Some(mut child) = slot_bg.lock().ok().and_then(|mut s| s.take()) {
+                        let _ = child.kill();
                         let _ = child.wait();
-                    });
+                    }
+                })
+                .is_err()
+                && let Some(mut child) = slot.lock().ok().and_then(|mut s| s.take())
+            {
+                let _ = child.kill();
             }
         }
     }
@@ -510,5 +518,29 @@ mod tests {
         #[cfg(not(windows))]
         assert!(saw_styled, "expected ANSI bold attribute parsed by vt100");
         assert_eq!(term.snapshot().size, (16, 90));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn reports_nonzero_exit_code_accurately_without_eof_race() {
+        let dir = std::env::temp_dir();
+        let term = TerminalSession::spawn_command(
+            "/bin/sh",
+            &["-c".to_owned(), "echo FAILING && exit 7".to_owned()],
+            &dir,
+            8,
+            60,
+        )
+        .expect("PTY spawns cleanly");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut code = None;
+        while Instant::now() < deadline {
+            if let Some(c) = term.snapshot().exited {
+                code = Some(c);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(code, Some(7), "expected exact non-zero exit code 7");
     }
 }

@@ -89,9 +89,24 @@ pub struct BrowserMcpConfig {
 }
 
 impl BrowserMcpConfig {
-    /// Builds an ACP `McpServer::Stdio` entry when `mode` permits browser automation.
-    pub fn to_acp_server(&self, mode: SessionMode) -> Option<McpServer> {
+    /// Builds an ACP `McpServer::Stdio` entry only when BOTH `mode` and `lane` permit browser
+    /// automation: rejects `ReadOnly` sessions and any shared/external Feishu group or non-owner
+    /// DM lane (`feishu:chat:*`, `feishu:dm:<other>`, unknown lanes).
+    pub fn to_acp_server(&self, mode: SessionMode, lane: &LaneId) -> Option<McpServer> {
+        use ut_protocol::api::policy::{
+            ACTION_LANE_PREFIX, MAIN_LANE_ID, OWNER_DM_LANE_ID, TASK_LANE_PREFIX,
+            THREAD_LANE_PREFIX,
+        };
         if mode == SessionMode::ReadOnly {
+            return None;
+        }
+        let id = lane.0.as_str();
+        let owner_lane = id == MAIN_LANE_ID
+            || id == OWNER_DM_LANE_ID
+            || id.starts_with(THREAD_LANE_PREFIX)
+            || id.starts_with(TASK_LANE_PREFIX)
+            || id.starts_with(ACTION_LANE_PREFIX);
+        if !owner_lane {
             return None;
         }
         let name = if self.name.trim().is_empty() {
@@ -1535,7 +1550,7 @@ impl RuntimeInner {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
-            .and_then(|cfg| cfg.to_acp_server(start.mode))
+            .and_then(|cfg| cfg.to_acp_server(start.mode, &start.fence.lane))
         {
             mcp_servers.push(browser_srv);
         }
@@ -4369,16 +4384,26 @@ mod tests {
     }
 
     #[test]
-    fn browser_mcp_opt_in_is_refused_in_read_only_mode() {
+    fn browser_mcp_opt_in_is_refused_in_read_only_and_group_lanes() {
         let cfg = BrowserMcpConfig {
             name: "playwright".into(),
             command: PathBuf::from("/usr/local/bin/playwright-mcp"),
             args: vec!["--headless".into()],
         };
-        assert!(cfg.to_acp_server(SessionMode::ReadOnly).is_none());
+        let main_lane = LaneId("console:main".into());
+        let group_lane = LaneId("feishu:chat:12345".into());
+        let other_dm = LaneId("feishu:dm:guest".into());
+        let unknown_lane = LaneId("external:webhook:1".into());
+        let thread_lane = LaneId("th_demo123".into());
+
+        assert!(cfg.to_acp_server(SessionMode::ReadOnly, &main_lane).is_none());
+        assert!(cfg.to_acp_server(SessionMode::Widest, &group_lane).is_none());
+        assert!(cfg.to_acp_server(SessionMode::Widest, &other_dm).is_none());
+        assert!(cfg.to_acp_server(SessionMode::Widest, &unknown_lane).is_none());
+
         let srv = cfg
-            .to_acp_server(SessionMode::Widest)
-            .expect("writable mode should receive opt-in browser MCP");
+            .to_acp_server(SessionMode::Widest, &thread_lane)
+            .expect("owner thread in writable mode should receive opt-in browser MCP");
         match srv {
             McpServer::Stdio(s) => {
                 assert_eq!(s.name, "playwright");

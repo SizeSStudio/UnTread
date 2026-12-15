@@ -127,7 +127,10 @@ impl DesktopAppState {
         for ob in store.outbox.values() {
             if !matches!(
                 ob.status,
-                OutboxStatus::QueuedUnsent | OutboxStatus::AwaitingAuth | OutboxStatus::Failed
+                OutboxStatus::QueuedUnsent
+                    | OutboxStatus::AwaitingAuth
+                    | OutboxStatus::Failed
+                    | OutboxStatus::Unknown
             ) {
                 continue;
             }
@@ -148,6 +151,7 @@ impl DesktopAppState {
             let badge = match ob.status {
                 OutboxStatus::AwaitingAuth => "待授权",
                 OutboxStatus::Failed => "发送失败",
+                OutboxStatus::Unknown => "结果不明·请核实",
                 _ => "待确认外发",
             };
             buckets[0].push(BoardCard {

@@ -55,13 +55,15 @@ struct RawSelfYaml {
     #[serde(default)]
     time: Option<String>,
     #[serde(default)]
+    calendar: Option<String>,
+    #[serde(default)]
     gender: Option<String>,
     #[serde(default)]
     sex: Option<String>,
     #[serde(default)]
-    timezone: Option<String>,
+    timezone: Option<serde_yaml_ng::Value>,
     #[serde(default)]
-    tz: Option<String>,
+    tz: Option<serde_yaml_ng::Value>,
     #[serde(default)]
     place: Option<String>,
     #[serde(default)]
@@ -71,6 +73,8 @@ struct RawSelfYaml {
 #[derive(Debug, Default, Deserialize)]
 struct RawBirthNested {
     #[serde(default)]
+    calendar: Option<String>,
+    #[serde(default)]
     date: Option<String>,
     #[serde(default)]
     time: Option<String>,
@@ -79,13 +83,28 @@ struct RawBirthNested {
     #[serde(default)]
     sex: Option<String>,
     #[serde(default)]
-    timezone: Option<String>,
+    timezone: Option<serde_yaml_ng::Value>,
     #[serde(default)]
-    tz: Option<String>,
+    tz: Option<serde_yaml_ng::Value>,
     #[serde(default)]
     place: Option<String>,
     #[serde(default)]
     city: Option<String>,
+}
+
+fn yaml_tz_to_string(v: Option<&serde_yaml_ng::Value>) -> Option<String> {
+    match v? {
+        serde_yaml_ng::Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        }
+        serde_yaml_ng::Value::Number(n) => Some(if let Some(i) = n.as_i64() {
+            if i >= 0 { format!("UTC+{i}") } else { format!("UTC{i}") }
+        } else {
+            n.to_string()
+        }),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -183,11 +202,22 @@ pub fn validate_birth_input(
     })
 }
 
-/// Parses `self.yaml` (supports both nested `birth:` and legacy top-level keys).
+/// Parses `self.yaml` (supports nested `birth:`, numeric UTC offset `timezone: 8`, and legacy flat keys).
 pub fn parse_self_yaml(yaml: &str) -> Result<Option<BirthProfile>, String> {
     let raw: RawSelfYaml =
         serde_yaml_ng::from_str(yaml).map_err(|e| format!("self.yaml 解析失败：{e}"))?;
     let nested = raw.birth.as_ref();
+    let calendar = nested
+        .and_then(|b| b.calendar.as_deref())
+        .or(raw.calendar.as_deref())
+        .map(|s| s.trim().to_ascii_lowercase());
+    if let Some(cal) = calendar.as_deref()
+        && cal != "solar"
+        && cal != "gregorian"
+        && !cal.is_empty()
+    {
+        return Err("当前档案为非公历出生日期，请在命盘设置中保存公历日期后再排盘".into());
+    }
     let date = nested
         .and_then(|b| b.date.as_deref())
         .or(raw.birth_date.as_deref())
@@ -205,31 +235,59 @@ pub fn parse_self_yaml(yaml: &str) -> Result<Option<BirthProfile>, String> {
         .or(raw.gender.as_deref())
         .or(raw.sex.as_deref())
         .unwrap_or("male");
-    let tz = nested
-        .and_then(|b| b.timezone.as_deref().or(b.tz.as_deref()))
-        .or(raw.timezone.as_deref())
-        .or(raw.tz.as_deref());
+    let tz = yaml_tz_to_string(
+        nested
+            .and_then(|b| b.timezone.as_ref().or(b.tz.as_ref()))
+            .or(raw.timezone.as_ref())
+            .or(raw.tz.as_ref()),
+    );
     let place = nested
         .and_then(|b| b.place.as_deref().or(b.city.as_deref()))
         .or(raw.place.as_deref());
-    validate_birth_input(date, time, gender, tz, place).map(Some)
+    validate_birth_input(date, time, gender, tz.as_deref(), place).map(Some)
 }
 
-/// Renders a clean canonical `self.yaml` document for `agent-home/self.yaml`, preserving any
-/// existing non-`birth` top-level keys (such as lens notes or preferences).
+/// Renders a clean canonical `self.yaml` document for `agent-home/self.yaml`, preserving both
+/// top-level keys (`measure`, `lenses`, `month`, etc.) and nested `birth` subkeys (`longitude`,
+/// `shichen`, etc.).
 pub fn merge_self_yaml(existing: Option<&str>, profile: &BirthProfile) -> String {
-    let birth_val = serde_yaml_ng::to_value(CanonicalBirth {
-        calendar: "solar",
-        date: &profile.birth_date,
-        time: &profile.birth_time,
-        gender: &profile.gender,
-        timezone: profile.timezone.as_deref(),
-        place: profile.place.as_deref(),
-    });
-    if let (Some(raw), Ok(bv)) = (existing, birth_val)
+    if let Some(raw) = existing
         && let Ok(mut root) = serde_yaml_ng::from_str::<serde_yaml_ng::Mapping>(raw)
     {
-        root.insert(serde_yaml_ng::Value::String("birth".into()), bv);
+        let birth_key = serde_yaml_ng::Value::String("birth".into());
+        let mut birth_map = match root.remove(&birth_key) {
+            Some(serde_yaml_ng::Value::Mapping(m)) => m,
+            _ => serde_yaml_ng::Mapping::new(),
+        };
+        birth_map.insert(
+            serde_yaml_ng::Value::String("calendar".into()),
+            serde_yaml_ng::Value::String("solar".into()),
+        );
+        birth_map.insert(
+            serde_yaml_ng::Value::String("date".into()),
+            serde_yaml_ng::Value::String(profile.birth_date.clone()),
+        );
+        birth_map.insert(
+            serde_yaml_ng::Value::String("time".into()),
+            serde_yaml_ng::Value::String(profile.birth_time.clone()),
+        );
+        birth_map.insert(
+            serde_yaml_ng::Value::String("gender".into()),
+            serde_yaml_ng::Value::String(profile.gender.clone()),
+        );
+        if let Some(tz) = &profile.timezone {
+            birth_map.insert(
+                serde_yaml_ng::Value::String("timezone".into()),
+                serde_yaml_ng::Value::String(tz.clone()),
+            );
+        }
+        if let Some(pl) = &profile.place {
+            birth_map.insert(
+                serde_yaml_ng::Value::String("place".into()),
+                serde_yaml_ng::Value::String(pl.clone()),
+            );
+        }
+        root.insert(birth_key, serde_yaml_ng::Value::Mapping(birth_map));
         if let Ok(merged) = serde_yaml_ng::to_string(&root) {
             return format!("# 仅本人可见，不进知识库、工作台或他人会话\n{merged}");
         }
@@ -812,6 +870,23 @@ mod tests {
         assert_eq!(parsed.birth_date, "1995-03-21");
         assert_eq!(parsed.birth_time, "08:15");
         assert_eq!(parsed.gender, "female");
+    }
+
+    #[test]
+    fn preserves_legacy_keys_numeric_timezone_and_rejects_lunar_calendar() {
+        let legacy = "measure:\n  quiet: true\nlenses:\n  bazi: true\nbirth:\n  calendar: solar\n  date: '1992-08-15'\n  time: '10:30'\n  gender: male\n  timezone: 8\n  longitude: 121.5\n";
+        let parsed = parse_self_yaml(legacy).unwrap().unwrap();
+        assert_eq!(parsed.timezone.as_deref(), Some("UTC+8"));
+
+        let updated = validate_birth_input("1995-03-21", "08:15", "female", Some("Asia/Shanghai"), Some("示例城")).unwrap();
+        let merged = merge_self_yaml(Some(legacy), &updated);
+        assert!(merged.contains("measure:"));
+        assert!(merged.contains("lenses:"));
+        assert!(merged.contains("longitude: 121.5"));
+        assert!(merged.contains("1995-03-21"));
+
+        let lunar = "birth:\n  calendar: lunar\n  date: '1992-07-17'\n  time: '10:30'\n";
+        assert!(parse_self_yaml(lunar).is_err());
     }
 
     #[test]

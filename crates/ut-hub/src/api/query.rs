@@ -365,7 +365,7 @@ pub(crate) async fn owner_chart_reply(api: &Api) -> OwnerChartView {
         return crate::chart::build_owner_chart(
             None,
             Vec::new(),
-            Some("记忆仓库尚未挂载，请在主端配置 agent-home 后查看。".into()),
+            Some("个人记忆仓库尚未挂载，请完成主端初始化后再查看。".into()),
         );
     };
     let mut notice = None;
@@ -484,7 +484,9 @@ async fn five_rings_reply(api: &Api) -> FiveRingsView {
             let pending_outbox = count_u64(
                 "SELECT COUNT(*) FROM outbox WHERE status IN ('queued_unsent', 'approved', 'awaiting_auth')",
             )?;
-            let waiting_items: u64 = pending_approvals + pending_outbox;
+            let waiting_items: u64 = views::waiting(c)
+                .map(|w| w.len() as u64)
+                .unwrap_or(pending_approvals + pending_outbox);
             let active_timers = count_u64("SELECT COUNT(*) FROM timers WHERE status = 'active'")?;
             let week_ago = now - 7 * 24 * 3600 * 1000;
             let recent_project_events: u64 = c
@@ -534,11 +536,13 @@ async fn five_rings_reply(api: &Api) -> FiveRingsView {
             (0, 0, 0, 0, 0, 0, 0, Vec::new())
         });
 
-    // 2. KB & sources & memory summaries
-    let kb_docs = kb_overview(api)
-        .ok()
-        .map(|k| k.documents)
-        .unwrap_or(0);
+    // 2. KB (run in spawn_blocking so Tokio workers never block on ut-kb.sqlite) & sources & memory
+    let api_kb = api.clone();
+    let kb_docs = tokio::task::spawn_blocking(move || {
+        kb_overview(&api_kb).ok().map(|k| k.documents).unwrap_or(0)
+    })
+    .await
+    .unwrap_or(0);
     let sources = sources_status_reply(api).await;
     let enabled_sources = sources.sources.iter().filter(|s| s.enabled).count() as u64;
     let failing_sources = sources
