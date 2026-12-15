@@ -972,6 +972,11 @@ pub struct DesktopAppState {
     pub archived_loading: bool,
     /// Active domain filter in the S3 Knowledge Base Explorer (`None` = all domains).
     pub kb_domain_filter: Option<String>,
+    /// Dedicated S3 Knowledge Base Explorer search state (isolated from `⌘K` palette `kb_search_*`).
+    pub kb_explorer_query: String,
+    pub kb_explorer_reply: Option<KbSearchReply>,
+    pub kb_explorer_loading: bool,
+    pub kb_explorer_error: Option<String>,
     /// S3 owner-only chart & `self/` index (`Query::OwnerChart`).
     pub owner_chart: Option<OwnerChartView>,
     pub owner_chart_loading: bool,

@@ -269,6 +269,9 @@ pub const DESKTOP_SHORTCUTS: &[ShortcutItem] = &[
     },
 ];
 
+/// Result limit used exclusively by the S3 Knowledge Explorer (distinguishes it from `⌘K` palette).
+pub(crate) const KB_EXPLORER_SEARCH_LIMIT: u32 = 25;
+
 /// Domain filter options in the S3 Knowledge Base Explorer (`DesktopRoute::Knowledge`).
 pub const KB_DOMAIN_FILTERS: &[(&str, Option<&str>)] = &[
     ("全部", None),
@@ -596,7 +599,7 @@ impl DesktopAppState {
         self.user_navigated_since_startup = true;
         if self.session.connection.state().is_connected() {
             let _ = self.session.query(ut_protocol::api::Query::KbOverview);
-            if self.kb_search_query.chars().count() >= KB_SEARCH_MIN_CHARS {
+            if self.kb_explorer_query.chars().count() >= KB_SEARCH_MIN_CHARS {
                 self.dispatch_knowledge_search();
             }
             self.poll_events();
@@ -607,11 +610,11 @@ impl DesktopAppState {
     pub fn set_knowledge_query(&mut self, query: impl Into<String>) {
         let q = query.into();
         let trimmed = q.trim().to_owned();
-        self.kb_search_query = trimmed.clone();
-        self.kb_search_error = None;
+        self.kb_explorer_query = trimmed.clone();
+        self.kb_explorer_reply = None;
+        self.kb_explorer_error = None;
         if trimmed.chars().count() < KB_SEARCH_MIN_CHARS {
-            self.kb_search_loading = false;
-            self.kb_search_reply = None;
+            self.kb_explorer_loading = false;
             return;
         }
         self.dispatch_knowledge_search();
@@ -623,26 +626,29 @@ impl DesktopAppState {
             return;
         }
         self.kb_domain_filter = domain;
-        if self.kb_search_query.chars().count() >= KB_SEARCH_MIN_CHARS {
+        self.kb_explorer_reply = None;
+        self.kb_explorer_error = None;
+        if self.kb_explorer_query.chars().count() >= KB_SEARCH_MIN_CHARS {
             self.dispatch_knowledge_search();
         }
     }
 
     fn dispatch_knowledge_search(&mut self) {
         if !self.session.connection.state().is_connected() {
-            self.kb_search_loading = false;
+            self.kb_explorer_loading = false;
+            self.kb_explorer_reply = None;
             return;
         }
-        self.kb_search_loading = true;
-        let query = self.kb_search_query.clone();
+        self.kb_explorer_loading = true;
+        let query = self.kb_explorer_query.clone();
         let domain = self.kb_domain_filter.clone();
         if let Err(err) = self.session.query(ut_protocol::api::Query::KbSearch {
             query,
             domain,
-            limit: Some(25),
+            limit: Some(KB_EXPLORER_SEARCH_LIMIT),
         }) {
-            self.kb_search_loading = false;
-            self.kb_search_error = Some(err.to_string());
+            self.kb_explorer_loading = false;
+            self.kb_explorer_error = Some(err.to_string());
         } else {
             self.poll_events();
         }
@@ -795,7 +801,7 @@ mod tests {
         assert_eq!(app.route, DesktopRoute::Knowledge);
         app.set_kb_domain_filter(Some("work".into()));
         app.set_knowledge_query("排班");
-        assert!(!app.kb_search_loading);
+        assert!(!app.kb_explorer_loading);
     }
 
     #[test]
@@ -845,5 +851,68 @@ mod tests {
         assert!(!outbox_mentions_attachment("没有附件，明天会上口头说明。"));
         assert!(!outbox_mentions_attachment("Summary only, no attachment needed."));
         assert!(!outbox_mentions_attachment("明天上午 10 点同步最新进度。"));
+    }
+
+    #[test]
+    fn one_click_send_busy_clears_after_failed_or_blocked_preflight() {
+        use ut_protocol::api::types::{ApprovalId, OutboxId};
+
+        let mut app = DesktopAppState::new_connected_demo();
+        let ob_id = OutboxId::from("ob_harbor_team_1");
+        let appr_id = ApprovalId::from("ap_send_team");
+
+        app.session.transport.expect_fake().set_deferred(true);
+        assert!(app.one_click_send_outbox(ob_id.clone()));
+        assert!(
+            app.is_one_click_send_busy(&ob_id, &appr_id),
+            "in-flight one-click preflight should mark send busy"
+        );
+        // Simulate draft edit happening in editor while preflight is in flight so auto-approve blocks.
+        app.set_outbox_draft(ob_id.clone(), "预检在途时改动了正文".to_owned());
+        app.session.transport.expect_fake().deliver_all();
+        app.poll_events();
+
+        assert!(
+            !app.is_one_click_send_busy(&ob_id, &appr_id),
+            "blocked preflight must clear busy state immediately instead of sticking"
+        );
+        assert!(
+            app.session.restored_pending_actions().is_empty(),
+            "persisted pending intents must also drop the completed preflight"
+        );
+    }
+
+    #[test]
+    fn knowledge_query_and_domain_changes_while_offline_clear_stale_hits() {
+        let mut app = DesktopAppState::new_connected_demo();
+        app.open_knowledge();
+        app.set_knowledge_query("排班规则");
+        assert!(
+            app.kb_explorer_reply.is_some(),
+            "online search should populate hits"
+        );
+
+        // `⌘K` palette search uses its own slot and must NOT clobber Knowledge Explorer results.
+        app.open_command_palette();
+        app.set_command_palette_query("值班交接");
+        app.close_command_palette();
+        assert_eq!(app.kb_explorer_query, "排班规则");
+        assert!(
+            app.kb_explorer_reply.is_some(),
+            "closing ⌘K palette must keep Knowledge Explorer results intact"
+        );
+
+        app.session.on_disconnected("offline");
+        app.set_knowledge_query("发布说明");
+        assert!(
+            app.kb_explorer_reply.is_none(),
+            "changing query while offline must clear stale hits"
+        );
+
+        app.set_kb_domain_filter(Some("work".to_owned()));
+        assert!(
+            app.kb_explorer_reply.is_none(),
+            "changing domain filter while offline must keep stale hits cleared"
+        );
     }
 }

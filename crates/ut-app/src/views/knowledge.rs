@@ -23,15 +23,23 @@ pub(super) fn source_label(hit: &KbHitView) -> String {
         .map_or(
             match scope {
                 "ops" => "运维",
+                "feishu" | "feishu_chat" | "feishu_doc" => "飞书",
+                "mail" | "email" | "email_label" => "邮件",
+                "project" => "项目",
+                other if other.is_empty() || other.contains('_') => "",
                 other => other,
             },
             |(label, _)| *label,
         );
     let kind = match hit.kind.as_str() {
         "doc" | "document" => "文档",
-        "mail" | "email" => "邮件",
+        "mail" | "email" | "email_label" => "邮件",
+        "feishu" | "feishu_chat" | "feishu_doc" => "飞书",
         "git" | "git_commit" => "Git",
+        "sdlc_item" => "研发看板",
+        "ticket" => "工单",
         "external_item" => "外部来源",
+        other if other.is_empty() || other.contains('_') => "外部来源",
         other => other,
     };
     match (domain, kind) {
@@ -50,9 +58,9 @@ fn overview(store: AppStore) -> impl IntoElement {
             };
             let mut counts = vec![
                 ("文档", o.documents),
-                ("切片", o.chunks),
+                ("片段", o.chunks),
                 ("事件", o.events),
-                ("实体", o.entities),
+                ("主题", o.entities),
             ];
             if o.capture_pending > 0 {
                 counts.push(("待入库", o.capture_pending));
@@ -79,7 +87,7 @@ fn overview(store: AppStore) -> impl IntoElement {
                     move || {
                         store.read(|app| {
                             let info = app
-                                .kb_search_reply
+                                .kb_explorer_reply
                                 .as_ref()
                                 .map(|r| (r.source.as_str(), &r.freshness, &r.last_updated_at))
                                 .or_else(|| {
@@ -89,11 +97,6 @@ fn overview(store: AppStore) -> impl IntoElement {
                                 });
                             let Some((engine, freshness, updated)) = info else {
                                 return SharedString::from("暂无同步信息");
-                            };
-                            let engine = if engine == "native_ut_kb" {
-                                "ut_kb"
-                            } else {
-                                engine
                             };
                             let mut label = format!(
                                 "{} · {}",
@@ -227,6 +230,7 @@ enum SearchState {
     Initial,
     Loading,
     Offline,
+    NotSearched,
     Error,
     Empty,
     Results,
@@ -235,22 +239,22 @@ enum SearchState {
 fn results(store: AppStore, draft: Signal<String>) -> impl IntoElement {
     let state = computed(move || {
         store.read(|app| {
-            if app.kb_search_query.chars().count() < KB_SEARCH_MIN_CHARS {
+            if app.kb_explorer_query.chars().count() < KB_SEARCH_MIN_CHARS {
                 SearchState::Initial
             } else if !app.session.connection.state().is_connected() {
                 SearchState::Offline
-            } else if app.kb_search_loading {
+            } else if app.kb_explorer_loading {
                 SearchState::Loading
-            } else if app.kb_search_error.is_some() {
+            } else if app.kb_explorer_error.is_some() {
                 SearchState::Error
-            } else if app
-                .kb_search_reply
-                .as_ref()
-                .is_some_and(|r| !r.hits.is_empty())
-            {
-                SearchState::Results
+            } else if let Some(reply) = app.kb_explorer_reply.as_ref() {
+                if reply.hits.is_empty() {
+                    SearchState::Empty
+                } else {
+                    SearchState::Results
+                }
             } else {
-                SearchState::Empty
+                SearchState::NotSearched
             }
         })
     });
@@ -274,7 +278,7 @@ fn results(store: AppStore, draft: Signal<String>) -> impl IntoElement {
                     )
                     .child(
                         view().flex_row().flex_wrap().gap_2().children(
-                            ["排班规则", "发布说明", "值班交接"]
+                            ["本周进展", "发布说明", "风险待办"]
                                 .into_iter()
                                 .enumerate()
                                 .map(move |(idx, label)| {
@@ -303,7 +307,12 @@ fn results(store: AppStore, draft: Signal<String>) -> impl IntoElement {
             },
         ))
         .child(when(
-            move || matches!(state.get(), SearchState::Error | SearchState::Offline),
+            move || {
+                matches!(
+                    state.get(),
+                    SearchState::Error | SearchState::Offline | SearchState::NotSearched
+                )
+            },
             move || {
                 view()
                     .test_id("kb-error")
@@ -314,15 +323,12 @@ fn results(store: AppStore, draft: Signal<String>) -> impl IntoElement {
                     .bg(ui::status_pending_soft)
                     .child(
                         text(move || {
-                            store.read(|app| {
-                                SharedString::from(if state.get() == SearchState::Offline {
-                                    "连接已断开，请在恢复连接后重试。".to_owned()
-                                } else {
-                                    format!(
-                                        "检索失败。{}",
-                                        app.kb_search_error.as_deref().unwrap_or_default()
-                                    )
-                                })
+                            SharedString::from(match state.get() {
+                                SearchState::Offline => "连接已断开，请在恢复连接后重试。",
+                                SearchState::NotSearched => {
+                                    "当前搜索条件尚未执行检索，点击下方按钮立即检索。"
+                                }
+                                _ => "检索失败，请检查主端连接后重试。",
                             })
                         })
                         .text_sm()
@@ -332,7 +338,7 @@ fn results(store: AppStore, draft: Signal<String>) -> impl IntoElement {
                         "kb-retry",
                         "重新检索",
                         false,
-                        || false,
+                        move || store.read(|app| !app.session.connection.state().is_connected()),
                         move || store.set_knowledge_query(draft.get_untracked()),
                     ))
             },
@@ -350,20 +356,41 @@ fn results(store: AppStore, draft: Signal<String>) -> impl IntoElement {
                             .text_sm()
                             .text_color(ui::muted_fg),
                     )
-                    .child(action_button(
-                        "kb-clear-filters",
-                        "清除筛选",
-                        false,
-                        || false,
-                        move || {
-                            if store.read_untracked(|app| app.kb_domain_filter.is_some()) {
-                                store.set_kb_domain_filter(None);
-                            } else {
-                                draft.set(String::new());
-                                store.set_knowledge_query(String::new());
-                            }
-                        },
-                    ))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(action_button(
+                                "kb-clear-filters",
+                                move || {
+                                    SharedString::from(if store.read(|app| {
+                                        app.kb_domain_filter.is_some()
+                                    }) {
+                                        "清除筛选"
+                                    } else {
+                                        "清空搜索"
+                                    })
+                                },
+                                false,
+                                || false,
+                                move || {
+                                    if store.read_untracked(|app| app.kb_domain_filter.is_some()) {
+                                        store.set_kb_domain_filter(None);
+                                    } else {
+                                        draft.set(String::new());
+                                        store.set_knowledge_query(String::new());
+                                    }
+                                },
+                            ))
+                            .child(action_button(
+                                "kb-empty-retry",
+                                "重新检索",
+                                false,
+                                || false,
+                                move || store.set_knowledge_query(draft.get_untracked()),
+                            )),
+                    )
             },
         ))
         .child(when(
@@ -371,7 +398,7 @@ fn results(store: AppStore, draft: Signal<String>) -> impl IntoElement {
             move || {
                 let hits = computed(move || {
                     store.read(|app| {
-                        app.kb_search_reply
+                        app.kb_explorer_reply
                             .as_ref()
                             .map(|r| r.hits.iter().cloned().enumerate().collect::<Vec<_>>())
                             .unwrap_or_default()
@@ -399,12 +426,18 @@ fn results(store: AppStore, draft: Signal<String>) -> impl IntoElement {
 }
 
 pub(crate) fn knowledge_view(store: AppStore) -> impl IntoElement {
-    let draft = signal(store.read_untracked(|app| app.kb_search_query.clone()));
-    // The palette borrows the same search slot and clears it on close.
+    let draft = signal(store.read_untracked(|app| app.kb_explorer_query.clone()));
+    // Re-dispatch automatically when the hub reconnects after a query/filter changed offline.
+    // Subscribe to a narrow `computed` bool so unrelated store ticks never re-run this effect.
+    let connected = computed(move || store.read(|app| app.session.connection.state().is_connected()));
     effect(move || {
-        let open = store.read(|app| app.command_palette_open);
-        if !open
-            && store.read_untracked(|app| draft.with_untracked(|q| q.trim() != app.kb_search_query))
+        if connected.get()
+            && store.read_untracked(|app| {
+                app.kb_explorer_query.chars().count() >= KB_SEARCH_MIN_CHARS
+                    && app.kb_explorer_reply.is_none()
+                    && !app.kb_explorer_loading
+                    && app.kb_explorer_error.is_none()
+            })
         {
             store.set_knowledge_query(draft.get_untracked());
         }
