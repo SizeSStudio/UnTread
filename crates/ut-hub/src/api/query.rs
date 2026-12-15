@@ -341,7 +341,7 @@ async fn hub_diagnostics_reply(api: &Api) -> HubDiagnosticsView {
         .filter(|s| s.enabled && s.last_run_at.is_some() && !s.ok)
         .count() as u32;
     let active_tz = api
-        .runtime_settings_handle()
+        .attached_runtime_settings()
         .map(|rt| rt.current().tz_name())
         .or_else(|| api.opts().active_tz.clone())
         .unwrap_or_else(|| crate::timers::TimerClock::from_env().zone_name());

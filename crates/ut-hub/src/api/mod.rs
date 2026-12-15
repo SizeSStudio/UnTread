@@ -536,6 +536,14 @@ impl Api {
         let _ = self.inner.runtime_settings.set(handle);
     }
 
+    /// Returns the live runtime settings handle only if already attached (or initialized by a
+    /// `HubSettings` request), without eagerly reading disk defaults that might override `opts.active_tz`.
+    pub(crate) fn attached_runtime_settings(
+        &self,
+    ) -> Option<Arc<crate::boot::runtime_settings::RuntimeSettingsHandle>> {
+        self.inner.runtime_settings.get().cloned()
+    }
+
     pub(crate) fn runtime_settings_handle(
         &self,
     ) -> Option<Arc<crate::boot::runtime_settings::RuntimeSettingsHandle>> {
