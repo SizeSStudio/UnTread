@@ -1875,9 +1875,6 @@ async fn write_device_push_token_set(
 
     match token {
         None => {
-            if let Some(h) = home.as_deref() {
-                remove_push_token_secret(h, &device.0);
-            }
             let dev_for_tx = device.clone();
             let res = api
                 .store()
@@ -1907,13 +1904,22 @@ async fn write_device_push_token_set(
                 })
                 .await;
             match res {
-                Ok(()) => Reply::Written(WriteAck {
-                    seq: api.store().current_seq(),
-                    result: WriteResult::DevicePushTokenUpdated {
-                        fcm_enabled,
-                        registered: false,
-                    },
-                }),
+                Ok(()) => {
+                    if let Some(h) = home {
+                        let dev_id = device.0.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            remove_push_token_secret(&h, &dev_id);
+                        })
+                        .await;
+                    }
+                    Reply::Written(WriteAck {
+                        seq: api.store().current_seq(),
+                        result: WriteResult::DevicePushTokenUpdated {
+                            fcm_enabled,
+                            registered: false,
+                        },
+                    })
+                }
                 Err(WErr::Api(e)) => Reply::Error(*e),
                 Err(WErr::Store(e)) => Reply::Error(internal(e)),
             }
@@ -1940,39 +1946,59 @@ async fn write_device_push_token_set(
                 "fcm_{}",
                 &hex::encode(Sha256::digest(trimmed.as_bytes()))[..16]
             );
-            let wrote_file = if let Some(h) = home.as_deref() {
-                if let Err(msg) = write_push_token_secret(h, &device.0, trimmed) {
-                    return Reply::Error(api_error(ErrorCode::Internal, msg));
+            let token_for_io = zeroize::Zeroizing::new(trimmed.to_owned());
+            drop(raw);
+            let wrote_file = if let Some(h) = home.clone() {
+                let dev_id = device.0.clone();
+                match tokio::task::spawn_blocking(move || {
+                    write_push_token_secret(&h, &dev_id, &token_for_io)
+                })
+                .await
+                {
+                    Ok(Ok(())) => true,
+                    Ok(Err(msg)) => {
+                        tracing::warn!(error = %msg, "failed to store device push token secret");
+                        return Reply::Error(api_error(
+                            ErrorCode::Internal,
+                            "failed to persist device push token",
+                        ));
+                    }
+                    Err(e) => return Reply::Error(internal(e)),
                 }
-                true
             } else {
                 false
             };
-            drop(raw);
 
             let dev_for_tx = device.clone();
             let res = api
                 .store()
                 .write(move |tx| -> Result<(), WErr> {
-                    let role: Option<String> = tx
+                    let row: Option<(String, Option<String>)> = tx
                         .prepare_cached(
-                            "SELECT role FROM devices WHERE id = ?1 AND removed_at IS NULL",
+                            "SELECT role, push_token_ref FROM devices WHERE id = ?1 AND removed_at IS NULL",
                         )?
-                        .query_row([&dev_for_tx.0], |r| r.get(0))
+                        .query_row([&dev_for_tx.0], |r| Ok((r.get(0)?, r.get(1)?)))
                         .optional()?;
-                    let Some(role) = role else {
+                    let Some((role, existing)) = row else {
                         return Err(removed());
                     };
                     tx.prepare_cached(
-                        "UPDATE devices SET push_token_ref = ?2 WHERE id = ?1",
+                        "INSERT INTO kv(key, value_json, updated_at) VALUES ('runtime.fcm_enabled', 'true', ?1)
+                         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
                     )?
-                    .execute(params![dev_for_tx.0, token_ref])?;
-                    audit_in_tx(tx, &dev_for_tx, "push_token_updated", &dev_for_tx.0, None)?;
-                    emit_device(
-                        tx,
-                        &dev_for_tx,
-                        wire_parse(&role).unwrap_or(DeviceRole::Client),
-                    )?;
+                    .execute([tx.now()])?;
+                    if existing.as_deref() != Some(token_ref.as_str()) {
+                        tx.prepare_cached(
+                            "UPDATE devices SET push_token_ref = ?2 WHERE id = ?1",
+                        )?
+                        .execute(params![dev_for_tx.0, token_ref])?;
+                        audit_in_tx(tx, &dev_for_tx, "push_token_updated", &dev_for_tx.0, None)?;
+                        emit_device(
+                            tx,
+                            &dev_for_tx,
+                            wire_parse(&role).unwrap_or(DeviceRole::Client),
+                        )?;
+                    }
                     Ok(())
                 })
                 .await;
@@ -1985,8 +2011,12 @@ async fn write_device_push_token_set(
                     },
                 }),
                 Err(err_val) => {
-                    if wrote_file && let Some(h) = home.as_deref() {
-                        remove_push_token_secret(h, &device.0);
+                    if wrote_file && let Some(h) = home {
+                        let dev_id = device.0.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            remove_push_token_secret(&h, &dev_id);
+                        })
+                        .await;
                     }
                     match err_val {
                         WErr::Api(e) => Reply::Error(*e),

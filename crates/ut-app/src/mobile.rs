@@ -1019,6 +1019,7 @@ fn mobile_waiting_view(store: AppStore, active_tab: Signal<MobileTab>) -> impl I
                                         }
                                         EntityKind::Seat => {
                                             active_tab.set(MobileTab::Connect);
+                                            store.open_seat();
                                         }
                                         _ => {
                                             if let Some(lane) = snap.lane {
@@ -1149,8 +1150,8 @@ fn mobile_quick_note_sheet(
     active_tab: Signal<MobileTab>,
     quick_note_open: Signal<bool>,
     quick_note_draft: Signal<String>,
+    share_ingress_active: Signal<bool>,
 ) -> impl IntoElement {
-    let is_share_ingress = computed(move || store.read(|app| app.shared_ingress_draft.is_some()));
     let can_submit = computed(move || {
         !quick_note_draft.with(|s| s.trim().is_empty()) && !store.read(|app| app.is_unpaired())
     });
@@ -1174,7 +1175,7 @@ fn mobile_quick_note_sheet(
                 .border_color(ui::border_color)
                 .child(
                     text(move || {
-                        if is_share_ingress.get() {
+                        if share_ingress_active.get() {
                             SharedString::from("系统分享入站")
                         } else {
                             SharedString::from("3 秒随手记")
@@ -1193,6 +1194,7 @@ fn mobile_quick_note_sheet(
                     move || {
                         store.mutate(|app| app.dismiss_shared_ingress());
                         quick_note_draft.set(String::new());
+                        share_ingress_active.set(false);
                         quick_note_open.set(false);
                     },
                 )),
@@ -1204,7 +1206,7 @@ fn mobile_quick_note_sheet(
                 .gap_3()
                 .child(
                     text(move || {
-                        if is_share_ingress.get() {
+                        if share_ingress_active.get() {
                             SharedString::from(
                                 "从其他应用分享的内容（不落本机缓存盘）；可存为私人随手记，或直接发到主对话。",
                             )
@@ -1251,6 +1253,7 @@ fn mobile_quick_note_sheet(
                                 });
                                 if ok {
                                     quick_note_draft.set(String::new());
+                                    share_ingress_active.set(false);
                                     quick_note_open.set(false);
                                 }
                             },
@@ -1271,6 +1274,7 @@ fn mobile_quick_note_sheet(
                                 });
                                 if ok {
                                     quick_note_draft.set(String::new());
+                                    share_ingress_active.set(false);
                                     quick_note_open.set(false);
                                     active_tab.set(MobileTab::MainChat);
                                 }
@@ -1673,12 +1677,33 @@ pub(crate) fn mobile_shell_with_store(store: AppStore) -> impl IntoElement {
     let active_tab = signal(initial_tab);
     let quick_note_open = signal(false);
     let quick_note_draft = signal(String::new());
+    let share_ingress_active = signal(false);
 
-    // Open the quick-note / share-ingress sheet automatically when Android `ACTION_SEND` delivers text.
+    // Consume pending Android `ACTION_SEND` payload ONCE so subsequent `rev` bumps / hub frames
+    // never overwrite the user's edits inside the sheet.
     effect(move || {
-        if let Some(shared) = store.read(|app| app.shared_ingress_draft.clone()) {
+        if store.read(|app| app.shared_ingress_draft.is_some())
+            && let Some(shared) = store.mutate(|app| app.shared_ingress_draft.take())
+        {
             quick_note_draft.set(shared);
+            share_ingress_active.set(true);
             quick_note_open.set(true);
+        }
+    });
+
+    // Clear shell-local quick-note state whenever the paired hub changes or device unpairs so
+    // personal drafts never cross hub boundaries.
+    let active_hub_id = computed(move || {
+        store.read(|app| (!app.is_unpaired()).then(|| app.session.store.hub_id.0.clone()))
+    });
+    let last_hub_id = signal(active_hub_id.get_untracked());
+    effect(move || {
+        let cur = active_hub_id.get();
+        if last_hub_id.with_untracked(|prev| *prev != cur) {
+            last_hub_id.set(cur);
+            quick_note_draft.set(String::new());
+            share_ingress_active.set(false);
+            quick_note_open.set(false);
         }
     });
 
@@ -1721,6 +1746,7 @@ pub(crate) fn mobile_shell_with_store(store: AppStore) -> impl IntoElement {
         {
             store.mutate(|app| app.dismiss_shared_ingress());
             quick_note_draft.set(String::new());
+            share_ingress_active.set(false);
             quick_note_open.set(false);
             return true;
         }
@@ -1845,7 +1871,15 @@ pub(crate) fn mobile_shell_with_store(store: AppStore) -> impl IntoElement {
         ))
         .child(when(
             move || quick_note_open.get(),
-            move || mobile_quick_note_sheet(store, active_tab, quick_note_open, quick_note_draft),
+            move || {
+                mobile_quick_note_sheet(
+                    store,
+                    active_tab,
+                    quick_note_open,
+                    quick_note_draft,
+                    share_ingress_active,
+                )
+            },
         ))
         .child(when(
             move || store.read(|app| app.toast.is_some()),
@@ -2005,10 +2039,13 @@ mod tests {
 
         app.wait_for("id:mobile-quick-note-sheet")?;
         app.wait_for("系统分享入站")?;
+        // Fable P1-2 regression check: editing the ingested share payload must NOT be overwritten
+        // by subsequent `rev` bumps or hub frames.
+        app.type_text("id:mobile-quick-note-input", "（已核对）")?;
         app.press("id:mobile-share-to-main-btn")?;
         assert!(!app.screen().matches("id:mobile-quick-note-sheet")?);
         app.wait_for("主对话")?;
-        app.wait_for("Android 分享测试：排班规则链接 https://example.test/doc")?;
+        app.wait_for("Android 分享测试：排班规则链接 https://example.test/doc（已核对）")?;
 
         Ok(())
     }

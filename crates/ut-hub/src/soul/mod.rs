@@ -177,15 +177,16 @@ pub fn buffered_morning_count(conn: &Connection) -> u32 {
         .max(0) as u32
 }
 
-/// Returns `true` when FCM is not explicitly disabled via `kv['runtime.fcm_enabled']` AND at
-/// least one active (non-removed) device holds a registered `push_token_ref` (12 §5.2).
+/// Returns `true` ONLY when `kv['runtime.fcm_enabled'] == "true"` (fail-closed on missing or
+/// unreadable state) AND at least one active (non-removed) device holds a registered
+/// `push_token_ref` (12 §5.2, DESIGN §底线).
 pub fn has_active_fcm_token(conn: &Connection) -> bool {
-    let disabled = conn
+    let enabled = conn
         .prepare_cached("SELECT value_json FROM kv WHERE key = 'runtime.fcm_enabled'")
         .ok()
         .and_then(|mut st| st.query_row([], |r| r.get::<_, String>(0)).ok())
-        .is_some_and(|v| v.trim() == "false");
-    if disabled {
+        .is_some_and(|v| v.trim() == "true");
+    if !enabled {
         return false;
     }
     conn.prepare_cached(
@@ -216,21 +217,35 @@ pub struct RedactedPushPayload {
 }
 
 fn scrub_external_push_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for token in raw.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
+    // Collapse whitespace and scrub Feishu IDs (`oc_`/`ou_`/`om_` + >=5 ASCII token chars)
+    // anywhere in the string, including when adjacent to CJK characters with no space.
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let bytes = collapsed.as_bytes();
+    let mut out = String::with_capacity(collapsed.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &collapsed[i..];
+        let matched_prefix = rest.starts_with("oc_")
+            || rest.starts_with("ou_")
+            || rest.starts_with("om_");
+        let prev_is_ident = i > 0
+            && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if matched_prefix && !prev_is_ident {
+            let mut end = i + 3;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-')
+            {
+                end += 1;
+            }
+            if end - i >= 8 {
+                out.push_str("[已脱敏]");
+                i = end;
+                continue;
+            }
         }
-        let cleaned = token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | '"' | '\''));
-        let looks_like_feishu_id = (cleaned.starts_with("oc_")
-            || cleaned.starts_with("ou_")
-            || cleaned.starts_with("om_"))
-            && cleaned.len() >= 8;
-        if looks_like_feishu_id {
-            out.push_str("[已脱敏]");
-        } else {
-            out.push_str(token);
-        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -640,8 +655,9 @@ pub fn drain_due_soul_events_in_tx(tx: &WriteTx<'_>, tz: &TimeZone) -> Result<us
     let fcm_active = has_active_fcm_token(tx);
     let mut sent_today = proactive_sent_today(tx, now, tz);
     for (pq_id, cat_str, entity_ref, send_by) in due_pushes {
+        // Fail closed on unparseable category so an unknown personal row can never leak unredacted.
         let category = serde_json::from_value::<PushCategory>(serde_json::Value::String(cat_str))
-            .unwrap_or(PushCategory::Notice);
+            .unwrap_or(PushCategory::PersonalProactive);
         let mut ctx = PushContext::new(now, tz.clone());
         ctx.send_by_ms = send_by;
         ctx.water_level = wl;
@@ -1363,14 +1379,14 @@ mod fcm_tests {
         let appr = build_redacted_fcm_payload(
             PushCategory::Approval,
             "待审批：以我名义发出",
-            "发给 ou_fake_contact_9999 在 oc_fake_chat_8888",
+            "发给ou_fake_contact_9999在oc_fake_chat_8888",
             Some("approval:ap_001"),
         );
         assert_eq!(appr.channel, "approval");
         assert!(!appr.redacted_personal);
         assert!(!appr.body.contains("ou_fake_contact_9999"));
         assert!(!appr.body.contains("oc_fake_chat_8888"));
-        assert!(appr.body.contains("[已脱敏]"));
+        assert!(appr.body.contains("发给[已脱敏]在[已脱敏]"));
         assert_eq!(appr.deep_link.as_deref(), Some("untread://item/approval:ap_001"));
 
         let wait = build_redacted_fcm_payload(
@@ -1412,6 +1428,25 @@ mod fcm_tests {
             })
             .await
             .unwrap();
+        // Fail-closed when `runtime.fcm_enabled` is unset.
+        assert!(
+            !store
+                .read(|c| Ok::<bool, StoreError>(has_active_fcm_token(c)))
+                .await
+                .unwrap()
+        );
+
+        // Explicit `"true"` enables FCM routing when an active device has a token.
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO kv(key, value_json, updated_at) VALUES ('runtime.fcm_enabled', 'true', 1500)",
+                    [],
+                )?;
+                Ok::<_, StoreError>(())
+            })
+            .await
+            .unwrap();
         assert!(
             store
                 .read(|c| Ok::<bool, StoreError>(has_active_fcm_token(c)))
@@ -1423,7 +1458,7 @@ mod fcm_tests {
         store
             .write(|tx| {
                 tx.execute(
-                    "INSERT INTO kv(key, value_json, updated_at) VALUES ('runtime.fcm_enabled', 'false', 2000)",
+                    "UPDATE kv SET value_json = 'false' WHERE key = 'runtime.fcm_enabled'",
                     [],
                 )?;
                 Ok::<_, StoreError>(())

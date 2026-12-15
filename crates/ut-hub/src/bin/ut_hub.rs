@@ -158,7 +158,7 @@ async fn main() -> ExitCode {
     opts.active_tz = Some(boot.settings.timer_clock().zone_name());
     let fcm_enabled = boot.settings.fcm_enabled() && boot.secrets.has_fcm_credentials();
     opts.fcm_enabled = fcm_enabled;
-    let _ = store
+    if let Err(e) = store
         .write(move |tx| {
             let val = if fcm_enabled { "true" } else { "false" };
             tx.execute(
@@ -168,7 +168,10 @@ async fn main() -> ExitCode {
             )?;
             Ok::<_, ut_hub::store::StoreError>(())
         })
-        .await;
+        .await
+    {
+        return fail(format!("runtime.fcm_enabled: {e}"));
+    }
     // Pairing links point at the relay when there is one, else at this machine's loopback entry.
     opts.invite_url = Some(
         relay_url
