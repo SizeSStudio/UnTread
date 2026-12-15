@@ -249,7 +249,7 @@ fn job_route(what: &str, explicit_lane: Option<&str>) -> JobRoute {
     }
     if normalized == "dream" || normalized == "nightly_dream" {
         return JobRoute {
-            lane: explicit_lane.unwrap_or("job:dream").into(),
+            lane: explicit_lane.unwrap_or(MAIN_LANE).into(),
             kind: "dream",
             context: json!({"dream": true, "limits": {"max_delete_ratio": 0.2, "max_net_add": 6}}),
         };

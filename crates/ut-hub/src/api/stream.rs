@@ -124,6 +124,7 @@ pub(crate) fn durable(
     c: &Connection,
     roles: &RoleTable,
     live: &dyn Fn(&DeviceId) -> NodeLive,
+    tz: &jiff::tz::TimeZone,
     row: &ChangeRow,
 ) -> rusqlite::Result<Option<Durable>> {
     let Some(kind) = wire_parse::<EntityKind>(&row.entity) else {
@@ -132,7 +133,7 @@ pub(crate) fn durable(
     let view = if row.op == "delete" {
         None
     } else {
-        view(c, roles, live, kind, &row.id)?
+        view(c, roles, live, tz, kind, &row.id)?
     };
     let change = match view {
         Some(data) => Change::Upsert {
@@ -154,6 +155,7 @@ fn view(
     c: &Connection,
     roles: &RoleTable,
     live: &dyn Fn(&DeviceId) -> NodeLive,
+    tz: &jiff::tz::TimeZone,
     kind: EntityKind,
     id: &str,
 ) -> rusqlite::Result<Option<EntityView>> {
@@ -169,7 +171,7 @@ fn view(
         EntityKind::Seat => Some(EntityView::Seat(views::seat(c, roles, live)?)),
         EntityKind::Device => views::device(c, id)?.map(EntityView::Device),
         EntityKind::Node => views::node(c, id, live)?.map(EntityView::Node),
-        EntityKind::Waiting => views::waiting(c)?
+        EntityKind::Waiting => views::waiting_in_tz(c, tz)?
             .into_iter()
             .find(|w| w.id == id)
             .map(EntityView::Waiting),

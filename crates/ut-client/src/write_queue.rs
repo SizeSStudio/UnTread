@@ -116,13 +116,18 @@ impl WriteQueue {
     }
 
     /// Returns a copy of this queue safe for disk persistence (`cache.json`): strips owner-only
-    /// personal commands (such as `OwnerSelfProfileSave`) so birth info never lands on disk
-    /// (DESIGN §触6.4 / §读5.1).
+    /// personal commands (`OwnerSelfProfileSave`, `MemoryForget`) so birth info and `self/` text
+    /// never land on disk (DESIGN §触6.4 / §读5.1), and drops ephemeral presence heartbeats.
     pub fn without_sensitive_commands(&self) -> Self {
         let mut filtered = self.clone();
-        filtered
-            .entries
-            .retain(|e| !matches!(e.command, Command::OwnerSelfProfileSave { .. }));
+        filtered.entries.retain(|e| {
+            !matches!(
+                e.command,
+                Command::OwnerSelfProfileSave { .. }
+                    | Command::MemoryForget { .. }
+                    | Command::PresenceHeartbeat { .. }
+            )
+        });
         filtered
     }
 
@@ -1020,5 +1025,36 @@ mod tests {
         assert!(q.has_unknown_outbox_retry(&ob_id));
         assert_eq!(q.clear_failed_or_unknown_for_outbox(&ob_id), 1);
         assert!(!q.has_unknown_outbox_retry(&ob_id));
+    }
+
+    #[test]
+    fn without_sensitive_commands_strips_memory_forget_and_presence_heartbeat() {
+        let mut q = WriteQueue::new(HubId::from("hub_test"));
+        q.enqueue(
+            Command::MemoryForget {
+                path: "self/practice.md".to_owned(),
+                line: "- [2026-12-01] 私人功课原话".to_owned(),
+                reason: "不需要了".to_owned(),
+            },
+            1_000,
+        );
+        q.enqueue(
+            Command::PresenceHeartbeat {
+                viewing_ref: Some("thread:console:main".to_owned()),
+            },
+            1_001,
+        );
+        q.enqueue(Command::WaterLevelSet { rest: true }, 1_002);
+
+        let sanitized = q.without_sensitive_commands();
+        assert_eq!(sanitized.entries().len(), 1);
+        assert!(matches!(
+            sanitized.entries()[0].command,
+            Command::WaterLevelSet { rest: true }
+        ));
+        let json = serde_json::to_string(&sanitized).expect("serialize");
+        assert!(!json.contains("私人功课原话"));
+        assert!(!json.contains("self/practice.md"));
+        assert!(!json.contains("presence_heartbeat"));
     }
 }

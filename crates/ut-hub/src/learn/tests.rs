@@ -172,7 +172,10 @@ fn veto_records_a_permanent_dismissal() {
     assert_eq!(rec.kind, DismissalKind::LearnedItem);
     assert!(rec.permanent);
     assert_eq!(rec.reason.as_deref(), Some("学偏了"));
-    assert_eq!(rec.fingerprint, normalize_fingerprint(&item.content));
+    assert_eq!(
+        rec.fingerprint,
+        normalize_fingerprint(dismissal_probe_text(&item.content))
+    );
     // The same lesson learned again from a later rejection is suppressed, evidence or not.
     let again = extract(
         &OutboxLearningSignal::Rejected {
@@ -185,15 +188,34 @@ fn veto_records_a_permanent_dismissal() {
     assert!(matches!(
         check_dismissal(
             DismissalKind::LearnedItem,
-            &again.content,
+            dismissal_probe_text(&again.content),
             true,
-            &[rec],
+            std::slice::from_ref(&rec),
             DEFAULT_DISMISS_THRESHOLD
         ),
         DismissalVerdict::Suppress {
             permanent: true,
             ..
         }
+    ));
+    // An unrelated rejection note sharing the template prefix must NOT be over-suppressed.
+    let unrelated = extract(
+        &OutboxLearningSignal::Rejected {
+            draft_body: "z".to_owned(),
+            reason: Some("别提报价".to_owned()),
+        },
+        LearningDomain::Work,
+    )
+    .remove(0);
+    assert!(matches!(
+        check_dismissal(
+            DismissalKind::LearnedItem,
+            dismissal_probe_text(&unrelated.content),
+            false,
+            &[rec],
+            DEFAULT_DISMISS_THRESHOLD
+        ),
+        DismissalVerdict::Allow
     ));
 }
 

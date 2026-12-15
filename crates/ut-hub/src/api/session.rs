@@ -573,6 +573,7 @@ async fn pump(api: &Api, conn: &mut Conn, mut cursor: Seq) -> Option<Seq> {
         }
         let roles = api.roles().current();
         let nodes = api.nodes().clone();
+        let tz = api.timezone();
         let from = cursor;
         let batch = api
             .store()
@@ -581,7 +582,7 @@ async fn pump(api: &Api, conn: &mut Conn, mut cursor: Seq) -> Option<Seq> {
                 let live = |d: &DeviceId| nodes.live(d);
                 let mut out = Vec::new();
                 for r in rows {
-                    if let Some(d) = stream::durable(c, &roles, &live, &r)? {
+                    if let Some(d) = stream::durable(c, &roles, &live, &tz, &r)? {
                         out.push(d);
                     }
                 }

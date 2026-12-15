@@ -2901,15 +2901,12 @@ impl DesktopAppState {
     }
 
     /// Reports foreground client presence heartbeat (`Command::PresenceHeartbeat`, DESIGN §触1.1).
+    /// Ephemeral: never enters `WriteQueue` or `cache.json`.
     pub fn send_presence_heartbeat(&mut self, viewing_ref: Option<String>) -> bool {
         if self.is_unpaired() || !self.session.connection.state().is_connected() {
             return false;
         }
-        if self
-            .session
-            .send_command(Command::PresenceHeartbeat { viewing_ref })
-            .is_ok()
-        {
+        if self.session.send_ephemeral_heartbeat(viewing_ref).is_ok() {
             self.poll_events();
             true
         } else {

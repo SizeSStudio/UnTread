@@ -121,6 +121,8 @@ pub struct IngestConfig {
     /// own, but a history import under another identity would not be.
     pub owner_dm_chat: Option<String>,
     pub main_lane: String,
+    /// Configured hub timezone (`hub.yaml tz`), used for owner DM `/rest` / `/normal` commands.
+    pub tz: Option<String>,
 }
 
 impl Default for IngestConfig {
@@ -129,6 +131,7 @@ impl Default for IngestConfig {
             owner_open_id: None,
             owner_dm_chat: None,
             main_lane: MAIN_LANE.to_owned(),
+            tz: None,
         }
     }
 }
@@ -162,11 +165,19 @@ impl Ingest {
         &self.store
     }
 
-    /// Stores `msg` (one transaction, the lane input included; the dispatcher wakes on the commit).
+    /// Stores a live `msg` (one transaction, the lane input included; the dispatcher wakes on commit).
     pub async fn ingest(&self, msg: IncomingMessage) -> Result<Ingested, IngestError> {
         let cfg = self.config.clone();
         self.store
-            .write(move |tx| store_message(tx, &cfg, &msg))
+            .write(move |tx| store_message(tx, &cfg, &msg, false))
+            .await
+    }
+
+    /// Stores a history/backfilled `msg` without triggering live-only short commands (`/rest`).
+    pub async fn ingest_backfill(&self, msg: IncomingMessage) -> Result<Ingested, IngestError> {
+        let cfg = self.config.clone();
+        self.store
+            .write(move |tx| store_message(tx, &cfg, &msg, true))
             .await
     }
 }
@@ -231,10 +242,50 @@ pub(crate) fn route(
     }
 }
 
+/// Max age (10 min) for a live owner DM short command (`/rest` / `/normal`) to flip water level.
+const WATER_LEVEL_CMD_MAX_AGE_MS: i64 = 10 * 60 * 1000;
+
+/// Handles an explicit owner DM water-level command (`/rest` / `/normal` or short Chinese phrase).
+/// Returns `true` when the message was consumed as a water-level command (so it does not trigger
+/// an LLM agent turn). Ignored during backfill or if older than 10 min / older than current state.
+fn maybe_handle_owner_dm_water_level(
+    tx: &WriteTx<'_>,
+    cfg: &IngestConfig,
+    msg: &IncomingMessage,
+    text: &str,
+    is_backfill: bool,
+) -> bool {
+    let Some(rest) = crate::soul::detect_owner_dm_water_level_command(text) else {
+        return false;
+    };
+    if is_backfill {
+        return true;
+    }
+    let now = tx.now();
+    // Synthetic tests may use `create_time_ms == 0`; real Feishu timestamps are epoch ms.
+    if msg.create_time_ms > 0 && now.saturating_sub(msg.create_time_ms) > WATER_LEVEL_CMD_MAX_AGE_MS
+    {
+        return false;
+    }
+    let current = crate::soul::get_water_level(tx);
+    if let crate::push::WaterLevel::Rest { since_ms } = current
+        && msg.create_time_ms > 0
+        && msg.create_time_ms < since_ms
+    {
+        return true;
+    }
+    let tz = crate::soul::resolve_timezone(cfg.tz.as_deref());
+    if let Err(e) = crate::soul::set_water_level_in_tx(tx, rest, &tz) {
+        warn!(error = %e, rest, "owner DM water-level switch failed");
+    }
+    true
+}
+
 fn store_message(
     tx: &WriteTx<'_>,
     cfg: &IngestConfig,
     msg: &IncomingMessage,
+    is_backfill: bool,
 ) -> Result<Ingested, IngestError> {
     let existing: Option<(i64, Option<String>)> = tx
         .prepare_cached(
@@ -270,6 +321,14 @@ fn store_message(
             .execute(params![msg.chat_id, msg.create_time_ms, msg.message_id, now])?;
             let mut lane = None;
             if let Some(target) = route.lane {
+                let text = msg.text();
+                if maybe_handle_owner_dm_water_level(tx, cfg, msg, &text, is_backfill) {
+                    return Ok(Ingested {
+                        row,
+                        inserted: false,
+                        lane: None,
+                    });
+                }
                 if cfg.main_lane == MAIN_LANE {
                     ensure_main_lane(tx)?;
                 }
@@ -284,7 +343,7 @@ fn store_message(
                     },
                     device: None,
                     payload: InputPayload {
-                        text: msg.text(),
+                        text,
                         data: json!({ "message_row": row }),
                         ..InputPayload::default()
                     },
@@ -387,13 +446,14 @@ fn store_message(
 
     let mut lane = None;
     if let Some(target) = route.lane {
-        // DESIGN §寸6: only the owner's own typed DM turn may flip water level (`/rest` / `/normal`
-        // or short Chinese phrase). Never triggered from groups, others, or agent runs.
-        if let Some(rest) = crate::soul::detect_owner_dm_water_level_command(&text) {
-            let tz = crate::soul::owner_timezone();
-            if let Err(e) = crate::soul::set_water_level_in_tx(tx, rest, &tz) {
-                warn!(error = %e, rest, "owner DM water-level switch failed");
-            }
+        // DESIGN §寸6: only the owner's own live DM turn may flip water level (`/rest` / `/normal`
+        // or short Chinese phrase). Never triggered from groups, others, backfill, or agent runs.
+        if maybe_handle_owner_dm_water_level(tx, cfg, msg, &text, is_backfill) {
+            return Ok(Ingested {
+                row,
+                inserted: true,
+                lane: None,
+            });
         }
         // The main lane is created on demand so the message is never lost to a missing lane row.
         if cfg.main_lane == MAIN_LANE {
@@ -728,7 +788,7 @@ impl Backfiller {
                 if msg.chat_id.is_empty() {
                     chat.clone_into(&mut msg.chat_id);
                 }
-                if self.ingest.ingest(msg).await?.inserted {
+                if self.ingest.ingest_backfill(msg).await?.inserted {
                     report.inserted += 1;
                 }
             }

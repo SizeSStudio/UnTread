@@ -13,10 +13,14 @@ use ut_protocol::api::views::{
 
 use crate::learn::{
     LearnedItem, LearnedKind, LearnedStatus, LearningDomain, OutboxLearningSignal,
-    extract_learning_candidates, format_draft_style_context, veto_learned_item,
+    dismissal_probe_text, extract_learning_candidates, format_draft_style_context,
+    veto_learned_item,
 };
 use crate::memory::MemoryRepo;
-use crate::memory::dream::{DreamDiff, apply_dream_batch, owner_forget_entry, rollback_dream_diff};
+use crate::memory::dream::{
+    DreamDiff, DreamError, apply_dream_batch, archive_path_for, owner_forget_entry,
+    rollback_dream_diff,
+};
 use crate::push::{
     DismissalKind, DismissalMatcher, DismissalRecord, DismissalVerdict, PushCategory, PushConfig,
     PushContext, PushDecision, SnoozePreset, WaterLevel, available_snooze_presets,
@@ -34,17 +38,15 @@ struct PresenceRecord {
     viewing_ref: Option<String>,
 }
 
-/// Resolves the owner's local timezone (`UT_TZ`, else system timezone, else UTC+8).
+/// Resolves the owner's local timezone using the hub's single precedence rule:
+/// `UT_TZ` > configured `hub.yaml tz` > system timezone (via [`crate::timers::TimerClock`]).
+pub fn resolve_timezone(configured_tz: Option<&str>) -> TimeZone {
+    crate::timers::TimerClock::from_env_or(configured_tz).tz
+}
+
+/// Convenience fallback when no `hub.yaml tz` is available (`UT_TZ` > system timezone).
 pub fn owner_timezone() -> TimeZone {
-    if let Ok(raw) = std::env::var("UT_TZ") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty()
-            && let Ok(tz) = TimeZone::get(trimmed)
-        {
-            return tz;
-        }
-    }
-    TimeZone::system()
+    resolve_timezone(None)
 }
 
 pub fn get_water_level(conn: &Connection) -> WaterLevel {
@@ -93,8 +95,6 @@ pub fn set_water_level_in_tx(
          ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
     )?
     .execute(params![KV_WATER_LEVEL, val, now])?;
-    // Emit a lightweight change log entry so connected clients advance their cursor.
-    tx.emit(EntityKind::Seat, "water_level", ChangeOp::Upsert)?;
     Ok(water_level_view(&next, now, tz))
 }
 
@@ -330,21 +330,47 @@ pub fn snooze_approval_in_tx(
     preset: SnoozePresetKind,
     tz: &TimeZone,
 ) -> Result<i64, String> {
-    let row: Option<(String, String, Option<String>, String)> = tx
+    struct SnoozeApprovalRow {
+        kind: String,
+        status: String,
+        title: String,
+        outbox_id: Option<String>,
+        expires_at: Option<i64>,
+        origin_lane: String,
+    }
+    let row: Option<SnoozeApprovalRow> = tx
         .prepare_cached(
-            "SELECT status, title, outbox_id, origin_lane FROM approvals WHERE id = ?1",
+            "SELECT kind, status, title, outbox_id, expires_at, origin_lane FROM approvals WHERE id = ?1",
         )
         .map_err(|e| e.to_string())?
         .query_row([approval_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok(SnoozeApprovalRow {
+                kind: r.get(0)?,
+                status: r.get(1)?,
+                title: r.get(2)?,
+                outbox_id: r.get(3)?,
+                expires_at: r.get(4)?,
+                origin_lane: r.get(5)?,
+            })
         })
         .optional()
         .map_err(|e| e.to_string())?;
-    let Some((status, title, outbox_id, origin_lane)) = row else {
+    let Some(SnoozeApprovalRow {
+        kind,
+        status,
+        title,
+        outbox_id,
+        expires_at,
+        origin_lane,
+    }) = row
+    else {
         return Err("找不到该审批卡片".into());
     };
     if status != "pending" {
         return Err("该审批已处理，无需暂缓".into());
+    }
+    if matches!(kind.as_str(), "ask" | "glance") {
+        return Err("实时提问/确认卡不支持暂缓".into());
     }
     let send_by: Option<i64> = if let Some(oid) = outbox_id.as_deref() {
         tx.prepare_cached("SELECT send_by FROM outbox WHERE id = ?1")
@@ -356,14 +382,18 @@ pub fn snooze_approval_in_tx(
     } else {
         None
     };
+    let effective_deadline = match (send_by, expires_at) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
     let now = tx.now();
     let cfg = PushConfig::default();
     let internal = preset_to_internal(preset);
     let Some(until_ms) = compute_snooze_until(internal, now, tz, &cfg) else {
         return Err("当前时间已过该暂缓档（今晚档在 20:00 后不再提供）".into());
     };
-    if send_by.is_some_and(|by| until_ms >= by) {
-        return Err("该暂缓档晚于草稿截止时间，已拒绝".into());
+    if effective_deadline.is_some_and(|by| until_ms >= by) {
+        return Err("该暂缓档晚于草稿或审批截止时间，已拒绝".into());
     }
     let preset_str = match preset {
         SnoozePresetKind::Tonight => "tonight",
@@ -375,6 +405,16 @@ pub fn snooze_approval_in_tx(
     )
     .map_err(|e| e.to_string())?
     .execute(params![approval_id, until_ms, preset_str])
+    .map_err(|e| e.to_string())?;
+
+    // Settle any previous pending wakeup rows for this approval so re-snoozing never leaks rows.
+    let entity_ref = format!("approval:{approval_id}");
+    tx.prepare_cached(
+        "UPDATE push_queue SET status = 'cancelled', delivered_at = ?2
+         WHERE entity_ref = ?1 AND status IN ('pending', 'delayed', 'buffered_morning')",
+    )
+    .map_err(|e| e.to_string())?
+    .execute(params![entity_ref, now])
     .map_err(|e| e.to_string())?;
 
     // Record scheduled wakeup in `push_queue`.
@@ -393,14 +433,14 @@ pub fn snooze_approval_in_tx(
     .map_err(|e| e.to_string())?
     .execute(params![
         pq_id,
-        format!("approval:{approval_id}"),
+        entity_ref,
         title,
         format!("已暂缓至 {}", preset_label(internal)),
         origin_lane,
         status_q,
         now,
         until_ms,
-        send_by,
+        effective_deadline,
         preset_str,
     ])
     .map_err(|e| e.to_string())?;
@@ -414,6 +454,179 @@ pub fn snooze_approval_in_tx(
     )
     .map_err(|e| e.to_string())?;
     Ok(until_ms)
+}
+
+/// Settles any pending snooze / `push_queue` wakeup rows once an approval has been decided.
+pub fn settle_approval_pushes_in_tx(tx: &WriteTx<'_>, approval_id: &str) -> Result<(), StoreError> {
+    let now = tx.now();
+    let entity_ref = format!("approval:{approval_id}");
+    tx.prepare_cached(
+        "UPDATE push_queue SET status = 'cancelled', delivered_at = ?2
+         WHERE entity_ref = ?1 AND status IN ('pending', 'delayed', 'buffered_morning')",
+    )?
+    .execute(params![entity_ref, now])?;
+    Ok(())
+}
+
+/// Wakes due snoozed approvals, settles due `push_queue` items, and prunes old settled queue rows.
+pub fn drain_due_soul_events_in_tx(tx: &WriteTx<'_>, tz: &TimeZone) -> Result<usize, StoreError> {
+    let now = tx.now();
+    let mut woke = 0usize;
+
+    // 1. Wake pending approvals whose snooze deadline has arrived.
+    let due_approvals: Vec<String> = tx
+        .prepare_cached(
+            "SELECT id FROM approvals
+             WHERE status = 'pending' AND snoozed_until IS NOT NULL AND snoozed_until <= ?1",
+        )?
+        .query_map([now], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for aid in due_approvals {
+        tx.prepare_cached(
+            "UPDATE approvals SET snoozed_until = NULL, snooze_preset = NULL
+             WHERE id = ?1 AND status = 'pending'",
+        )?
+        .execute([&aid])?;
+        let entity_ref = format!("approval:{aid}");
+        tx.prepare_cached(
+            "UPDATE push_queue SET status = 'delivered', delivered_at = ?2
+             WHERE entity_ref = ?1 AND status IN ('pending', 'delayed', 'buffered_morning')",
+        )?
+        .execute(params![entity_ref, now])?;
+        tx.emit(EntityKind::Approval, &aid, ChangeOp::Upsert)?;
+        tx.emit(EntityKind::Waiting, &entity_ref, ChangeOp::Upsert)?;
+        woke += 1;
+    }
+
+    // 2. Drain due non-approval `push_queue` rows through `evaluate_push`.
+    let due_pushes: Vec<(String, String, Option<String>, Option<i64>)> = tx
+        .prepare_cached(
+            "SELECT id, category, entity_ref, send_by FROM push_queue
+             WHERE status IN ('delayed', 'buffered_morning')
+               AND deliver_after IS NOT NULL AND deliver_after <= ?1
+               AND (entity_ref IS NULL OR entity_ref NOT LIKE 'approval:%')
+             ORDER BY deliver_after ASC LIMIT 50",
+        )?
+        .query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let cfg = PushConfig::default();
+    let wl = get_water_level(tx);
+    let presence = read_presence(tx);
+    let mut sent_today = proactive_sent_today(tx, now, tz);
+    for (pq_id, cat_str, entity_ref, send_by) in due_pushes {
+        let category = serde_json::from_value::<PushCategory>(serde_json::Value::String(cat_str))
+            .unwrap_or(PushCategory::Notice);
+        let mut ctx = PushContext::new(now, tz.clone());
+        ctx.send_by_ms = send_by;
+        ctx.water_level = wl;
+        ctx.proactive_sent_today = sent_today;
+        if let Some(pres) = presence.as_ref() {
+            ctx.foreground_last_active_ms = Some(pres.last_active_ms);
+            if let (Some(e), Some(v)) = (entity_ref.as_deref(), pres.viewing_ref.as_deref()) {
+                ctx.viewing_same_item = e == v;
+            }
+        }
+        match evaluate_push(category, &ctx, &cfg) {
+            PushDecision::Deliver {
+                channels,
+                consumes_cap,
+            } => {
+                if consumes_cap {
+                    sent_today = sent_today.saturating_add(1);
+                    let key = push_daily_key(now, tz);
+                    tx.prepare_cached(
+                        "INSERT INTO kv(key, value_json, updated_at) VALUES (?1, ?2, ?3)
+                         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                    )?
+                    .execute(params![key, sent_today.to_string(), now])?;
+                }
+                let channels_json = serde_json::to_string(&channels)?;
+                tx.prepare_cached(
+                    "UPDATE push_queue
+                     SET status = 'delivered', delivered_at = ?2, channels_json = ?3
+                     WHERE id = ?1",
+                )?
+                .execute(params![pq_id, now, channels_json])?;
+                woke += 1;
+            }
+            PushDecision::Delay { until_ms } => {
+                tx.prepare_cached(
+                    "UPDATE push_queue SET status = 'delayed', deliver_after = ?2 WHERE id = ?1",
+                )?
+                .execute(params![pq_id, until_ms])?;
+            }
+            PushDecision::BufferForMorning { at_ms } => {
+                tx.prepare_cached(
+                    "UPDATE push_queue SET status = 'buffered_morning', deliver_after = ?2 WHERE id = ?1",
+                )?
+                .execute(params![pq_id, at_ms])?;
+            }
+            PushDecision::AppCountOnly => {
+                tx.prepare_cached(
+                    "UPDATE push_queue SET status = 'app_count_only', delivered_at = ?2 WHERE id = ?1",
+                )?
+                .execute(params![pq_id, now])?;
+                woke += 1;
+            }
+            PushDecision::Suppress => {
+                tx.prepare_cached(
+                    "UPDATE push_queue SET status = 'suppressed', delivered_at = ?2 WHERE id = ?1",
+                )?
+                .execute(params![pq_id, now])?;
+                woke += 1;
+            }
+            PushDecision::Expired => {
+                tx.prepare_cached(
+                    "UPDATE push_queue SET status = 'expired', delivered_at = ?2 WHERE id = ?1",
+                )?
+                .execute(params![pq_id, now])?;
+                woke += 1;
+            }
+        }
+    }
+
+    // 3. Retain at most 7 days of settled push_queue audit history so the table stays bounded.
+    let retention_cutoff = now.saturating_sub(7 * 24 * 3600 * 1000);
+    tx.prepare_cached(
+        "DELETE FROM push_queue
+         WHERE status IN ('delivered', 'cancelled', 'suppressed', 'expired', 'app_count_only')
+           AND enqueued_at < ?1",
+    )?
+    .execute([retention_cutoff])?;
+
+    Ok(woke)
+}
+
+/// Spawns the lightweight background loop that wakes due snoozed approvals and drains `push_queue`
+/// every 30 seconds using the hot-reloaded hub timezone.
+pub fn spawn_soul_wake_loop(
+    store: Store,
+    rt_rx: tokio::sync::watch::Receiver<crate::boot::runtime_settings::RuntimeSettings>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = tick.tick() => {
+                    let tz_name = rt_rx.borrow().tz_name();
+                    let tz = resolve_timezone(Some(&tz_name));
+                    if let Err(e) = store
+                        .write(move |tx| drain_due_soul_events_in_tx(tx, &tz))
+                        .await
+                    {
+                        tracing::warn!(error = %e, "soul wake loop tick failed");
+                    }
+                }
+            }
+        }
+    })
 }
 
 // ---- Outbox Style Learning (`learned_items` + `dismissals`) ----
@@ -498,6 +711,53 @@ fn parse_domain(s: &str) -> LearningDomain {
     }
 }
 
+/// Derives the learning domain (`Work` vs `Personal`) for an outbox item using the canonical
+/// `venue_for_lane` rule, failing closed to `Personal` when a lane cannot be resolved so personal
+/// messages can never leak into work draft context.
+pub fn learning_domain_for_outbox(
+    conn: &Connection,
+    outbox_id: &str,
+    origin_lane: &str,
+) -> LearningDomain {
+    use ut_protocol::api::policy::{Venue, venue_for_lane};
+    use ut_protocol::api::types::{Domain, LaneId, ProjectId};
+    use ut_protocol::api::views::ThreadKind;
+
+    let outbox_project: Option<String> = conn
+        .prepare_cached("SELECT project_id FROM outbox WHERE id = ?1")
+        .ok()
+        .and_then(|mut st| st.query_row([outbox_id], |r| r.get(0)).ok())
+        .flatten();
+    if outbox_project.is_some() {
+        return LearningDomain::Work;
+    }
+    let lane_row: Option<(String, String, Option<String>)> = conn
+        .prepare_cached("SELECT kind, domain, project_id FROM lanes WHERE id = ?1")
+        .ok()
+        .and_then(|mut st| {
+            st.query_row([origin_lane], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .ok()
+        });
+    let Some((kind_s, domain_s, lane_project)) = lane_row else {
+        return LearningDomain::Personal;
+    };
+    let Some(kind) = serde_json::from_value::<ThreadKind>(serde_json::Value::String(kind_s)).ok()
+    else {
+        return LearningDomain::Personal;
+    };
+    let Some(domain) = serde_json::from_value::<Domain>(serde_json::Value::String(domain_s)).ok()
+    else {
+        return LearningDomain::Personal;
+    };
+    let proj = lane_project.map(ProjectId);
+    let venue = venue_for_lane(&LaneId(origin_lane.to_owned()), kind, domain, proj.as_ref());
+    if venue == Venue::Workbench {
+        LearningDomain::Work
+    } else {
+        LearningDomain::Personal
+    }
+}
+
 fn domain_view(d: LearningDomain) -> LearningDomainView {
     match d {
         LearningDomain::Work => LearningDomainView::Work,
@@ -527,7 +787,12 @@ pub fn record_outbox_learning_in_tx(
     let mut stored = 0usize;
     for item in candidates {
         if !matches!(
-            matcher.check(DismissalKind::LearnedItem, &item.content, false, &dismissals),
+            matcher.check(
+                DismissalKind::LearnedItem,
+                dismissal_probe_text(&item.content),
+                false,
+                &dismissals,
+            ),
             DismissalVerdict::Allow
         ) {
             continue;
@@ -553,6 +818,22 @@ pub fn record_outbox_learning_in_tx(
         ])?;
         if changed > 0 {
             stored += 1;
+            // Cap active few-shot examples per (domain, recipient_key) so the table stays bounded.
+            if item.kind == LearnedKind::FewShotExample {
+                tx.prepare_cached(
+                    "DELETE FROM learned_items
+                     WHERE id IN (
+                       SELECT id FROM learned_items
+                       WHERE kind = 'few_shot_example'
+                         AND status = 'active'
+                         AND domain = ?1
+                         AND COALESCE(recipient_key, '') = COALESCE(?2, '')
+                       ORDER BY created_at DESC
+                       LIMIT -1 OFFSET 50
+                     )",
+                )?
+                .execute(params![domain_str(item.domain), item.recipient_key])?;
+            }
         }
     }
     Ok(stored)
@@ -769,17 +1050,27 @@ pub async fn run_and_persist_dream_batch(
     Ok(diff)
 }
 
-/// Latest non-rolled-back `DreamDiff` (for owner per-turn anchor notice and morning briefing).
-pub fn latest_active_dream_diff(conn: &Connection) -> Option<DreamDiff> {
-    let raw: String = conn
+/// Maximum age for a `dream_runs` entry to be surfaced as "昨晚" ("last night") in briefings and
+/// owner anchors (36 hours).
+const RECENT_DREAM_WINDOW_MS: i64 = 36 * 3600 * 1000;
+
+/// Latest `DreamDiff` if the single most recent run is NOT rolled back and occurred within 36 hours.
+/// Rolling back the latest run clears the "昨晚" notice rather than falling back to older runs.
+pub fn latest_active_dream_diff(conn: &Connection, now_ms: i64) -> Option<DreamDiff> {
+    let (raw, ts_ms, rolled_back_at): (String, i64, Option<i64>) = conn
         .prepare_cached(
-            "SELECT diff_json FROM dream_runs
-             WHERE rolled_back_at IS NULL
+            "SELECT diff_json, ts_ms, rolled_back_at FROM dream_runs
              ORDER BY ts_ms DESC LIMIT 1",
         )
         .ok()?
-        .query_row([], |r| r.get(0))
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .ok()?;
+    if rolled_back_at.is_some() {
+        return None;
+    }
+    if now_ms.saturating_sub(ts_ms) > RECENT_DREAM_WINDOW_MS {
+        return None;
+    }
     serde_json::from_str(&raw).ok()
 }
 
@@ -800,42 +1091,75 @@ pub fn list_dream_runs(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<
     Ok(out)
 }
 
-/// Rolls back a persisted `dream_runs` entry if none of its files were edited by the owner since.
+#[derive(Debug, thiserror::Error)]
+pub enum DreamRollbackError {
+    #[error("找不到记忆沉淀记录 `{0}`")]
+    NotFound(String),
+    #[error("记忆沉淀 `{0}` 已回滚过")]
+    AlreadyRolledBack(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error("{0}")]
+    Io(String),
+}
+
+/// Rolls back a persisted `dream_runs` entry atomically:
+/// 1. Claims the row first (`UPDATE ... WHERE rolled_back_at IS NULL`) so concurrent rollbacks
+///    cannot race.
+/// 2. Restores files via [`rollback_dream_diff`] (idempotent if already equal to `before_content`,
+///    refuses with [`DreamRollbackError::Conflict`] if the owner edited any file since).
+/// 3. Releases the claim (`rolled_back_at = NULL`) if file restore fails.
 pub async fn rollback_dream_run(
     store: &Store,
     repo: &MemoryRepo,
     run_id: &str,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, DreamRollbackError> {
     let rid = run_id.to_owned();
-    let row: Option<(String, Option<i64>)> = store
-        .read(move |c| {
-            c.prepare_cached("SELECT diff_json, rolled_back_at FROM dream_runs WHERE id = ?1")?
+    let claimed: Result<String, DreamRollbackError> = store
+        .write(move |tx| -> Result<Result<String, DreamRollbackError>, StoreError> {
+            let row: Option<(String, Option<i64>)> = tx
+                .prepare_cached("SELECT diff_json, rolled_back_at FROM dream_runs WHERE id = ?1")?
                 .query_row([&rid], |r| Ok((r.get(0)?, r.get(1)?)))
-                .optional()
-                .map_err(StoreError::from)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    let Some((raw, rolled_back_at)) = row else {
-        return Err(format!("找不到记忆沉淀记录 `{run_id}`"));
-    };
-    if rolled_back_at.is_some() {
-        return Err(format!("记忆沉淀 `{run_id}` 已回滚过"));
-    }
-    let diff: DreamDiff = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-    let commits = rollback_dream_diff(repo, &diff)
-        .await
-        .map_err(|e| e.to_string())?;
-    let rid = run_id.to_owned();
-    store
-        .write(move |tx| -> Result<(), StoreError> {
-            tx.prepare_cached("UPDATE dream_runs SET rolled_back_at = ?2 WHERE id = ?1")?
+                .optional()?;
+            let Some((raw, rolled_back_at)) = row else {
+                return Ok(Err(DreamRollbackError::NotFound(rid)));
+            };
+            if rolled_back_at.is_some() {
+                return Ok(Err(DreamRollbackError::AlreadyRolledBack(rid)));
+            }
+            let updated = tx
+                .prepare_cached(
+                    "UPDATE dream_runs SET rolled_back_at = ?2 WHERE id = ?1 AND rolled_back_at IS NULL",
+                )?
                 .execute(params![rid, tx.now()])?;
-            Ok(())
+            if updated == 0 {
+                return Ok(Err(DreamRollbackError::AlreadyRolledBack(rid)));
+            }
+            Ok(Ok(raw))
         })
         .await
-        .map_err(|e| e.to_string())?;
-    Ok(commits)
+        .map_err(|e| DreamRollbackError::Io(e.to_string()))?;
+    let raw = claimed?;
+    let diff: DreamDiff =
+        serde_json::from_str(&raw).map_err(|e| DreamRollbackError::Io(e.to_string()))?;
+    match rollback_dream_diff(repo, &diff).await {
+        Ok(commits) => Ok(commits),
+        Err(err) => {
+            // Release claim so a transient I/O error or conflict doesn't leave the row stuck.
+            let rid = run_id.to_owned();
+            let _ = store
+                .write(move |tx| -> Result<(), StoreError> {
+                    tx.prepare_cached("UPDATE dream_runs SET rolled_back_at = NULL WHERE id = ?1")?
+                        .execute([&rid])?;
+                    Ok(())
+                })
+                .await;
+            match err {
+                DreamError::Conflict { .. } => Err(DreamRollbackError::Conflict(err.to_string())),
+                other => Err(DreamRollbackError::Io(other.to_string())),
+            }
+        }
+    }
 }
 
 /// Owner-initiated explicit memory forget (no 20% cap, undated allowed, archived to `.archive/`
@@ -855,13 +1179,7 @@ pub async fn owner_forget_line(
         .ok()
         .map(|ts| ts.to_zoned_datetime(tz.clone()).date().to_string())
         .unwrap_or_else(|| "1970-01-01".to_owned());
-    let archive_path = if let Some(rest) = path.strip_prefix("self/") {
-        let slug = rest.trim_end_matches(".md").replace('/', "-");
-        format!("self/.archive/{date}/{slug}.md")
-    } else {
-        let slug = path.trim_end_matches(".md").replace('/', "-");
-        format!(".archive/{date}/{slug}.md")
-    };
+    let archive_path = archive_path_for(path, &date);
     Ok((diff.path, archive_path))
 }
 

@@ -553,6 +553,15 @@ impl Api {
             .clone()
     }
 
+    /// Resolves the live hub timezone (`UT_TZ` > hot-reloaded `hub.yaml tz` > `opts.active_tz` > system).
+    pub(crate) fn timezone(&self) -> jiff::tz::TimeZone {
+        let configured = self
+            .attached_runtime_settings()
+            .map(|rt| rt.current().tz_name())
+            .or_else(|| self.inner.opts.active_tz.clone());
+        crate::soul::resolve_timezone(configured.as_deref())
+    }
+
     pub(crate) fn runtime_settings_handle(
         &self,
     ) -> Option<Arc<crate::boot::runtime_settings::RuntimeSettingsHandle>> {

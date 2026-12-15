@@ -132,6 +132,7 @@ impl FeishuIn {
                 owner_open_id: settings.owner_feishu.clone(),
                 owner_dm_chat: f.owner_dm_chat.clone(),
                 main_lane: MAIN_LANE.to_owned(),
+                tz: settings.hub.tz.clone(),
             },
         ));
         let mut backfiller = Backfiller::new(

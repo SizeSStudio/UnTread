@@ -471,6 +471,11 @@ impl Boot {
             rt_handle.subscribe(),
             shutdown_tx.subscribe(),
         ));
+        tasks.push(crate::soul::spawn_soul_wake_loop(
+            deps.store.clone(),
+            rt_handle.subscribe(),
+            shutdown_tx.subscribe(),
+        ));
         if sources_on {
             tracing::info!("external sources on (sources.yaml, hot-reload)");
         }
