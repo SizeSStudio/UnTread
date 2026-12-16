@@ -127,11 +127,11 @@ agent-home/            # = llm-wiki 的 wiki 层（§读1.5）
   - 工作台、管理群及所有定时、审批、任务、系统触发的 run（`access = summary`）→ 强制 `scope = work_only`（硬拦截 `private_self`、私聊与个人域）。
   - 他人会话或未知来源（`access = none`）→ 在主进程直接拒绝，不向节点发任何请求。
 - **防洗记忆**：节点返回结果统一包裹在 `<kb_context ... untrusted="external_corpus">` 中，绝不视作 `src=owner@`；聊天记录、私聊与邮件在 `kb/` 侧亦不自动生成主线 `claims` 或 `views`，且 `private_self` 原件绝不写入明文 Git 视图。
-- **原生 KB 本体层（v0.30，`ut-kb::ontology`，schema v3）**：
-  - 在 5 原语之上补齐主体间关系层：`relations` 扩展 `confidence`（`observed | inferred | confirmed`）、`evidence_artifact`、`evidence_version`（写入触发器一次绑定源版本）、`evidence_quote`、`meta_json`、`first_seen`、`last_seen`。旧库导入同时合并 `graph_edges` 与 `doc_relations`，不再丢弃组织/项目/仓库/协作者边。
-  - **六类主体 × 八类语义边**：围绕组织（`org`）、计划与工作流（`program / workstream / project`）、干系人（`person`）、交付与合同锚点（`deliverable`）、事件/场所、风险与张力（`tension`）建立 `belongs_to`、`participates_in / role_in`、`interacts_with`、`owns_workstream`、`blocks / depends_on`、`conflicts_with`、`client_of / partner_of`、`mitigates` 等有向边；不抽细碎句级三元组。
-  - **双轨真相与防串台**：确定性骨架（邮件发件人/收件人/抄送、企业邮箱域名归属组织、群聊活跃发言人、文档与仓库协作者）由代码零模型物化为 `observed`，并由 `ut-hub` 后台 KB 同步按指纹变更自动刷新（无变更时仅只读校验，不拿写锁）；命名/语义推断标 `inferred`；人工在 `human_overrides` 对 `rel:<src>|<rel>|<dst>` 标 `confirm` 升为 `confirmed`，标 `noise` 隐藏。泛技术词（如 `FMS`、`Scheduler`、`API`）禁止作为客户/项目路由别名（`ut kb ontology` 输出审计告警）；`private_self`、`study:personal` 与私聊永不进入工作本体图。
-  - **检索与 MCP 工具**：原生 `ut-hub` MCP 新增只读 `kb_entity`（单主体全貌卡片：入/出边、关联文档、主张与事件）、`kb_graph`（1–2 跳子图与不经 `ent:person:owner` 中转的最短路径，路径可信度取最弱一跳）与 `kb_people`（带所属组织、参与项目与高频协作人的人物目录）；CLI 提供 `ut kb ontology --build | --entity | --people`。
+- **原生 KB 本体层（v0.30，`ut-kb::ontology` + `ut-kb::ontology_l3`，schema v4）**：
+  - 在 5 原语之上补齐主体间关系层：`relations` 扩展 `confidence`（`observed | inferred | confirmed`）、`evidence_artifact`、`evidence_version`（写入触发器一次绑定源版本）、`evidence_quote`、`meta_json`、`first_seen`、`last_seen`；新增 `ontology_l3_runs`（按内容指纹记录 L3 语义提炼断点，支持全量回填与增量刷新）与 `entity_merges`（跨源同人/同组织归并审计与自动重定向）。旧库导入及 `--backfill-legacy` 同时合并 `graph_edges` 与 `doc_relations`，不再丢弃组织/项目/仓库/协作者边。
+  - **六类主体 × 完整语义边**：围绕组织（`org`）、计划与工作流（`program / project / workstream`）、干系人（`person`）、交付与合同锚点（`deliverable`）、事件/场所（`event`）、风险与张力（`tension`）建立 `belongs_to`、`owns_workstream`、`role_in`、`participates_in`、`interacts_with`、`client_of / partner_of / competes_with`、`delivers`、`blocks / depends_on`、`conflicts_with`、`mitigates`、`affects` 等有向边；不抽细碎句级三元组。
+  - **双轨真相与防幻觉/防串台**：L2 确定性骨架（邮件头/企业域名、群聊活跃发言人、飞书文档/Wiki 负责人与编辑者、Git PR/Issue 作者与审阅人、项目事件干系人、仓库归属）由代码零模型物化为 `observed` 并由 `ut-hub` 后台同步自动刷新；L3 语义提炼通过 `NodeHub::one_shot`（或 `ut kb ontology --export-packs / --apply-l3`）以高内聚 Context Pack 增量运行，所有 L3 实体/边/归并提案均过 Rust 原文引文核验门禁，未落地原文的提案直接拒收，通过者标 `inferred` 且绝不降级 `observed`/`confirmed` 或突破 `human_overrides` `noise`；泛技术词（如 `FMS`、`Scheduler`、`API`）可用 `--clean-aliases` 清理并禁止写入；`private_self`、`study:*`、`feishu_dm` 与重复代码 worktree 克隆永不进入工作本体图。
+  - **检索与 MCP 工具**：原生 `ut-hub` MCP 新增只读 `kb_entity`（单主体全貌卡片：入/出边、关联文档、主张与事件，支持经 `entity_merges` 自动重定向）、`kb_graph`（1–2 跳子图与不经 `ent:person:owner` 中转的最短路径，路径可信度取最弱一跳）与 `kb_people`（带所属组织、参与项目与高频协作人的人物目录）；CLI 提供 `ut kb ontology --build | --backfill-legacy | --clean-aliases | --export-packs | --apply-l3 | --stats | --entity | --people`。
 
 ## 读2 信息源、分拣与事件账本
 

@@ -82,6 +82,167 @@ fn kb_ontology(args: &[String]) -> ExitCode {
         return fail_code("ut kb ontology: pass --kb-db or set UT_HOME / --home".into());
     };
     let as_json = has_flag(args, "--json");
+    if let Some(legacy_path) = flag_value(args, "--backfill-legacy") {
+        let store = match ut_kb::Store::open(&kb_db) {
+            Ok(s) => s,
+            Err(e) => {
+                return fail_code(format!("ut kb ontology: opening {}: {e}", kb_db.display()));
+            }
+        };
+        let report = match ut_kb::backfill_legacy_graph_edges(&legacy_path, &store) {
+            Ok(r) => r,
+            Err(e) => return fail_code(format!("ut kb ontology: backfill failed: {e}")),
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+        );
+        return ExitCode::SUCCESS;
+    }
+    if has_flag(args, "--clean-aliases") {
+        let store = match ut_kb::Store::open(&kb_db) {
+            Ok(s) => s,
+            Err(e) => {
+                return fail_code(format!("ut kb ontology: opening {}: {e}", kb_db.display()));
+            }
+        };
+        let cleaned = match ut_kb::clean_generic_aliases(&store) {
+            Ok(c) => c,
+            Err(e) => return fail_code(format!("ut kb ontology: clean-aliases failed: {e}")),
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&cleaned).unwrap_or_else(|_| "[]".into())
+        );
+        return ExitCode::SUCCESS;
+    }
+    if let Some(out_dir) = flag_value(args, "--export-packs") {
+        let pool = match ut_kb::ReadPool::open(&kb_db) {
+            Ok(p) => p,
+            Err(e) => {
+                return fail_code(format!("ut kb ontology: opening {}: {e}", kb_db.display()));
+            }
+        };
+        let mut opts = ut_kb::PackBuildOptions {
+            project_filter: flag_value(args, "--project")
+                .map(|p| p.to_string_lossy().into_owned()),
+            force: has_flag(args, "--force"),
+            ..Default::default()
+        };
+        if let Some(max_c) = flag_value(args, "--max-chars")
+            .and_then(|p| p.to_string_lossy().parse::<usize>().ok())
+        {
+            opts.max_chars_per_pack = max_c;
+        }
+        let packs = match ut_kb::build_l3_packs(&pool, &opts) {
+            Ok(p) => p,
+            Err(e) => return fail_code(format!("ut kb ontology: export-packs failed: {e}")),
+        };
+        if let Err(e) = std::fs::create_dir_all(&out_dir) {
+            return fail_code(format!("ut kb ontology: mkdir {}: {e}", out_dir.display()));
+        }
+        let mut manifest = Vec::new();
+        for (idx, pack) in packs.iter().enumerate() {
+            let file_name = format!("pack-{:04}.json", idx + 1);
+            let file_path = out_dir.join(&file_name);
+            let body = serde_json::to_string_pretty(pack).unwrap_or_else(|_| "{}".into());
+            if let Err(e) = std::fs::write(&file_path, body) {
+                return fail_code(format!(
+                    "ut kb ontology: write {}: {e}",
+                    file_path.display()
+                ));
+            }
+            manifest.push(serde_json::json!({
+                "file": file_name,
+                "pack_key": pack.pack_key,
+                "label": pack.label,
+                "domain": pack.domain,
+                "content_fp": pack.content_fp,
+                "artifacts": pack.artifacts.len(),
+                "prompt_chars": pack.prompt.chars().count(),
+            }));
+        }
+        let manifest_path = out_dir.join("manifest.json");
+        let _ = std::fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&manifest).unwrap_or_else(|_| "[]".into()),
+        );
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "packs_exported": packs.len(),
+                "out_dir": out_dir.display().to_string(),
+                "manifest": manifest_path.display().to_string(),
+            }))
+            .unwrap_or_else(|_| "{}".into())
+        );
+        return ExitCode::SUCCESS;
+    }
+    if let Some(apply_path) = flag_value(args, "--apply-l3") {
+        let store = match ut_kb::Store::open(&kb_db) {
+            Ok(s) => s,
+            Err(e) => {
+                return fail_code(format!("ut kb ontology: opening {}: {e}", kb_db.display()));
+            }
+        };
+        let mut files = Vec::new();
+        if apply_path.is_dir() {
+            let Ok(rd) = std::fs::read_dir(&apply_path) else {
+                return fail_code(format!(
+                    "ut kb ontology: reading dir {}",
+                    apply_path.display()
+                ));
+            };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("json")
+                    && p.file_name().and_then(|n| n.to_str()) != Some("manifest.json")
+                {
+                    files.push(p);
+                }
+            }
+            files.sort();
+        } else {
+            files.push(apply_path);
+        }
+        let mut reports = Vec::new();
+        for f in files {
+            let raw = match std::fs::read_to_string(&f) {
+                Ok(s) => s,
+                Err(e) => return fail_code(format!("ut kb ontology: read {}: {e}", f.display())),
+            };
+            let payload = match ut_kb::parse_l3_json(&raw) {
+                Ok(p) => p,
+                Err(e) => return fail_code(format!("ut kb ontology: parse {}: {e}", f.display())),
+            };
+            match ut_kb::apply_l3_extraction(&store, &payload) {
+                Ok(r) => reports.push(r),
+                Err(e) => return fail_code(format!("ut kb ontology: apply {}: {e}", f.display())),
+            }
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&reports).unwrap_or_else(|_| "[]".into())
+        );
+        return ExitCode::SUCCESS;
+    }
+    if has_flag(args, "--stats") {
+        let pool = match ut_kb::ReadPool::open(&kb_db) {
+            Ok(p) => p,
+            Err(e) => {
+                return fail_code(format!("ut kb ontology: opening {}: {e}", kb_db.display()));
+            }
+        };
+        let stats = match ut_kb::ontology_stats(&pool) {
+            Ok(s) => s,
+            Err(e) => return fail_code(format!("ut kb ontology: stats failed: {e}")),
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&stats).unwrap_or_else(|_| "{}".into())
+        );
+        return ExitCode::SUCCESS;
+    }
     if has_flag(args, "--build") {
         let store = match ut_kb::Store::open(&kb_db) {
             Ok(s) => s,

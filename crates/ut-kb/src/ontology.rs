@@ -13,9 +13,10 @@ use crate::curation::noise_sql;
 use crate::model::{AccessScope, Entity, RelationConfidence};
 use crate::search::{artifact_filter, claims, event_filter, version_sql};
 use crate::store::{ReadPool, Store, StoreError};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::Path;
 
 const MAX_PARTICIPANTS_PER_ITEM: usize = 12;
 
@@ -230,13 +231,22 @@ pub struct PersonSummary {
     pub doc_count: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LegacyBackfillReport {
+    pub scanned_edges: u64,
+    pub imported_edges: u64,
+    pub skipped_missing_entity: u64,
+    pub skipped_private: u64,
+    pub by_rel: BTreeMap<String, u64>,
+}
+
 /// Inserts or updates a single ontology edge while preserving earliest `first_seen` and
 /// promoting `weight` / `confidence` monotonically unless downgraded explicitly.
 pub fn upsert_relation(store: &Store, input: &RelationInput) -> Result<(), StoreError> {
     store.transaction(|tx| upsert_relation_tx(tx, input))
 }
 
-fn upsert_relation_tx(
+pub(crate) fn upsert_relation_tx(
     tx: &rusqlite::Transaction<'_>,
     input: &RelationInput,
 ) -> Result<(), StoreError> {
@@ -311,7 +321,7 @@ pub fn materialize_skeleton(store: &Store) -> Result<OntologyReport, StoreError>
                AND a.sensitivity != 'private_self'
                AND a.domain NOT IN ('study:personal', 'self')
                AND a.domain NOT LIKE 'personal:%'
-               AND a.kind IN ('feishu_mail', 'feishu_chat')
+               AND a.kind IN ('feishu_mail', 'feishu_chat', 'feishu_doc', 'feishu_wiki', 'git_pr', 'git_issue', 'git_activity', 'project_event')
                AND NOT EXISTS(
                  SELECT 1 FROM human_overrides h
                  WHERE h.target_key IN ('doc:'||a.id,'artifact:'||a.id,a.id)
@@ -475,6 +485,64 @@ pub fn materialize_skeleton(store: &Store) -> Result<OntologyReport, StoreError>
                         );
                     }
                 }
+            } else if matches!(
+                kind.as_str(),
+                "feishu_doc" | "feishu_wiki" | "git_pr" | "git_issue" | "git_activity" | "project_event"
+            ) {
+                let people = parse_structured_doc_people(&text, &kind);
+                let mut participant_ids = Vec::new();
+                for (raw_name, role_name, role_weight) in
+                    people.into_iter().take(MAX_PARTICIPANTS_PER_ITEM)
+                {
+                    let Some(pid) = resolve_or_create_person(
+                        tx,
+                        &mut people_index,
+                        &raw_name,
+                        &domain,
+                        &ts,
+                        &mut report,
+                    )?
+                    else {
+                        continue;
+                    };
+                    if let Some(eid) = &target_entity {
+                        upsert_relation_tx(
+                            tx,
+                            &RelationInput {
+                                src: pid.clone(),
+                                dst: eid.clone(),
+                                rel: "participates_in".into(),
+                                weight: role_weight,
+                                confidence: RelationConfidence::Observed,
+                                evidence_artifact: Some(aid.clone()),
+                                evidence_quote: format!("{role_name} · {title}"),
+                                meta_json: serde_json::json!({
+                                    "role": role_name,
+                                    "via": kind,
+                                })
+                                .to_string(),
+                                observed_at: ts.clone(),
+                            },
+                        )?;
+                        report.participates_in_edges += 1;
+                    }
+                    if !participant_ids.contains(&pid) {
+                        participant_ids.push(pid);
+                    }
+                }
+                for i in 0..participant_ids.len() {
+                    for j in (i + 1)..participant_ids.len() {
+                        accumulate_interaction(
+                            &mut interacts_acc,
+                            &participant_ids[i],
+                            &participant_ids[j],
+                            0.4,
+                            &aid,
+                            &title,
+                            &ts,
+                        );
+                    }
+                }
             }
         }
 
@@ -593,6 +661,48 @@ pub fn materialize_skeleton(store: &Store) -> Result<OntologyReport, StoreError>
             report.participates_in_edges += 1;
         }
 
+        // Promote artifact -> repo `links_repo` onto project/org -> repo `owns_repo`.
+        let mut links_repo_stmt = tx.prepare(
+            "SELECT DISTINCT a.entity_id, r.dst, a.id, a.title, a.mtime
+             FROM relations r
+             JOIN artifacts a ON a.id = r.src
+             JOIN entities src_e ON src_e.id = a.entity_id AND src_e.kind IN ('project','org','program','workstream')
+             JOIN entities dst_e ON dst_e.id = r.dst AND dst_e.kind = 'repo'
+             WHERE r.rel = 'links_repo'
+               AND a.lifecycle = 'canonical'
+               AND a.sensitivity != 'private_self'
+               AND a.domain NOT IN ('study:personal', 'self')
+               AND a.domain NOT LIKE 'personal:%'",
+        )?;
+        let linked_repos = links_repo_stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(links_repo_stmt);
+        for (src_eid, repo_id, aid, title, mtime) in linked_repos {
+            upsert_relation_tx(
+                tx,
+                &RelationInput {
+                    src: src_eid,
+                    dst: repo_id,
+                    rel: "owns_repo".into(),
+                    weight: 0.75,
+                    confidence: RelationConfidence::Observed,
+                    evidence_artifact: Some(aid),
+                    evidence_quote: title,
+                    meta_json: serde_json::json!({"via": "links_repo"}).to_string(),
+                    observed_at: format_mtime_date(mtime),
+                },
+            )?;
+        }
+
         // 4. Infer org/program -> workstream links from `<org_slug>-<substream>` naming pattern.
         let mut org_rows = tx
             .prepare("SELECT id, domain FROM entities WHERE kind IN ('org','program')")?
@@ -657,6 +767,376 @@ pub fn materialize_skeleton(store: &Store) -> Result<OntologyReport, StoreError>
         report.alias_warnings = detect_generic_aliases_conn(tx)?;
         Ok(report)
     })
+}
+
+/// Backfills entity-level relations (`owns_project`, `collaborates_on`, `owns_repo`, etc.)
+/// from a frozen legacy TypeScript `kb.sqlite` database opened strictly read-only.
+pub fn backfill_legacy_graph_edges(
+    legacy_path: &Path,
+    store: &Store,
+) -> Result<LegacyBackfillReport, StoreError> {
+    if !legacy_path.exists() {
+        return Err(StoreError::Missing(legacy_path.to_path_buf()));
+    }
+    let legacy = Connection::open_with_flags(
+        legacy_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    legacy.execute_batch("PRAGMA query_only = ON;")?;
+    let has_table: bool = legacy.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='graph_edges')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_table {
+        return Ok(LegacyBackfillReport::default());
+    }
+
+    let mut stmt = legacy.prepare(
+        "SELECT src, dst, rel, weight FROM graph_edges
+         WHERE rel IN (
+           'owns_project','collaborates_on','owns_repo','belongs_to','participates_in',
+           'role_in','client_of','partner_of','competes_with','delivers','blocks',
+           'depends_on','conflicts_with','mitigates','interacts_with','owns_workstream'
+         )",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, f64>(3).unwrap_or(1.0),
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    drop(legacy);
+
+    store.transaction(|tx| {
+        let mut report = LegacyBackfillReport::default();
+        let mut domains: HashMap<String, String> = HashMap::new();
+        {
+            let mut e_stmt = tx.prepare("SELECT id, domain FROM entities")?;
+            let iter = e_stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for item in iter {
+                let (id, dom) = item?;
+                domains.insert(id, dom);
+            }
+        }
+        let merges = load_entity_merges_map(tx)?;
+
+        for (raw_src, raw_dst, rel, weight) in rows {
+            report.scanned_edges += 1;
+            let src = follow_merge_map(&merges, &raw_src);
+            let dst = follow_merge_map(&merges, &raw_dst);
+            if src == dst {
+                continue;
+            }
+            let (Some(src_dom), Some(dst_dom)) = (domains.get(src), domains.get(dst)) else {
+                report.skipped_missing_entity += 1;
+                continue;
+            };
+            if is_private_domain(src_dom) || is_private_domain(dst_dom) {
+                report.skipped_private += 1;
+                continue;
+            }
+            upsert_relation_tx(
+                tx,
+                &RelationInput {
+                    src: src.to_owned(),
+                    dst: dst.to_owned(),
+                    rel: rel.clone(),
+                    weight: weight.max(0.5),
+                    confidence: RelationConfidence::Observed,
+                    evidence_artifact: None,
+                    evidence_quote: format!("backfilled from legacy graph_edges ({rel})"),
+                    meta_json: serde_json::json!({"source": "legacy_graph_edges"}).to_string(),
+                    observed_at: String::new(),
+                },
+            )?;
+            report.imported_edges += 1;
+            *report.by_rel.entry(rel).or_insert(0) += 1;
+        }
+        Ok(report)
+    })
+}
+
+/// Removes generic technical aliases (e.g. `FMS`, `Scheduler`, `API`) from `org`/`project`
+/// entities so they stop causing cross-project routing pollution.
+pub fn clean_generic_aliases(store: &Store) -> Result<Vec<AliasWarning>, StoreError> {
+    store.transaction(|tx| {
+        let warnings = detect_generic_aliases_conn(tx)?;
+        if warnings.is_empty() {
+            return Ok(warnings);
+        }
+        let mut by_entity: HashMap<String, HashSet<String>> = HashMap::new();
+        for w in &warnings {
+            by_entity
+                .entry(w.entity_id.clone())
+                .or_default()
+                .insert(w.generic_alias.trim().to_ascii_lowercase());
+        }
+        for (eid, bad) in by_entity {
+            let Some(raw_json): Option<String> = tx
+                .query_row(
+                    "SELECT aliases_json FROM entities WHERE id=?1",
+                    [&eid],
+                    |r| r.get(0),
+                )
+                .optional()?
+            else {
+                continue;
+            };
+            let aliases: Vec<String> = serde_json::from_str(&raw_json).unwrap_or_default();
+            let cleaned: Vec<String> = aliases
+                .into_iter()
+                .filter(|a| !bad.contains(&a.trim().to_ascii_lowercase()))
+                .collect();
+            let cleaned_json = serde_json::to_string(&cleaned).unwrap_or_else(|_| "[]".into());
+            tx.execute(
+                "UPDATE entities SET aliases_json=?1 WHERE id=?2",
+                params![cleaned_json, eid],
+            )?;
+        }
+        Ok(warnings)
+    })
+}
+
+/// Merges `alias_id` into `canonical_id`, rewriting relations and artifact/event/claim
+/// foreign references and recording an audit row in `entity_merges`.
+pub fn merge_entity(
+    store: &Store,
+    alias_id: &str,
+    canonical_id: &str,
+    reason: &str,
+    confidence: RelationConfidence,
+    evidence_artifact: Option<&str>,
+) -> Result<bool, StoreError> {
+    store.transaction(|tx| {
+        merge_entity_tx(
+            tx,
+            alias_id,
+            canonical_id,
+            reason,
+            confidence,
+            evidence_artifact,
+            "",
+        )
+    })
+}
+
+pub(crate) fn merge_entity_tx(
+    tx: &rusqlite::Transaction<'_>,
+    alias_id: &str,
+    canonical_id: &str,
+    reason: &str,
+    confidence: RelationConfidence,
+    evidence_artifact: Option<&str>,
+    updated_at: &str,
+) -> Result<bool, StoreError> {
+    let alias_id = alias_id.trim();
+    let canonical_id = canonical_id.trim();
+    if alias_id.is_empty()
+        || canonical_id.is_empty()
+        || alias_id == canonical_id
+        || alias_id == "ent:person:owner"
+    {
+        return Ok(false);
+    }
+
+    let merges = load_entity_merges_map(tx)?;
+    let resolved_canonical = follow_merge_map(&merges, canonical_id).to_owned();
+    if resolved_canonical == alias_id {
+        return Ok(false);
+    }
+
+    let Some(alias_ent) = tx
+        .query_row(
+            "SELECT id,kind,domain,name,summary,aliases_json FROM entities WHERE id=?1",
+            [alias_id],
+            row_to_entity,
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    let Some(canon_ent) = tx
+        .query_row(
+            "SELECT id,kind,domain,name,summary,aliases_json FROM entities WHERE id=?1",
+            [&resolved_canonical],
+            row_to_entity,
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
+
+    if !compatible_merge_kinds(&alias_ent.kind, &canon_ent.kind) {
+        return Ok(false);
+    }
+    if is_private_domain(&alias_ent.domain) != is_private_domain(&canon_ent.domain) {
+        return Ok(false);
+    }
+
+    // 1. Fold alias name + aliases into canonical entity's aliases_json.
+    let mut merged_aliases: Vec<String> = canon_ent.aliases.clone();
+    let mut seen: HashSet<String> = merged_aliases
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    seen.insert(canon_ent.name.trim().to_ascii_lowercase());
+    for candidate in std::iter::once(alias_ent.name.clone()).chain(alias_ent.aliases) {
+        let trimmed = candidate.trim();
+        let norm = trimmed.to_ascii_lowercase();
+        if !trimmed.is_empty()
+            && !GENERIC_ALIAS_TERMS.contains(&norm.as_str())
+            && seen.insert(norm)
+        {
+            merged_aliases.push(trimmed.to_owned());
+        }
+    }
+    let merged_aliases_json =
+        serde_json::to_string(&merged_aliases).unwrap_or_else(|_| "[]".into());
+    let summary = if canon_ent.summary.trim().is_empty() {
+        alias_ent.summary.clone()
+    } else {
+        canon_ent.summary.clone()
+    };
+    tx.execute(
+        "UPDATE entities SET aliases_json=?1, summary=?2 WHERE id=?3",
+        params![merged_aliases_json, summary, resolved_canonical],
+    )?;
+
+    // 2. Rewrite outgoing and incoming relations safely via upsert (avoiding PK conflicts).
+    let mut rel_stmt = tx.prepare(
+        "SELECT src, dst, rel, weight, confidence, evidence_artifact, evidence_quote, meta_json, last_seen
+         FROM relations WHERE src=?1 OR dst=?1",
+    )?;
+    let rels = rel_stmt
+        .query_map([alias_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, f64>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(rel_stmt);
+
+    tx.execute(
+        "DELETE FROM relations WHERE src=?1 OR dst=?1",
+        [alias_id],
+    )?;
+    for (src, dst, rel, weight, conf, ev_art, ev_quote, meta_json, last_seen) in rels {
+        let new_src = if src == alias_id {
+            resolved_canonical.clone()
+        } else {
+            src
+        };
+        let new_dst = if dst == alias_id {
+            resolved_canonical.clone()
+        } else {
+            dst
+        };
+        if new_src == new_dst {
+            continue;
+        }
+        upsert_relation_tx(
+            tx,
+            &RelationInput {
+                src: new_src,
+                dst: new_dst,
+                rel,
+                weight,
+                confidence: RelationConfidence::parse(&conf),
+                evidence_artifact: ev_art,
+                evidence_quote: ev_quote,
+                meta_json,
+                observed_at: last_seen,
+            },
+        )?;
+    }
+
+    // 3. Rewrite foreign entity_id references on artifacts/chunks/events/claims/views.
+    for table in ["artifacts", "chunks", "events", "claims", "views"] {
+        tx.execute(
+            &format!("UPDATE {table} SET entity_id=?1 WHERE entity_id=?2"),
+            params![resolved_canonical, alias_id],
+        )?;
+    }
+
+    // 4. Record merge lineage and remove redundant alias entity row.
+    tx.execute(
+        "INSERT OR REPLACE INTO entity_merges(alias_id, canonical_id, reason, confidence, evidence_artifact, updated_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            alias_id,
+            resolved_canonical,
+            reason,
+            confidence.as_str(),
+            evidence_artifact,
+            updated_at
+        ],
+    )?;
+    tx.execute(
+        "UPDATE entity_merges SET canonical_id=?1 WHERE canonical_id=?2",
+        params![resolved_canonical, alias_id],
+    )?;
+    tx.execute("DELETE FROM entities WHERE id=?1", [alias_id])?;
+    Ok(true)
+}
+
+fn compatible_merge_kinds(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    matches!(
+        (a, b),
+        ("project" | "program" | "workstream", "project" | "program" | "workstream")
+    )
+}
+
+pub(crate) fn is_private_domain(domain: &str) -> bool {
+    let d = domain.trim().to_ascii_lowercase();
+    d == "study:personal" || d == "self" || d.starts_with("personal:") || d.starts_with("study:")
+}
+
+fn load_entity_merges_map(conn: &Connection) -> Result<HashMap<String, String>, StoreError> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='entity_merges')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(HashMap::new());
+    }
+    let mut stmt = conn.prepare("SELECT alias_id, canonical_id FROM entity_merges")?;
+    let mut out = HashMap::new();
+    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (a, c) = row?;
+        out.insert(a, c);
+    }
+    Ok(out)
+}
+
+fn follow_merge_map<'a>(merges: &'a HashMap<String, String>, id: &'a str) -> &'a str {
+    let mut cur = id;
+    for _ in 0..8 {
+        match merges.get(cur) {
+            Some(next) if next != cur => cur = next.as_str(),
+            _ => break,
+        }
+    }
+    cur
 }
 
 /// Inspects `entities` for generic technical aliases attached to customer/org/project entities.
@@ -1162,14 +1642,16 @@ fn resolve_entity(
         return Ok(None);
     }
     let scope_sql = entity_scope_sql(scope, "e");
-    // 1. Exact ID match
+    // 1. Exact ID match (including merged alias IDs when entity_merges exists).
+    let merges = load_entity_merges_map(conn)?;
+    let target_id = follow_merge_map(&merges, q);
     if let Some(ent) = conn
         .query_row(
             &format!(
                 "SELECT e.id,e.kind,e.domain,e.name,e.summary,e.aliases_json
                  FROM entities e WHERE e.id=?1 AND {scope_sql}"
             ),
-            [q],
+            [target_id],
             row_to_entity,
         )
         .optional()?
@@ -1725,7 +2207,85 @@ fn entity_tail_slug(id: &str) -> Option<&str> {
     (!tail.is_empty()).then_some(tail)
 }
 
-fn slugify(raw: &str) -> String {
+fn parse_structured_doc_people(text: &str, kind: &str) -> Vec<(String, &'static str, f64)> {
+    let mut out: Vec<(String, &'static str, f64)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for line in text.lines().take(35) {
+        let trimmed = line.trim().trim_start_matches(['-', '*', '•', ' ']);
+        if matches!(kind, "feishu_doc" | "feishu_wiki") {
+            for segment in trimmed.split('·') {
+                let seg = segment.trim();
+                for (prefix, role, weight) in [
+                    ("负责人:", "doc_owner", 0.9),
+                    ("负责人：", "doc_owner", 0.9),
+                    ("创建者:", "doc_owner", 0.9),
+                    ("创建者：", "doc_owner", 0.9),
+                    ("所有者:", "doc_owner", 0.9),
+                    ("所有者：", "doc_owner", 0.9),
+                    ("最近编辑:", "doc_editor", 0.7),
+                    ("最近编辑：", "doc_editor", 0.7),
+                    ("编辑者:", "doc_editor", 0.7),
+                    ("编辑者：", "doc_editor", 0.7),
+                ] {
+                    if let Some(rest) = seg.strip_prefix(prefix) {
+                        for name in split_person_list(rest) {
+                            let key = name.to_ascii_lowercase();
+                            if seen.insert(key) {
+                                out.push((name, role, weight));
+                            }
+                        }
+                    }
+                }
+            }
+        } else if matches!(kind, "git_pr" | "git_issue" | "git_activity") {
+            for (prefix, role, weight) in [
+                ("作者:", "git_author", 0.9),
+                ("作者：", "git_author", 0.9),
+                ("Author:", "git_author", 0.9),
+                ("审阅:", "git_reviewer", 0.7),
+                ("审阅：", "git_reviewer", 0.7),
+                ("Reviewer:", "git_reviewer", 0.7),
+                ("Assignee:", "git_assignee", 0.8),
+            ] {
+                if let Some(rest) = trimmed.strip_prefix(prefix) {
+                    for name in split_person_list(rest) {
+                        let key = name.to_ascii_lowercase();
+                        if seen.insert(key) {
+                            out.push((name, role, weight));
+                        }
+                    }
+                }
+            }
+        } else if kind == "project_event" {
+            for marker in ["干系人：", "干系人:", "负责人：", "负责人:", "参与人：", "参与人:"]
+            {
+                if let Some(pos) = trimmed.find(marker) {
+                    let rest = &trimmed[pos + marker.len()..];
+                    let end = rest
+                        .find(['）', ')', '。', '\n', '；', ';'])
+                        .unwrap_or(rest.len());
+                    for name in split_person_list(&rest[..end]) {
+                        let key = name.to_ascii_lowercase();
+                        if seen.insert(key) {
+                            out.push((name, "event_stakeholder", 0.85));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn split_person_list(raw: &str) -> Vec<String> {
+    raw.split(['、', ',', '，', '/', ';', '；'])
+        .map(|s| s.trim().trim_start_matches('@').trim())
+        .filter(|s| !s.is_empty() && s.chars().count() <= 48)
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(crate) fn slugify(raw: &str) -> String {
     let mut out = String::new();
     let mut dash = false;
     for ch in raw.trim().to_lowercase().chars() {
