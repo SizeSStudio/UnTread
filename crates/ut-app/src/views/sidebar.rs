@@ -667,7 +667,14 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
 
     view()
         .flex_1()
-        .bg(ui::sidebar_bg)
+        // Let the macOS sidebar vibrancy material breathe through when enabled on the root window.
+        .bg(move || {
+            if ui::tokens::has_window_material() {
+                AdaptiveColor::rgb(0x000000, 0x000000).opacity(0.0)
+            } else {
+                ui::sidebar_bg()
+            }
+        })
         .child(
             view()
                 .flex_1()

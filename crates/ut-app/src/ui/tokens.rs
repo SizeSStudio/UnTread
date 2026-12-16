@@ -20,6 +20,23 @@ pub fn is_touch() -> bool {
         || matches!(os(), Os::Android | Os::Ios)
 }
 
+/// `true` on desktop platforms where the OS window exposes a translucent sidebar material
+/// (`Backdrop::Sidebar` on macOS). Linux and mobile stay opaque.
+#[inline]
+pub fn has_window_material() -> bool {
+    os() == Os::MacOs
+}
+
+/// Translucent root tint laid over the macOS sidebar material (`alpha = 0.65`) so desktop
+/// vibrancy breathes softly under the sidebar while keeping text legible.
+pub fn sidebar_material_tint() -> AdaptiveColor {
+    if has_window_material() {
+        theme().sidebar.opacity(0.65)
+    } else {
+        theme().sidebar
+    }
+}
+
 /// Strictly ordered corner-radius ladder (largest to smallest), always paired with
 /// [`BorderCurve::Continuous`] so floating surfaces read soft while controls stay crisp.
 pub const CORNER_COMPOSER: f32 = 20.0;

@@ -1,10 +1,14 @@
 //! Root desktop workbench shell assembling the sidebar rail, routed center workspace, on-demand
 //! right-hand contextual `活页` (Inspector), `⌘K` command palette, and single-slot toast (12 §5.1, D26).
 
-use nsh_core::{element::desktop::current_window, keymap::When, prelude::*};
+use nsh_core::{
+    element::desktop::{current_window, on_reopen},
+    keymap::When,
+    prelude::*,
+};
 use ut_client::app_state::{
     DesktopAppState, DesktopRoute, InspectorState, KB_SEARCH_MIN_CHARS, PaletteItem,
-    PaletteTarget, ProjectMode, SeatModalTab, ToastTone, UNGROUPED_PROJECT_LABEL,
+    PaletteTarget, ProjectMode, SeatModalTab, SettingsSection, ToastTone, UNGROUPED_PROJECT_LABEL,
     format_kb_engine, format_kb_freshness, format_role_binding, format_role_name,
     format_seat_badge,
 };
@@ -14,13 +18,15 @@ use ut_protocol::api::views::KbHitView;
 use crate::store::AppStore;
 use crate::ui::{
     self,
+    app_menu::install_app_menu,
     controls::{
         MenuOption, action_button, clickable_row, empty_state, eyebrow_text, filter_pill,
         focused_ime_input_field, icon_button, ime_input_field, menu_select, pill_badge,
         quiet_button, section_label, status_dot,
     },
-    dock::pane_divider,
+    dock::{floating_pane_divider, pane_divider},
     icons::Icon,
+    notify::install_desktop_notifications,
     probe::{attach_probe_hooks, note_first_layout},
     tray::install_tray,
 };
@@ -60,12 +66,27 @@ fn main_panel(store: AppStore) -> AnyElement {
     let terminal_open = computed(move || store.read(|app| app.terminal_open));
     let drag_from = stored(0.0_f32);
 
+    let sidebar_open = computed(move || store.read(|app| !app.sidebar_collapsed));
+    let floating_pane = ui::tokens::has_window_material();
+
     view()
         .test_id("main-stage")
         .flex_1()
         .flex_row()
         .min_w(px(0.0))
         .bg(ui::surface_bg)
+        .style_when(
+            move || floating_pane && sidebar_open.get(),
+            |s| {
+                s.rounded_tl(px(16.0))
+                    .rounded_bl(px(16.0))
+                    .border_curve(BorderCurve::Continuous)
+                    .border_l_1()
+                    .border_color(ui::tokens::subtle_edge)
+                    .overflow_hidden()
+                    .shadow_sm()
+            },
+        )
         .on_layout(move |b: &Bounds<Points>| {
             if store.stage_width.get_untracked() != b.size.width.0 {
                 store.stage_width.set(b.size.width.0);
@@ -179,14 +200,27 @@ fn sidebar_column(store: AppStore) -> impl IntoElement {
         .child(when(
             move || !collapsed.get(),
             move || {
-                pane_divider(
-                    "sidebar-resize-divider",
-                    "拖动调整侧边栏宽度",
-                    move || {
-                        drag_from.replace(store.read_untracked(|app| app.sidebar_width));
-                    },
-                    move |dx| store.set_sidebar_width(drag_from.get() + dx),
-                )
+                if ui::tokens::has_window_material() {
+                    floating_pane_divider(
+                        "sidebar-resize-divider",
+                        "拖动调整侧边栏宽度",
+                        move || {
+                            drag_from.replace(store.read_untracked(|app| app.sidebar_width));
+                        },
+                        move |dx| store.set_sidebar_width(drag_from.get() + dx),
+                    )
+                    .into_element()
+                } else {
+                    pane_divider(
+                        "sidebar-resize-divider",
+                        "拖动调整侧边栏宽度",
+                        move || {
+                            drag_from.replace(store.read_untracked(|app| app.sidebar_width));
+                        },
+                        move |dx| store.set_sidebar_width(drag_from.get() + dx),
+                    )
+                    .into_element()
+                }
             },
         ))
         .child(when(
@@ -199,7 +233,13 @@ fn sidebar_column(store: AppStore) -> impl IntoElement {
                     .items_center()
                     .gap_2()
                     .pt_3()
-                    .bg(ui::sidebar_bg)
+                    .bg(move || {
+                        if ui::tokens::has_window_material() {
+                            AdaptiveColor::rgb(0x000000, 0x000000).opacity(0.0)
+                        } else {
+                            ui::sidebar_bg()
+                        }
+                    })
                     .border_r_1()
                     .border_color(ui::border_color)
                     .child(icon_button(
@@ -1489,12 +1529,26 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
         },
     );
 
+    install_app_menu(store);
     install_tray(
         move || store.read(|app| app.waiting_count()),
         move || store.read(|app| format_seat_badge(app.session.store.seat.as_ref())),
-        move || store.open_today(),
+        move || {
+            if store.read_untracked(|app| app.waiting_count() > 0) {
+                store.open_waiting();
+            } else {
+                store.open_today();
+            }
+        },
         move || store.open_main_chat(),
+        move || store.open_settings(SettingsSection::General),
     );
+    install_desktop_notifications(store);
+    let reopen_win = current_window();
+    on_reopen(move || {
+        reopen_win.show();
+        reopen_win.focus();
+    });
     let hotkey_win = current_window();
     let mut last_hotkey_gen = crate::current_hotkey_focus_gen();
     spawn(async move {
@@ -1509,7 +1563,7 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
     view()
         .relative()
         .flex_1()
-        .bg(ui::surface_bg)
+        .bg(ui::tokens::sidebar_material_tint)
         .text_color(ui::fg)
         .on_layout(|_: &Bounds<Points>| note_first_layout())
         .child(

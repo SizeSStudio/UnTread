@@ -20,6 +20,27 @@ pub fn pane_divider(
     on_start: impl Fn() + 'static,
     on_move: impl Fn(f32) + 'static,
 ) -> impl IntoElement {
+    pane_divider_inner(test_id, label, false, on_start, on_move)
+}
+
+/// Same draggable boundary as [`pane_divider`], but hides its idle 1 pt hairline when paired with
+/// a floating rounded pane (`Backdrop::Sidebar` on macOS) so no vertical line cuts past the curves.
+pub fn floating_pane_divider(
+    test_id: &str,
+    label: &'static str,
+    on_start: impl Fn() + 'static,
+    on_move: impl Fn(f32) + 'static,
+) -> impl IntoElement {
+    pane_divider_inner(test_id, label, true, on_start, on_move)
+}
+
+fn pane_divider_inner(
+    test_id: &str,
+    label: &'static str,
+    quiet_idle: bool,
+    on_start: impl Fn() + 'static,
+    on_move: impl Fn(f32) + 'static,
+) -> impl IntoElement {
     let state = signal(ResizeHandleState::Idle);
     let lit = move || state.get() != ResizeHandleState::Idle;
     view()
@@ -43,6 +64,8 @@ pub fn pane_divider(
                         .bg(move || {
                             if lit() {
                                 ui::primary_bg()
+                            } else if quiet_idle {
+                                AdaptiveColor::rgb(0x000000, 0x000000).opacity(0.0)
                             } else {
                                 ui::border_color()
                             }

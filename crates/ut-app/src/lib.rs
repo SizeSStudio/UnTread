@@ -15,7 +15,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
 
-use nsh_core::{element::desktop::window as app_window, platform::Os, prelude::*};
+use nsh_core::{
+    desktop::{Backdrop, WindowAttributes},
+    element::desktop::{current_window, window as app_window},
+    platform::Os,
+    prelude::*,
+};
 
 static DISABLE_OS_BROWSER_SPAWN: AtomicBool = AtomicBool::new(false);
 static HOTKEY_FOCUS_GEN: AtomicU64 = AtomicU64::new(0);
@@ -125,10 +130,19 @@ pub fn App() -> impl IntoElement {
     if cfg!(target_os = "android") || os() == Os::Android {
         return mobile::mobile_shell(show_demo).into_element();
     }
-    app_window()
-        .id("main")
-        .title("UnTread")
-        .content(move || workbench::workbench(show_demo))
+    let is_macos = os() == Os::MacOs;
+    let mut win = app_window().id("main").title("UnTread");
+    if is_macos {
+        // macOS native chat-app behavior (`huacnlee/noop`): sidebar vibrancy material + closing
+        // the window hides to the menu bar tray instead of dropping the live hub connection.
+        let mut attrs = WindowAttributes::default();
+        attrs.backdrop = Some(Backdrop::Sidebar);
+        attrs.close_on_press = Some(false);
+        win = win
+            .attributes(attrs)
+            .on_close_press(|_| current_window().hide());
+    }
+    win.content(move || workbench::workbench(show_demo))
         .into_element()
 }
 
