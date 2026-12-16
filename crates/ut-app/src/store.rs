@@ -882,24 +882,6 @@ impl AppStore {
         });
     }
 
-    pub(crate) fn decide_ai_hunk(self, id: OutboxId, hunk_id: usize, accept: bool) {
-        self.mutate(|app| {
-            let _ = app.decide_ai_hunk(&id, hunk_id, accept);
-        });
-    }
-
-    pub(crate) fn decide_all_ai_hunks(self, id: OutboxId, accept: bool) {
-        self.mutate(|app| {
-            let _ = app.decide_all_ai_hunks(&id, accept);
-        });
-    }
-
-    pub(crate) fn save_reviewed_ai_hunks(self, id: OutboxId) {
-        self.mutate(|app| {
-            let _ = app.save_reviewed_ai_hunks(id);
-        });
-    }
-
     // ---------------------------------------------------------------- Wave 2 soul layer
 
     pub(crate) fn refresh_soul_status(self) {

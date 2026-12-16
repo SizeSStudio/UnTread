@@ -821,15 +821,12 @@ fn today_route_opens_outbox_in_right_inspector_and_supports_ai_revise_and_one_cl
     app.wait_for("v2")?;
     assert!(!app.screen().matches("id:inspector-outbox-save-btn")?);
 
-    // 4. Inline AI draft revision via quick chip (`更简短`) bumps draft_version to v3 and refreshes hash.
+    // 4. Inline AI draft revision via quick chip (`更简短`) bumps draft_version to v3 and refreshes hash
+    //    without showing coarse whole-paragraph diff noise (previous versions remain in revision history).
     app.press("id:outbox-ai-chip-short")?;
     app.wait_for("v3")?;
     app.wait_for("id:toast-banner")?;
-    app.wait_for("id:outbox-ai-diff")?;
-    app.wait_for("text:/剩余 1 处修改/")?;
-    app.press("id:outbox-ai-accept-all")?;
-    app.wait_for("text:/剩余 0 处修改/")?;
-    app.press("id:outbox-ai-save-reviewed")?;
+    assert!(!app.screen().matches("id:outbox-ai-diff")?);
 
     // 5. One-click send performs dry-run preflight + hash-lock verification + approve/send cleanly.
     app.press("id:outbox-one-click-send")?;
@@ -1138,11 +1135,10 @@ fn inspector_width_presets_coexist_with_outbox_revise_and_artifact_tabs() -> Res
     let wide = ratio(&app)?;
     assert!((wide - 0.70).abs() < 0.02, "⅔ preset ratio {wide}");
 
-    // AI revise diff still works at the wide preset.
+    // AI revise still works cleanly at the wide preset without coarse paragraph diff blocks.
     app.press("id:outbox-ai-chip-short")?;
-    app.wait_for("id:outbox-ai-diff")?;
-    app.press("id:outbox-ai-accept-all")?;
-    app.wait_for("text:/剩余 0 处修改/")?;
+    app.wait_for("v2")?;
+    assert!(!app.screen().matches("id:outbox-ai-diff")?);
 
     // The preset sticks when the `活页` switches to thread artifacts (Diff / Progress).
     open_thread(&mut app, "th_harbor_sched", "修复夜班")?;
@@ -1330,13 +1326,12 @@ fn main_chat_has_inspector_toggle_and_localized_ai_review() -> Result<(), String
     app.press("id:main-chat-inspector-toggle")?;
     assert!(!app.screen().matches("id:right-inspector")?);
 
-    // P1-1: AI revise review buttons read in Chinese.
+    // P1-1: AI revise completes cleanly in Chinese without coarse paragraph diff blocks.
     app.press("id:nav-today")?;
     app.press("id:today-action-approval-ap_send_vendor")?;
     app.press("id:outbox-ai-chip-short")?;
-    app.wait_for("id:outbox-ai-diff")?;
-    app.wait_for("全部采纳")?;
-    app.wait_for("全部放弃")?;
+    app.wait_for("v2")?;
+    assert!(!app.screen().matches("id:outbox-ai-diff")?);
     assert!(!app.screen().texts().iter().any(|t| t.contains("Accept")));
     Ok(())
 }

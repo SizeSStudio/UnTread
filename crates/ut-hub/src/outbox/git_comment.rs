@@ -811,6 +811,7 @@ mod tests {
             },
             body: body.into(),
             resolved_mentions: Vec::new(),
+            mention_catalog: Default::default(),
             idem_key: "idem_1".into(),
         }
     }

@@ -11,29 +11,113 @@
 //!   is posted and approvals are decided in the client.
 //! - `shadow` mode: nothing here runs (no sends, no cards), as in TS.
 
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use tokio::sync::Notify;
+use serde_json::json;
+use tokio::sync::{Mutex, Notify};
 use ut_protocol::api::views::Identity;
 
 use crate::feishu::ack::CardMessageUpdate;
 use crate::feishu::client::ReconnectBackfillHook;
 use crate::feishu::ingest::CardActionSink;
-use crate::feishu::openapi::BoxFut;
+use crate::feishu::openapi::{BoxFut, OpenApi};
 use crate::outbox::Outbox;
 use crate::outbox::cards::{
     ApprovalCards, BotCardPoster, CardPoster, PosterUpdater, RepushOnReconnect,
 };
 use crate::outbox::git_comment::GitCommentTransport;
 use crate::outbox::lark_cli::{LarkCli, LarkCliConfig};
-use crate::outbox::sender::Sender;
+use crate::outbox::mentions::{MentionCandidate, parse_feishu_chat_members_json};
+use crate::outbox::sender::{ChatMemberResolver, Sender};
 use crate::outbox::transport::{
     AuthProblem, AuthState, BotTransport, OutboundMessage, Router, SendError, Transport,
 };
 
 use super::feishu_in::FeishuApp;
 use super::settings::Settings;
+
+const CHAT_MEMBERS_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const CHAT_MEMBERS_CACHE_MAX_CHATS: usize = 256;
+
+/// Live Feishu chat member fetcher with a bounded 5-minute TTL cache.
+struct FeishuChatMemberResolver {
+    lark_cli: LarkCli,
+    bot_api: Option<OpenApi>,
+    cache: Mutex<HashMap<String, (Instant, Vec<MentionCandidate>)>>,
+}
+
+impl FeishuChatMemberResolver {
+    fn new(lark_cli: LarkCli, bot_api: Option<OpenApi>) -> Self {
+        Self {
+            lark_cli,
+            bot_api,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn fetch_via_bot(&self, chat_id: &str) -> Result<Vec<MentionCandidate>, String> {
+        let Some(api) = &self.bot_api else {
+            return Err("bot OpenApi not configured".into());
+        };
+        let items = api
+            .list_chat_members(chat_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(parse_feishu_chat_members_json(&json!({ "items": items })))
+    }
+}
+
+impl ChatMemberResolver for FeishuChatMemberResolver {
+    fn fetch_chat_members<'a>(
+        &'a self,
+        identity: Identity,
+        chat_id: &'a str,
+    ) -> BoxFut<'a, Result<Vec<MentionCandidate>, String>> {
+        Box::pin(async move {
+            {
+                let cache = self.cache.lock().await;
+                if let Some((fetched_at, members)) = cache.get(chat_id)
+                    && fetched_at.elapsed() < CHAT_MEMBERS_CACHE_TTL
+                {
+                    return Ok(members.clone());
+                }
+            }
+            let fetched = match identity {
+                Identity::Owner => match self.lark_cli.chat_members_as_user(chat_id).await {
+                    Ok(m) => Ok(m),
+                    Err(owner_err) => match self.fetch_via_bot(chat_id).await {
+                        Ok(m) => Ok(m),
+                        Err(_) => Err(owner_err.to_string()),
+                    },
+                },
+                Identity::Bot => match self.fetch_via_bot(chat_id).await {
+                    Ok(m) => Ok(m),
+                    Err(bot_err) => match self.lark_cli.chat_members_as_user(chat_id).await {
+                        Ok(m) => Ok(m),
+                        Err(_) => Err(bot_err),
+                    },
+                },
+            }?;
+            let mut cache = self.cache.lock().await;
+            if cache.len() >= CHAT_MEMBERS_CACHE_MAX_CHATS && !cache.contains_key(chat_id) {
+                let now = Instant::now();
+                cache.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < CHAT_MEMBERS_CACHE_TTL);
+                if cache.len() >= CHAT_MEMBERS_CACHE_MAX_CHATS
+                    && let Some(oldest_key) = cache
+                        .iter()
+                        .min_by_key(|(_, (ts, _))| *ts)
+                        .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest_key);
+                }
+            }
+            cache.insert(chat_id.to_owned(), (Instant::now(), fetched.clone()));
+            Ok(fetched)
+        })
+    }
+}
 
 /// Bot transport when the app is not configured: every bot send fails with the reason.
 struct NoBot;
@@ -75,11 +159,12 @@ impl FeishuOut {
         app: Option<&FeishuApp>,
         transport: Option<Arc<dyn Transport>>,
     ) -> Self {
+        let mut member_resolver: Option<Arc<dyn ChatMemberResolver>> = None;
         let transport = transport.unwrap_or_else(|| {
             let redactor = app
                 .map(|a| a.redactor.clone())
                 .unwrap_or_else(|| crate::feishu::redact::Redactor::new(Vec::<String>::new()));
-            let owner: Arc<dyn Transport> = Arc::new(LarkCli::new(
+            let lark_cli = LarkCli::new(
                 LarkCliConfig {
                     bin: settings.lark_cli_bin(),
                     home: settings.lark_cli_home(),
@@ -89,7 +174,12 @@ impl FeishuOut {
                     ),
                 },
                 redactor.clone(),
-            ));
+            );
+            member_resolver = Some(Arc::new(FeishuChatMemberResolver::new(
+                lark_cli.clone(),
+                app.map(|a| a.api.clone()),
+            )));
+            let owner: Arc<dyn Transport> = Arc::new(lark_cli);
             let bot: Arc<dyn Transport> = match app {
                 Some(a) => Arc::new(BotTransport::new(a.api.clone())),
                 None => Arc::new(NoBot),
@@ -104,7 +194,11 @@ impl FeishuOut {
                 git_comment: Some(git_comment),
             })
         });
-        let sender = Arc::new(Sender::new(outbox.clone(), transport, settings.sender()));
+        let mut sender = Sender::new(outbox.clone(), transport, settings.sender());
+        if let Some(resolver) = member_resolver {
+            sender = sender.with_member_resolver(resolver);
+        }
+        let sender = Arc::new(sender);
         let (cards, poster) = match (app, settings.owner_feishu.clone()) {
             (Some(a), Some(owner)) => {
                 let poster: Arc<dyn CardPoster> =

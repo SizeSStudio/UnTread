@@ -168,9 +168,13 @@ impl OutboxPort for Outbox {
         tx: &WriteTx<'_>,
         mut req: EnqueueOutboxRequest,
     ) -> Result<EnqueueOutboxResult, OutboxPortError> {
-        // Baseline 1 and the trait contract (#357 bfabbbd): owner sends and agent-typed names
-        // always require confirmation regardless of caller flags.
-        if req.identity == Identity::Owner || matches!(req.target, OutboxTarget::Name(_)) {
+        // Baseline 1 and the trait contract (#357 bfabbbd): owner sends, agent-typed names, and
+        // group `@all` broadcasts always require confirmation regardless of caller flags.
+        if req.identity == Identity::Owner
+            || matches!(req.target, OutboxTarget::Name(_))
+            || (req.channel == ChannelKind::FeishuChat
+                && super::requests_at_all_mention(&req.meta, &req.body))
+        {
             req.confirm_required = true;
         }
         req.validate()?;

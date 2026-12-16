@@ -384,6 +384,34 @@ fn page<T>(d: ListData<T>) -> Page<T> {
     }
 }
 
+impl OpenApi {
+    /// Lists up to 10 pages of human members in `chat_id` as the bot identity
+    /// (`GET /im/v1/chats/:chat_id/members?member_id_type=open_id`).
+    pub async fn list_chat_members(&self, chat_id: &str) -> Result<Vec<Value>, ApiCallError> {
+        let path = format!("/im/v1/chats/{chat_id}/members");
+        let mut all = Vec::new();
+        let mut token: Option<String> = None;
+        for _ in 0..10 {
+            let mut q = vec![
+                ("member_id_type", "open_id".to_owned()),
+                ("page_size", "100".to_owned()),
+            ];
+            if let Some(t) = token.as_deref() {
+                q.push(("page_token", t.to_owned()));
+            }
+            let d: ListData<Value> = self
+                .call(reqwest::Method::GET, &path, &q, None)
+                .await?;
+            all.extend(d.items);
+            token = d.page_token.filter(|t| d.has_more && !t.is_empty());
+            if token.is_none() {
+                break;
+            }
+        }
+        Ok(all)
+    }
+}
+
 #[cfg(test)]
 #[path = "openapi_tests.rs"]
 mod tests;

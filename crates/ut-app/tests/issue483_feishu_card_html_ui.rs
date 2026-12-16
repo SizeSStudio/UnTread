@@ -84,3 +84,22 @@ fn feishu_card_wysiwyg_preview_and_inline_edit_updates_hash_and_saves_v2() -> Re
     app.wait_for("v2 · 当前")?;
     Ok(())
 }
+
+#[test]
+fn feishu_card_auto_layout_reformats_losslessly_and_collapses_manual_form() -> Result<(), String> {
+    let mut app = start_desktop();
+
+    // Open the FeishuChat outbox draft (`ob_harbor_team_1`) from project dossier.
+    app.press("港口排班助手 >> nth=0")?;
+    app.wait_for("飞书群 → 排班助手项目群")?;
+    app.press("飞书群 → 排班助手项目群")?;
+
+    // One-click `自动重排`: reformats card structure without manual form filling and collapses form.
+    app.wait_for("id:feishu-card-auto-layout-btn")?;
+    app.press("id:feishu-card-auto-layout-btn")?;
+    app.wait_for("id:feishu-card-preview")?;
+    app.wait_for("展开微调")?;
+    assert!(!app.screen().matches("id:card-tone-green")?);
+    assert!(app.screen().matches("text:/实时预览·待保存/")?);
+    Ok(())
+}
