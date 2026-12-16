@@ -13,7 +13,7 @@
 //!   chat history) → other known contacts in `ut.db` (`names` + `project_bindings`).
 //! - Longest-match-first across primary display names, group nicknames, and i18n/bilingual aliases
 //!   (including spaced English names like `@Elena Vance` and CJK names).
-//! - Skips email addresses (e.g. `foo@example.com`), URL userinfo, inline code spans (`` `@Name` ``), fenced
+//! - Skips email addresses (`local@domain`), URL userinfo, inline code spans (`` `@Name` ``), fenced
 //!   code blocks (` ``` ` / `~~~`), and pre-existing `<at ...>...</at>` tags.
 //! - Unknown or same-scope ambiguous names are left verbatim as plain text (never error, never guess).
 
