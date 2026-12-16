@@ -7,6 +7,7 @@ mod bridge;
 #[cfg(test)]
 mod bridge_tests;
 mod capture;
+pub mod ontology_l3;
 mod router;
 pub mod sync;
 pub mod timeline;

@@ -253,8 +253,145 @@ fn v2_database_upgrades_cleanly_to_v3_and_readonly_queries_work_before_upgrade()
         .expect("v2 readonly card");
     assert_eq!(pre_card.outgoing.len(), 1);
 
-    // Opening Store upgrades v2 -> v3 in-place and enables materialize_skeleton.
+    // Opening Store upgrades v2 -> v4 in-place and enables materialize_skeleton.
     let store = Store::open(&path).unwrap();
     let report = materialize_skeleton(&store).unwrap();
     assert_eq!(report.relation_counts.get("belongs_to"), Some(&1));
+}
+
+#[test]
+fn backfill_clean_aliases_merge_and_l3_grounding_work_end_to_end() {
+    let dir = TempDir::new().unwrap();
+    let legacy_path = dir.path().join("legacy.sqlite");
+    let legacy = Connection::open(&legacy_path).unwrap();
+    legacy
+        .execute_batch(
+            "CREATE TABLE graph_edges(src TEXT, dst TEXT, rel TEXT, weight REAL, PRIMARY KEY(src,dst,rel));
+             INSERT INTO graph_edges VALUES('ent:acme','ent:proj:acme-sim','owns_project',1.0);
+             INSERT INTO graph_edges VALUES('ent:private','ent:proj:acme-sim','owns_project',1.0);",
+        )
+        .unwrap();
+    drop(legacy);
+
+    let kb_path = dir.path().join("ut-kb.sqlite");
+    let store = Store::create(&kb_path).unwrap();
+    store
+        .transaction(|tx| {
+            tx.execute_batch(
+                "INSERT INTO entities(id,kind,domain,name,summary,aliases_json,updated_at) VALUES
+                   ('ent:acme','org','work:acme','Acme Harbor','Client','[\"Acme\",\"FMS\"]','2026-12-01'),
+                   ('ent:proj:acme-sim','project','work:acme','Acme Sim','Sim','[]','2026-12-01'),
+                   ('ent:person:alex-cn','person','work:acme','亚历克斯','PM','[]','2026-12-01'),
+                   ('ent:person:alex-en','person','work:acme','Alex Lin','PM','[]','2026-12-01'),
+                   ('ent:private','topic','study:personal','Private','Hidden','[]','2026-12-01');
+                 INSERT INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,lifecycle,content_sha256) VALUES
+                   ('art:doc:1','feishu_doc','online','work:acme','ent:proj:acme-sim','m','feishu://doc/1','Acme Sim Contract Review','Contract review',1765000000,'public_work','canonical','sha1'),
+                   ('art:dm:1','feishu_dm','online','work:acme','ent:proj:acme-sim','m','feishu://dm/1','Secret DM','Hidden',1765000100,'private_self','canonical','sha2');
+                 INSERT INTO chunks(artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens) VALUES
+                   ('art:doc:1','work:acme','ent:proj:acme-sim',0,'Header','- 负责人: 亚历克斯(Alex Lin) · 最近编辑: Sam Chen\nCR-07 acceptance is blocked by unresolved customs API liability cap. Mitigation plan: split Phase 1 liability waiver.',40),
+                   ('art:dm:1','work:acme','ent:proj:acme-sim',0,'DM','Secret personal note that must never enter L3 packs.',12);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // 1. Legacy backfill imports work edge and skips private edge.
+    let bf = ut_kb::backfill_legacy_graph_edges(&legacy_path, &store).unwrap();
+    assert_eq!(bf.imported_edges, 1);
+    assert_eq!(bf.skipped_private, 1);
+
+    // 2. Clean generic aliases removes FMS.
+    let cleaned = ut_kb::clean_generic_aliases(&store).unwrap();
+    assert_eq!(cleaned.len(), 1);
+    assert_eq!(cleaned[0].generic_alias, "FMS");
+    let pool = store.read_pool().unwrap();
+    assert!(ut_kb::detect_generic_aliases(&pool).unwrap().is_empty());
+
+    // 3. L2 skeleton scans feishu_doc headers.
+    let l2 = materialize_skeleton(&store).unwrap();
+    assert!(l2.scanned_artifacts >= 1);
+
+    // 4. L3 pack builder includes canonical work doc and excludes feishu_dm.
+    let packs = ut_kb::build_l3_packs(&pool, &ut_kb::PackBuildOptions::default()).unwrap();
+    assert_eq!(packs.len(), 1);
+    assert_eq!(packs[0].artifacts.len(), 1);
+    assert_eq!(packs[0].artifacts[0].id, "art:doc:1");
+
+    // 5. Apply L3 extraction with grounded + ungrounded + same_as merge.
+    let payload = ut_kb::L3ExtractionPayload {
+        pack_key: packs[0].pack_key.clone(),
+        content_fp: Some(packs[0].content_fp.clone()),
+        model: Some("test".into()),
+        artifact_count: Some(1),
+        entities: vec![
+            ut_kb::L3EntityProposal {
+                id: "ent:deliverable:cr-07".into(),
+                kind: "deliverable".into(),
+                name: "CR-07 Acceptance".into(),
+                summary: "Contract change request 07".into(),
+                aliases: vec!["CR-07".into()],
+                evidence_artifact: "art:doc:1".into(),
+                evidence_quote: "CR-07 acceptance is blocked".into(),
+            },
+            ut_kb::L3EntityProposal {
+                id: "ent:tension:liability-cap".into(),
+                kind: "tension".into(),
+                name: "Customs API Liability Cap".into(),
+                summary: "Unresolved liability cap blocking CR-07".into(),
+                aliases: vec![],
+                evidence_artifact: "art:doc:1".into(),
+                evidence_quote: "unresolved customs API liability cap".into(),
+            },
+        ],
+        relations: vec![
+            ut_kb::L3RelationProposal {
+                src: "ent:tension:liability-cap".into(),
+                dst: "ent:deliverable:cr-07".into(),
+                rel: "blocks".into(),
+                role: None,
+                status: Some("open".into()),
+                note: None,
+                evidence_artifact: "art:doc:1".into(),
+                evidence_quote: "CR-07 acceptance is blocked by unresolved customs API liability cap".into(),
+            },
+            ut_kb::L3RelationProposal {
+                src: "ent:proj:acme-sim".into(),
+                dst: "ent:deliverable:cr-07".into(),
+                rel: "delivers".into(),
+                role: None,
+                status: None,
+                note: None,
+                evidence_artifact: "art:doc:1".into(),
+                evidence_quote: "hallucinated non-existent evidence snippet".into(),
+            },
+        ],
+        merges: vec![ut_kb::L3MergeProposal {
+            alias_id: "ent:person:alex-en".into(),
+            canonical_id: "ent:person:alex-cn".into(),
+            reason: "bilingual header 亚历克斯(Alex Lin)".into(),
+            evidence_artifact: "art:doc:1".into(),
+            evidence_quote: "负责人: 亚历克斯(Alex Lin)".into(),
+        }],
+    };
+    let applied = ut_kb::apply_l3_extraction(&store, &payload).unwrap();
+    assert_eq!(applied.entities_created, 2);
+    assert_eq!(applied.relations_written, 1);
+    assert_eq!(applied.rejected_ungrounded, 1);
+    assert_eq!(applied.merges_applied, 1);
+
+    // Merged alias ID still resolves cleanly via entity_card!
+    let merged_card = entity_card(&pool, AccessScope::WorkOnly, "ent:person:alex-en", 20, true)
+        .unwrap()
+        .expect("merged person should resolve to canonical");
+    assert_eq!(merged_card.entity.id, "ent:person:alex-cn");
+
+    // Incremental pack builder skips completed pack unless force=true.
+    let pending = ut_kb::build_l3_packs(&pool, &ut_kb::PackBuildOptions::default()).unwrap();
+    assert!(pending.is_empty());
+
+    let stats = ut_kb::ontology_stats(&pool).unwrap();
+    assert_eq!(stats.l3_packs_completed, 1);
+    assert_eq!(stats.entity_merges_total, 1);
+    assert_eq!(stats.entities_by_kind.get("deliverable"), Some(&1));
+    assert_eq!(stats.entities_by_kind.get("tension"), Some(&1));
 }

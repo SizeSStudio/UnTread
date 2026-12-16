@@ -2,6 +2,10 @@
 
 从新到旧。设计变了，同一个 PR 里改对应文件、`../DESIGN.md` 的索引和这里。旧条目照当时写的留着，不改口吻和编号；v0.26 之前的纯数字号查 `renumber-v026.md`。
 
+### v0.30 原生 KB 完整本体引擎（schema v4：L2 全源回补 + L3 强核验语义提炼，2026-12-16）
+- §读1.6 升级原生 KB 至 `schema_version = 4`，新增 `ontology_l3_runs` 与 `entity_merges` 表；扩展 L2 骨架提取覆盖飞书文档/Wiki、Git PR/Issue、项目事件干系人与仓库归属，并新增旧库 `graph_edges` 只读回补（`--backfill-legacy`）、泛词别名清理（`--clean-aliases`）与跨源实体安全归并。
+- 新增 `ut_kb::ontology_l3` 上下文包切分器与强引文核验写入器（`evidence_artifact` + `evidence_quote` 原文核验门禁），以及 `ut-hub` 后台空闲增量 L3 刷新循环（经 `NodeHub::one_shot`，默认 15 分钟轮询、无活跃 run 时处理脏包）与 `ut kb ontology --export-packs / --apply-l3 / --stats` CLI。
+
 ### v0.30 原生 KB 本体底座与图查询（2026-12-16）
 - §读1.6 落地原生 `ut-kb` 本体层（`schema_version = 3`）：`relations` 增加 `confidence`（`observed | inferred | confirmed`）、`evidence_artifact`、`evidence_version`（触发器绑定源版本）、`evidence_quote`、`meta_json`、`first_seen`、`last_seen`。修复旧库导入器在存在 `doc_relations` 时跳过 `graph_edges` 的问题，两表合并导入。
 - 新增 `ut_kb::ontology` 确定性骨架物化器：零模型从非私密邮件头/企业域名、群聊活跃发言人与文档/仓库协作者构建 `belongs_to`、`participates_in`、`interacts_with` 边与 `<org>-<workstream>` 推断边，并提供泛技术词别名串台审计；支持 `human_overrides`（`rel:<src>|<rel>|<dst>`）确认或屏蔽，严格隔离 `private_self` 与私聊。

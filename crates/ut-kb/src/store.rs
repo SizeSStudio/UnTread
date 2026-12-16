@@ -190,7 +190,28 @@ pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_relations_dst ON relations(dst, rel);
              CREATE INDEX IF NOT EXISTS idx_relations_rel ON relations(rel);
-             CREATE INDEX IF NOT EXISTS idx_relations_evidence ON relations(evidence_artifact);",
+             CREATE INDEX IF NOT EXISTS idx_relations_evidence ON relations(evidence_artifact);
+             CREATE TABLE IF NOT EXISTS ontology_l3_runs(
+               pack_key TEXT PRIMARY KEY,
+               content_fp TEXT NOT NULL,
+               prompt_version TEXT NOT NULL,
+               model TEXT NOT NULL DEFAULT '',
+               artifact_count INTEGER NOT NULL DEFAULT 0,
+               entities_written INTEGER NOT NULL DEFAULT 0,
+               relations_written INTEGER NOT NULL DEFAULT 0,
+               merges_applied INTEGER NOT NULL DEFAULT 0,
+               rejected_ungrounded INTEGER NOT NULL DEFAULT 0,
+               updated_at TEXT NOT NULL DEFAULT ''
+             );
+             CREATE TABLE IF NOT EXISTS entity_merges(
+               alias_id TEXT PRIMARY KEY,
+               canonical_id TEXT NOT NULL,
+               reason TEXT NOT NULL DEFAULT '',
+               confidence TEXT NOT NULL DEFAULT 'inferred',
+               evidence_artifact TEXT,
+               updated_at TEXT NOT NULL DEFAULT ''
+             );
+             CREATE INDEX IF NOT EXISTS idx_entity_merges_canonical ON entity_merges(canonical_id);",
         )?;
         let rel_version = "COALESCE(NULLIF(content_sha256,''),NULLIF(blob_sha256,''),'mtime:'||mtime||':'||version_label)";
         conn.execute_batch(&format!(
@@ -206,7 +227,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
             [],
             |r| r.get(0),
         )?;
-        if !matches!(schema.as_str(), "1" | "2" | "3") {
+        if !matches!(schema.as_str(), "1" | "2" | "3" | "4") {
             return Err(StoreError::Invalid(format!(
                 "unsupported KB schema {schema}"
             )));
@@ -214,9 +235,9 @@ pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
         if schema == "1" {
             rebuild_fts(conn)?;
         }
-        if schema != "3" {
+        if schema != "4" {
             conn.execute(
-                "INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version','3')",
+                "INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version','4')",
                 [],
             )?;
         }

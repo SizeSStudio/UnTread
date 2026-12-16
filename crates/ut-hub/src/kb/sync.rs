@@ -426,7 +426,7 @@ pub fn sync_project_events_into_kb(
 }
 
 const ONTOLOGY_SKELETON_FP_KEY: &str = "ontology_skeleton_fp";
-const ONTOLOGY_SKELETON_FP_VERSION: &str = "v1";
+const ONTOLOGY_SKELETON_FP_VERSION: &str = "v2";
 
 fn compute_ontology_fingerprint(conn: &Connection) -> rusqlite::Result<(i64, i64, String)> {
     let (art_cnt, art_mtime_sum, ent_cnt, ovr_cnt, ovr_max_ts): (i64, i64, i64, i64, String) = conn
@@ -472,7 +472,7 @@ pub fn sync_ontology_skeleton_if_needed(
             )
             .ok();
         match native_version.as_deref() {
-            Some("1" | "2" | "3") => {}
+            Some("1" | "2" | "3" | "4") => {}
             _ => return Ok(None),
         }
 

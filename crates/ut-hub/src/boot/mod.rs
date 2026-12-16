@@ -525,6 +525,18 @@ impl Boot {
             rt_handle.subscribe(),
             shutdown_tx.subscribe(),
         ));
+        if let Some(l3_interval) =
+            crate::kb::ontology_l3::parse_kb_l3_secs(std::env::var("UT_KB_L3_SECS").ok().as_deref())
+        {
+            tasks.push(crate::kb::ontology_l3::spawn_kb_l3_loop(
+                deps.store.clone(),
+                native_kb_db_path(self.home.root()),
+                Arc::new(deps.nodes.clone()),
+                deps.roles.clone(),
+                l3_interval,
+                shutdown_tx.subscribe(),
+            ));
+        }
 
         // What only memory knows, for `ut status` (no secrets in it).
         let cards = out.as_ref().is_some_and(|o| o.cards.is_some());
@@ -588,12 +600,12 @@ fn upgrade_native_kb(path: &Path) -> Result<(), ut_kb::StoreError> {
         |r| r.get(0),
     )?;
     match version.as_str() {
-        "1" | "2" => {
+        "1" | "2" | "3" => {
             drop(conn);
             ut_kb::Store::open(path)?;
             Ok(())
         }
-        "3" => Ok(()),
+        "4" => Ok(()),
         _ => Err(ut_kb::StoreError::Invalid("unsupported KB schema".into())),
     }
 }
@@ -733,7 +745,7 @@ mod kb_sync_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, "3");
+        assert_eq!(version, "4");
         let legacy = dir.path().join("legacy");
         rusqlite::Connection::open(&legacy).unwrap().execute_batch(
             "CREATE TABLE meta(key TEXT,value TEXT); INSERT INTO meta VALUES('schema_version','1');
@@ -850,6 +862,6 @@ mod kb_sync_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(fp.starts_with("v1:"));
+        assert!(fp.starts_with("v2:"));
     }
 }
