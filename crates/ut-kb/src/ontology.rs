@@ -1,0 +1,1759 @@
+//! Deterministic KB ontology skeleton builder and scoped graph queries.
+//!
+//! Design boundary:
+//! - Deterministic signals (mail headers, corporate email domains, group active speakers,
+//!   authored/owned artifacts) materialize `observed` edges with zero LLM cost.
+//! - Heuristic structural edges (e.g. `<org>-<workstream>` prefix matching) are marked `inferred`.
+//! - Human decisions in `human_overrides` (`rel:<src>|<rel>|<dst>` with `verdict='confirm'|'noise'`)
+//!   always outrank automatic edges.
+//! - Private sources (`private_self`, `study:personal`, `personal:*`, `self`, `feishu_dm`) never
+//!   enter work ontology relations or leak across `AccessScope`.
+
+use crate::curation::noise_sql;
+use crate::model::{AccessScope, Entity, RelationConfidence};
+use crate::search::{artifact_filter, claims, event_filter, version_sql};
+use crate::store::{ReadPool, Store, StoreError};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+
+const MAX_PARTICIPANTS_PER_ITEM: usize = 12;
+
+/// Technical terms that frequently cause cross-project pollution when attached as
+/// organization or customer project aliases.
+const GENERIC_ALIAS_TERMS: &[&str] = &[
+    "fms",
+    "ecs",
+    "tos",
+    "wms",
+    "mes",
+    "erp",
+    "scheduler",
+    "scheduling",
+    "component register",
+    "api",
+    "sdk",
+    "llm",
+    "agent",
+    "platform",
+    "system",
+    "server",
+    "backend",
+    "frontend",
+    "database",
+    "infra",
+    "devops",
+    "security",
+    "compliance",
+];
+
+const PUBLIC_EMAIL_DOMAINS: &[&str] = &[
+    "gmail.com",
+    "googlemail.com",
+    "qq.com",
+    "foxmail.com",
+    "163.com",
+    "126.com",
+    "sina.com",
+    "sohu.com",
+    "outlook.com",
+    "hotmail.com",
+    "live.com",
+    "icloud.com",
+    "me.com",
+    "yahoo.com",
+    "proton.me",
+    "protonmail.com",
+    "example.com",
+];
+
+const NON_PERSON_TOKENS: &[&str] = &[
+    "bot",
+    "robot",
+    "noreply",
+    "no-reply",
+    "daemon",
+    "mailrecall",
+    "mailer-daemon",
+    "system",
+    "admin",
+    "notifications",
+    "notification",
+    "support",
+    "service",
+    "secretariat",
+    "newsletter",
+    "digest",
+    "github",
+    "gitlab",
+    "jira",
+    "feishu",
+    "lark",
+    "qclaw",
+    "claw",
+    "none",
+    "（无）",
+    "(无)",
+    "所有人",
+    "全体成员",
+    "机器人",
+    "系统通知",
+    "项目日报",
+    "项目组",
+    "委员会",
+    "管理团队",
+];
+
+const NON_PERSON_SUFFIXES: &[&str] = &["部", "组", "项目", "团队", "中心", "群", "通知"];
+
+/// Relations treated as pure document-housekeeping noise in default ontology graph views
+/// unless explicitly requested in `rel_filter`.
+const DEFAULT_HIDDEN_DOC_RELS: &[&str] = &[
+    "links_to",
+    "same_family",
+    "duplicate_of",
+    "superseded_by",
+    "same_source_export",
+    "has_artifact",
+    "contains",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RelationInput {
+    pub src: String,
+    pub dst: String,
+    pub rel: String,
+    pub weight: f64,
+    pub confidence: RelationConfidence,
+    pub evidence_artifact: Option<String>,
+    pub evidence_quote: String,
+    pub meta_json: String,
+    pub observed_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AliasWarning {
+    pub entity_id: String,
+    pub entity_name: String,
+    pub entity_kind: String,
+    pub generic_alias: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct OntologyReport {
+    pub scanned_artifacts: u64,
+    pub entities_created: u64,
+    pub belongs_to_edges: u64,
+    pub participates_in_edges: u64,
+    pub interacts_with_edges: u64,
+    pub workstream_edges: u64,
+    pub relation_counts: BTreeMap<String, u64>,
+    pub entity_counts: BTreeMap<String, u64>,
+    pub alias_warnings: Vec<AliasWarning>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EdgeView {
+    pub direction: String,
+    pub src: String,
+    pub dst: String,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub peer_kind: String,
+    pub peer_domain: String,
+    pub rel: String,
+    pub weight: f64,
+    pub confidence: String,
+    pub evidence_artifact: Option<String>,
+    pub evidence_quote: String,
+    pub last_seen: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EntityCard {
+    pub entity: Entity,
+    pub outgoing: Vec<EdgeView>,
+    pub incoming: Vec<EdgeView>,
+    pub docs: Vec<serde_json::Value>,
+    pub claims: Vec<serde_json::Value>,
+    pub events: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GraphNode {
+    pub id: String,
+    pub kind: String,
+    pub domain: String,
+    pub name: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GraphEdge {
+    pub src: String,
+    pub dst: String,
+    pub rel: String,
+    pub weight: f64,
+    pub confidence: String,
+    pub evidence_artifact: Option<String>,
+    pub evidence_quote: String,
+    pub last_seen: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GraphPath {
+    pub hops: usize,
+    pub confidence: String,
+    pub nodes: Vec<String>,
+    pub edges: Vec<GraphEdge>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GraphView {
+    pub center: Option<GraphNode>,
+    pub target: Option<GraphNode>,
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+    pub paths: Vec<GraphPath>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PersonSummary {
+    pub id: String,
+    pub name: String,
+    pub domain: String,
+    pub summary: String,
+    pub aliases: Vec<String>,
+    pub orgs: Vec<String>,
+    pub projects: Vec<String>,
+    pub top_peers: Vec<String>,
+    pub doc_count: u64,
+}
+
+/// Inserts or updates a single ontology edge while preserving earliest `first_seen` and
+/// promoting `weight` / `confidence` monotonically unless downgraded explicitly.
+pub fn upsert_relation(store: &Store, input: &RelationInput) -> Result<(), StoreError> {
+    store.transaction(|tx| upsert_relation_tx(tx, input))
+}
+
+fn upsert_relation_tx(
+    tx: &rusqlite::Transaction<'_>,
+    input: &RelationInput,
+) -> Result<(), StoreError> {
+    if input.src.trim().is_empty() || input.dst.trim().is_empty() || input.src == input.dst {
+        return Ok(());
+    }
+    let quote: String = input.evidence_quote.trim().chars().take(240).collect();
+    let meta = if input.meta_json.trim().is_empty() {
+        "{}"
+    } else {
+        input.meta_json.trim()
+    };
+    let version = match input.evidence_artifact.as_deref() {
+        Some(aid) => tx
+            .query_row(
+                &format!("SELECT {} FROM artifacts a WHERE a.id=?", version_sql("a")),
+                [aid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?,
+        None => None,
+    };
+    tx.execute(
+        "INSERT INTO relations(src,dst,rel,weight,confidence,evidence_artifact,evidence_version,evidence_quote,meta_json,first_seen,last_seen)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)
+         ON CONFLICT(src,dst,rel) DO UPDATE SET
+           weight = MAX(relations.weight, excluded.weight),
+           confidence = CASE
+             WHEN relations.confidence='confirmed' OR excluded.confidence='confirmed' THEN 'confirmed'
+             WHEN relations.confidence='observed' OR excluded.confidence='observed' THEN 'observed'
+             ELSE 'inferred'
+           END,
+           evidence_artifact = COALESCE(NULLIF(excluded.evidence_artifact,''), relations.evidence_artifact),
+           evidence_version = COALESCE(NULLIF(excluded.evidence_version,''), relations.evidence_version),
+           evidence_quote = CASE WHEN excluded.evidence_quote<>'' THEN excluded.evidence_quote ELSE relations.evidence_quote END,
+           meta_json = CASE WHEN excluded.meta_json<>'{}' THEN excluded.meta_json ELSE relations.meta_json END,
+           first_seen = CASE WHEN relations.first_seen='' THEN excluded.first_seen ELSE relations.first_seen END,
+           last_seen = CASE WHEN excluded.last_seen>relations.last_seen THEN excluded.last_seen ELSE relations.last_seen END",
+        params![
+            input.src,
+            input.dst,
+            input.rel,
+            input.weight,
+            input.confidence.as_str(),
+            input.evidence_artifact,
+            version,
+            quote,
+            meta,
+            input.observed_at
+        ],
+    )?;
+    Ok(())
+}
+
+/// Deterministically materializes person/org/project/workstream skeleton edges from canonical
+/// non-private artifacts, headers, and existing authored/collaborates links.
+pub fn materialize_skeleton(store: &Store) -> Result<OntologyReport, StoreError> {
+    store.transaction(|tx| {
+        let mut report = OntologyReport::default();
+        let mut people_index = load_person_lookup(tx)?;
+        let mut org_index = load_org_lookup(tx)?;
+        let known_entities = load_entity_kinds(tx)?;
+        let mut interacts_acc: HashMap<(String, String), (f64, String, String, String)> =
+            HashMap::new();
+
+        // 1. Scan canonical, non-private, non-DM mail and chat artifacts (chunk ordinal 0).
+        let mut stmt = tx.prepare(
+            "SELECT a.id, a.kind, a.domain, a.entity_id, a.title, a.mtime, c.raw_text
+             FROM artifacts a
+             JOIN chunks c ON c.artifact_id = a.id AND c.ordinal = 0
+             WHERE a.lifecycle = 'canonical'
+               AND a.sensitivity != 'private_self'
+               AND a.domain NOT IN ('study:personal', 'self')
+               AND a.domain NOT LIKE 'personal:%'
+               AND a.kind IN ('feishu_mail', 'feishu_chat')
+               AND NOT EXISTS(
+                 SELECT 1 FROM human_overrides h
+                 WHERE h.target_key IN ('doc:'||a.id,'artifact:'||a.id,a.id)
+                   AND h.verdict = 'noise'
+               )",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        for (aid, kind, domain, entity_id, title, mtime, text) in rows {
+            report.scanned_artifacts += 1;
+            let ts = format_mtime_date(mtime);
+            let target_entity = entity_id
+                .as_deref()
+                .filter(|eid| {
+                    known_entities
+                        .get(*eid)
+                        .is_some_and(|k| !matches!(k.as_str(), "person" | "domain"))
+                })
+                .map(str::to_owned);
+
+            if kind == "feishu_mail" {
+                let mail = parse_mail_headers(&text);
+                let mut participants: Vec<(String, f64, &str)> = Vec::new();
+                for (raw_name, email, role_weight, role_name) in mail.all_entries() {
+                    let Some(pid) = resolve_or_create_person(
+                        tx,
+                        &mut people_index,
+                        &raw_name,
+                        &domain,
+                        &ts,
+                        &mut report,
+                    )?
+                    else {
+                        continue;
+                    };
+                    if let Some(corp_domain) = email
+                        .as_deref()
+                        .and_then(extract_corporate_domain)
+                        && let Some(org_id) = resolve_or_create_org_for_domain(
+                            tx,
+                            &mut org_index,
+                            &corp_domain,
+                            &domain,
+                            &ts,
+                            &mut report,
+                        )?
+                    {
+                        upsert_relation_tx(
+                            tx,
+                            &RelationInput {
+                                src: pid.clone(),
+                                dst: org_id,
+                                rel: "belongs_to".into(),
+                                weight: 1.0,
+                                confidence: RelationConfidence::Observed,
+                                evidence_artifact: Some(aid.clone()),
+                                evidence_quote: format!("mail header <@{corp_domain}> · {title}"),
+                                meta_json: serde_json::json!({"email_domain": corp_domain})
+                                    .to_string(),
+                                observed_at: ts.clone(),
+                            },
+                        )?;
+                        report.belongs_to_edges += 1;
+                    }
+                    if let Some(eid) = &target_entity {
+                        upsert_relation_tx(
+                            tx,
+                            &RelationInput {
+                                src: pid.clone(),
+                                dst: eid.clone(),
+                                rel: "participates_in".into(),
+                                weight: role_weight,
+                                confidence: RelationConfidence::Observed,
+                                evidence_artifact: Some(aid.clone()),
+                                evidence_quote: format!("{role_name} · {title}"),
+                                meta_json: serde_json::json!({"role": role_name}).to_string(),
+                                observed_at: ts.clone(),
+                            },
+                        )?;
+                        report.participates_in_edges += 1;
+                    }
+                    if participants.len() < MAX_PARTICIPANTS_PER_ITEM
+                        && !participants.iter().any(|(existing, _, _)| existing == &pid)
+                    {
+                        participants.push((pid, role_weight, role_name));
+                    }
+                }
+                // Sender interacts with each direct recipient/cc; avoid all-to-all CC noise.
+                if let Some((sender_id, _, _)) = participants.first() {
+                    for (peer_id, w, _) in participants.iter().skip(1) {
+                        accumulate_interaction(
+                            &mut interacts_acc,
+                            sender_id,
+                            peer_id,
+                            *w,
+                            &aid,
+                            &title,
+                            &ts,
+                        );
+                    }
+                }
+            } else if kind == "feishu_chat" {
+                let speakers = parse_chat_speakers(&text);
+                let mut speaker_ids = Vec::new();
+                for name in speakers.into_iter().take(MAX_PARTICIPANTS_PER_ITEM) {
+                    let Some(pid) = resolve_or_create_person(
+                        tx,
+                        &mut people_index,
+                        &name,
+                        &domain,
+                        &ts,
+                        &mut report,
+                    )?
+                    else {
+                        continue;
+                    };
+                    if let Some(eid) = &target_entity {
+                        upsert_relation_tx(
+                            tx,
+                            &RelationInput {
+                                src: pid.clone(),
+                                dst: eid.clone(),
+                                rel: "participates_in".into(),
+                                weight: 0.8,
+                                confidence: RelationConfidence::Observed,
+                                evidence_artifact: Some(aid.clone()),
+                                evidence_quote: format!("chat active speaker · {title}"),
+                                meta_json: serde_json::json!({"role": "chat_speaker"}).to_string(),
+                                observed_at: ts.clone(),
+                            },
+                        )?;
+                        report.participates_in_edges += 1;
+                    }
+                    if !speaker_ids.contains(&pid) {
+                        speaker_ids.push(pid);
+                    }
+                }
+                for i in 0..speaker_ids.len() {
+                    for j in (i + 1)..speaker_ids.len() {
+                        accumulate_interaction(
+                            &mut interacts_acc,
+                            &speaker_ids[i],
+                            &speaker_ids[j],
+                            0.5,
+                            &aid,
+                            &title,
+                            &ts,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Materialize accumulated person <-> person interaction edges (undirected canonical pair).
+        for ((a, b), (weight, aid, title, ts)) in interacts_acc {
+            let scaled = (1.0 + weight.ln_1p()).min(10.0);
+            upsert_relation_tx(
+                tx,
+                &RelationInput {
+                    src: a,
+                    dst: b,
+                    rel: "interacts_with".into(),
+                    weight: (scaled * 100.0).round() / 100.0,
+                    confidence: RelationConfidence::Observed,
+                    evidence_artifact: Some(aid),
+                    evidence_quote: title,
+                    meta_json: serde_json::json!({"raw_weight": weight}).to_string(),
+                    observed_at: ts,
+                },
+            )?;
+            report.interacts_with_edges += 1;
+        }
+
+        // 3. Lift existing authored_by / collaborates_on (artifact <-> person) onto entity level.
+        let mut lift_stmt = tx.prepare(
+            "SELECT r.dst, a.entity_id, a.id, a.title, a.mtime, r.weight
+             FROM relations r
+             JOIN artifacts a ON a.id = r.src
+             JOIN entities p ON p.id = r.dst AND p.kind = 'person'
+             JOIN entities target ON target.id = a.entity_id AND target.kind NOT IN ('person','domain')
+             WHERE r.rel = 'authored_by'
+               AND a.lifecycle = 'canonical'
+               AND a.sensitivity != 'private_self'
+               AND a.kind != 'feishu_dm'
+               AND a.domain NOT IN ('study:personal', 'self')
+               AND a.domain NOT LIKE 'personal:%'
+             UNION ALL
+             SELECT r.src, a.entity_id, a.id, a.title, a.mtime, r.weight
+             FROM relations r
+             JOIN artifacts a ON a.id = r.dst
+             JOIN entities p ON p.id = r.src AND p.kind = 'person'
+             JOIN entities target ON target.id = a.entity_id AND target.kind NOT IN ('person','domain')
+             WHERE r.rel = 'collaborates_on'
+               AND a.lifecycle = 'canonical'
+               AND a.sensitivity != 'private_self'
+               AND a.kind != 'feishu_dm'
+               AND a.domain NOT IN ('study:personal', 'self')
+               AND a.domain NOT LIKE 'personal:%'",
+        )?;
+        let lifted = lift_stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, f64>(5)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(lift_stmt);
+
+        for (pid, eid, aid, title, mtime, weight) in lifted {
+            upsert_relation_tx(
+                tx,
+                &RelationInput {
+                    src: pid,
+                    dst: eid,
+                    rel: "participates_in".into(),
+                    weight: weight.max(0.6),
+                    confidence: RelationConfidence::Observed,
+                    evidence_artifact: Some(aid),
+                    evidence_quote: title,
+                    meta_json: serde_json::json!({"via": "artifact_author"}).to_string(),
+                    observed_at: format_mtime_date(mtime),
+                },
+            )?;
+            report.participates_in_edges += 1;
+        }
+
+        // Also promote person -> repo collaborates_on edges directly.
+        let mut repo_stmt = tx.prepare(
+            "SELECT r.src, r.dst, r.weight
+             FROM relations r
+             JOIN entities p ON p.id = r.src AND p.kind = 'person'
+             JOIN entities repo ON repo.id = r.dst AND repo.kind = 'repo'
+             WHERE r.rel = 'collaborates_on'",
+        )?;
+        let repo_edges = repo_stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, f64>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(repo_stmt);
+
+        for (pid, rid, weight) in repo_edges {
+            upsert_relation_tx(
+                tx,
+                &RelationInput {
+                    src: pid,
+                    dst: rid,
+                    rel: "participates_in".into(),
+                    weight: weight.max(0.8),
+                    confidence: RelationConfidence::Observed,
+                    evidence_artifact: None,
+                    evidence_quote: "repo commit collaborator".into(),
+                    meta_json: serde_json::json!({"via": "repo_commit"}).to_string(),
+                    observed_at: String::new(),
+                },
+            )?;
+            report.participates_in_edges += 1;
+        }
+
+        // 4. Infer org/program -> workstream links from `<org_slug>-<substream>` naming pattern.
+        let mut org_rows = tx
+            .prepare("SELECT id, domain FROM entities WHERE kind IN ('org','program')")?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        org_rows.sort();
+        let proj_rows = tx
+            .prepare(
+                "SELECT id, domain, name FROM entities WHERE kind IN ('project','workstream')",
+            )?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        for (org_id, org_domain) in &org_rows {
+            let Some(org_slug) = entity_tail_slug(org_id) else {
+                continue;
+            };
+            if org_slug.len() < 3 {
+                continue;
+            }
+            for (proj_id, proj_domain, proj_name) in &proj_rows {
+                if proj_domain != org_domain || proj_id == org_id {
+                    continue;
+                }
+                let proj_slug = entity_tail_slug(proj_id).unwrap_or("");
+                let name_lower = proj_name.to_ascii_lowercase();
+                let matches_prefix = proj_slug.starts_with(&format!("{org_slug}-"))
+                    || proj_slug.starts_with(&format!("{org_slug}_"))
+                    || name_lower.starts_with(&format!("{org_slug}-"))
+                    || name_lower.starts_with(&format!("{org_slug}_"));
+                if matches_prefix {
+                    upsert_relation_tx(
+                        tx,
+                        &RelationInput {
+                            src: org_id.clone(),
+                            dst: proj_id.clone(),
+                            rel: "owns_workstream".into(),
+                            weight: 0.85,
+                            confidence: RelationConfidence::Inferred,
+                            evidence_artifact: None,
+                            evidence_quote: format!(
+                                "workstream prefix '{org_slug}-' matched '{proj_name}'"
+                            ),
+                            meta_json: serde_json::json!({"rule": "slug_prefix"}).to_string(),
+                            observed_at: String::new(),
+                        },
+                    )?;
+                    report.workstream_edges += 1;
+                }
+            }
+        }
+
+        // 5. Collect summary distributions and generic-alias pollution audit.
+        report.entity_counts = count_by_column(tx, "entities", "kind")?;
+        report.relation_counts = count_by_column(tx, "relations", "rel")?;
+        report.alias_warnings = detect_generic_aliases_conn(tx)?;
+        Ok(report)
+    })
+}
+
+/// Inspects `entities` for generic technical aliases attached to customer/org/project entities.
+pub fn detect_generic_aliases(pool: &ReadPool) -> Result<Vec<AliasWarning>, StoreError> {
+    pool.with_connection(detect_generic_aliases_conn)
+}
+
+fn detect_generic_aliases_conn(conn: &Connection) -> Result<Vec<AliasWarning>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, kind, aliases_json FROM entities
+         WHERE kind IN ('org','program','project','workstream')",
+    )?;
+    let mut warnings = Vec::new();
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, name, kind, aliases_json) = row?;
+        let aliases: Vec<String> = serde_json::from_str(&aliases_json).unwrap_or_default();
+        for alias in aliases {
+            let norm = alias.trim().to_ascii_lowercase();
+            if GENERIC_ALIAS_TERMS.contains(&norm.as_str()) {
+                warnings.push(AliasWarning {
+                    entity_id: id.clone(),
+                    entity_name: name.clone(),
+                    entity_kind: kind.clone(),
+                    generic_alias: alias,
+                });
+            }
+        }
+    }
+    warnings.sort_by(|a, b| {
+        a.entity_id
+            .cmp(&b.entity_id)
+            .then_with(|| a.generic_alias.cmp(&b.generic_alias))
+    });
+    Ok(warnings)
+}
+
+/// Returns a single-entity card with outgoing/incoming relations, recent docs, active claims, and events.
+pub fn entity_card(
+    pool: &ReadPool,
+    scope: AccessScope,
+    id_or_query: &str,
+    limit: u32,
+    include_inferred: bool,
+) -> Result<Option<EntityCard>, StoreError> {
+    let conn = pool.connection()?;
+    let Some(entity) = resolve_entity(&conn, scope, id_or_query)? else {
+        return Ok(None);
+    };
+    let cap = limit.clamp(1, 100) as usize;
+    let all_edges = load_scoped_edges(
+        &conn,
+        scope,
+        Some(&entity.id),
+        None,
+        include_inferred,
+        false,
+    )?;
+    let mut outgoing = Vec::new();
+    let mut incoming = Vec::new();
+    for edge in all_edges {
+        if edge.src == entity.id {
+            if outgoing.len() < cap {
+                outgoing.push(edge);
+            }
+        } else if edge.dst == entity.id && incoming.len() < cap {
+            incoming.push(edge);
+        }
+    }
+
+    let doc_filter = artifact_filter(scope, "a");
+    let docs_sql = if entity.kind == "person" {
+        format!(
+            "SELECT DISTINCT a.id,a.title,a.kind,a.domain,a.uri,{} FROM artifacts a
+             JOIN relations r ON ((r.src=a.id AND r.dst=?1 AND r.rel='authored_by')
+                               OR (r.dst=a.id AND r.src=?1 AND r.rel='collaborates_on'))
+             WHERE {doc_filter} ORDER BY a.mtime DESC LIMIT 8",
+            version_sql("a")
+        )
+    } else {
+        format!(
+            "SELECT a.id,a.title,a.kind,a.domain,a.uri,{} FROM artifacts a
+             WHERE a.entity_id=?1 AND {doc_filter} ORDER BY a.mtime DESC LIMIT 8",
+            version_sql("a")
+        )
+    };
+    let docs = conn
+        .prepare(&docs_sql)?
+        .query_map([&entity.id], |r| {
+            Ok(serde_json::json!({
+                "artifact_id": r.get::<_, String>(0)?,
+                "title": r.get::<_, String>(1)?,
+                "kind": r.get::<_, String>(2)?,
+                "domain": r.get::<_, String>(3)?,
+                "uri": r.get::<_, String>(4)?,
+                "version": r.get::<_, String>(5)?
+            }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let claim_rows = claims(pool, scope, Some(&entity.id), None, 8)
+        .map_err(|e| StoreError::Invalid(e.to_string()))?;
+    let claims_json = claim_rows
+        .into_iter()
+        .map(|c| {
+            serde_json::json!({
+                "id": c.id,
+                "topic": c.topic,
+                "text": c.text,
+                "status": c.status,
+                "doc_date": c.doc_date,
+                "source_artifact": c.source_artifact,
+                "source_version": c.source_version
+            })
+        })
+        .collect();
+
+    let ev_filter = event_filter(scope, "ev", false);
+    let events = conn
+        .prepare(&format!(
+            "SELECT ev.id,ev.kind,ev.ts,ev.summary,ev.artifact_id,ev.source_version
+             FROM events ev WHERE ev.entity_id=?1 AND {ev_filter}
+             ORDER BY ev.ts DESC LIMIT 8"
+        ))?
+        .query_map([&entity.id], |r| {
+            Ok(serde_json::json!({
+                "id": r.get::<_, i64>(0)?,
+                "kind": r.get::<_, String>(1)?,
+                "ts": r.get::<_, String>(2)?,
+                "summary": r.get::<_, String>(3)?,
+                "artifact_id": r.get::<_, Option<String>>(4)?,
+                "source_version": r.get::<_, Option<String>>(5)?
+            }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(Some(EntityCard {
+        entity,
+        outgoing,
+        incoming,
+        docs,
+        claims: claims_json,
+        events,
+    }))
+}
+
+#[derive(Debug, Clone)]
+pub struct GraphQuery<'a> {
+    pub start: &'a str,
+    pub target: Option<&'a str>,
+    pub depth: u8,
+    pub rel_filter: Option<&'a [String]>,
+    pub include_inferred: bool,
+    pub limit: u32,
+}
+
+impl<'a> GraphQuery<'a> {
+    pub fn new(start: &'a str) -> Self {
+        Self {
+            start,
+            target: None,
+            depth: 1,
+            rel_filter: None,
+            include_inferred: true,
+            limit: 40,
+        }
+    }
+}
+
+/// Queries a 1-to-2 hop ontology neighborhood around `query.start`, or shortest paths to `query.target`.
+pub fn graph_view(
+    pool: &ReadPool,
+    scope: AccessScope,
+    query: &GraphQuery<'_>,
+) -> Result<GraphView, StoreError> {
+    let conn = pool.connection()?;
+    let Some(center_ent) = resolve_entity(&conn, scope, query.start)? else {
+        return Ok(GraphView {
+            center: None,
+            target: None,
+            nodes: vec![],
+            edges: vec![],
+            paths: vec![],
+        });
+    };
+    let target_ent = match query.target {
+        Some(t) if !t.trim().is_empty() => resolve_entity(&conn, scope, t)?,
+        _ => None,
+    };
+
+    let include_doc_housekeeping = query.rel_filter.is_some_and(|list| {
+        list.iter()
+            .any(|r| DEFAULT_HIDDEN_DOC_RELS.contains(&r.as_str()))
+    });
+    let all_edges = load_scoped_edges(
+        &conn,
+        scope,
+        None,
+        query.rel_filter,
+        query.include_inferred,
+        include_doc_housekeeping,
+    )?;
+
+    let mut adj: HashMap<String, Vec<&EdgeView>> = HashMap::new();
+    for e in &all_edges {
+        adj.entry(e.src.clone()).or_default().push(e);
+        adj.entry(e.dst.clone()).or_default().push(e);
+    }
+
+    let max_depth = query.depth.clamp(1, 2) as usize;
+    let edge_cap = query.limit.clamp(1, 120) as usize;
+    let mut visited_nodes: BTreeSet<String> = BTreeSet::new();
+    visited_nodes.insert(center_ent.id.clone());
+    let mut frontier: VecDeque<(String, usize)> = VecDeque::new();
+    frontier.push_back((center_ent.id.clone(), 0));
+    let mut picked_edges: Vec<GraphEdge> = Vec::new();
+    let mut seen_edge_keys: HashSet<(String, String, String)> = HashSet::new();
+
+    while let Some((curr, dist)) = frontier.pop_front() {
+        if dist >= max_depth || picked_edges.len() >= edge_cap {
+            continue;
+        }
+        if let Some(neighbors) = adj.get(&curr) {
+            for e in neighbors {
+                if picked_edges.len() >= edge_cap {
+                    break;
+                }
+                let key = (e.src.clone(), e.dst.clone(), e.rel.clone());
+                if seen_edge_keys.insert(key) {
+                    picked_edges.push(GraphEdge {
+                        src: e.src.clone(),
+                        dst: e.dst.clone(),
+                        rel: e.rel.clone(),
+                        weight: e.weight,
+                        confidence: e.confidence.clone(),
+                        evidence_artifact: e.evidence_artifact.clone(),
+                        evidence_quote: e.evidence_quote.clone(),
+                        last_seen: e.last_seen.clone(),
+                    });
+                }
+                let next = if e.src == curr { &e.dst } else { &e.src };
+                if visited_nodes.insert(next.clone()) {
+                    frontier.push_back((next.clone(), dist + 1));
+                }
+            }
+        }
+    }
+
+    let paths = if let Some(ref tgt) = target_ent {
+        let found = find_shortest_paths(&center_ent.id, &tgt.id, &adj, 3, 3);
+        for p in &found {
+            for nid in &p.nodes {
+                visited_nodes.insert(nid.clone());
+            }
+            for e in &p.edges {
+                let key = (e.src.clone(), e.dst.clone(), e.rel.clone());
+                if seen_edge_keys.insert(key) {
+                    picked_edges.push(e.clone());
+                }
+            }
+        }
+        found
+    } else {
+        vec![]
+    };
+
+    let nodes = load_graph_nodes(&conn, scope, &visited_nodes)?;
+    Ok(GraphView {
+        center: Some(GraphNode {
+            id: center_ent.id,
+            kind: center_ent.kind,
+            domain: center_ent.domain,
+            name: center_ent.name,
+            summary: center_ent.summary,
+        }),
+        target: target_ent.map(|t| GraphNode {
+            id: t.id,
+            kind: t.kind,
+            domain: t.domain,
+            name: t.name,
+            summary: t.summary,
+        }),
+        nodes,
+        edges: picked_edges,
+        paths,
+    })
+}
+
+/// Returns scoped people entities enriched with orgs (`belongs_to`), projects (`participates_in`),
+/// and top interaction peers (`interacts_with`).
+pub fn people_directory(
+    pool: &ReadPool,
+    scope: AccessScope,
+    query: Option<&str>,
+    limit: u32,
+) -> Result<Vec<PersonSummary>, StoreError> {
+    let conn = pool.connection()?;
+    let ent_scope = entity_scope_sql(scope, "e");
+    let mut stmt = conn.prepare(&format!(
+        "SELECT e.id, e.domain, e.name, e.summary, e.aliases_json
+         FROM entities e
+         WHERE e.kind = 'person' AND {ent_scope}
+         ORDER BY e.name ASC"
+    ))?;
+    let q_lower = query
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(str::to_lowercase);
+    let people = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    let edges = load_scoped_edges(&conn, scope, None, None, true, false)?;
+    let mut out = Vec::new();
+    for (id, domain, name, summary, aliases_json) in people {
+        let aliases: Vec<String> = serde_json::from_str(&aliases_json).unwrap_or_default();
+        if let Some(ref q) = q_lower {
+            let matched = name.to_lowercase().contains(q)
+                || id.to_lowercase().contains(q)
+                || aliases.iter().any(|a| a.to_lowercase().contains(q));
+            if !matched {
+                continue;
+            }
+        }
+        let mut orgs = BTreeSet::new();
+        let mut projects = BTreeSet::new();
+        let mut peers: Vec<(f64, String)> = Vec::new();
+        for e in &edges {
+            if e.src == id && e.rel == "belongs_to" && e.peer_kind == "org" {
+                orgs.insert(e.peer_name.clone());
+            } else if e.src == id
+                && matches!(
+                    e.rel.as_str(),
+                    "participates_in" | "role_in" | "collaborates_on"
+                )
+                && matches!(
+                    e.peer_kind.as_str(),
+                    "project" | "workstream" | "program" | "repo" | "org"
+                )
+            {
+                projects.insert(e.peer_name.clone());
+            } else if e.rel == "interacts_with" && (e.src == id || e.dst == id) {
+                let peer_name = if e.src == id {
+                    e.peer_name.clone()
+                } else {
+                    lookup_entity_name(&conn, &e.src).unwrap_or_else(|| e.src.clone())
+                };
+                peers.push((e.weight, peer_name));
+            }
+        }
+        peers.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        let mut top_peers = Vec::new();
+        for (_, pname) in peers {
+            if !top_peers.contains(&pname) {
+                top_peers.push(pname);
+                if top_peers.len() >= 4 {
+                    break;
+                }
+            }
+        }
+        let doc_count: i64 = conn.query_row(
+            &format!(
+                "SELECT count(DISTINCT a.id) FROM artifacts a
+                 JOIN relations r ON ((r.src=a.id AND r.dst=?1 AND r.rel='authored_by')
+                                   OR (r.dst=a.id AND r.src=?1 AND r.rel='collaborates_on'))
+                 WHERE {}",
+                artifact_filter(scope, "a")
+            ),
+            [&id],
+            |r| r.get(0),
+        )?;
+        out.push(PersonSummary {
+            id,
+            name,
+            domain,
+            summary,
+            aliases,
+            orgs: orgs.into_iter().collect(),
+            projects: projects.into_iter().collect(),
+            top_peers,
+            doc_count: doc_count.max(0) as u64,
+        });
+    }
+    out.sort_by(|a, b| {
+        let score = |p: &PersonSummary| {
+            (p.projects.len() * 3 + p.orgs.len() * 2 + p.top_peers.len()) as u64 + p.doc_count
+        };
+        score(b).cmp(&score(a)).then_with(|| a.name.cmp(&b.name))
+    });
+    out.truncate(limit.clamp(1, 100) as usize);
+    Ok(out)
+}
+
+fn find_shortest_paths(
+    start: &str,
+    target: &str,
+    adj: &HashMap<String, Vec<&EdgeView>>,
+    max_hops: usize,
+    max_paths: usize,
+) -> Vec<GraphPath> {
+    if start == target {
+        return vec![];
+    }
+    let mut results = Vec::new();
+    let mut queue: VecDeque<(String, Vec<String>, Vec<GraphEdge>)> = VecDeque::new();
+    queue.push_back((start.to_owned(), vec![start.to_owned()], vec![]));
+    let mut best_len: Option<usize> = None;
+
+    while let Some((curr, nodes, edges)) = queue.pop_front() {
+        if let Some(best) = best_len
+            && edges.len() > best
+        {
+            break;
+        }
+        if edges.len() >= max_hops {
+            continue;
+        }
+        let Some(neighbors) = adj.get(&curr) else {
+            continue;
+        };
+        for e in neighbors {
+            let next = if e.src == curr { &e.dst } else { &e.src };
+            if nodes.iter().any(|n| n == next) {
+                continue;
+            }
+            // Per DESIGN §读4.4: paths do not transit through the owner hub node.
+            if next != target && next == "ent:person:owner" {
+                continue;
+            }
+            let mut next_nodes = nodes.clone();
+            next_nodes.push(next.clone());
+            let mut next_edges = edges.clone();
+            next_edges.push(GraphEdge {
+                src: e.src.clone(),
+                dst: e.dst.clone(),
+                rel: e.rel.clone(),
+                weight: e.weight,
+                confidence: e.confidence.clone(),
+                evidence_artifact: e.evidence_artifact.clone(),
+                evidence_quote: e.evidence_quote.clone(),
+                last_seen: e.last_seen.clone(),
+            });
+            if next == target {
+                best_len.get_or_insert(next_edges.len());
+                let conf = next_edges
+                    .iter()
+                    .map(|h| RelationConfidence::parse(&h.confidence))
+                    .fold(RelationConfidence::Confirmed, RelationConfidence::weakest);
+                results.push(GraphPath {
+                    hops: next_edges.len(),
+                    confidence: conf.as_str().into(),
+                    nodes: next_nodes,
+                    edges: next_edges,
+                });
+                if results.len() >= max_paths {
+                    return results;
+                }
+            } else {
+                queue.push_back((next.clone(), next_nodes, next_edges));
+            }
+        }
+    }
+    results
+}
+
+fn entity_scope_sql(scope: AccessScope, alias: &str) -> String {
+    match scope {
+        AccessScope::Owner => "1=1".into(),
+        AccessScope::NonSensitive => format!(
+            "{alias}.domain NOT IN ('study:personal','self') AND {alias}.domain NOT LIKE 'personal:%'"
+        ),
+        AccessScope::WorkOnly => format!("{alias}.domain LIKE 'work:%'"),
+    }
+}
+
+fn resolve_entity(
+    conn: &Connection,
+    scope: AccessScope,
+    id_or_query: &str,
+) -> Result<Option<Entity>, StoreError> {
+    let q = id_or_query.trim();
+    if q.is_empty() {
+        return Ok(None);
+    }
+    let scope_sql = entity_scope_sql(scope, "e");
+    // 1. Exact ID match
+    if let Some(ent) = conn
+        .query_row(
+            &format!(
+                "SELECT e.id,e.kind,e.domain,e.name,e.summary,e.aliases_json
+                 FROM entities e WHERE e.id=?1 AND {scope_sql}"
+            ),
+            [q],
+            row_to_entity,
+        )
+        .optional()?
+    {
+        return Ok(Some(ent));
+    }
+    // 2. Name or alias lookup (exact > alias > substring)
+    let ql = q.to_lowercase();
+    let mut stmt = conn.prepare(&format!(
+        "SELECT e.id,e.kind,e.domain,e.name,e.summary,e.aliases_json
+         FROM entities e WHERE {scope_sql}"
+    ))?;
+    let all = stmt
+        .query_map([], row_to_entity)?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut best: Option<(u8, Entity)> = None;
+    for ent in all {
+        let rank = if ent.name.to_lowercase() == ql {
+            Some(0)
+        } else if ent.aliases.iter().any(|a| a.to_lowercase() == ql) {
+            Some(1)
+        } else if ent.id.to_lowercase().ends_with(&format!(":{ql}")) {
+            Some(2)
+        } else if ent.name.to_lowercase().contains(&ql)
+            || ent.aliases.iter().any(|a| a.to_lowercase().contains(&ql))
+        {
+            Some(3)
+        } else {
+            None
+        };
+        if let Some(r) = rank
+            && best.as_ref().is_none_or(|(br, _)| r < *br)
+        {
+            best = Some((r, ent));
+            if r == 0 {
+                break;
+            }
+        }
+    }
+    Ok(best.map(|(_, e)| e))
+}
+
+fn row_to_entity(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entity> {
+    let aliases_json: String = r.get(5)?;
+    let aliases: Vec<String> = serde_json::from_str(&aliases_json).unwrap_or_default();
+    Ok(Entity {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        domain: r.get(2)?,
+        name: r.get(3)?,
+        summary: r.get(4)?,
+        aliases,
+    })
+}
+
+fn load_scoped_edges(
+    conn: &Connection,
+    scope: AccessScope,
+    center_id: Option<&str>,
+    rel_filter: Option<&[String]>,
+    include_inferred: bool,
+    include_doc_housekeeping: bool,
+) -> Result<Vec<EdgeView>, StoreError> {
+    let s_scope = entity_scope_sql(scope, "es");
+    let d_scope = entity_scope_sql(scope, "ed");
+    let art_scope = match scope {
+        AccessScope::Owner => "1=1".to_owned(),
+        AccessScope::NonSensitive => {
+            "a.sensitivity!='private_self' AND a.domain NOT IN ('study:personal','self') AND a.domain NOT LIKE 'personal:%'".to_owned()
+        }
+        AccessScope::WorkOnly => {
+            "a.domain LIKE 'work:%' AND a.sensitivity!='private_self'".to_owned()
+        }
+    };
+    let art_noise = noise_sql("a");
+    let has_v3_cols: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('relations') WHERE name='confidence')",
+        [],
+        |r| r.get(0),
+    )?;
+    let (conf_expr, ev_art_expr, ev_quote_expr, last_seen_expr, ev_filter_sql) = if has_v3_cols {
+        (
+            "r.confidence",
+            "r.evidence_artifact",
+            "r.evidence_quote",
+            "r.last_seen",
+            format!(
+                "AND (
+                   r.evidence_artifact IS NULL OR r.evidence_artifact = ''
+                   OR EXISTS(SELECT 1 FROM artifacts a WHERE a.id=r.evidence_artifact AND {art_scope} AND NOT {art_noise})
+                 )"
+            ),
+        )
+    } else {
+        ("'observed'", "NULL", "''", "''", String::new())
+    };
+    let mut sql = format!(
+        "SELECT r.src, r.dst, r.rel, r.weight,
+                CASE
+                  WHEN EXISTS(SELECT 1 FROM human_overrides h WHERE h.target_key='rel:'||r.src||'|'||r.rel||'|'||r.dst AND h.verdict='confirm')
+                  THEN 'confirmed'
+                  ELSE {conf_expr}
+                END AS eff_conf,
+                {ev_art_expr}, {ev_quote_expr}, {last_seen_expr},
+                es.name, es.kind, es.domain,
+                ed.name, ed.kind, ed.domain
+         FROM relations r
+         JOIN entities es ON es.id = r.src AND {s_scope}
+         JOIN entities ed ON ed.id = r.dst AND {d_scope}
+         WHERE NOT EXISTS(
+           SELECT 1 FROM human_overrides h
+           WHERE h.target_key='rel:'||r.src||'|'||r.rel||'|'||r.dst AND h.verdict='noise'
+         )
+         {ev_filter_sql}"
+    );
+    if !include_inferred {
+        sql.push_str(" AND eff_conf IN ('observed','confirmed')");
+    }
+    if center_id.is_some() {
+        sql.push_str(" AND (r.src = ?1 OR r.dst = ?1)");
+    }
+    sql.push_str(" ORDER BY CASE eff_conf WHEN 'confirmed' THEN 0 WHEN 'observed' THEN 1 ELSE 2 END, r.weight DESC, 8 DESC");
+
+    let mut stmt = conn.prepare(&sql)?;
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<EdgeView> {
+        let src: String = r.get(0)?;
+        let dst: String = r.get(1)?;
+        let is_out = center_id.is_none_or(|c| c == src);
+        let (peer_id, peer_name, peer_kind, peer_domain, direction) = if is_out {
+            (dst.clone(), r.get(11)?, r.get(12)?, r.get(13)?, "out")
+        } else {
+            (src.clone(), r.get(8)?, r.get(9)?, r.get(10)?, "in")
+        };
+        Ok(EdgeView {
+            direction: direction.into(),
+            src,
+            dst,
+            peer_id,
+            peer_name,
+            peer_kind,
+            peer_domain,
+            rel: r.get(2)?,
+            weight: r.get(3)?,
+            confidence: r.get(4)?,
+            evidence_artifact: r.get(5)?,
+            evidence_quote: r.get(6)?,
+            last_seen: r.get(7)?,
+        })
+    };
+
+    let rows: Vec<EdgeView> = if let Some(cid) = center_id {
+        stmt.query_map([cid], map_row)?
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        stmt.query_map([], map_row)?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+
+    let filtered = rows
+        .into_iter()
+        .filter(|e| {
+            if let Some(allowed) = rel_filter {
+                allowed.iter().any(|r| r == &e.rel)
+            } else if include_doc_housekeeping {
+                true
+            } else {
+                !DEFAULT_HIDDEN_DOC_RELS.contains(&e.rel.as_str())
+            }
+        })
+        .collect();
+    Ok(filtered)
+}
+
+fn load_graph_nodes(
+    conn: &Connection,
+    scope: AccessScope,
+    ids: &BTreeSet<String>,
+) -> Result<Vec<GraphNode>, StoreError> {
+    let mut out = Vec::new();
+    let scope_sql = entity_scope_sql(scope, "e");
+    let mut stmt = conn.prepare(&format!(
+        "SELECT e.id,e.kind,e.domain,e.name,e.summary FROM entities e WHERE e.id=?1 AND {scope_sql}"
+    ))?;
+    for id in ids {
+        if let Some(node) = stmt
+            .query_row([id], |r| {
+                Ok(GraphNode {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    domain: r.get(2)?,
+                    name: r.get(3)?,
+                    summary: r.get(4)?,
+                })
+            })
+            .optional()?
+        {
+            out.push(node);
+        }
+    }
+    Ok(out)
+}
+
+fn lookup_entity_name(conn: &Connection, id: &str) -> Option<String> {
+    conn.query_row("SELECT name FROM entities WHERE id=?1", [id], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten()
+}
+
+fn count_by_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+) -> Result<BTreeMap<String, u64>, StoreError> {
+    let mut out = BTreeMap::new();
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {column}, count(*) FROM {table} GROUP BY {column}"
+    ))?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+    for row in rows {
+        let (k, c) = row?;
+        out.insert(k, c.max(0) as u64);
+    }
+    Ok(out)
+}
+
+// === Header & Person / Org Deterministic Extractors ===
+
+#[derive(Default)]
+struct MailHeaders {
+    sender: Option<(String, Option<String>)>,
+    recipients: Vec<(String, Option<String>)>,
+    cc: Vec<(String, Option<String>)>,
+}
+
+impl MailHeaders {
+    fn all_entries(&self) -> Vec<(String, Option<String>, f64, &'static str)> {
+        let mut out = Vec::new();
+        if let Some((n, e)) = &self.sender {
+            out.push((n.clone(), e.clone(), 1.0, "sender"));
+        }
+        for (n, e) in &self.recipients {
+            out.push((n.clone(), e.clone(), 0.7, "recipient"));
+        }
+        for (n, e) in &self.cc {
+            out.push((n.clone(), e.clone(), 0.4, "cc"));
+        }
+        out
+    }
+}
+
+fn parse_mail_headers(text: &str) -> MailHeaders {
+    let mut h = MailHeaders::default();
+    for line in text.lines().take(20) {
+        let trimmed = line.trim().trim_start_matches('-').trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("发件人:")
+            .or_else(|| trimmed.strip_prefix("发件人："))
+            .or_else(|| trimmed.strip_prefix("From:"))
+        {
+            h.sender = parse_address_list(rest).into_iter().next();
+        } else if let Some(rest) = trimmed
+            .strip_prefix("收件人:")
+            .or_else(|| trimmed.strip_prefix("收件人："))
+            .or_else(|| trimmed.strip_prefix("To:"))
+        {
+            h.recipients.extend(parse_address_list(rest));
+        } else if let Some(rest) = trimmed
+            .strip_prefix("抄送:")
+            .or_else(|| trimmed.strip_prefix("抄送："))
+            .or_else(|| trimmed.strip_prefix("Cc:"))
+            .or_else(|| trimmed.strip_prefix("CC:"))
+        {
+            h.cc.extend(parse_address_list(rest));
+        }
+    }
+    h
+}
+
+fn parse_chat_speakers(text: &str) -> Vec<String> {
+    for line in text.lines().take(15) {
+        if let Some(idx) = line.find("活跃发言人:") {
+            let rest = &line[idx + "活跃发言人:".len()..];
+            return parse_address_list(rest)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+        }
+        if let Some(idx) = line.find("活跃发言人：") {
+            let rest = &line[idx + "活跃发言人：".len()..];
+            return parse_address_list(rest)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+        }
+    }
+    vec![]
+}
+
+fn parse_address_list(raw: &str) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    for part in raw.split(['、', ',', ';', '；']) {
+        let item = part.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let (name_part, email_part) =
+            if let (Some(lt), Some(gt)) = (item.find('<'), item.rfind('>')) {
+                if lt < gt {
+                    let email = item[lt + 1..gt].trim();
+                    let name = item[..lt].trim().trim_matches('"');
+                    let email_opt = email.contains('@').then(|| email.to_ascii_lowercase());
+                    (
+                        if name.is_empty() {
+                            email.split('@').next().unwrap_or("").to_owned()
+                        } else {
+                            name.to_owned()
+                        },
+                        email_opt,
+                    )
+                } else {
+                    (item.to_owned(), None)
+                }
+            } else if item.contains('@') && !item.contains(' ') {
+                let name = item.split('@').next().unwrap_or(item).to_owned();
+                (name, Some(item.to_ascii_lowercase()))
+            } else {
+                (item.to_owned(), None)
+            };
+        let clean = name_part.split('·').next().unwrap_or(&name_part).trim();
+        if !clean.is_empty() && !is_non_person(clean) {
+            out.push((clean.to_owned(), email_part));
+        }
+    }
+    out
+}
+
+fn is_non_person(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.chars().count() < 2 || trimmed.chars().count() > 48 {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    NON_PERSON_TOKENS
+        .iter()
+        .any(|tok| lower == *tok || lower.contains(&format!(" {tok}")) || lower.ends_with(tok))
+        || NON_PERSON_SUFFIXES.iter().any(|suf| trimmed.ends_with(suf))
+}
+
+fn extract_corporate_domain(email: &str) -> Option<String> {
+    let domain = email.trim().rsplit('@').next()?.trim().to_ascii_lowercase();
+    if domain.is_empty() || !domain.contains('.') || PUBLIC_EMAIL_DOMAINS.contains(&domain.as_str())
+    {
+        return None;
+    }
+    Some(domain)
+}
+
+fn load_person_lookup(conn: &Connection) -> Result<HashMap<String, String>, StoreError> {
+    let mut map = HashMap::new();
+    let mut stmt =
+        conn.prepare("SELECT id, name, aliases_json FROM entities WHERE kind='person'")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, name, aliases_json) = row?;
+        for key in person_lookup_keys(&name) {
+            map.entry(key).or_insert_with(|| id.clone());
+        }
+        let aliases: Vec<String> = serde_json::from_str(&aliases_json).unwrap_or_default();
+        for a in aliases {
+            for key in person_lookup_keys(&a) {
+                map.entry(key).or_insert_with(|| id.clone());
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn person_lookup_keys(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    let mut keys = Vec::new();
+    if trimmed.is_empty() {
+        return keys;
+    }
+    keys.push(trimmed.to_lowercase());
+    // Also index base name before parentheses: "Alice (Al)" -> "alice", "张三(San)" -> "张三".
+    if let Some(pos) = trimmed.find(['(', '（']) {
+        let base = trimmed[..pos].trim();
+        if base.chars().count() >= 2 {
+            keys.push(base.to_lowercase());
+        }
+    }
+    keys
+}
+
+fn resolve_or_create_person(
+    tx: &rusqlite::Transaction<'_>,
+    index: &mut HashMap<String, String>,
+    raw_name: &str,
+    domain: &str,
+    ts: &str,
+    report: &mut OntologyReport,
+) -> Result<Option<String>, StoreError> {
+    let clean = raw_name.trim();
+    if is_non_person(clean) {
+        return Ok(None);
+    }
+    for key in person_lookup_keys(clean) {
+        if let Some(existing) = index.get(&key) {
+            return Ok(Some(existing.clone()));
+        }
+    }
+    let slug = slugify(clean);
+    if slug.is_empty() {
+        return Ok(None);
+    }
+    let id = format!("ent:person:{slug}");
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO entities(id,kind,domain,name,summary,aliases_json,updated_at)
+         VALUES(?1,'person',?2,?3,'协作者（本体骨架抽取）',?4,?5)",
+        params![
+            id,
+            domain,
+            clean,
+            serde_json::json!([clean]).to_string(),
+            ts
+        ],
+    )?;
+    if inserted > 0 {
+        report.entities_created += 1;
+    }
+    for key in person_lookup_keys(clean) {
+        index.insert(key, id.clone());
+    }
+    Ok(Some(id))
+}
+
+fn load_org_lookup(conn: &Connection) -> Result<Vec<(String, Vec<String>)>, StoreError> {
+    let mut out = Vec::new();
+    let mut stmt = conn.prepare("SELECT id, name, aliases_json FROM entities WHERE kind='org'")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, name, aliases_json) = row?;
+        let mut keys = vec![id.to_lowercase(), name.to_lowercase()];
+        if let Some(tail) = entity_tail_slug(&id) {
+            keys.push(tail.to_owned());
+        }
+        let aliases: Vec<String> = serde_json::from_str(&aliases_json).unwrap_or_default();
+        for a in aliases {
+            keys.push(a.to_lowercase());
+        }
+        out.push((id, keys));
+    }
+    Ok(out)
+}
+
+fn resolve_or_create_org_for_domain(
+    tx: &rusqlite::Transaction<'_>,
+    orgs: &mut Vec<(String, Vec<String>)>,
+    corp_domain: &str,
+    kb_domain: &str,
+    ts: &str,
+    report: &mut OntologyReport,
+) -> Result<Option<String>, StoreError> {
+    let stem = corp_domain
+        .split('.')
+        .next()
+        .unwrap_or(corp_domain)
+        .to_ascii_lowercase();
+    let stem_head = stem.split('-').next().unwrap_or(&stem);
+    for (oid, keys) in orgs.iter() {
+        if keys.iter().any(|k| {
+            k == corp_domain
+                || k == &stem
+                || (stem_head.len() >= 4 && (k == stem_head || k.contains(stem_head)))
+        }) {
+            return Ok(Some(oid.clone()));
+        }
+    }
+    let id = format!("ent:org:domain:{}", slugify(corp_domain));
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO entities(id,kind,domain,name,summary,aliases_json,updated_at)
+         VALUES(?1,'org',?2,?3,'企业邮箱域名自动识别组织',?4,?5)",
+        params![
+            id,
+            kb_domain,
+            corp_domain,
+            serde_json::json!([corp_domain, stem]).to_string(),
+            ts
+        ],
+    )?;
+    if inserted > 0 {
+        report.entities_created += 1;
+    }
+    orgs.push((id.clone(), vec![corp_domain.to_owned(), stem]));
+    Ok(Some(id))
+}
+
+fn load_entity_kinds(conn: &Connection) -> Result<HashMap<String, String>, StoreError> {
+    let mut map = HashMap::new();
+    let mut stmt = conn.prepare("SELECT id, kind FROM entities")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (id, kind) = row?;
+        map.insert(id, kind);
+    }
+    Ok(map)
+}
+
+fn accumulate_interaction(
+    acc: &mut HashMap<(String, String), (f64, String, String, String)>,
+    p1: &str,
+    p2: &str,
+    weight: f64,
+    aid: &str,
+    title: &str,
+    ts: &str,
+) {
+    if p1 == p2 {
+        return;
+    }
+    let key = if p1 < p2 {
+        (p1.to_owned(), p2.to_owned())
+    } else {
+        (p2.to_owned(), p1.to_owned())
+    };
+    acc.entry(key)
+        .and_modify(|(w, a, t, last)| {
+            *w += weight;
+            if ts >= last.as_str() {
+                *a = aid.to_owned();
+                *t = title.to_owned();
+                *last = ts.to_owned();
+            }
+        })
+        .or_insert_with(|| (weight, aid.to_owned(), title.to_owned(), ts.to_owned()));
+}
+
+fn entity_tail_slug(id: &str) -> Option<&str> {
+    let tail = id.rsplit(':').next()?.trim();
+    (!tail.is_empty()).then_some(tail)
+}
+
+fn slugify(raw: &str) -> String {
+    let mut out = String::new();
+    let mut dash = false;
+    for ch in raw.trim().to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() || (0x4e00..=0x9fff).contains(&(ch as u32)) {
+            out.push(ch);
+            dash = false;
+        } else if !dash && !out.is_empty() {
+            out.push('-');
+            dash = true;
+        }
+    }
+    out.trim_end_matches('-').to_owned()
+}
+
+fn format_mtime_date(mtime: i64) -> String {
+    if mtime <= 0 {
+        return String::new();
+    }
+    // Howard Hinnant civil_from_days (UTC YYYY-MM-DD) without adding a datetime crate dependency.
+    let z = mtime.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}

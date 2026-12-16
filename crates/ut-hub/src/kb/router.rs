@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 
 use super::{BridgeFreshness, KbCounts, KbScope, LegacyKbBridge, Provenance};
 use ut_kb::model::{AccessScope, Lifecycle};
-use ut_kb::search;
 use ut_kb::store::ReadPool;
+use ut_kb::{ontology, search};
 
 #[derive(Debug, Clone)]
 pub struct NativeKbBridge {
@@ -270,6 +270,73 @@ impl NativeKbBridge {
                     args.get("max_docs").and_then(Value::as_u64).unwrap_or(16) as u32,
                 )
                 .map_err(|e| e.to_string())?,
+                "kb_entity" => {
+                    let target = args
+                        .get("entity_id")
+                        .and_then(Value::as_str)
+                        .or_else(|| args.get("query").and_then(Value::as_str))
+                        .ok_or("kb_entity requires entity_id or query")?;
+                    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(25) as u32;
+                    let include_inferred = args
+                        .get("include_inferred")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    serde_json::to_value(
+                        ontology::entity_card(pool, native_scope, target, limit, include_inferred)
+                            .map_err(|e| e.to_string())?,
+                    )
+                    .map_err(|e| e.to_string())?
+                }
+                "kb_graph" => {
+                    let start = args
+                        .get("entity_id")
+                        .and_then(Value::as_str)
+                        .or_else(|| args.get("query").and_then(Value::as_str))
+                        .ok_or("kb_graph requires entity_id or query")?;
+                    let target = args.get("target_entity_id").and_then(Value::as_str);
+                    let depth = args.get("depth").and_then(Value::as_u64).unwrap_or(1) as u8;
+                    let include_inferred = args
+                        .get("include_inferred")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(40) as u32;
+                    let rels: Option<Vec<String>> = args
+                        .get("rel_types")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .filter(|v: &Vec<String>| !v.is_empty());
+                    serde_json::to_value(
+                        ontology::graph_view(
+                            pool,
+                            native_scope,
+                            &ontology::GraphQuery {
+                                start,
+                                target,
+                                depth,
+                                rel_filter: rels.as_deref(),
+                                include_inferred,
+                                limit,
+                            },
+                        )
+                        .map_err(|e| e.to_string())?,
+                    )
+                    .map_err(|e| e.to_string())?
+                }
+                "kb_people" => serde_json::to_value(
+                    ontology::people_directory(
+                        pool,
+                        native_scope,
+                        args.get("query").and_then(Value::as_str),
+                        args.get("limit").and_then(Value::as_u64).unwrap_or(30) as u32,
+                    )
+                    .map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?,
                 _ => return Err(format!("unknown KB tool: {name}")),
             };
             if name == "kb_search"
@@ -425,6 +492,9 @@ impl KbRouter {
                         .ok_or("kb_evidence_bundle requires entity_id")?,
                     args.get("max_docs").and_then(Value::as_u64).unwrap_or(16) as u32,
                 ),
+                "kb_entity" | "kb_graph" | "kb_people" => Err(format!(
+                    "{name} requires native ut-kb.sqlite (run `ut kb import` and `ut kb ontology --build`)"
+                )),
                 _ => Err(format!("unknown KB tool: {name}")),
             };
             if let (Some(version), Ok(value)) = (expected, &result)

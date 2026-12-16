@@ -2,6 +2,11 @@
 
 从新到旧。设计变了，同一个 PR 里改对应文件、`../DESIGN.md` 的索引和这里。旧条目照当时写的留着，不改口吻和编号；v0.26 之前的纯数字号查 `renumber-v026.md`。
 
+### v0.30 原生 KB 本体底座与图查询（2026-12-16）
+- §读1.6 落地原生 `ut-kb` 本体层（`schema_version = 3`）：`relations` 增加 `confidence`（`observed | inferred | confirmed`）、`evidence_artifact`、`evidence_version`（触发器绑定源版本）、`evidence_quote`、`meta_json`、`first_seen`、`last_seen`。修复旧库导入器在存在 `doc_relations` 时跳过 `graph_edges` 的问题，两表合并导入。
+- 新增 `ut_kb::ontology` 确定性骨架物化器：零模型从非私密邮件头/企业域名、群聊活跃发言人与文档/仓库协作者构建 `belongs_to`、`participates_in`、`interacts_with` 边与 `<org>-<workstream>` 推断边，并提供泛技术词别名串台审计；支持 `human_overrides`（`rel:<src>|<rel>|<dst>`）确认或屏蔽，严格隔离 `private_self` 与私聊。
+- `ut-hub` MCP 新增 `kb_entity`、`kb_graph`、`kb_people` 三个只读工具（与 `AccessScope` 强隔离，最短路径不经 `ent:person:owner` 中转且可信度取最弱一跳）；CLI 新增 `ut kb ontology --build | --entity | --people`。
+
 ### v0.30 证据、记忆与每日纠正治理（2026-12-16）
 - §读1.4 记忆命中与片段同修订，改写校验原始正文哈希。原生 KB 核对证据源版本，原生和只读旧桥都支持按版本读取、人工裁决和累计检索预算。
 - §进1、§进2.2 风格学习区分本人改稿与获批定稿。每日纠正卡至少两处出处，每天最多三条，收下才写入，未聊不追问。沿用 D 级边界。

@@ -1038,7 +1038,7 @@ fn visible_tools(run: &VerifiedRun) -> impl Iterator<Item = ToolId> + '_ {
         .filter(|&tool| evaluate_tool(run.origin_kind, run.self_scope, tool).is_allowed())
 }
 
-const KB_TOOL_NAMES: [&str; 7] = [
+const KB_TOOL_NAMES: [&str; 10] = [
     "kb_overview",
     "kb_search",
     "kb_browse",
@@ -1046,6 +1046,9 @@ const KB_TOOL_NAMES: [&str; 7] = [
     "kb_read_chunk",
     "kb_claims",
     "kb_evidence_bundle",
+    "kb_entity",
+    "kb_graph",
+    "kb_people",
 ];
 
 fn kb_tool_name(raw: &str) -> Option<&'static str> {
@@ -1112,6 +1115,40 @@ fn kb_schema(name: &str) -> Value {
             props.insert(
                 "max_docs".into(),
                 json!({"type":"integer","minimum":1,"maximum":50}),
+            );
+        }
+        "kb_entity" => {
+            props.insert("entity_id".into(), json!({"type":"string"}));
+            props.insert("query".into(), json!({"type":"string"}));
+            props.insert("include_inferred".into(), json!({"type":"boolean"}));
+            props.insert(
+                "limit".into(),
+                json!({"type":"integer","minimum":1,"maximum":100}),
+            );
+        }
+        "kb_graph" => {
+            props.insert("entity_id".into(), json!({"type":"string"}));
+            props.insert("query".into(), json!({"type":"string"}));
+            props.insert("target_entity_id".into(), json!({"type":"string"}));
+            props.insert(
+                "depth".into(),
+                json!({"type":"integer","minimum":1,"maximum":2}),
+            );
+            props.insert(
+                "rel_types".into(),
+                json!({"type":"array","items":{"type":"string"}}),
+            );
+            props.insert("include_inferred".into(), json!({"type":"boolean"}));
+            props.insert(
+                "limit".into(),
+                json!({"type":"integer","minimum":1,"maximum":120}),
+            );
+        }
+        "kb_people" => {
+            props.insert("query".into(), json!({"type":"string"}));
+            props.insert(
+                "limit".into(),
+                json!({"type":"integer","minimum":1,"maximum":100}),
             );
         }
         _ => {}

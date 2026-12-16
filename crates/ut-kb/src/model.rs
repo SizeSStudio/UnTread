@@ -202,6 +202,56 @@ pub struct Provenance {
     pub provenance_kind: String,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum RelationConfidence {
+    Observed,
+    Inferred,
+    Confirmed,
+}
+
+impl RelationConfidence {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Observed => "observed",
+            Self::Inferred => "inferred",
+            Self::Confirmed => "confirmed",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "inferred" => Self::Inferred,
+            "confirmed" => Self::Confirmed,
+            _ => Self::Observed,
+        }
+    }
+
+    /// Path confidence is bounded by the weakest hop (`inferred < observed < confirmed`).
+    pub const fn weakest(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Inferred, _) | (_, Self::Inferred) => Self::Inferred,
+            (Self::Observed, _) | (_, Self::Observed) => Self::Observed,
+            (Self::Confirmed, Self::Confirmed) => Self::Confirmed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Relation {
+    pub src: String,
+    pub dst: String,
+    pub rel: String,
+    pub weight: f64,
+    pub confidence: RelationConfidence,
+    pub evidence_artifact: Option<String>,
+    pub evidence_version: Option<String>,
+    pub evidence_quote: String,
+    pub meta_json: String,
+    pub first_seen: String,
+    pub last_seen: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct Freshness {
     pub last_source_seen_at: Option<String>,

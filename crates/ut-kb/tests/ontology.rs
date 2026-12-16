@@ -1,0 +1,260 @@
+use rusqlite::Connection;
+use tempfile::TempDir;
+use ut_kb::{
+    AccessScope, GraphQuery, Importer, RelationConfidence, RelationInput, Store,
+    detect_generic_aliases, entity_card, graph_view, materialize_skeleton, people_directory,
+    upsert_relation,
+};
+
+#[test]
+fn importer_merges_both_graph_edges_and_doc_relations() {
+    let dir = TempDir::new().unwrap();
+    let legacy_path = dir.path().join("legacy.sqlite");
+    let src = Connection::open(&legacy_path).unwrap();
+    src.execute_batch(
+        "CREATE TABLE entities(id TEXT PRIMARY KEY, kind TEXT, domain TEXT, name TEXT, summary TEXT, aliases_json TEXT, updated_at TEXT);
+         CREATE TABLE artifacts(id TEXT PRIMARY KEY, kind TEXT, category TEXT, domain TEXT, entity_id TEXT, mount_id TEXT, uri TEXT, title TEXT, summary TEXT, mtime INTEGER, sensitivity TEXT, doc_class TEXT, doc_class_confidence REAL, entity_confidence REAL, classification_source TEXT, doc_family_id TEXT, version_rank TEXT, version_label TEXT, lifecycle_status TEXT, superseded_by TEXT, blob_key TEXT, blob_sha256 TEXT, vault_status TEXT);
+         CREATE TABLE chunks(cid INTEGER PRIMARY KEY, artifact_id TEXT, domain TEXT, entity_id TEXT, ord INTEGER, heading TEXT, raw_text TEXT, est_tokens INTEGER);
+         CREATE TABLE events(id INTEGER PRIMARY KEY, event_key TEXT UNIQUE, kind TEXT, domain TEXT, entity_id TEXT, ts TEXT, agent TEXT, summary TEXT, artifact_id TEXT, sensitivity TEXT);
+         CREATE TABLE claims(id INTEGER PRIMARY KEY, claim_key TEXT UNIQUE, domain TEXT, entity_id TEXT, topic TEXT, text TEXT, status TEXT, superseded_by TEXT, source_artifact TEXT, doc_date TEXT, confidence REAL, sensitivity TEXT);
+         CREATE TABLE views(id INTEGER PRIMARY KEY, view_key TEXT UNIQUE, domain TEXT, entity_id TEXT, observer TEXT, topic TEXT, text TEXT, source_artifact TEXT, sensitivity TEXT);
+         CREATE TABLE graph_edges(src TEXT, dst TEXT, rel TEXT, weight REAL, PRIMARY KEY(src,dst,rel));
+         CREATE TABLE doc_relations(src_id TEXT, dst_id TEXT, rel_type TEXT, weight REAL, meta_json TEXT, updated_at TEXT, PRIMARY KEY(src_id,dst_id,rel_type));
+         CREATE TABLE human_overrides(target_key TEXT PRIMARY KEY, target_kind TEXT, verdict TEXT, override_lifecycle TEXT, pin_canonical INTEGER, note TEXT, updated_at TEXT);
+         INSERT INTO entities VALUES('ent:acme','org','work:acme','Acme Harbor','Client','[\"Acme\"]','2026-12-01');
+         INSERT INTO entities VALUES('ent:proj:acme-sim','project','work:acme','acme-sim','Sim','[]','2026-12-01');
+         INSERT INTO artifacts VALUES('art:1','markdown','repo_doc','work:acme','ent:proj:acme-sim','m','file:///1.md','Doc 1','s',100,'public_work','tech_spec',1.0,1.0,'l2_rule','','{}','','canonical',NULL,'','','none');
+         INSERT INTO artifacts VALUES('art:2','markdown','repo_doc','work:acme','ent:proj:acme-sim','m','file:///2.md','Doc 2','s',100,'public_work','tech_spec',1.0,1.0,'l2_rule','','{}','','canonical',NULL,'','','none');
+         INSERT INTO graph_edges VALUES('ent:acme','ent:proj:acme-sim','owns_project',1.0);
+         INSERT INTO doc_relations VALUES('art:1','art:2','links_to',1.0,'{}','2026-12-01');",
+    )
+    .unwrap();
+
+    let dest = Store::create(dir.path().join("ut-kb.sqlite")).unwrap();
+    let report = Importer::default()
+        .import_legacy(&legacy_path, &dest)
+        .unwrap();
+    assert_eq!(report.relations, 2);
+
+    let pool = dest.read_pool().unwrap();
+    let card = entity_card(&pool, AccessScope::WorkOnly, "ent:acme", 20, true)
+        .unwrap()
+        .expect("acme entity card");
+    assert!(
+        card.outgoing
+            .iter()
+            .any(|e| e.rel == "owns_project" && e.peer_id == "ent:proj:acme-sim")
+    );
+}
+
+#[test]
+fn skeleton_materializer_extracts_org_project_peer_edges_and_respects_privacy_and_overrides() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::create(dir.path().join("ut-kb.sqlite")).unwrap();
+
+    let alice_mail = format!(
+        "# Mail\n- 发件人: Alice Chen <{}>\n- 收件人: Bob Lin、Carol Wu\n- 抄送: Owner\n",
+        ["alice", "acme-ops.io"].join("@")
+    );
+    let secret_dm = format!(
+        "# DM\n- 发件人: Secret Person <{}>\n- 收件人: Owner\n",
+        ["secret", "hidden.io"].join("@")
+    );
+    store
+        .transaction(|tx| {
+            tx.execute_batch(
+                "INSERT INTO entities(id,kind,domain,name,summary,aliases_json,updated_at) VALUES
+                   ('ent:acme','org','work:acme','Acme Harbor','Client','[\"Acme\",\"FMS\"]','2026-12-01'),
+                   ('ent:proj:acme-security','project','work:acme','acme-security','Security','[]','2026-12-01'),
+                   ('ent:person:owner','person','work:acme','Owner','Self','[\"Owner\"]','2026-12-01'),
+                   ('ent:private','topic','study:personal','Private Study','Hidden','[]','2026-12-01');
+                 INSERT INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,lifecycle,content_sha256) VALUES
+                   ('art:mail:1','feishu_mail','online','work:acme','ent:acme','online','mail://1','[飞书邮件] Acme Weekly','Weekly',1765000000,'public_work','canonical','sha1'),
+                   ('art:chat:1','feishu_chat','online','work:acme','ent:proj:acme-security','online','chat://1','[飞书群聊] Acme Security','Chat',1765000100,'public_work','canonical','sha2'),
+                   ('art:dm:1','feishu_dm','online','work:acme','ent:acme','online','dm://1','[飞书私聊] Secret DM','DM',1765000200,'private_self','canonical','sha3');
+                 INSERT INTO chunks(artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens) VALUES
+                   ('art:chat:1','work:acme','ent:proj:acme-security',0,'Chat','# Chat\n- 统计: 近 14 天 5 条消息 · 活跃发言人: Bob Lin、David Park\n',20);",
+            )?;
+            tx.execute(
+                "INSERT INTO chunks(artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens) VALUES('art:mail:1','work:acme','ent:acme',0,'Mail',?,20)",
+                [&alice_mail],
+            )?;
+            tx.execute(
+                "INSERT INTO chunks(artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens) VALUES('art:dm:1','work:acme','ent:acme',0,'DM',?,20)",
+                [&secret_dm],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let report = materialize_skeleton(&store).unwrap();
+    assert_eq!(report.scanned_artifacts, 2); // DM excluded
+    assert!(report.belongs_to_edges >= 1);
+    assert!(report.participates_in_edges >= 4);
+    assert!(report.interacts_with_edges >= 2);
+    assert_eq!(report.workstream_edges, 1);
+    assert_eq!(report.alias_warnings.len(), 1);
+    assert_eq!(report.alias_warnings[0].generic_alias, "FMS");
+
+    let pool = store.read_pool().unwrap();
+    // Private DM sender must never be created as an entity.
+    assert!(
+        entity_card(&pool, AccessScope::Owner, "Secret Person", 10, true)
+            .unwrap()
+            .is_none()
+    );
+
+    // Alice belongs_to ent:acme (matched via acme-ops.io stem) and interacts_with Bob Lin.
+    let alice = entity_card(&pool, AccessScope::WorkOnly, "Alice Chen", 20, true)
+        .unwrap()
+        .expect("alice card");
+    assert!(
+        alice.outgoing.iter().any(|e| e.rel == "belongs_to"
+            && e.peer_id == "ent:acme"
+            && e.confidence == "observed")
+    );
+    assert!(
+        alice
+            .outgoing
+            .iter()
+            .any(|e| e.rel == "participates_in" && e.peer_id == "ent:acme")
+    );
+
+    // Path from Alice Chen to David Park goes through Bob Lin (2 hops), NOT through ent:person:owner.
+    let g = graph_view(
+        &pool,
+        AccessScope::WorkOnly,
+        &GraphQuery {
+            start: "Alice Chen",
+            target: Some("David Park"),
+            depth: 2,
+            rel_filter: None,
+            include_inferred: true,
+            limit: 40,
+        },
+    )
+    .unwrap();
+    assert!(!g.paths.is_empty());
+    assert!(
+        g.paths
+            .iter()
+            .all(|p| !p.nodes.iter().any(|n| n == "ent:person:owner"))
+    );
+    assert_eq!(g.paths[0].hops, 2);
+    assert_eq!(g.paths[0].confidence, "observed");
+
+    // Inferred workstream edge can be confirmed or hidden via human_overrides.
+    let acme_inferred = entity_card(&pool, AccessScope::WorkOnly, "ent:acme", 20, true)
+        .unwrap()
+        .unwrap();
+    assert!(
+        acme_inferred
+            .outgoing
+            .iter()
+            .any(|e| e.rel == "owns_workstream" && e.confidence == "inferred")
+    );
+    let acme_no_inferred = entity_card(&pool, AccessScope::WorkOnly, "ent:acme", 20, false)
+        .unwrap()
+        .unwrap();
+    assert!(
+        !acme_no_inferred
+            .outgoing
+            .iter()
+            .any(|e| e.rel == "owns_workstream")
+    );
+
+    // Human confirm promotes inferred -> confirmed even when include_inferred=false.
+    store
+        .transaction(|tx| {
+            tx.execute(
+                "INSERT INTO human_overrides(target_key,target_kind,verdict,updated_at) VALUES(?1,'relation','confirm','2026-12-16')",
+                ["rel:ent:acme|owns_workstream|ent:proj:acme-security"],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let acme_confirmed = entity_card(&pool, AccessScope::WorkOnly, "ent:acme", 20, false)
+        .unwrap()
+        .unwrap();
+    assert!(
+        acme_confirmed
+            .outgoing
+            .iter()
+            .any(|e| e.rel == "owns_workstream" && e.confidence == "confirmed")
+    );
+
+    // Human noise hides an edge completely.
+    upsert_relation(
+        &store,
+        &RelationInput {
+            src: "ent:acme".into(),
+            dst: "ent:proj:acme-security".into(),
+            rel: "blocks".into(),
+            weight: 1.0,
+            confidence: RelationConfidence::Inferred,
+            evidence_artifact: Some("art:mail:1".into()),
+            evidence_quote: "test".into(),
+            meta_json: "{}".into(),
+            observed_at: "2026-12-16".into(),
+        },
+    )
+    .unwrap();
+    store
+        .transaction(|tx| {
+            tx.execute(
+                "INSERT INTO human_overrides(target_key,target_kind,verdict,updated_at) VALUES(?1,'relation','noise','2026-12-16')",
+                ["rel:ent:acme|blocks|ent:proj:acme-security"],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let acme_after_noise = entity_card(&pool, AccessScope::WorkOnly, "ent:acme", 20, true)
+        .unwrap()
+        .unwrap();
+    assert!(!acme_after_noise.outgoing.iter().any(|e| e.rel == "blocks"));
+
+    // People directory enriches people with orgs, projects, and peers.
+    let people = people_directory(&pool, AccessScope::WorkOnly, Some("Alice"), 10).unwrap();
+    assert_eq!(people.len(), 1);
+    assert!(people[0].orgs.contains(&"Acme Harbor".to_owned()));
+    assert!(!people[0].top_peers.is_empty());
+
+    // Generic alias detector surfaces FMS warning.
+    let warnings = detect_generic_aliases(&pool).unwrap();
+    assert_eq!(warnings.len(), 1);
+}
+
+#[test]
+fn v2_database_upgrades_cleanly_to_v3_and_readonly_queries_work_before_upgrade() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("v2.sqlite");
+    let raw = Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO meta VALUES('schema_version','2');
+         CREATE TABLE entities(id TEXT PRIMARY KEY, kind TEXT NOT NULL, domain TEXT NOT NULL, name TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', aliases_json TEXT NOT NULL DEFAULT '[]', updated_at TEXT NOT NULL DEFAULT '');
+         CREATE TABLE artifacts(id TEXT PRIMARY KEY, kind TEXT NOT NULL, category TEXT NOT NULL DEFAULT 'repo_doc', domain TEXT NOT NULL, entity_id TEXT, mount_id TEXT NOT NULL DEFAULT '', uri TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', mtime INTEGER NOT NULL DEFAULT 0, source_size INTEGER NOT NULL DEFAULT 0, content_sha256 TEXT NOT NULL DEFAULT '', sensitivity TEXT NOT NULL DEFAULT 'standard', doc_class TEXT NOT NULL DEFAULT 'research_ref', doc_class_confidence REAL NOT NULL DEFAULT 1.0, entity_confidence REAL NOT NULL DEFAULT 1.0, classification_source TEXT NOT NULL DEFAULT 'l2_rule', doc_family_id TEXT NOT NULL DEFAULT '', version_rank TEXT NOT NULL DEFAULT '{}', version_label TEXT NOT NULL DEFAULT '', lifecycle TEXT NOT NULL DEFAULT 'canonical', lifecycle_source TEXT NOT NULL DEFAULT 'auto', superseded_by TEXT, blob_key TEXT NOT NULL DEFAULT '', blob_sha256 TEXT NOT NULL DEFAULT '', vault_status TEXT NOT NULL DEFAULT 'none');
+         CREATE TABLE chunks(id INTEGER PRIMARY KEY, artifact_id TEXT NOT NULL, domain TEXT NOT NULL, entity_id TEXT, ordinal INTEGER NOT NULL DEFAULT 0, heading TEXT NOT NULL DEFAULT '', raw_text TEXT NOT NULL, est_tokens INTEGER NOT NULL DEFAULT 0);
+         CREATE TABLE events(id INTEGER PRIMARY KEY, event_key TEXT UNIQUE, kind TEXT NOT NULL, domain TEXT NOT NULL, entity_id TEXT, ts TEXT NOT NULL, agent TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL, artifact_id TEXT, sensitivity TEXT NOT NULL DEFAULT 'standard', source_version TEXT);
+         CREATE TABLE claims(id INTEGER PRIMARY KEY, claim_key TEXT UNIQUE, domain TEXT NOT NULL, entity_id TEXT, topic TEXT NOT NULL, text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', superseded_by TEXT, source_artifact TEXT, doc_date TEXT NOT NULL DEFAULT '', confidence REAL NOT NULL DEFAULT 0.8, sensitivity TEXT NOT NULL DEFAULT 'standard', source_version TEXT);
+         CREATE TABLE relations(src TEXT NOT NULL, dst TEXT NOT NULL, rel TEXT NOT NULL, weight REAL NOT NULL DEFAULT 1.0, PRIMARY KEY(src,dst,rel));
+         CREATE TABLE human_overrides(target_key TEXT PRIMARY KEY, target_kind TEXT NOT NULL, verdict TEXT NOT NULL, override_lifecycle TEXT, pin_canonical INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '');
+         INSERT INTO entities VALUES('ent:harbor','org','work:harbor','Harbor','Org','[]','2026-12-01');
+         INSERT INTO entities VALUES('ent:person:lee','person','work:harbor','Lee','PM','[]','2026-12-01');
+         INSERT INTO relations VALUES('ent:person:lee','ent:harbor','belongs_to',1.0);",
+    )
+    .unwrap();
+    drop(raw);
+
+    // Read-only query before upgrade must succeed cleanly.
+    let pre_pool = ut_kb::ReadPool::open(&path).unwrap();
+    let pre_card = entity_card(&pre_pool, AccessScope::WorkOnly, "Lee", 10, true)
+        .unwrap()
+        .expect("v2 readonly card");
+    assert_eq!(pre_card.outgoing.len(), 1);
+
+    // Opening Store upgrades v2 -> v3 in-place and enables materialize_skeleton.
+    let store = Store::open(&path).unwrap();
+    let report = materialize_skeleton(&store).unwrap();
+    assert_eq!(report.relation_counts.get("belongs_to"), Some(&1));
+}
