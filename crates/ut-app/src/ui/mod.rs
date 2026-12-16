@@ -3,12 +3,14 @@
 //! Business views (`workbench`, `views/*`) only import from `crate::ui`, never `nsh_base`
 //! or `web_view_html` directly.
 
+pub mod app_menu;
 pub mod composer;
 pub mod controls;
 pub mod diff;
 pub mod dock;
 pub mod icons;
 pub mod markdown;
+pub mod notify;
 pub mod probe;
 pub mod tokens;
 pub mod tray;
