@@ -630,11 +630,12 @@ fn spawn_kb_sync_loop(
                 let outcome = tokio::task::spawn_blocking(move || {
                     let capture = crate::kb::drain_capture_into_kb(&home_dir, &kb_path);
                     let events = crate::kb::sync_project_events_into_kb(&home_dir, &kb_path);
-                    (capture, events)
+                    let ontology = crate::kb::sync_ontology_skeleton_if_needed(&kb_path);
+                    (capture, events, ontology)
                 })
                 .await;
                 match outcome {
-                    Ok((capture_res, events_res)) => {
+                    Ok((capture_res, events_res, ontology_res)) => {
                         let capture_drained = match capture_res {
                             Ok(report) => report.drained,
                             Err(err) => {
@@ -655,10 +656,31 @@ fn spawn_kb_sync_loop(
                                 0
                             }
                         };
-                        if capture_drained > 0 || events_synced > 0 {
+                        let ontology_updated = match ontology_res {
+                            Ok(Some(report)) => {
+                                tracing::info!(
+                                    belongs_to = report.belongs_to_edges,
+                                    participates_in = report.participates_in_edges,
+                                    interacts_with = report.interacts_with_edges,
+                                    owns_workstream = report.workstream_edges,
+                                    "background KB ontology skeleton refreshed"
+                                );
+                                true
+                            }
+                            Ok(None) => false,
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "background KB ontology refresh failed; continuing"
+                                );
+                                false
+                            }
+                        };
+                        if capture_drained > 0 || events_synced > 0 || ontology_updated {
                             tracing::info!(
                                 capture_drained,
                                 events_synced,
+                                ontology_updated,
                                 "background KB incremental sync complete"
                             );
                         }
@@ -818,5 +840,16 @@ mod kb_sync_tests {
             .await
             .unwrap()
             .unwrap();
+        let pool = ReadPool::open(&kb_db).unwrap();
+        let fp: String = pool
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'ontology_skeleton_fp'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(fp.starts_with("v1:"));
     }
 }

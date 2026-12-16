@@ -20,5 +20,5 @@ pub use sync::{
     CaptureDrainReport, EventsSyncReport, IngestState, ProjectDirIngest, ProjectsIngestSummary,
     SyncError, count_pending_capture, derive_mount_id, drain_capture_into_kb, format_parity_text,
     ingest_configured_projects, ingest_directory, load_state, save_state, state_path,
-    sync_project_events_into_kb,
+    sync_ontology_skeleton_if_needed, sync_project_events_into_kb,
 };
