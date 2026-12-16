@@ -72,6 +72,8 @@ fn header_bar(left: impl IntoElement, right: impl IntoElement) -> impl IntoEleme
     let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
     view()
         .test_id("route-header")
+        .w_full()
+        .min_w(px(0.0))
         .flex_row()
         .items_center()
         .justify_between()
@@ -189,17 +191,23 @@ fn dossier_header(store: AppStore) -> impl IntoElement {
             .text_xs()
             .text_color(ui::muted_fg),
         );
+    let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
     let right = view()
         .flex_row()
         .flex_wrap()
         .items_center()
         .gap_1()
+        .max_w(relative(1.0))
+        .min_w(px(0.0))
+        .style_when(is_mobile, |s| s.w_full())
         .child(
             view()
                 .flex_row()
                 .flex_wrap()
                 .items_center()
                 .gap_0p5()
+                .max_w(relative(1.0))
+                .min_w(px(0.0))
                 .child(each(
                     actions,
                     |a: &ActionView| a.id.0.clone(),
@@ -446,6 +454,8 @@ fn definition_section(store: AppStore) -> impl IntoElement {
 
     // Inline metadata: group (editable), threads, default role, bound directories & sources.
     let meta = view()
+        .w_full()
+        .min_w(px(0.0))
         .flex_row()
         .items_center()
         .flex_wrap()
@@ -1491,11 +1501,16 @@ fn dir_chip(store: AppStore, test_id: &str, dir: ReadSignal<String>) -> impl Int
             .gap_1()
             .px_2()
             .min_h(px(32.0))
+            .max_w(relative(1.0))
+            .min_w(px(0.0))
+            .overflow_hidden()
             .rounded(px(6.0))
             .bg(ui::muted_bg)
-            .child(icon(Icon::Folder, 12.0, ui::muted_fg))
+            .child(view().flex_shrink_0().child(icon(Icon::Folder, 12.0, ui::muted_fg)))
             .child(
                 text(move || SharedString::from(dir.get()))
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .number_of_lines(1)
@@ -2223,19 +2238,26 @@ fn project_dossier_view(store: AppStore) -> impl IntoElement {
         .child(dossier_header(store))
         .child(action_confirm_banner(store))
         .child(
-            scroll().flex_1().child(
-                view().w_full().items_center().px_6().pt_8().pb_6().child(
-                    view()
-                        .w_full()
-                        .max_w(px(FOLIO_MAX_W))
-                        .gap_8()
-                        .child(definition_section(store))
-                        .child(project_views_section(store))
-                        .child(automations_section(store))
-                        .child(verdict_section(store))
-                        .child(timeline_section(store)),
-                ),
-            ),
+            scroll().flex_1().child({
+                let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
+                view()
+                    .w_full()
+                    .items_center()
+                    .style_when(is_mobile, |s| s.px_4().pt_5().pb_6())
+                    .style_when(!is_mobile, |s| s.px_6().pt_8().pb_6())
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(px(FOLIO_MAX_W))
+                            .style_when(is_mobile, |s| s.gap_6())
+                            .style_when(!is_mobile, |s| s.gap_8())
+                            .child(definition_section(store))
+                            .child(project_views_section(store))
+                            .child(automations_section(store))
+                            .child(verdict_section(store))
+                            .child(timeline_section(store)),
+                    )
+            }),
         )
         .child(dossier_composer(store))
 }

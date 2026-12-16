@@ -165,6 +165,8 @@ fn band_head(
     hint: impl IntoElement,
 ) -> impl IntoElement {
     view()
+        .w_full()
+        .min_w(px(0.0))
         .flex_row()
         .items_center()
         .justify_between()
@@ -761,6 +763,8 @@ fn decision_band(store: AppStore) -> impl IntoElement {
                             || false,
                             move || store.select_thread(lane.clone()),
                             view()
+                                .w_full()
+                                .min_w(px(0.0))
                                 .flex_row()
                                 .items_center()
                                 .gap_2()
@@ -777,6 +781,8 @@ fn decision_band(store: AppStore) -> impl IntoElement {
                                             ))
                                         })
                                     })
+                                    .flex_1()
+                                    .min_w(px(0.0))
                                     .text_xs()
                                     .number_of_lines(1)
                                     .text_color(ui::fg),
@@ -825,7 +831,7 @@ fn decision_band(store: AppStore) -> impl IntoElement {
                                         &tid,
                                         || false,
                                         move || store.open_outbox_inspector(id.clone()),
-                                        view().px_3().py_2().child(
+                                        view().w_full().min_w(px(0.0)).px_3().py_2().child(
                                             text(move || {
                                                 ob.with(|o| {
                                                     SharedString::from(format!(
@@ -836,6 +842,8 @@ fn decision_band(store: AppStore) -> impl IntoElement {
                                                     ))
                                                 })
                                             })
+                                            .w_full()
+                                            .min_w(px(0.0))
                                             .text_xs()
                                             .number_of_lines(1)
                                             .text_color(ui::muted_fg),
@@ -856,13 +864,18 @@ fn decision_band(store: AppStore) -> impl IntoElement {
 fn briefing_band(store: AppStore) -> impl IntoElement {
     let has_briefing = computed(move || store.read(|app| app.today_briefing.is_some()));
     let refreshing = computed(move || store.read(|app| app.briefing_refreshing));
+    let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
     let head = band_head(
         "早报",
         None,
         view()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .gap_2()
+            .max_w(relative(1.0))
+            .min_w(px(0.0))
+            .style_when(is_mobile, |s| s.w_full())
             .child(eyebrow_text(move || {
                 store.read(|app| {
                     SharedString::from(
@@ -991,13 +1004,18 @@ fn briefing_band(store: AppStore) -> impl IntoElement {
             move || !has_briefing.get(),
             move || {
                 view()
+                    .w_full()
+                    .min_w(px(0.0))
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_3()
                     .child(
                         text("点「生成早报」，汇总今天的卡点、待回复和外发事项。")
                             .test_id("briefing-empty")
+                            .flex_1()
+                            .min_w(px(180.0))
                             .text_sm()
                             .text_color(ui::muted_fg),
                     )
@@ -1677,6 +1695,7 @@ fn project_band(store: AppStore) -> impl IntoElement {
         groups
     });
 
+    let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
     let head = band_head(
         "项目",
         Some(total),
@@ -1685,6 +1704,9 @@ fn project_band(store: AppStore) -> impl IntoElement {
             .flex_wrap()
             .items_center()
             .gap_1p5()
+            .max_w(relative(1.0))
+            .min_w(px(0.0))
+            .style_when(is_mobile, |s| s.w_full())
             .children(TodayProjectTab::ALL.into_iter().map(move |t| {
                 filter_pill(
                     t.test_id(),
@@ -1918,6 +1940,7 @@ fn misc_band(store: AppStore) -> impl IntoElement {
 /// Entering `今日` always starts at the hero header, never part-way down the last visit's scroll.
 pub(crate) fn today_view(store: AppStore) -> impl IntoElement {
     let scroll_ref = element_ref();
+    let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
     nsh_core::element::after_render(move || scroll_ref.scroll_to_offset(px(0.0), false));
     scroll()
         .test_id("today-scroll")
@@ -1925,11 +1948,17 @@ pub(crate) fn today_view(store: AppStore) -> impl IntoElement {
         .flex_1()
         .bg(ui::surface_bg)
         .child(
-            view().w_full().items_center().px_6().pt_10().pb_12().child(
-                view()
-                    .w_full()
-                    .max_w(px(FOLIO_MAX_W))
-                    .gap_10()
+            view()
+                .w_full()
+                .items_center()
+                .style_when(is_mobile, |s| s.px_4().pt_5().pb_10())
+                .style_when(!is_mobile, |s| s.px_6().pt_10().pb_12())
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(FOLIO_MAX_W))
+                        .style_when(is_mobile, |s| s.gap_7())
+                        .style_when(!is_mobile, |s| s.gap_10())
                     .child(hero(store))
                     .child(decision_band(store))
                     .child(briefing_band(store))

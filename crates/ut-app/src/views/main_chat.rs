@@ -1,6 +1,6 @@
 //! Global `主对话` route (`console:main`, Direction A v8 quiet editorial layout).
 
-use nsh_core::prelude::*;
+use nsh_core::{platform::Os, prelude::*};
 use ut_protocol::api::views::ThreadStatus;
 
 use crate::store::AppStore;
@@ -22,6 +22,7 @@ pub(crate) fn main_chat_view(store: AppStore) -> impl IntoElement {
                 .is_some_and(|t| app.can_toggle_thread_archive(t))
         })
     });
+    let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
     view()
         .flex_1()
         .min_w(px(0.0))
@@ -31,25 +32,34 @@ pub(crate) fn main_chat_view(store: AppStore) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .px_5()
+                .gap_2()
+                .style_when(is_mobile, |s| s.px_3())
+                .style_when(!is_mobile, |s| s.px_5())
                 .h(px(48.0))
                 .flex_shrink_0()
                 .border_b_1()
                 .border_color(ui::border_color)
                 .child(
                     view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
                         .flex_row()
                         .items_center()
-                        .gap_2p5()
+                        .gap_2()
                         .child(
                             text("主对话")
                                 .test_id("route-title")
+                                .flex_shrink_0()
                                 .text_lg()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(ui::fg),
                         )
                         .child(
                             text("与飞书私聊同步 · 跨项目对话")
+                                .flex_shrink(1.0)
+                                .min_w(px(0.0))
+                                .number_of_lines(1)
                                 .text_xs()
                                 .text_color(ui::muted_fg),
                         )

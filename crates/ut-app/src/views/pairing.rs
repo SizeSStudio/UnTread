@@ -155,11 +155,15 @@ pub(crate) fn pairing_panel(store: AppStore, embedded: bool) -> impl IntoElement
                     .child(
                         text(move || {
                             store.read(|app| {
-                                SharedString::from(format!(
-                                    "主标识：{} · 地址：{}",
-                                    app.session.store.hub_id,
-                                    app.session.connection.profile().endpoint.url()
-                                ))
+                                if app.is_unpaired() {
+                                    SharedString::from("当前未配对主端，请粘贴配对链接完成连接")
+                                } else {
+                                    SharedString::from(format!(
+                                        "主标识：{} · 地址：{}",
+                                        app.session.store.hub_id,
+                                        app.session.connection.profile().endpoint.url()
+                                    ))
+                                }
                             })
                         })
                         .test_id("pairing-hub-info")
@@ -292,6 +296,7 @@ pub(crate) fn pairing_panel(store: AppStore, embedded: bool) -> impl IntoElement
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .gap_2()
                         .p_4()
                         .rounded(ui::radius)
                         .border_1()
@@ -299,9 +304,12 @@ pub(crate) fn pairing_panel(store: AppStore, embedded: bool) -> impl IntoElement
                         .bg(ui::card_bg)
                         .child(
                             view()
+                                .flex_1()
+                                .min_w(px(0.0))
                                 .gap_1()
                                 .child(
                                     text(move || dev.with(|d| SharedString::from(d.name.clone())))
+                                        .number_of_lines(1)
                                         .text_base()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(ui::fg),

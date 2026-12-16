@@ -8,6 +8,7 @@
   "theme": "theme.json",
   "rust": ".",
   "root": "App",
+  "schemes": ["untread"],
   "android": {
     "targetSdk": 35,
     "allowBackup": false,
