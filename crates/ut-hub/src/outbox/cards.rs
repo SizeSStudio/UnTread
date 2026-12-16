@@ -500,16 +500,74 @@ impl ApprovalCards {
         }
     }
 
-    /// Posts a card for each pending send or glance approval that has none yet. Returns how many were posted.
+    async fn pending_unsnoozed_ids(&self) -> Result<Vec<String>, OutboxError> {
+        let now = crate::store::now_ms();
+        self.outbox
+            .store()
+            .read(move |c| {
+                let mut st = c.prepare(
+                    "SELECT id FROM approvals
+                     WHERE status = 'pending'
+                       AND kind IN ('send', 'glance')
+                       AND card_msg_ref IS NULL
+                       AND (snoozed_until IS NULL OR snoozed_until <= ?1)
+                     ORDER BY created_at",
+                )?;
+                let ids = st
+                    .query_map([now], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()?;
+                Ok::<_, OutboxError>(ids)
+            })
+            .await
+    }
+
+    /// Posts a card for each pending, unsnoozed send or glance approval that has none yet, gated
+    /// through [`crate::soul::evaluate_and_record_push_in_tx`] (`PushCategory::Approval`).
+    /// Returns how many were posted.
     pub async fn push_pending(&self) -> Result<usize, OutboxError> {
         let mut n = 0;
-        for id in self
-            .ids("SELECT id FROM approvals WHERE status = 'pending' AND kind IN ('send', 'glance') AND card_msg_ref IS NULL ORDER BY created_at")
-            .await?
-        {
-            if let Some(m) = self.model(&id).await?
-                && self.post_and_store(&m).await?
-            {
+        let tz = crate::soul::owner_timezone();
+        for id in self.pending_unsnoozed_ids().await? {
+            let Some(m) = self.model(&id).await? else {
+                continue;
+            };
+            let category = match m.kind {
+                ApprovalKind::Send => crate::push::PushCategory::DraftApprovalDue,
+                _ => crate::push::PushCategory::Approval,
+            };
+            let entity_ref = format!("approval:{id}");
+            let summary = m.title.clone();
+            let tz_in = tz.clone();
+            let decision = self
+                .outbox
+                .store()
+                .write(move |tx| {
+                    let fcm = crate::soul::has_active_fcm_token(tx);
+                    let (_pq, dec) = crate::soul::evaluate_and_record_push_in_tx(
+                        tx,
+                        category,
+                        Some(&entity_ref),
+                        "待审批卡片",
+                        &summary,
+                        None,
+                        None,
+                        None,
+                        fcm,
+                        &tz_in,
+                    )?;
+                    Ok::<_, OutboxError>(dec)
+                })
+                .await?;
+            // Suppress only when the owner is actively viewing this exact item in foreground
+            // client or the push is already expired; snoozed approvals were already filtered out
+            // in `pending_unsnoozed_ids`.
+            if matches!(
+                decision,
+                crate::push::PushDecision::Suppress | crate::push::PushDecision::Expired
+            ) {
+                continue;
+            }
+            if self.post_and_store(&m).await? {
                 n += 1;
             }
         }

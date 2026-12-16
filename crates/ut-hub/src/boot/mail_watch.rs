@@ -382,21 +382,49 @@ pub async fn run_tick(
                     if meta.prep_lane.is_some() {
                         notice.push_str("\n后台已自动开启只读合同预研线程，初审清单与回复草稿生成后可直接审阅。");
                     }
-                    let ts = tx.now();
-                    tx.execute(
-                        "INSERT INTO run_items(lane, run_id, node_item, kind, status, ts, ended_at, text)
-                         VALUES (?1, NULL, ?2, 'notice', 'done', ?3, ?3, ?4)",
-                        params![
-                            MAIN_LANE,
-                            format!("mail-esc:{}:s{}", ev_clone.id, target),
-                            ts,
-                            notice
-                        ],
+                    let category = if target >= 2 || ev_clone.silent_consent {
+                        crate::push::PushCategory::WaitReplyDue
+                    } else {
+                        crate::push::PushCategory::Notice
+                    };
+                    let fcm = crate::soul::has_active_fcm_token(tx);
+                    let (_pq, decision) = crate::soul::evaluate_and_record_push_at_in_tx(
+                        tx,
+                        now,
+                        category,
+                        Some(&format!("event:{}", ev_clone.id)),
+                        heading,
+                        &meta.subject,
+                        Some(MAIN_LANE),
+                        None,
+                        None,
+                        fcm,
+                        &tz_clone,
                     )?;
-                    tx.execute(
-                        "UPDATE lanes SET last_item_at = MAX(COALESCE(last_item_at, 0), ?2) WHERE id = ?1",
-                        params![MAIN_LANE, ts],
-                    )?;
+                    // Deliver immediately when allowed (urgent stages 2–4 always deliver);
+                    // quiet-night / over-cap / rest-mode stage-1 notices stay buffered in
+                    // `push_queue` (`buffered_morning`) and roll into the morning briefing.
+                    if matches!(
+                        decision,
+                        crate::push::PushDecision::Deliver { .. }
+                            | crate::push::PushDecision::AppCountOnly
+                    ) {
+                        let ts = tx.now();
+                        tx.execute(
+                            "INSERT INTO run_items(lane, run_id, node_item, kind, status, ts, ended_at, text)
+                             VALUES (?1, NULL, ?2, 'notice', 'done', ?3, ?3, ?4)",
+                            params![
+                                MAIN_LANE,
+                                format!("mail-esc:{}:s{}", ev_clone.id, target),
+                                ts,
+                                notice
+                            ],
+                        )?;
+                        tx.execute(
+                            "UPDATE lanes SET last_item_at = MAX(COALESCE(last_item_at, 0), ?2) WHERE id = ?1",
+                            params![MAIN_LANE, ts],
+                        )?;
+                    }
                 }
 
                 let meta_json = serde_json::to_string(&meta).unwrap_or_else(|_| "{}".into());
