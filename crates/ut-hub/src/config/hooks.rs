@@ -546,30 +546,56 @@ fn misc_event_dismiss_in_tx(
         .unwrap_or(event_id)
         .parse::<i64>()
         .ok();
-    let changed = match ledger_id {
-        Some(id) => tx
-            .prepare_cached(
-                "UPDATE events
-                 SET state = 'dropped', done_at = ?2, done_by = 'owner@dismiss'
-                 WHERE id = ?1 AND project_id IS NULL AND state IN ('open', 'seen')",
-            )
-            .map_err(internal_err)?
-            .execute(params![id, now])
-            .map_err(internal_err)?,
+    let (changed, dismissed_summary): (usize, Option<String>) = match ledger_id {
+        Some(id) => {
+            let summary: Option<String> = tx
+                .prepare_cached("SELECT summary FROM events WHERE id = ?1")
+                .map_err(internal_err)?
+                .query_row([id], |r| r.get(0))
+                .optional()
+                .map_err(internal_err)?;
+            let n = tx
+                .prepare_cached(
+                    "UPDATE events
+                     SET state = 'dropped', done_at = ?2, done_by = 'owner@dismiss'
+                     WHERE id = ?1 AND project_id IS NULL AND state IN ('open', 'seen')",
+                )
+                .map_err(internal_err)?
+                .execute(params![id, now])
+                .map_err(internal_err)?;
+            (n, summary)
+        }
         None if event_id.starts_with("event:") => {
             return Err(bad_request("invalid event id"));
         }
-        None => tx
-            .prepare_cached(
-                "UPDATE project_events SET dismissed_at = ?2
-                 WHERE id = ?1 AND project_id IS NULL AND dismissed_at IS NULL",
-            )
-            .map_err(internal_err)?
-            .execute(params![event_id, now])
-            .map_err(internal_err)?,
+        None => {
+            let summary: Option<String> = tx
+                .prepare_cached("SELECT title FROM project_events WHERE id = ?1")
+                .map_err(internal_err)?
+                .query_row([event_id], |r| r.get(0))
+                .optional()
+                .map_err(internal_err)?;
+            let n = tx
+                .prepare_cached(
+                    "UPDATE project_events SET dismissed_at = ?2
+                     WHERE id = ?1 AND project_id IS NULL AND dismissed_at IS NULL",
+                )
+                .map_err(internal_err)?
+                .execute(params![event_id, now])
+                .map_err(internal_err)?;
+            (n, summary)
+        }
     };
     if changed == 0 {
         return Err(not_found("no such unassigned event"));
+    }
+    if let Some(text) = dismissed_summary.as_deref() {
+        let _ = crate::soul::record_dismissal_in_tx(
+            tx,
+            crate::push::DismissalKind::Suggestion,
+            text,
+            Some("owner_dismiss"),
+        );
     }
     Ok(WriteResult::Done)
 }

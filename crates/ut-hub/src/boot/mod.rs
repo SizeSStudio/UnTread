@@ -438,10 +438,21 @@ impl Boot {
             .await
             .map_err(|e: StoreError| BootError::Start(format!("project automations: {e}")))?;
         tracing::info!(active, auto_active, "timers synced");
-        let mut handlers = jobs::handlers(
+        let rhythm_deps = crate::soul::rhythm::RhythmDeps {
+            store: deps.store.clone(),
+            lanes: deps.lanes.clone(),
+            nodes: Arc::new(deps.nodes.clone()),
+            roles: deps.roles.clone(),
+            memory: deps.api.memory().cloned(),
+            secrets: self.registry.clone(),
+            rt_rx: rt_handle.subscribe(),
+        };
+        rt_handle.attach_rhythm(rhythm_deps.clone());
+        let mut handlers = jobs::handlers_with_rhythm(
             out.as_ref().map(|o| o.kicker()),
             deps.nodes.clone(),
             deps.lanes.clone(),
+            Some(rhythm_deps),
         );
         core.automations
             .attach_runtime(tokio::runtime::Handle::current());

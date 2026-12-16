@@ -2,6 +2,8 @@
 //! `learn` into SQLite v12 (`water_level`, `dismissals`, `push_queue`, `dream_runs`,
 //! `learned_items`, and `approvals` 3-tier snooze).
 
+pub mod rhythm;
+
 use jiff::tz::TimeZone;
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
@@ -177,6 +179,93 @@ pub fn buffered_morning_count(conn: &Connection) -> u32 {
         .max(0) as u32
 }
 
+/// Drains all `buffered_morning` push rows into a concise `(title, body)` list and marks them
+/// `delivered` so the morning briefing can fold overnight notices in once without double-counting.
+pub fn drain_buffered_morning_pushes_in_tx(
+    tx: &WriteTx<'_>,
+) -> Result<Vec<(String, String)>, StoreError> {
+    let now = tx.now();
+    let rows: Vec<(String, String, String)> = tx
+        .prepare_cached(
+            "SELECT id, title, body FROM push_queue
+             WHERE status = 'buffered_morning'
+             ORDER BY enqueued_at ASC LIMIT 30",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (id, title, body) in rows {
+        tx.prepare_cached(
+            "UPDATE push_queue SET status = 'delivered', delivered_at = ?2 WHERE id = ?1",
+        )?
+        .execute(params![id, now])?;
+        out.push((title, body));
+    }
+    Ok(out)
+}
+
+/// Records an owner dismissal fingerprint into `dismissals` (DESIGN §寸1: once dismissed, code
+/// blocks repeat surfacing; a second dismissal makes it permanent).
+pub fn record_dismissal_in_tx(
+    tx: &WriteTx<'_>,
+    kind: DismissalKind,
+    text: &str,
+    reason: Option<&str>,
+) -> Result<Option<String>, StoreError> {
+    let fp = crate::push::normalize_fingerprint(text);
+    if fp.is_empty() {
+        return Ok(None);
+    }
+    let now = tx.now();
+    let mut existing = load_dismissals(tx, kind)?;
+    let new_id = ids::new_id("dm");
+    let idx = crate::push::record_dismissal(
+        &mut existing,
+        kind,
+        text,
+        reason.map(str::to_owned),
+        now,
+        &new_id,
+    );
+    let rec = &existing[idx];
+    tx.prepare_cached(
+        "INSERT INTO dismissals(id, kind, fingerprint, reason, dismissed_at, retried_once, permanent)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(id) DO UPDATE SET
+           reason = COALESCE(excluded.reason, dismissals.reason),
+           dismissed_at = excluded.dismissed_at,
+           retried_once = excluded.retried_once,
+           permanent = excluded.permanent",
+    )?
+    .execute(params![
+        rec.id,
+        dismissal_kind_str(rec.kind),
+        rec.fingerprint,
+        rec.reason,
+        rec.dismissed_at_ms,
+        i64::from(rec.retried_once),
+        i64::from(rec.permanent),
+    ])?;
+    Ok(Some(rec.id.clone()))
+}
+
+/// Evaluates whether a candidate/suggestion/outlook item matches an existing owner dismissal.
+pub fn check_dismissed_in_tx(
+    conn: &Connection,
+    kind: DismissalKind,
+    text: &str,
+    has_new_evidence: bool,
+) -> Result<DismissalVerdict, StoreError> {
+    let records = load_dismissals(conn, kind)?;
+    Ok(crate::push::check_dismissal(
+        kind,
+        text,
+        has_new_evidence,
+        &records,
+        crate::push::DEFAULT_DISMISS_THRESHOLD,
+    ))
+}
+
 /// Returns `true` ONLY when `kv['runtime.fcm_enabled'] == "true"` (fail-closed on missing or
 /// unreadable state) AND at least one active (non-removed) device holds a registered
 /// `push_token_ref` (12 §5.2, DESIGN §底线).
@@ -326,7 +415,37 @@ pub fn evaluate_and_record_push_in_tx(
     has_fcm_token: bool,
     tz: &TimeZone,
 ) -> Result<(String, PushDecision), StoreError> {
-    let now = tx.now();
+    evaluate_and_record_push_at_in_tx(
+        tx,
+        tx.now(),
+        category,
+        entity_ref,
+        title,
+        body,
+        lane_id,
+        send_by_ms,
+        snoozed,
+        has_fcm_token,
+        tz,
+    )
+}
+
+/// Same as [`evaluate_and_record_push_in_tx`] with an explicit clock `now` for deterministic callers
+/// and tests.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_and_record_push_at_in_tx(
+    tx: &WriteTx<'_>,
+    now: i64,
+    category: PushCategory,
+    entity_ref: Option<&str>,
+    title: &str,
+    body: &str,
+    lane_id: Option<&str>,
+    send_by_ms: Option<i64>,
+    snoozed: Option<SnoozePreset>,
+    has_fcm_token: bool,
+    tz: &TimeZone,
+) -> Result<(String, PushDecision), StoreError> {
     let cfg = PushConfig::default();
     let mut ctx = PushContext::new(now, tz.clone());
     ctx.send_by_ms = send_by_ms;

@@ -18,6 +18,8 @@ use ut_protocol::api::types::{LaneId, Origin, OriginKind};
 
 use crate::lane::{InputKind, InputPayload, LaneEvent, Lanes, MAIN_LANE, post_in_tx};
 use crate::node::NodeHub;
+use crate::push::{PushCategory, PushDecision};
+use crate::soul::rhythm::{self, CompanionJobKind, RhythmDeps};
 use crate::store::{StoreError, WriteTx};
 use crate::timers::{
     Cadence, Fired, Handlers, TimerAlert, TimerClock, TimerHandler, TimerKind, TimerSpec,
@@ -333,9 +335,105 @@ impl TimerHandler for Wake {
     }
 }
 
+/// Schedule handler: routes known companion rhythm jobs (`dream`, `lens_*`, `morning_briefing`,
+/// `evening_wrap`, `weekly_review`, `monthly_review`) through [`crate::soul::rhythm`] and falls
+/// back to [`ToMainLane`] for all other custom jobs.
+struct CompanionScheduleHandler {
+    rt: tokio::runtime::Handle,
+    rhythm: RhythmDeps,
+}
+
+impl TimerHandler for CompanionScheduleHandler {
+    fn fire(&self, tx: &WriteTx<'_>, t: &Fired) -> Result<(), StoreError> {
+        let what = t
+            .payload
+            .get("do")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let Some(kind) = CompanionJobKind::parse(what) else {
+            return ToMainLane.fire(tx, t);
+        };
+        if kind == CompanionJobKind::Dream {
+            let deps = self.rhythm.clone();
+            self.rt.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                match rhythm::run_dream_job(&deps, false).await {
+                    Ok(out) => tracing::info!(?out, "scheduled nightly dream finished"),
+                    Err(e) => tracing::warn!(error = %e, "scheduled nightly dream failed"),
+                }
+            });
+            return Ok(());
+        }
+        let tz = self.rhythm.timezone();
+        let source_msg_id = format!("{}:{}", t.id, t.due_at);
+        let outcome = rhythm::run_sync_companion_job_in_tx(tx, kind, &tz, source_msg_id, false)?;
+        tracing::info!(timer = %t.id, ?kind, ?outcome, "companion schedule job handled");
+        Ok(())
+    }
+}
+
+/// Follow-up handler: evaluates [`PushCategory::OwnerFollowup`] vs [`PushCategory::AgentFollowup`]
+/// through the unified push gate before posting to the target lane (`DESIGN §触1.1`, `§寸6`).
+struct GatedFollowupHandler {
+    rhythm: RhythmDeps,
+}
+
+impl TimerHandler for GatedFollowupHandler {
+    fn fire(&self, tx: &WriteTx<'_>, t: &Fired) -> Result<(), StoreError> {
+        let owner_scheduled = t
+            .payload
+            .get("owner_scheduled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let category = if owner_scheduled {
+            PushCategory::OwnerFollowup
+        } else {
+            PushCategory::AgentFollowup
+        };
+        let text = t
+            .payload
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("跟进提醒");
+        let tz = self.rhythm.timezone();
+        let fcm = crate::soul::has_active_fcm_token(tx);
+        let target_lane = t.lane.as_ref().map(|l| l.0.as_str()).unwrap_or(MAIN_LANE);
+        let (_pq, decision) = crate::soul::evaluate_and_record_push_in_tx(
+            tx,
+            category,
+            Some(&format!("timer:{}", t.id)),
+            "跟进提醒",
+            text,
+            Some(target_lane),
+            None,
+            None,
+            fcm,
+            &tz,
+        )?;
+        match decision {
+            PushDecision::Deliver { .. } | PushDecision::AppCountOnly => ToMainLane.fire(tx, t),
+            other => {
+                tracing::info!(timer = %t.id, ?category, ?other, "followup gated by push policy");
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Handlers for every non-lane kind: outbox deadlines kick the sender (it expires and resends), probe /
 /// retry / release re-run the node tick and the dispatcher, schedule / followup go to the main lane.
 pub fn handlers(sender_kick: Option<Arc<Notify>>, nodes: NodeHub, lanes: Lanes) -> Handlers {
+    handlers_with_rhythm(sender_kick, nodes, lanes, None)
+}
+
+/// Same as [`handlers`], wiring real companion rhythm handlers (`dream`, `lens_*`,
+/// `morning_briefing`, `*_review`) and push-gated follow-ups when `rhythm` is provided.
+pub fn handlers_with_rhythm(
+    sender_kick: Option<Arc<Notify>>,
+    nodes: NodeHub,
+    lanes: Lanes,
+    rhythm: Option<RhythmDeps>,
+) -> Handlers {
     let rt = tokio::runtime::Handle::current();
     let mut h: Handlers = Handlers::new();
     // Shadow mode has no sender: outbox deadlines are acknowledged (nothing is sent in shadow), not
@@ -370,8 +468,22 @@ pub fn handlers(sender_kick: Option<Arc<Notify>>, nodes: NodeHub, lanes: Lanes) 
             }),
         );
     }
-    h.insert(TimerKind::Schedule, Arc::new(ToMainLane));
-    h.insert(TimerKind::Followup, Arc::new(ToMainLane));
+    if let Some(deps) = rhythm {
+        h.insert(
+            TimerKind::Schedule,
+            Arc::new(CompanionScheduleHandler {
+                rt: rt.clone(),
+                rhythm: deps.clone(),
+            }),
+        );
+        h.insert(
+            TimerKind::Followup,
+            Arc::new(GatedFollowupHandler { rhythm: deps }),
+        );
+    } else {
+        h.insert(TimerKind::Schedule, Arc::new(ToMainLane));
+        h.insert(TimerKind::Followup, Arc::new(ToMainLane));
+    }
     // A patrol timer without a lane would otherwise be undeliverable; the owner sees it on the main lane.
     h.insert(TimerKind::Patrol, Arc::new(ToMainLane));
     h

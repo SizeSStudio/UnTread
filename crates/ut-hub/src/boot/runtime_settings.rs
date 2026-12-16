@@ -133,6 +133,7 @@ pub struct RuntimeSettingsHandle {
     lanes: Lanes,
     roles: RolesHandle,
     timers: std::sync::OnceLock<Timers>,
+    rhythm: std::sync::OnceLock<crate::soul::rhythm::RhythmDeps>,
     feishu_bot_on: bool,
     write_lock: Mutex<()>,
     sources_rev: AtomicU64,
@@ -157,6 +158,7 @@ impl RuntimeSettingsHandle {
             lanes,
             roles,
             timers: std::sync::OnceLock::new(),
+            rhythm: std::sync::OnceLock::new(),
             feishu_bot_on,
             write_lock: Mutex::new(()),
             sources_rev: AtomicU64::new(0),
@@ -167,6 +169,10 @@ impl RuntimeSettingsHandle {
 
     pub fn attach_timers(&self, timers: Timers) {
         let _ = self.timers.set(timers);
+    }
+
+    pub fn attach_rhythm(&self, deps: crate::soul::rhythm::RhythmDeps) {
+        let _ = self.rhythm.set(deps);
     }
 
     /// Standalone fallback for API tests that configure `ApiOptions::home_dir` without `Boot::start`.
@@ -458,6 +464,30 @@ impl RuntimeSettingsHandle {
         .await
         .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
         .ok_or_else(|| err(ErrorCode::NotFound, format!("找不到定时任务：{name}")))?;
+
+        if let Some(kind) = crate::soul::rhythm::CompanionJobKind::parse(&job.what)
+            && let Some(rhythm_deps) = self.rhythm.get().cloned()
+        {
+            if kind == crate::soul::rhythm::CompanionJobKind::Dream {
+                tokio::spawn(async move {
+                    match crate::soul::rhythm::run_dream_job(&rhythm_deps, true).await {
+                        Ok(out) => tracing::info!(?out, "on-demand dream finished"),
+                        Err(e) => tracing::warn!(error = %e, "on-demand dream failed"),
+                    }
+                });
+                return Ok(());
+            }
+            let tz = rhythm_deps.timezone();
+            let src_id = format!("job-now:{name}:{client_op_id}");
+            self.store
+                .write(move |tx| {
+                    crate::soul::rhythm::run_sync_companion_job_in_tx(tx, kind, &tz, src_id, true)
+                })
+                .await
+                .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+            self.lanes.wake();
+            return Ok(());
+        }
 
         let ev = jobs::build_job_event(name, &job, format!("job-now:{name}:{client_op_id}"));
         let write_res: Result<(), Box<ApiError>> = self
