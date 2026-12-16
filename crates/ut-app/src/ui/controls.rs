@@ -748,6 +748,9 @@ where
         .test_id(test_id)
         .accessibility_label(hint)
         .on_press(on_press)
+        .max_w(relative(1.0))
+        .min_w(px(0.0))
+        .overflow_hidden()
         .rounded(px(6.0))
         .hover(|s| s.opacity(0.8))
         .active(|s| s.opacity(0.7))
@@ -993,13 +996,14 @@ where
     T: IntoReactive<SharedString>,
     D: IntoReactive<SharedString>,
 {
+    let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
     view()
         .test_id(test_id)
         .flex_row()
         .items_center()
         .justify_between()
-        .gap_4()
-        .px_4()
+        .style_when(is_mobile, |s| s.gap_3().px_3())
+        .style_when(!is_mobile, |s| s.gap_4().px_4())
         .py_3()
         .min_h(px(56.0))
         .child(
@@ -1116,7 +1120,9 @@ where
     view()
         .test_id(test_id)
         .flex_row()
+        .flex_wrap()
         .items_center()
+        .max_w(relative(1.0))
         .gap_0p5()
         .p(px(2.0))
         .rounded(px(8.0))

@@ -12,7 +12,7 @@ use ut_client::app_state::{
     format_seat_badge, format_thread_status, format_waiting_kind,
 };
 use ut_client::preferences::{SendShortcut, ThemeMode};
-use ut_protocol::api::types::{AgentSlot, ApprovalId, LaneId, OutboxId};
+use ut_protocol::api::types::{AgentSlot, ApprovalId, LaneId, OutboxId, ProjectId};
 use ut_protocol::api::views::{
     EntityKind, LearningDomainView, OutboxStatus, PatrolStatus, ProjectView, SeatPhase,
     ThreadStatus, ThreadView, WaitingView,
@@ -150,6 +150,112 @@ fn project_dot_color(
     ui::muted_fg()
 }
 
+fn mobile_send_shortcut_label(mode: SendShortcut) -> &'static str {
+    match mode {
+        SendShortcut::Enter => "回车发送",
+        SendShortcut::CmdEnter => "回车换行",
+    }
+}
+
+fn mobile_send_shortcut_hint(mode: SendShortcut) -> &'static str {
+    match mode {
+        SendShortcut::Enter => "键盘回车直接发送",
+        SendShortcut::CmdEnter => "回车换行，点发送按钮发出",
+    }
+}
+
+/// Routes an inbound `untread://` URL scheme event to the appropriate mobile tab/route.
+///
+/// Pairing links only pre-fill the pairing input and jump to `连接 · 配对与钥匙串` for manual
+/// confirmation — they never auto-submit device registration.
+fn handle_mobile_deep_link(
+    raw_url: &str,
+    store: AppStore,
+    active_tab: Signal<MobileTab>,
+    connect_sub: Signal<ConnectSubTab>,
+) -> bool {
+    let trimmed = raw_url.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("untread") {
+        return false;
+    }
+    let path = rest
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_matches('/');
+    let lower = path.to_ascii_lowercase();
+
+    if lower == "pair" || lower.starts_with("pair/") {
+        store.close_inspector();
+        store.set_pairing_link_input(trimmed.to_owned());
+        store.mutate(|app| {
+            app.notice = Some("已填入配对链接，请核对后点击「生成设备密钥并配对」".to_owned());
+        });
+        connect_sub.set(ConnectSubTab::Pairing);
+        active_tab.set(MobileTab::Connect);
+        store.open_today();
+        return true;
+    }
+    if lower.is_empty() || lower == "today" || lower == "item/personal" {
+        store.close_inspector();
+        active_tab.set(MobileTab::Today);
+        store.open_today();
+        return true;
+    }
+    if lower == "waiting" || lower.starts_with("item/") {
+        store.close_inspector();
+        active_tab.set(MobileTab::Waiting);
+        store.open_waiting();
+        return true;
+    }
+    if matches!(lower.as_str(), "main" | "chat" | "main-chat") {
+        store.close_inspector();
+        active_tab.set(MobileTab::MainChat);
+        store.open_main_chat();
+        return true;
+    }
+    if lower == "connect" {
+        store.close_inspector();
+        connect_sub.set(ConnectSubTab::Pairing);
+        active_tab.set(MobileTab::Connect);
+        store.open_today();
+        return true;
+    }
+    if lower == "seat" {
+        store.close_inspector();
+        connect_sub.set(ConnectSubTab::Seat);
+        active_tab.set(MobileTab::Connect);
+        store.open_today();
+        return true;
+    }
+    if lower == "projects" {
+        store.close_inspector();
+        active_tab.set(MobileTab::Projects);
+        store.open_today();
+        return true;
+    }
+    if let Some(raw_pid) = path.split_once('/').and_then(|(head, tail)| {
+        head.eq_ignore_ascii_case("project")
+            .then_some(tail.trim_matches('/'))
+            .filter(|id| !id.is_empty())
+    }) {
+        store.close_inspector();
+        let pid = ProjectId(raw_pid.to_owned());
+        let exists = store.read_untracked(|app| app.session.store.projects.contains_key(&pid));
+        active_tab.set(MobileTab::Projects);
+        if exists {
+            store.open_project(pid, ProjectMode::Dossier);
+        } else {
+            store.open_today();
+        }
+        return true;
+    }
+    false
+}
+
 /// Mobile top navigation header with `safe_area().top` clearance.
 fn mobile_top_bar(
     store: AppStore,
@@ -227,6 +333,7 @@ fn mobile_top_bar(
                                     .test_id("mobile-header-title")
                                     .flex_1()
                                     .min_w(px(0.0))
+                                    .number_of_lines(1)
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(ui::fg),
@@ -257,6 +364,7 @@ fn mobile_top_bar(
                                     .test_id("mobile-header-title")
                                     .flex_1()
                                     .min_w(px(0.0))
+                                    .number_of_lines(1)
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(ui::fg),
@@ -279,9 +387,12 @@ fn mobile_top_bar(
                                     MobileTab::Waiting => SharedString::from("等你"),
                                     MobileTab::Projects => SharedString::from("项目"),
                                     MobileTab::MainChat => SharedString::from("主对话"),
-                                    MobileTab::Connect => SharedString::from("连接与席位"),
+                                    MobileTab::Connect => SharedString::from("连接"),
                                 })
                                 .test_id("mobile-header-title")
+                                .flex_shrink(1.0)
+                                .min_w(px(0.0))
+                                .number_of_lines(1)
                                 .text_base()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(ui::fg),
@@ -337,57 +448,92 @@ fn mobile_top_bar(
                         .child(when(
                             move || !is_project_dossier.get() && !is_project_thread.get(),
                             move || {
-                                clickable_row(
-                                    "mobile-seat-pill",
+                                // Use a compact pill button instead of `clickable_row` (which sets
+                                // `w(relative(1.0))`) and cap its width so the theme button always
+                                // stays inside 360pt viewports.
+                                button()
+                                    .test_id("mobile-seat-pill")
+                                    .accessibility_label("查看连接与席位状态")
+                                    .on_press(move || active_tab.set(MobileTab::Connect))
+                                    .max_w(px(136.0))
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .rounded_full()
+                                    .active(|s| s.opacity(0.8))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .max_w(px(136.0))
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(ui::border_color)
+                                            .bg(ui::card_bg)
+                                            .child(
+                                                view()
+                                                    .flex_shrink_0()
+                                                    .child(status_dot(move || {
+                                                        store.read(seat_dot_color)
+                                                    })),
+                                            )
+                                            .child(
+                                                text(move || {
+                                                    SharedString::from(store.read(|app| {
+                                                        if app.is_unpaired() {
+                                                            "未配对".to_owned()
+                                                        } else if !app
+                                                            .session
+                                                            .connection
+                                                            .state()
+                                                            .is_connected()
+                                                        {
+                                                            app.connection_status_label()
+                                                        } else {
+                                                            format_seat_badge(
+                                                                app.session.store.seat.as_ref(),
+                                                            )
+                                                        }
+                                                    }))
+                                                })
+                                                .flex_shrink(1.0)
+                                                .min_w(px(0.0))
+                                                .number_of_lines(1)
+                                                .text_xs()
+                                                .text_color(ui::muted_fg),
+                                            ),
+                                    )
+                            },
+                        ))
+                        .child(when(
+                            move || is_dark.get(),
+                            move || {
+                                icon_button(
+                                    "mobile-theme-toggle",
+                                    Icon::Sun,
+                                    "切换日间模式",
                                     || false,
-                                    move || active_tab.set(MobileTab::Connect),
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_full()
-                                        .border_1()
-                                        .border_color(ui::border_color)
-                                        .bg(ui::card_bg)
-                                        .child(status_dot(move || store.read(seat_dot_color)))
-                                        .child(
-                                            text(move || {
-                                                SharedString::from(store.read(|app| {
-                                                    if app.is_unpaired() {
-                                                        "未配对".to_owned()
-                                                    } else if !app
-                                                        .session
-                                                        .connection
-                                                        .state()
-                                                        .is_connected()
-                                                    {
-                                                        app.connection_status_label()
-                                                    } else {
-                                                        format_seat_badge(
-                                                            app.session.store.seat.as_ref(),
-                                                        )
-                                                    }
-                                                }))
-                                            })
-                                            .text_xs()
-                                            .text_color(ui::muted_fg),
-                                        ),
+                                    || false,
+                                    move || store.toggle_theme(),
                                 )
                             },
                         ))
-                        .child(icon_button(
-                            "mobile-theme-toggle",
-                            if is_dark.get_untracked() {
-                                Icon::Sun
-                            } else {
-                                Icon::Moon
+                        .child(when(
+                            move || !is_dark.get(),
+                            move || {
+                                icon_button(
+                                    "mobile-theme-toggle",
+                                    Icon::Moon,
+                                    "切换夜间模式",
+                                    || false,
+                                    || false,
+                                    move || store.toggle_theme(),
+                                )
                             },
-                            "切换深浅色主题",
-                            || false,
-                            || false,
-                            move || store.toggle_theme(),
                         )),
                 ),
         )
@@ -513,18 +659,18 @@ fn mobile_projects_view(store: AppStore, active_tab: Signal<MobileTab>) -> impl 
                             quick_jump,
                             |(t, _, _)| t.id.0.clone(),
                             move |row_sig, _| {
-                                let (t, unread, running) = row_sig.get_untracked();
-                                let lane_id = t.id.clone();
-                                let pid = t.project_id.clone();
+                                let lane_id = row_sig.with_untracked(|(t, _, _)| t.id.clone());
                                 let row_tid = format!(
                                     "mobile-jump-{}",
-                                    sanitize_mobile_id(&t.id.0)
+                                    sanitize_mobile_id(&lane_id.0)
                                 );
                                 clickable_row(
                                     &row_tid,
                                     || false,
                                     move || {
-                                        if let Some(p) = pid.clone() {
+                                        if let Some(p) =
+                                            row_sig.with_untracked(|(t, _, _)| t.project_id.clone())
+                                        {
                                             active_tab.set(MobileTab::Projects);
                                             store.open_project(p, ProjectMode::Thread);
                                         }
@@ -547,30 +693,48 @@ fn mobile_projects_view(store: AppStore, active_tab: Signal<MobileTab>) -> impl 
                                                 .items_center()
                                                 .gap_2()
                                                 .child(status_dot(move || {
-                                                    if unread {
+                                                    if row_sig.with(|(_, unread, _)| *unread) {
                                                         ui::status_pending_color()
                                                     } else {
                                                         ui::status_online_color()
                                                     }
                                                 }))
                                                 .child(
-                                                    text(thread_title_or_id(&t))
-                                                        .flex_1()
-                                                        .min_w(px(0.0))
-                                                        .text_sm()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(ui::fg),
+                                                    text(move || {
+                                                        row_sig.with(|(t, _, _)| {
+                                                            SharedString::from(thread_title_or_id(t))
+                                                        })
+                                                    })
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .number_of_lines(1)
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(ui::fg),
                                                 ),
                                         )
-                                        .child(pill_badge(
-                                            if unread {
-                                                "新回复"
-                                            } else if running {
-                                                "运行中"
-                                            } else {
-                                                "活跃"
+                                        .child(when(
+                                            move || row_sig.with(|(_, unread, _)| *unread),
+                                            || pill_badge("新回复", true),
+                                        ))
+                                        .child(when(
+                                            move || row_sig.with(|(_, unread, _)| !*unread),
+                                            move || {
+                                                pill_badge(
+                                                    move || {
+                                                        SharedString::from(
+                                                            if row_sig
+                                                                .with(|(_, _, running)| *running)
+                                                            {
+                                                                "运行中"
+                                                            } else {
+                                                                "活跃"
+                                                            },
+                                                        )
+                                                    },
+                                                    false,
+                                                )
                                             },
-                                            unread,
                                         )),
                                 )
                             },
@@ -586,7 +750,7 @@ fn mobile_projects_view(store: AppStore, active_tab: Signal<MobileTab>) -> impl 
             .child(each(
                 projects,
                 |p: &ProjectView| p.id.0.clone(),
-                move |p_sig, _| mobile_project_card(store, active_tab, p_sig.get_untracked()),
+                move |p_sig, _| mobile_project_card(store, active_tab, p_sig),
             )),
     )
 }
@@ -594,9 +758,9 @@ fn mobile_projects_view(store: AppStore, active_tab: Signal<MobileTab>) -> impl 
 fn mobile_project_card(
     store: AppStore,
     active_tab: Signal<MobileTab>,
-    project: ProjectView,
+    project: ReadSignal<ProjectView>,
 ) -> impl IntoElement {
-    let pid = project.id.clone();
+    let pid = project.with_untracked(|p| p.id.clone());
     let pid_open = pid.clone();
     let pid_threads = pid.clone();
     let pid_unread = pid.clone();
@@ -630,12 +794,15 @@ fn mobile_project_card(
         }
     });
     let unread_count = computed(move || store.read(|app| app.project_unread_count(&pid_unread)));
-    let group_name = project
-        .group
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let group_name = computed(move || {
+        project.with(|p| {
+            p.group
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+    });
 
     view()
         .test_id(&card_tid)
@@ -684,23 +851,25 @@ fn mobile_project_card(
                                 .min_w(px(0.0))
                                 .gap_0p5()
                                 .child(
-                                    text(project.name.clone())
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(ui::fg),
+                                    text(move || {
+                                        project.with(|p| SharedString::from(p.name.clone()))
+                                    })
+                                    .number_of_lines(1)
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ui::fg),
                                 )
                                 .child(when(
-                                    {
-                                        let has_group = group_name.is_some();
-                                        move || has_group
-                                    },
-                                    {
-                                        let g = group_name.clone().unwrap_or_default();
-                                        move || {
-                                            text(g.clone())
-                                                .text_xs()
-                                                .text_color(ui::muted_fg)
-                                        }
+                                    move || group_name.with(Option::is_some),
+                                    move || {
+                                        text(move || {
+                                            SharedString::from(
+                                                group_name.get().unwrap_or_default(),
+                                            )
+                                        })
+                                        .number_of_lines(1)
+                                        .text_xs()
+                                        .text_color(ui::muted_fg)
                                     },
                                 )),
                         ),
@@ -721,10 +890,15 @@ fn mobile_project_card(
                             },
                         ))
                         .child(when(
-                            move || project.outbox_pending > 0,
+                            move || project.with(|p| p.outbox_pending > 0),
                             move || {
                                 pill_badge(
-                                    SharedString::from(format!("待批 {}", project.outbox_pending)),
+                                    move || {
+                                        SharedString::from(format!(
+                                            "待批 {}",
+                                            project.with(|p| p.outbox_pending)
+                                        ))
+                                    },
                                     true,
                                 )
                             },
@@ -747,8 +921,7 @@ fn mobile_project_card(
                         visible_threads,
                         |t: &ThreadView| t.id.0.clone(),
                         move |t_sig, _| {
-                            let t = t_sig.get_untracked();
-                            let lane_id: LaneId = t.id.clone();
+                            let lane_id: LaneId = t_sig.with_untracked(|t| t.id.clone());
                             let lane_check = lane_id.clone();
                             let p_for_click = pid_row.clone();
                             let thread_tid = format!(
@@ -757,9 +930,11 @@ fn mobile_project_card(
                             );
                             let is_unread =
                                 computed(move || store.read(|app| app.is_thread_unread(&lane_check)));
-                            let is_running =
-                                t.current_run.is_some() || t.status == ThreadStatus::Running;
-                            let status_label = format_thread_status(t.status);
+                            let is_running = computed(move || {
+                                t_sig.with(|t| {
+                                    t.current_run.is_some() || t.status == ThreadStatus::Running
+                                })
+                            });
 
                             clickable_row(
                                 &thread_tid,
@@ -788,18 +963,23 @@ fn mobile_project_card(
                                             .child(status_dot(move || {
                                                 if is_unread.get() {
                                                     ui::status_pending_color()
-                                                } else if is_running {
+                                                } else if is_running.get() {
                                                     ui::status_online_color()
                                                 } else {
                                                     ui::muted_fg()
                                                 }
                                             }))
                                             .child(
-                                                text(thread_title_or_id(&t))
-                                                    .flex_1()
-                                                    .min_w(px(0.0))
-                                                    .text_sm()
-                                                    .text_color(ui::fg),
+                                                text(move || {
+                                                    t_sig.with(|t| {
+                                                        SharedString::from(thread_title_or_id(t))
+                                                    })
+                                                })
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .number_of_lines(1)
+                                                .text_sm()
+                                                .text_color(ui::fg),
                                             ),
                                     )
                                     .child(
@@ -807,7 +987,11 @@ fn mobile_project_card(
                                             if is_unread.get() {
                                                 SharedString::from("新回复")
                                             } else {
-                                                SharedString::from(status_label)
+                                                t_sig.with(|t| {
+                                                    SharedString::from(format_thread_status(
+                                                        t.status,
+                                                    ))
+                                                })
                                             }
                                         })
                                         .text_xs()
@@ -855,9 +1039,8 @@ fn mobile_project_card(
         ))
 }
 
-/// Mobile `连接` tab: Pairing / Android Keystore, Seat & Nodes, and Skills.
-fn mobile_connect_view(store: AppStore) -> impl IntoElement {
-    let sub = signal(ConnectSubTab::Pairing);
+/// Mobile `连接` tab: Pairing / Android Keystore, Seat & Nodes, Skills, and Preferences.
+fn mobile_connect_view(store: AppStore, sub: Signal<ConnectSubTab>) -> impl IntoElement {
     view()
         .test_id("mobile-connect-view")
         .flex_1()
@@ -1208,12 +1391,10 @@ fn mobile_quick_note_sheet(
                     text(move || {
                         if share_ingress_active.get() {
                             SharedString::from(
-                                "从其他应用分享的内容（不落本机缓存盘）；可存为私人随手记，或直接发到主对话。",
+                                "从其他应用分享的内容，可存为随手记，或直接发到主对话。",
                             )
                         } else {
-                            SharedString::from(
-                                "记一句想法、体感或灵感（仅本人可见，不进工作台与知识库）。",
-                            )
+                            SharedString::from("记一句此刻的想法、体感或灵感。")
                         }
                     })
                     .text_xs()
@@ -1316,15 +1497,15 @@ fn mobile_preferences_panel(store: AppStore) -> impl IntoElement {
                         "mobile-prefs-send-row",
                         "发送键",
                         move || {
-                            SharedString::from(
-                                store.read(|app| app.preferences.send_shortcut.hint()),
-                            )
+                            SharedString::from(store.read(|app| {
+                                mobile_send_shortcut_hint(app.preferences.send_shortcut)
+                            }))
                         },
                         segmented_control(
                             "mobile-prefs-send",
                             SendShortcut::ALL
                                 .iter()
-                                .map(|m| (m.id(), m.label()))
+                                .map(|m| (m.id(), mobile_send_shortcut_label(*m)))
                                 .collect(),
                             move || store.read(|app| app.preferences.send_shortcut.id()),
                             move |id| {
@@ -1538,6 +1719,9 @@ fn mobile_bottom_bar(store: AppStore, active_tab: Signal<MobileTab>) -> impl Int
                     || None,
                     || None,
                     move || {
+                        if active_tab.get_untracked() == MobileTab::Connect {
+                            store.dismiss_notice();
+                        }
                         active_tab.set(MobileTab::Today);
                         store.open_today();
                     },
@@ -1552,6 +1736,9 @@ fn mobile_bottom_bar(store: AppStore, active_tab: Signal<MobileTab>) -> impl Int
                     },
                     || None,
                     move || {
+                        if active_tab.get_untracked() == MobileTab::Connect {
+                            store.dismiss_notice();
+                        }
                         active_tab.set(MobileTab::Waiting);
                         store.open_waiting();
                     },
@@ -1566,6 +1753,9 @@ fn mobile_bottom_bar(store: AppStore, active_tab: Signal<MobileTab>) -> impl Int
                     },
                     || None,
                     move || {
+                        if active_tab.get_untracked() == MobileTab::Connect {
+                            store.dismiss_notice();
+                        }
                         active_tab.set(MobileTab::Projects);
                         store.open_today();
                     },
@@ -1577,6 +1767,9 @@ fn mobile_bottom_bar(store: AppStore, active_tab: Signal<MobileTab>) -> impl Int
                     || None,
                     move || main_unread.get().then(ui::status_pending_color),
                     move || {
+                        if active_tab.get_untracked() == MobileTab::Connect {
+                            store.dismiss_notice();
+                        }
                         active_tab.set(MobileTab::MainChat);
                         store.open_main_chat();
                     },
@@ -1675,9 +1868,18 @@ pub(crate) fn mobile_shell_with_store(store: AppStore) -> impl IntoElement {
         }
     });
     let active_tab = signal(initial_tab);
+    let connect_sub = signal(ConnectSubTab::Pairing);
     let quick_note_open = signal(false);
     let quick_note_draft = signal(String::new());
     let share_ingress_active = signal(false);
+
+    // Handle `untread://` URL scheme launches & warm deep links (`nsh.json` `"schemes": ["untread"]`).
+    spawn(async move {
+        loop {
+            let url = next_url_scheme_open().await;
+            handle_mobile_deep_link(&url, store, active_tab, connect_sub);
+        }
+    });
 
     // Consume pending Android `ACTION_SEND` payload ONCE so subsequent `rev` bumps / hub frames
     // never overwrite the user's edits inside the sheet.
@@ -1726,7 +1928,26 @@ pub(crate) fn mobile_shell_with_store(store: AppStore) -> impl IntoElement {
                     active_tab.set(MobileTab::Waiting);
                 }
             }
-            DesktopRoute::Pairing | DesktopRoute::Seat | DesktopRoute::Settings(_) => {
+            DesktopRoute::Pairing => {
+                if connect_sub.get_untracked() != ConnectSubTab::Pairing {
+                    connect_sub.set(ConnectSubTab::Pairing);
+                }
+                if active_tab.get_untracked() != MobileTab::Connect {
+                    active_tab.set(MobileTab::Connect);
+                }
+            }
+            DesktopRoute::Seat => {
+                if connect_sub.get_untracked() != ConnectSubTab::Seat {
+                    connect_sub.set(ConnectSubTab::Seat);
+                }
+                if active_tab.get_untracked() != MobileTab::Connect {
+                    active_tab.set(MobileTab::Connect);
+                }
+            }
+            DesktopRoute::Settings(_) => {
+                if connect_sub.get_untracked() != ConnectSubTab::Preferences {
+                    connect_sub.set(ConnectSubTab::Preferences);
+                }
                 if active_tab.get_untracked() != MobileTab::Connect {
                     active_tab.set(MobileTab::Connect);
                 }
@@ -1848,7 +2069,7 @@ pub(crate) fn mobile_shell_with_store(store: AppStore) -> impl IntoElement {
                 ))
                 .child(when(
                     move || !in_project_route.get() && active_tab.get() == MobileTab::Connect,
-                    move || mobile_connect_view(store),
+                    move || mobile_connect_view(store, connect_sub),
                 )),
         )
         // Hide bottom bar while inside a full-screen Thread so keyboard & composer have full height.
@@ -1889,7 +2110,8 @@ pub(crate) fn mobile_shell_with_store(store: AppStore) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use nsh_engine::{EngineConfig, Points, Root, Size};
+    use nsh_core::platform::Os;
+    use nsh_engine::{EngineConfig, Environment, Points, Root, Size};
     use nsh_testing::Headless;
 
     use super::*;
@@ -2046,6 +2268,222 @@ mod tests {
         assert!(!app.screen().matches("id:mobile-quick-note-sheet")?);
         app.wait_for("主对话")?;
         app.wait_for("Android 分享测试：排班规则链接 https://example.test/doc（已核对）")?;
+
+        Ok(())
+    }
+
+    #[component]
+    fn Mobile360TestApp() -> impl IntoElement {
+        let mut state = ut_client::app_state::DesktopAppState::new_connected_demo();
+        state.open_today();
+        state.today_briefing = None;
+        state.notice = Some("配对成功（设备 dev_demo）".to_owned());
+        if let Some(p) = state
+            .session
+            .store
+            .projects
+            .get_mut(&ProjectId("proj-harbor-roster".to_owned()))
+            && let Some(first) = p.dirs.first_mut()
+        {
+            first.path =
+                "/Users/example/workspace/very-long-repository-path-for-mobile-truncation-check"
+                    .to_owned();
+        }
+        let store = AppStore::from_state(state);
+        mobile_shell_with_store(store)
+    }
+
+    #[component]
+    fn MobileUnpairedTestApp() -> impl IntoElement {
+        let mut state = ut_client::app_state::DesktopAppState::new_connected_demo();
+        state.is_demo_mode = false;
+        state.unpair_current_hub();
+        state.open_today();
+        let store = AppStore::from_state(state);
+        mobile_shell_with_store(store)
+    }
+
+    #[test]
+    fn mobile_360pt_layout_fits_viewport_flips_theme_cleans_copy_and_dismisses_connect_notice()
+    -> Result<(), String> {
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(Points(360.0), Points(800.0)),
+            environment: Environment {
+                os: Os::Android,
+                ..Environment::default()
+            },
+            ..EngineConfig::new(Root::of::<Mobile360TestApp>())
+        })
+        .expect("mobile 360pt headless start");
+
+        app.wait_for("id:mobile-shell")?;
+        app.wait_for("id:mobile-theme-toggle")?;
+
+        // 1. Top bar theme toggle sits fully inside 360pt viewport and flips Sun/Moon label reactively.
+        let toggle_bounds = app
+            .screen()
+            .layout("id:mobile-theme-toggle")?
+            .expect("theme toggle layout")
+            .bounds;
+        let toggle_right = toggle_bounds.origin.x.0 + toggle_bounds.size.width.0;
+        assert!(
+            toggle_right <= 360.5,
+            "mobile-theme-toggle overflows 360pt viewport: right={toggle_right}pt"
+        );
+        app.wait_for("label:切换夜间模式")?;
+        app.press("id:mobile-theme-toggle")?;
+        app.wait_for("label:切换日间模式")?;
+        app.press("id:mobile-theme-toggle")?;
+        app.wait_for("label:切换夜间模式")?;
+
+        // 2. `今日` empty briefing button & project filter pills fit inside 360pt viewport.
+        let gen_bounds = app
+            .screen()
+            .layout("id:briefing-generate-btn")?
+            .expect("briefing-generate-btn layout")
+            .bounds;
+        assert!(
+            gen_bounds.origin.x.0 + gen_bounds.size.width.0 <= 360.5,
+            "briefing-generate-btn overflows 360pt viewport: {:?}",
+            gen_bounds
+        );
+        let grouped_bounds = app
+            .screen()
+            .layout("id:board-tab-grouped")?
+            .expect("board-tab-grouped layout")
+            .bounds;
+        assert!(
+            grouped_bounds.origin.x.0 + grouped_bounds.size.width.0 <= 360.5,
+            "board-tab-grouped overflows 360pt viewport: {:?}",
+            grouped_bounds
+        );
+
+        // 3. Quick note sheet uses calm D26 copy without defensive privacy parentheticals.
+        app.press("id:mobile-quick-note-btn")?;
+        app.wait_for("id:mobile-quick-note-sheet")?;
+        app.wait_for("记一句此刻的想法、体感或灵感。")?;
+        assert!(!app.screen().matches("text:/仅本人可见|不进工作台|不落本机缓存盘/")?);
+        app.press("id:mobile-quick-note-close-btn")?;
+
+        // 4. Project dossier action buttons fit inside 360pt viewport.
+        app.press("id:mobile-tab-projects")?;
+        app.wait_for("id:mobile-project-open-proj-harbor-roster")?;
+        app.press("id:mobile-project-open-proj-harbor-roster")?;
+        app.wait_for("id:dossier-inspector-toggle")?;
+        for btn_id in [
+            "id:patrol-now-btn",
+            "id:new-thread-btn",
+            "id:dossier-inspector-toggle",
+            "id:dossier-dir-0",
+        ] {
+            let b = app
+                .screen()
+                .layout(btn_id)?
+                .unwrap_or_else(|| panic!("missing layout for {btn_id}"))
+                .bounds;
+            assert!(
+                b.origin.x.0 + b.size.width.0 <= 360.5,
+                "{btn_id} overflows 360pt viewport: {b:?}"
+            );
+        }
+
+        // 5. `连接` tab keeps top bar inside 360pt, wraps seat rank controls inside card,
+        // uses touch-friendly send-key copy, and dismisses stale pairing notice on tab leave.
+        app.press("id:mobile-tab-connect")?;
+        app.wait_for("id:mobile-connect-view")?;
+        app.wait_for("id:pairing-notice")?;
+        let connect_toggle = app
+            .screen()
+            .layout("id:mobile-theme-toggle")?
+            .expect("connect theme toggle layout")
+            .bounds;
+        assert!(
+            connect_toggle.origin.x.0 + connect_toggle.size.width.0 <= 360.5,
+            "mobile-theme-toggle overflows on Connect tab: {connect_toggle:?}"
+        );
+
+        app.press("id:mobile-connect-seat")?;
+        app.wait_for("id:node-seat-rank-node-vps-fallback")?;
+        let rank_bounds = app
+            .screen()
+            .layout("id:node-seat-rank-node-vps-fallback")?
+            .expect("node-seat-rank layout")
+            .bounds;
+        assert!(
+            rank_bounds.origin.x.0 + rank_bounds.size.width.0 <= 360.5,
+            "node-seat-rank overflows 360pt viewport: {rank_bounds:?}"
+        );
+
+        app.press("id:mobile-connect-prefs")?;
+        app.wait_for("id:mobile-prefs-panel")?;
+        app.wait_for("回车发送")?;
+        app.wait_for("回车换行")?;
+        assert!(!app.screen().matches("text:/⌘Enter/")?);
+
+        // Leaving `连接` clears stale pairing notice so `主对话` renders clean.
+        app.press("id:mobile-tab-main-chat")?;
+        app.wait_for("主对话")?;
+        assert!(!app.screen().matches("id:workspace-notice")?);
+
+        Ok(())
+    }
+
+    #[test]
+    fn mobile_url_scheme_deep_links_route_safely() -> Result<(), String> {
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(Points(360.0), Points(800.0)),
+            environment: Environment {
+                os: Os::Android,
+                ..Environment::default()
+            },
+            ..EngineConfig::new(Root::of::<MobileTestApp>().url_schemes(["untread"]))
+        })
+        .expect("mobile deep link start");
+
+        app.wait_for("id:mobile-shell")?;
+
+        app.open_with_url("untread://waiting")?;
+        app.wait_for("id:mobile-waiting-view")?;
+
+        app.open_with_url("untread://main")?;
+        app.wait_for("与飞书私聊同步 · 跨项目对话")?;
+
+        app.open_with_url("untread://seat")?;
+        app.wait_for("id:mobile-connect-view")?;
+        app.wait_for("在线节点")?;
+
+        app.open_with_url("untread://project/proj-harbor-roster")?;
+        app.wait_for("id:mobile-back-to-projects")?;
+
+        app.open_with_url("untread://item/personal")?;
+        app.wait_for("id:today-scroll")?;
+
+        // Pairing link pre-fills the input and opens `配对与钥匙串` for manual confirmation only.
+        app.open_with_url(
+            "untread://pair?hub=hub_test&relay=wss://relay.example.test&pub=abcd#fictional_secret",
+        )?;
+        app.wait_for("id:mobile-connect-view")?;
+        app.wait_for("id:pair-link-input")?;
+        app.wait_for("已填入配对链接，请核对后点击「生成设备密钥并配对」")?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn mobile_unpaired_view_hides_stale_hub_endpoint() -> Result<(), String> {
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(Points(360.0), Points(800.0)),
+            environment: Environment {
+                os: Os::Android,
+                ..Environment::default()
+            },
+            ..EngineConfig::new(Root::of::<MobileUnpairedTestApp>())
+        })
+        .expect("mobile unpaired start");
+
+        app.wait_for("id:mobile-connect-view")?;
+        app.wait_for("当前未配对主端，请粘贴配对链接完成连接")?;
+        assert!(!app.screen().matches("text:/127\\.0\\.0\\.1/")?);
 
         Ok(())
     }

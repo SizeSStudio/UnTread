@@ -1,6 +1,6 @@
 //! Global seat status, nodes health, and component probes view (`seat-state-machine.md` S11, 12 §5.1).
 
-use nsh_core::prelude::*;
+use nsh_core::{platform::Os, prelude::*};
 use ut_client::app_state::{
     format_component_state, format_seat_badge, format_seat_phase, format_seat_wait,
 };
@@ -274,15 +274,20 @@ pub(crate) fn seat_panel(store: AppStore, embedded: bool) -> impl IntoElement {
                                 .border_1()
                                 .border_color(ui::border_color)
                                 .bg(ui::card_bg)
+                                .overflow_hidden()
                                 .child(
                                     view()
                                         .flex_row()
                                         .items_center()
                                         .justify_between()
+                                        .gap_2()
                                         .child(
                                             text(move || {
                                                 node.with(|n| SharedString::from(n.name.clone()))
                                             })
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .number_of_lines(1)
                                             .text_base()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(ui::fg),
@@ -369,12 +374,16 @@ fn node_controls(store: AppStore, node: ReadSignal<NodeView>) -> impl IntoElemen
     let slug = node.with_untracked(|n| node_slug(&n.device_id.0));
     let saving =
         move || store.read(|app| node.with(|n| app.node_settings_saving.contains(&n.device_id)));
+    let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
     view()
         .test_id(&format!("node-settings-{slug}"))
+        .w_full()
+        .min_w(px(0.0))
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap_4()
+        .style_when(is_mobile, |s| s.gap_3())
+        .style_when(!is_mobile, |s| s.gap_4())
         .pt_2()
         .child(labelled(
             "并发上限",
@@ -420,10 +429,15 @@ fn node_controls(store: AppStore, node: ReadSignal<NodeView>) -> impl IntoElemen
 }
 
 fn labelled<C: IntoElement>(label: &'static str, control: C) -> impl IntoElement + use<C> {
+    let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
     view()
-        .flex_row()
-        .items_center()
-        .gap_2()
+        .max_w(relative(1.0))
+        .min_w(px(0.0))
+        // Stack label above wide segmented controls on narrow phones so 4-option trays stay inside cards.
+        .style_when(is_mobile, |s| s.w_full().gap_1p5())
+        .style_when(!is_mobile, |s| {
+            s.flex_row().flex_wrap().items_center().gap_2()
+        })
         .child(text(label).text_xs().text_color(ui::muted_fg))
         .child(control)
 }

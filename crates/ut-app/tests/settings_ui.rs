@@ -456,7 +456,7 @@ fn mobile_connect_tab_offers_theme_send_key_and_sources_sync() -> Result<(), Str
     assert!(app.screen().selected("id:mobile-prefs-theme-dark")?);
     app.press("id:mobile-prefs-send-cmd_enter")?;
     assert!(app.screen().selected("id:mobile-prefs-send-cmd_enter")?);
-    app.wait_for("text:⌘Enter 发送 · Enter 换行")?;
+    app.wait_for("text:回车换行，点发送按钮发出")?;
     app.wait_for("text:/2 个数据源 · 全部正常/")?;
 
     app.press("id:mobile-prefs-sync-btn")?;
