@@ -458,6 +458,8 @@ impl DesktopAppState {
                             outbox_id,
                             base_version,
                             submitted_text,
+                            submitted_card,
+                            submitted_mentions,
                         }),
                         _,
                     ) => {
@@ -465,6 +467,8 @@ impl DesktopAppState {
                             outbox_id,
                             base_version + 1,
                             submitted_text,
+                            submitted_card,
+                            submitted_mentions,
                             ack.seq,
                         );
                     }
@@ -1252,25 +1256,62 @@ impl DesktopAppState {
         outbox_id: OutboxId,
         expected_version: u32,
         submitted_text: String,
+        submitted_card: Option<FeishuCardSpec>,
+        submitted_mentions: Option<Vec<String>>,
         ack_seq: Seq,
     ) {
         let Some(ob) = self.session.store.outbox.get(&outbox_id).cloned() else {
             return;
         };
-        if ob.draft_version == expected_version && ob.text == submitted_text {
+        let card_matches = submitted_card
+            .as_ref()
+            .is_none_or(|c| ob.meta.feishu_card.as_deref() == Some(c));
+        let mentions_matches = submitted_mentions
+            .as_ref()
+            .is_none_or(|m| &ob.meta.mentions == m);
+        if ob.draft_version == expected_version
+            && ob.text == submitted_text
+            && card_matches
+            && mentions_matches
+        {
             self.pending_save_syncs.remove(&outbox_id);
-            let next_text = self
-                .outbox_drafts
-                .get(&outbox_id)
+            let prev = self.outbox_drafts.get(&outbox_id).cloned();
+            let next_text = prev
+                .as_ref()
                 .map(|b| b.text.clone())
                 .filter(|cur| cur != &submitted_text)
                 .unwrap_or_else(|| submitted_text.clone());
+            let server_card = ob.meta.feishu_card.as_deref().cloned();
+            let next_card = prev
+                .as_ref()
+                .and_then(|b| {
+                    if b.card != server_card
+                        && submitted_card.as_ref().is_some_and(|s| b.card.as_ref() != Some(s))
+                    {
+                        b.card.clone()
+                    } else {
+                        server_card.clone()
+                    }
+                })
+                .or_else(|| server_card.clone());
+            let next_mentions = prev
+                .as_ref()
+                .map(|b| b.mentions.clone())
+                .filter(|cur| {
+                    cur != &ob.meta.mentions
+                        && submitted_mentions.as_ref().is_some_and(|s| cur != s)
+                })
+                .unwrap_or_else(|| ob.meta.mentions.clone());
             self.outbox_drafts.insert(
                 outbox_id,
                 OutboxDraftBuffer {
                     base_version: expected_version,
                     base_text: submitted_text.clone(),
                     text: next_text,
+                    base_card: server_card,
+                    card: next_card,
+                    base_mentions: ob.meta.mentions.clone(),
+                    mentions: next_mentions,
                 },
             );
             if let Some(aid) = ob.approval_id
@@ -1294,6 +1335,8 @@ impl DesktopAppState {
                 PendingSaveSync {
                     expected_version,
                     submitted_text,
+                    submitted_card,
+                    submitted_mentions,
                     ack_seq,
                 },
             );

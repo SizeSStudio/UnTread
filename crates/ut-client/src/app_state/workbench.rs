@@ -482,16 +482,7 @@ impl DesktopAppState {
             .store
             .outbox
             .iter()
-            .map(|(id, o)| {
-                (
-                    id.clone(),
-                    OutboxDraftBuffer {
-                        base_version: o.draft_version,
-                        base_text: o.text.clone(),
-                        text: o.text.clone(),
-                    },
-                )
-            })
+            .map(|(id, o)| (id.clone(), OutboxDraftBuffer::from_outbox(o)))
             .collect();
         self.viewed_approvals = self
             .session
@@ -739,11 +730,7 @@ impl DesktopAppState {
         for (id, ob) in &self.session.store.outbox {
             self.outbox_drafts
                 .entry(id.clone())
-                .or_insert_with(|| OutboxDraftBuffer {
-                    base_version: ob.draft_version,
-                    base_text: ob.text.clone(),
-                    text: ob.text.clone(),
-                });
+                .or_insert_with(|| OutboxDraftBuffer::from_outbox(ob));
         }
         for (id, appr) in &self.session.store.approvals {
             self.viewed_approvals
@@ -815,11 +802,7 @@ impl DesktopAppState {
         if let Some(ob) = self.session.store.outbox.get(&id).cloned() {
             self.outbox_drafts
                 .entry(id.clone())
-                .or_insert_with(|| OutboxDraftBuffer {
-                    base_version: ob.draft_version,
-                    base_text: ob.text.clone(),
-                    text: ob.text.clone(),
-                });
+                .or_insert_with(|| OutboxDraftBuffer::from_outbox(&ob));
             if let Some(aid) = ob.approval_id
                 && let Some(appr) = self.session.store.approvals.get(&aid)
             {
@@ -849,24 +832,22 @@ impl DesktopAppState {
             {
                 self.outbox_drafts
                     .entry(ob_id)
-                    .or_insert_with(|| OutboxDraftBuffer {
-                        base_version: ob.draft_version,
-                        base_text: ob.text.clone(),
-                        text: ob.text.clone(),
-                    });
+                    .or_insert_with(|| OutboxDraftBuffer::from_outbox(ob));
             }
         }
         self.inspector = Some(InspectorState::Approval(id));
     }
 
-    /// Safely reads a local standalone `.html`/`.htm` artifact (regular file, ≤ 2 MiB, no traversal,
-    /// no symlink target outside `.html`/`.htm`, no JS bridge injection) into the right-hand `活页`
-    /// inspector for `nsh_core::element::host::web_view_html` rendering (D26).
+    /// Safely validates a local standalone `.html`/`.htm` artifact (regular file, ≤ 64 MiB, no
+    /// traversal, no symlink target outside `.html`/`.htm`) into the right-hand `活页` inspector
+    /// while preserving any `?query` / `#hash` suffix from `file://` URLs (Issue #483).
     pub fn open_html_artifact_inspector(&mut self, path: String) {
+        let url_suffix = artifacts::extract_url_suffix(&path);
         let normalized = if path
             .trim()
             .get(..7)
             .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+            || url_suffix.is_some()
         {
             normalize_file_target(&path).unwrap_or(path)
         } else {
@@ -875,6 +856,7 @@ impl DesktopAppState {
         let tab = match read_local_html_preview(&normalized) {
             Ok(html) => ThreadArtifactTab::HtmlPreview {
                 path: normalized,
+                url_suffix,
                 html: Some(html),
                 error: None,
             },
@@ -882,6 +864,7 @@ impl DesktopAppState {
                 self.push_toast(err.clone(), ToastTone::Danger);
                 ThreadArtifactTab::HtmlPreview {
                     path: normalized,
+                    url_suffix,
                     html: None,
                     error: Some(err),
                 }

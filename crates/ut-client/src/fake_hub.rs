@@ -785,6 +785,7 @@ impl FakeHub {
             cc: vec!["项目经理".to_owned()],
             reply_to: None,
             feishu_card: None,
+            mentions: Vec::new(),
         };
         let vendor_body = "您好，下周三 14:00 切换排班接口 v2 字段是否可行？请确认回执。";
         let vendor_hash = compute_outbox_hash(
@@ -795,12 +796,65 @@ impl FakeHub {
             vendor_body,
         );
 
-        let team_body = "巡检同步：gh#41 跨日班次单测已过，夜班津贴口径请今天 18:00 前确认。";
+        let team_meta = OutboxMeta {
+            feishu_card: Some(Box::new(ut_protocol::api::views::FeishuCardSpec {
+                header: "排班助手 · 巡检与交付同步".to_owned(),
+                subtitle: Some("Week 16 跨日夜班修复节点".to_owned()),
+                tag: Some("待确认".to_owned()),
+                tone: Some("blue".to_owned()),
+                metrics: vec![
+                    ut_protocol::api::views::FeishuCardMetric {
+                        label: "单测通过率".to_owned(),
+                        value: "100%".to_owned(),
+                        hint: Some("新增 3 条跨日边界".to_owned()),
+                        tone: Some("green".to_owned()),
+                    },
+                    ut_protocol::api::views::FeishuCardMetric {
+                        label: "待拍板项".to_owned(),
+                        value: "1 项".to_owned(),
+                        hint: Some("夜班津贴口径".to_owned()),
+                        tone: Some("orange".to_owned()),
+                    },
+                ],
+                fields: vec![
+                    ut_protocol::api::views::FeishuCardField {
+                        label: "关联变更".to_owned(),
+                        value: "**gh#41** 跨日夜班重叠修复".to_owned(),
+                    },
+                    ut_protocol::api::views::FeishuCardField {
+                        label: "截止时间".to_owned(),
+                        value: "今天 **18:00** 前".to_owned(),
+                    },
+                ],
+                sections: vec![ut_protocol::api::views::FeishuCardSection {
+                    title: Some("需重点核对".to_owned()),
+                    markdown: "- 请 @林小羽 确认夜班津贴计算口径\n- 确认后直接合并 PR 并触发夜间回归"
+                        .to_owned(),
+                    tone: Some("blue".to_owned()),
+                }],
+                note: Some("由 UnTread 发件箱核对后以机器人身份发出".to_owned()),
+                actions: vec![
+                    ut_protocol::api::views::FeishuCardAction {
+                        label: "查看 PR #41".to_owned(),
+                        primary: true,
+                        url: Some("https://github.com/example-org/harbor-roster/pull/41".to_owned()),
+                    },
+                    ut_protocol::api::views::FeishuCardAction {
+                        label: "交付清单".to_owned(),
+                        primary: false,
+                        url: Some("https://docs.example.com/harbor-delivery".to_owned()),
+                    },
+                ],
+            })),
+            mentions: vec!["林小羽".to_owned(), "陈远航".to_owned()],
+            ..OutboxMeta::default()
+        };
+        let team_body = "巡检同步：gh#41 跨日班次单测已过，请 @林小羽 @陈远航 今天 18:00 前确认夜班津贴口径。";
         let team_hash = compute_outbox_hash(
             Identity::Bot,
             ChannelKind::FeishuChat,
             "排班助手项目群",
-            &OutboxMeta::default(),
+            &team_meta,
             team_body,
         );
 
@@ -879,7 +933,7 @@ impl FakeHub {
                 },
                 identity: Identity::Bot,
                 text: team_body.to_owned(),
-                meta: OutboxMeta::default(),
+                meta: team_meta,
                 draft_version: 1,
                 content_hash: team_hash.clone(),
                 status: OutboxStatus::QueuedUnsent,
@@ -3275,6 +3329,8 @@ impl FakeHub {
                 outbox,
                 draft_version,
                 text,
+                feishu_card,
+                mentions,
             } => {
                 let Some(ob) = self.outbox.get(&outbox).cloned() else {
                     return Err(api_err(ErrorCode::NotFound, "找不到该发件箱草稿"));
@@ -3305,6 +3361,55 @@ impl FakeHub {
                 }
                 let ts = self.tick();
                 let mut updated = ob;
+                if let Some(card) = feishu_card {
+                    if !matches!(
+                        updated.channel,
+                        ChannelKind::FeishuChat | ChannelKind::FeishuDm
+                    ) {
+                        return Err(api_err(
+                            ErrorCode::Forbidden,
+                            "feishu_card 仅允许用于飞书群聊或飞书私聊渠道",
+                        ));
+                    }
+                    if card.header.trim().is_empty() {
+                        return Err(api_err(ErrorCode::BadRequest, "飞书卡片标题不能为空"));
+                    }
+                    updated.meta.feishu_card = Some(card);
+                }
+                if let Some(list) = mentions {
+                    let cleaned: Vec<String> = list
+                        .into_iter()
+                        .map(|m| m.trim().trim_start_matches('@').trim().to_owned())
+                        .filter(|m| !m.is_empty())
+                        .collect();
+                    if !cleaned.is_empty()
+                        && !matches!(
+                            updated.channel,
+                            ChannelKind::FeishuChat | ChannelKind::FeishuDm
+                        )
+                    {
+                        return Err(api_err(
+                            ErrorCode::Forbidden,
+                            "mentions 仅允许用于飞书群聊或飞书私聊渠道",
+                        ));
+                    }
+                    if cleaned.iter().any(|m| is_forbidden_broadcast_mention(m)) {
+                        return Err(api_err(
+                            ErrorCode::Forbidden,
+                            "禁止 @all / @所有人 全体提醒，已硬拦截",
+                        ));
+                    }
+                    updated.meta.mentions = cleaned;
+                }
+                if text_contains_broadcast_mention(&text)
+                    || outbox_meta_contains_internal_id(&updated.meta)
+                    || text_contains_internal_id(&text)
+                {
+                    return Err(api_err(
+                        ErrorCode::Forbidden,
+                        "内容包含禁止的 @all 全体提醒或内部 ID，已硬拦截",
+                    ));
+                }
                 updated.draft_version += 1;
                 updated.text = text;
                 updated.content_hash = compute_outbox_hash(
@@ -3448,6 +3553,35 @@ impl FakeHub {
                                 "飞书结构化卡片与当前渠道兼容".to_owned()
                             },
                         ),
+                    });
+                }
+                if !ob.meta.mentions.is_empty() {
+                    let feishu_ok = matches!(
+                        ob.channel,
+                        ChannelKind::FeishuChat | ChannelKind::FeishuDm
+                    );
+                    let safe_ok = !ob
+                        .meta
+                        .mentions
+                        .iter()
+                        .any(|m| is_forbidden_broadcast_mention(m) || text_contains_internal_id(m));
+                    let ok = feishu_ok && safe_ok;
+                    checks.push(PreflightCheck {
+                        name: "mentions_resolved".to_owned(),
+                        ok,
+                        detail: Some(if !feishu_ok {
+                            "mentions 仅允许用于飞书群聊或飞书私聊渠道".to_owned()
+                        } else if !safe_ok {
+                            "mentions 包含禁止的 @all / 内部 ID".to_owned()
+                        } else {
+                            let names: Vec<String> = ob
+                                .meta
+                                .mentions
+                                .iter()
+                                .map(|m| format!("@{m}"))
+                                .collect();
+                            format!("将真实 @ 提醒：{}（已解析 {} 人）", names.join("、"), names.len())
+                        }),
                     });
                 }
                 let ok = checks.iter().all(|c| c.ok);
@@ -5710,8 +5844,50 @@ pub fn text_contains_internal_id(text: &str) -> bool {
     false
 }
 
-/// Returns `true` if any user-visible field of `meta` (subject, cc, or `feishu_card`) contains an
-/// unresolved Feishu internal ID.
+/// Returns `true` if a mention entry attempts a broadcast `@all` / `@所有人` ping.
+pub fn is_forbidden_broadcast_mention(raw: &str) -> bool {
+    let norm = raw.trim().trim_start_matches('@').trim().to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "all" | "everyone" | "here" | "channel" | "所有人" | "全体成员" | "全体"
+    )
+}
+
+/// Returns `true` if free text contains a standalone `@all` / `@everyone` / `@所有人` / `@全体成员`
+/// mention (without false-positiving on email addresses whose domain starts with `all`).
+pub fn text_contains_broadcast_mention(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    for (idx, _) in lower.match_indices('@') {
+        let prev_is_email_local = lower[..idx]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '+' | '-'));
+        if prev_is_email_local {
+            continue;
+        }
+        let rest = &lower[idx + 1..];
+        for kw in ["all", "everyone", "here", "channel"] {
+            if let Some(after) = rest.strip_prefix(kw) {
+                let boundary = after
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '-'));
+                if boundary {
+                    return true;
+                }
+            }
+        }
+        for zh in ["所有人", "全体成员"] {
+            if rest.starts_with(zh) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if any user-visible field of `meta` (subject, cc, mentions, or `feishu_card`)
+/// contains an unresolved Feishu internal ID.
 pub fn outbox_meta_contains_internal_id(meta: &OutboxMeta) -> bool {
     if meta
         .subject
@@ -5723,12 +5899,27 @@ pub fn outbox_meta_contains_internal_id(meta: &OutboxMeta) -> bool {
     if meta.cc.iter().any(|c| text_contains_internal_id(c)) {
         return true;
     }
+    if meta.mentions.iter().any(|m| text_contains_internal_id(m)) {
+        return true;
+    }
     if let Some(card) = &meta.feishu_card {
         if text_contains_internal_id(&card.header)
+            || card
+                .subtitle
+                .as_deref()
+                .is_some_and(text_contains_internal_id)
             || card.tag.as_deref().is_some_and(text_contains_internal_id)
             || card.tone.as_deref().is_some_and(text_contains_internal_id)
             || card.note.as_deref().is_some_and(text_contains_internal_id)
         {
+            return true;
+        }
+        if card.metrics.iter().any(|m| {
+            text_contains_internal_id(&m.label)
+                || text_contains_internal_id(&m.value)
+                || m.hint.as_deref().is_some_and(text_contains_internal_id)
+                || m.tone.as_deref().is_some_and(text_contains_internal_id)
+        }) {
             return true;
         }
         if card
@@ -5738,11 +5929,17 @@ pub fn outbox_meta_contains_internal_id(meta: &OutboxMeta) -> bool {
         {
             return true;
         }
-        if card
-            .actions
-            .iter()
-            .any(|a| text_contains_internal_id(&a.label))
-        {
+        if card.sections.iter().any(|s| {
+            s.title.as_deref().is_some_and(text_contains_internal_id)
+                || text_contains_internal_id(&s.markdown)
+                || s.tone.as_deref().is_some_and(text_contains_internal_id)
+        }) {
+            return true;
+        }
+        if card.actions.iter().any(|a| {
+            text_contains_internal_id(&a.label)
+                || a.url.as_deref().is_some_and(text_contains_internal_id)
+        }) {
             return true;
         }
     }
@@ -6259,6 +6456,8 @@ mod tests {
                 outbox: OutboxId::from("ob_harbor_vendor_2"),
                 draft_version: 1,
                 text: "改稿后：周四 10:00 切换是否可行？".to_owned(),
+                feishu_card: None,
+                mentions: None,
             },
         });
         assert!(matches!(
@@ -6488,6 +6687,8 @@ mod tests {
                 outbox: ob_id.clone(),
                 draft_version: 1,
                 text: "发送中试图修改".to_owned(),
+                feishu_card: None,
+                mentions: None,
             },
         });
         assert!(matches!(
@@ -6506,6 +6707,8 @@ mod tests {
                 outbox: ob_id,
                 draft_version: 1,
                 text: "已发出后试图修改".to_owned(),
+                feishu_card: None,
+                mentions: None,
             },
         });
         assert!(matches!(
@@ -6618,22 +6821,26 @@ mod tests {
         let list_body = "本周进展：\n- 排班冲突修复已完成\n- 单元测试全部通过";
         let card = FeishuCardSpec {
             header: "排班项目周报".to_owned(),
+            subtitle: None,
             tag: Some("同步".to_owned()),
             tone: Some("blue".to_owned()),
+            metrics: Vec::new(),
             fields: vec![FeishuCardField {
                 label: "状态".to_owned(),
                 value: "正常".to_owned(),
             }],
+            sections: Vec::new(),
             note: Some("详情见状态页".to_owned()),
             actions: vec![FeishuCardAction {
                 label: "查看".to_owned(),
                 primary: true,
+                url: None,
             }],
         };
         {
             let ob = hub.outbox.get_mut(&ob_id).unwrap();
             ob.text = list_body.to_owned();
-            ob.meta.feishu_card = Some(card);
+            ob.meta.feishu_card = Some(Box::new(card));
             ob.content_hash = compute_outbox_hash_v2(
                 ob.identity,
                 ob.channel,
@@ -6749,14 +6956,10 @@ mod tests {
         {
             let ob = hub.outbox.get_mut(&ob_id).unwrap();
             ob.text = "请联系 ou_fake_alex 确认排班".to_owned();
-            ob.meta.feishu_card = Some(FeishuCardSpec {
+            ob.meta.feishu_card = Some(Box::new(FeishuCardSpec {
                 header: "非法邮件卡片".to_owned(),
-                tag: None,
-                tone: None,
-                fields: Vec::new(),
-                note: None,
-                actions: Vec::new(),
-            });
+                ..Default::default()
+            }));
             // Keep old content_hash -> also fails hash_locked!
         }
         let frames = hub.handle_frame(ClientFrame::Write {

@@ -101,15 +101,31 @@ impl DesktopAppState {
         // Step 1: unsaved local edits -> save via OutboxEdit first and prompt for confirmation.
         if self.outbox_has_unsaved_edits(&outbox_id) {
             let draft_text = self.outbox_draft_text(&outbox_id);
+            let draft_card = self.outbox_draft_card(&outbox_id);
+            let draft_mentions = self.outbox_draft_mentions(&outbox_id);
             if draft_text.trim().is_empty() {
                 self.push_toast("发件箱正文为空，已阻断保存与发出", ToastTone::Danger);
                 return false;
             }
-            if text_contains_internal_id(&draft_text) {
+            let mut candidate_meta = ob.meta.clone();
+            candidate_meta.feishu_card = draft_card.map(Box::new);
+            candidate_meta.mentions = draft_mentions;
+            if text_contains_internal_id(&draft_text)
+                || outbox_meta_contains_internal_id(&candidate_meta)
+            {
                 self.push_toast(
                     "检测到未解析的内部 ID（ou_/oc_/om_），已阻断保存与发出",
                     ToastTone::Danger,
                 );
+                return false;
+            }
+            if crate::fake_hub::text_contains_broadcast_mention(&draft_text)
+                || candidate_meta
+                    .mentions
+                    .iter()
+                    .any(|m| crate::fake_hub::is_forbidden_broadcast_mention(m))
+            {
+                self.push_toast("检测到禁止的 @all / @所有人 全体提醒，已阻断保存与发出", ToastTone::Danger);
                 return false;
             }
             self.save_outbox_edit(outbox_id.clone());
@@ -225,6 +241,15 @@ impl DesktopAppState {
         }
         if text_contains_internal_id(&ob.text) || outbox_meta_contains_internal_id(&ob.meta) {
             return Err("检测到未解析的内部 ID（ou_/oc_/om_），已阻断发出".to_owned());
+        }
+        if crate::fake_hub::text_contains_broadcast_mention(&ob.text)
+            || ob
+                .meta
+                .mentions
+                .iter()
+                .any(|m| crate::fake_hub::is_forbidden_broadcast_mention(m))
+        {
+            return Err("检测到禁止的 @all / @所有人 全体提醒，已阻断发出".to_owned());
         }
         if let Some(card) = &ob.meta.feishu_card {
             if !matches!(ob.channel, ChannelKind::FeishuChat | ChannelKind::FeishuDm) {

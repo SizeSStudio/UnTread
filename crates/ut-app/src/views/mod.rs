@@ -4,6 +4,7 @@
 pub(crate) mod assist;
 pub(crate) mod board;
 pub(crate) mod chart;
+pub(crate) mod feishu_card;
 pub(crate) mod files;
 pub(crate) mod five_rings;
 pub(crate) mod inspector;

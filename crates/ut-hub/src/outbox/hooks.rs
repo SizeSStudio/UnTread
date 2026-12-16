@@ -15,7 +15,8 @@ use ut_protocol::api::{ApiError, Command, ErrorCode, WriteResult};
 
 use super::{
     Click, DecideOutcome, EditBy, NotApplied, Outbox, OutboxError, Surface, decide_in_tx,
-    discard_in_tx, edit_in_tx, load_outbox, preflight_in_tx, restore_revision_in_tx, retry_in_tx,
+    discard_in_tx, edit_with_meta_in_tx, load_outbox, preflight_in_tx, restore_revision_in_tx,
+    retry_in_tx,
 };
 use crate::api::{CommandHooks, WriteCtx, api_error, conflict, views};
 use crate::store::WriteTx;
@@ -81,6 +82,8 @@ impl CommandHooks for OutboxHooks {
                 outbox,
                 draft_version,
                 text,
+                feishu_card,
+                mentions,
             } => load_outbox(tx, &outbox.0)
                 .and_then(|row| row.ok_or_else(|| OutboxError::NotFound(outbox.0.clone())))
                 .and_then(|row| {
@@ -90,7 +93,15 @@ impl CommandHooks for OutboxHooks {
                             current: row.draft_version,
                         });
                     }
-                    edit_in_tx(tx, &row, text, EditBy::Owner, Some(&ctx.device.0))
+                    edit_with_meta_in_tx(
+                        tx,
+                        &row,
+                        text,
+                        feishu_card.as_deref(),
+                        mentions.as_deref(),
+                        EditBy::Owner,
+                        Some(&ctx.device.0),
+                    )
                 })
                 .map(|_| WriteResult::Done)
                 .map_err(|e| to_api_with_latest(tx, &outbox.0, e)),

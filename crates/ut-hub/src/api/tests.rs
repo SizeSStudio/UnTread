@@ -1996,6 +1996,8 @@ async fn outbox_ai_revise_idempotent_replay_concurrent_conflict_and_offline_unav
                 outbox: ob_id.clone(),
                 draft_version: 2,
                 text: "本人手动改成 v3".into(),
+                feishu_card: None,
+                mentions: None,
             },
         )
         .await;
@@ -3172,6 +3174,8 @@ outbound:
                 outbox: ob_id.clone(),
                 draft_version: 1,
                 text: "第二版修改后意见".into(),
+                feishu_card: None,
+                mentions: None,
             },
         )
         .await,

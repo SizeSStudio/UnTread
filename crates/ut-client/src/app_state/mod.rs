@@ -17,7 +17,7 @@ use ut_protocol::api::types::{
 };
 use ut_protocol::api::views::{
     ApprovalKind, ApprovalStatus, ApprovalView, BriefingView, BrowserMcpStatusView, ChannelKind,
-    ComponentState, EntityView, FiveRingsView, HubDiagnosticsView, HubSettingsView, Identity,
+    ComponentState, EntityView, FeishuCardSpec, FiveRingsView, HubDiagnosticsView, HubSettingsView, Identity,
     KbHitView, KbOverviewView, KbSearchReply, OutboxStatus, OutboxView, OwnerChartView,
     PatrolStatus, ProjectEventCategory, ProjectEventView, ProjectStatusSnapshot, ProjectView,
     ReviewStatus, ReviewVerdict, RuleCandidateView, SeatPhase, SeatView, SeatWait,
@@ -64,8 +64,13 @@ pub const DEFAULT_OFFLINE_APPROVAL_TTL_MS: i64 = 10 * 60 * 1_000;
 /// call so large uploads never monopolize a single UI event loop tick (Round 4 #1 / N7).
 pub const MAX_UPLOAD_CHUNKS_PER_POLL: usize = 4;
 
-/// Maximum local HTML artifact size (2 MiB) loaded directly into the right-hand `活页` WebView (D26).
-pub const MAX_HTML_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum local HTML artifact size (64 MiB) permitted in the right-hand `活页` WebView (Issue #483).
+/// Files larger than [`INLINE_HTML_FALLBACK_MAX_BYTES`] are served directly from disk by the
+/// loopback static server without loading their bytes into `DesktopAppState` RAM.
+pub const MAX_HTML_PREVIEW_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum local HTML size kept inline as a fallback `String` when no local server URL is used.
+const INLINE_HTML_FALLBACK_MAX_BYTES: u64 = 256 * 1024;
 
 /// Group label assigned to projects without an explicit `project.group`.
 pub const UNGROUPED_PROJECT_LABEL: &str = "未分组";
@@ -184,6 +189,8 @@ impl InspectorWidthPreset {
 pub enum ThreadArtifactTab {
     HtmlPreview {
         path: String,
+        /// Optional `?query` / `#fragment` preserved from `file://` or Markdown links (Issue #483).
+        url_suffix: Option<String>,
         html: Option<String>,
         error: Option<String>,
     },
@@ -641,6 +648,28 @@ pub struct OutboxDraftBuffer {
     pub base_text: String,
     /// Current text displayed in the editor box.
     pub text: String,
+    /// Server Feishu card spec at `base_version` (when present).
+    pub base_card: Option<FeishuCardSpec>,
+    /// Current edited Feishu card spec (when present).
+    pub card: Option<FeishuCardSpec>,
+    /// Server controlled `@mention` display names at `base_version`.
+    pub base_mentions: Vec<String>,
+    /// Current edited `@mention` display names.
+    pub mentions: Vec<String>,
+}
+
+impl OutboxDraftBuffer {
+    pub fn from_outbox(ob: &OutboxView) -> Self {
+        Self {
+            base_version: ob.draft_version,
+            base_text: ob.text.clone(),
+            text: ob.text.clone(),
+            base_card: ob.meta.feishu_card.as_deref().cloned(),
+            card: ob.meta.feishu_card.as_deref().cloned(),
+            base_mentions: ob.meta.mentions.clone(),
+            mentions: ob.meta.mentions.clone(),
+        }
+    }
 }
 
 /// Exact `(draft_version, detail)` snapshot rendered on an approval card in `等你 N`.
@@ -685,6 +714,8 @@ enum PendingWriteAction {
         outbox_id: OutboxId,
         base_version: u32,
         submitted_text: String,
+        submitted_card: Option<FeishuCardSpec>,
+        submitted_mentions: Option<Vec<String>>,
     },
     PreflightOutbox {
         outbox_id: OutboxId,
@@ -791,6 +822,8 @@ enum PendingWriteAction {
 struct PendingSaveSync {
     expected_version: u32,
     submitted_text: String,
+    submitted_card: Option<FeishuCardSpec>,
+    submitted_mentions: Option<Vec<String>>,
     ack_seq: Seq,
 }
 
@@ -1225,13 +1258,15 @@ fn has_html_extension(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
 }
 
-/// Safely loads a standalone local `.html` / `.htm` file for in-app right-hand `活页` WebView
-/// rendering (D26):
+/// Safely validates a local `.html` / `.htm` file for in-app right-hand `活页` WebView rendering
+/// (Issue #483):
 /// - Rejects URL schemes, UNC/device paths, relative paths, control chars, and `..` traversal.
 /// - Requires `.html` / `.htm` extension on BOTH the raw path and canonicalized target (blocks
 ///   symlinks pointing at sensitive config/key/db files).
-/// - Requires a regular file (`is_file()`) and caps reads at [`MAX_HTML_PREVIEW_BYTES`] (2 MiB).
-/// - Returns raw UTF-8 HTML verbatim with zero JS bridge injection.
+/// - Requires a regular file (`is_file()`) and caps size at [`MAX_HTML_PREVIEW_BYTES`] (64 MiB).
+/// - For small files (≤ 256 KiB), returns UTF-8 HTML for inline fallback; for larger files (> 256 KiB,
+///   e.g. single-file reports with embedded base64 images), validates UTF-8 header bytes without
+///   loading megabytes into `DesktopAppState` RAM (the loopback HTTP server streams directly from disk).
 fn read_local_html_preview(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.chars().any(char::is_control) {
@@ -1286,20 +1321,35 @@ fn read_local_html_preview(raw: &str) -> Result<String, String> {
         return Err("目标路径不是常规文件，已拒绝读取".to_owned());
     }
     if meta.len() > MAX_HTML_PREVIEW_BYTES {
+        let mib = MAX_HTML_PREVIEW_BYTES / (1024 * 1024);
         return Err(format!(
-            "HTML 文件大小 {} 字节超过 2 MiB 预览上限，请改用系统浏览器打开",
+            "HTML 文件大小 {} 字节超过 {mib} MiB 预览上限，请改用系统浏览器打开",
             meta.len()
         ));
     }
 
-    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_HTML_PREVIEW_BYTES as usize));
-    file.take(MAX_HTML_PREVIEW_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|err| format!("读取 HTML 文件失败：{err}"))?;
-    if (buf.len() as u64) > MAX_HTML_PREVIEW_BYTES {
-        return Err("HTML 文件超过 2 MiB 预览上限，请改用系统浏览器打开".to_owned());
+    if meta.len() <= INLINE_HTML_FALLBACK_MAX_BYTES {
+        let mut buf = Vec::with_capacity(meta.len() as usize);
+        file.take(INLINE_HTML_FALLBACK_MAX_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|err| format!("读取 HTML 文件失败：{err}"))?;
+        return String::from_utf8(buf)
+            .map_err(|_| "HTML 文件不是有效的 UTF-8 编码，无法在活页预览".to_owned());
     }
-    String::from_utf8(buf).map_err(|_| "HTML 文件不是有效的 UTF-8 编码，无法在活页预览".to_owned())
+
+    // Large HTML (>256 KiB ..= 64 MiB): probe leading bytes for UTF-8 validity and let the
+    // loopback static server stream the full file directly from disk without duplicating RAM.
+    let mut probe = Vec::with_capacity(8192);
+    file.take(8192)
+        .read_to_end(&mut probe)
+        .map_err(|err| format!("读取 HTML 文件失败：{err}"))?;
+    if let Err(err) = std::str::from_utf8(&probe) {
+        // Ignore an incomplete multi-byte character right at the 8192-byte cut boundary.
+        if err.error_len().is_some() {
+            return Err("HTML 文件不是有效的 UTF-8 编码，无法在活页预览".to_owned());
+        }
+    }
+    Ok(String::new())
 }
 
 // ---------------------------------------------------------------- Plain factual display formatters

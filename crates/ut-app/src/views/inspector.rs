@@ -27,9 +27,9 @@ use ut_client::diff_parser::ParsedFileDiff;
 use ut_client::workbench::DiffViewMode;
 use ut_protocol::api::types::{ActionId, ApprovalId, LaneId, OutboxId, ProjectId};
 use ut_protocol::api::views::{
-    ChannelKind, FeishuCardAction, FeishuCardField, FeishuCardSpec, Identity, KbHitView,
-    OutboxRevisionView, OutboxStatus, OutboxView, PreflightCheck, ProgressView,
-    ProjectEventCategory, ProjectEventView, ProjectView, ProjectViewKind, ThreadStatus,
+    ChannelKind, Identity, KbHitView, OutboxRevisionView, OutboxStatus, OutboxView, PreflightCheck,
+    ProgressView, ProjectEventCategory, ProjectEventView, ProjectView, ProjectViewKind,
+    ThreadStatus,
 };
 
 use crate::store::AppStore;
@@ -45,191 +45,13 @@ use crate::ui::{
     markdown::streaming_markdown_view,
     webview::html_artifact_webview_for_path,
 };
+use crate::views::feishu_card::{
+    feishu_card_editor_panel, feishu_card_preview_view, feishu_mentions_editor_bar,
+};
 use crate::views::files::files_tab_body;
 use crate::views::waiting::{SnoozeHost, approval_detail_card, snooze_row};
 
 // ---------------------------------------------------------------- Mode 1: Outbox letter inspector
-
-fn feishu_card_preview(
-    card_sig: Memo<Option<FeishuCardSpec>>,
-    body_text: impl Fn() -> String + Copy + 'static,
-) -> impl IntoElement {
-    let fields = computed(move || {
-        card_sig.with(|c| {
-            c.as_ref()
-                .map(|x| x.fields.iter().cloned().enumerate().collect::<Vec<_>>())
-                .unwrap_or_default()
-        })
-    });
-    let actions = computed(move || {
-        card_sig.with(|c| {
-            c.as_ref()
-                .map(|x| x.actions.iter().cloned().enumerate().collect::<Vec<_>>())
-                .unwrap_or_default()
-        })
-    });
-
-    when(
-        move || card_sig.with(Option::is_some),
-        move || {
-            view()
-                .test_id("feishu-card-preview")
-                .gap_2()
-                .child(
-                    text("飞书卡片预览 · 收件人看到的样子")
-                        .text_xs()
-                        .text_color(ui::muted_fg),
-                )
-                .child(
-                    view()
-                        .rounded(ui::radius)
-                        .border_1()
-                        .border_color(ui::border_color)
-                        .bg(ui::surface_bg)
-                        .overflow_hidden()
-                        // Card header band
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .px_3()
-                                .py_2p5()
-                                .bg(ui::card_bg)
-                                .border_b_1()
-                                .border_color(ui::border_color)
-                                .child(
-                                    text(move || {
-                                        card_sig.with(|c| {
-                                            SharedString::from(
-                                                c.as_ref()
-                                                    .map(|x| x.header.clone())
-                                                    .unwrap_or_default(),
-                                            )
-                                        })
-                                    })
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(ui::fg),
-                                )
-                                .child(when(
-                                    move || {
-                                        card_sig.with(|c| {
-                                            c.as_ref()
-                                                .and_then(|x| x.tag.as_deref())
-                                                .is_some_and(|t| !t.is_empty())
-                                        })
-                                    },
-                                    move || {
-                                        pill_badge(
-                                            move || {
-                                                card_sig.with(|c| {
-                                                    SharedString::from(
-                                                        c.as_ref()
-                                                            .and_then(|x| x.tag.clone())
-                                                            .unwrap_or_default(),
-                                                    )
-                                                })
-                                            },
-                                            false,
-                                        )
-                                    },
-                                )),
-                        )
-                        // Card body: two-column key/value fields + markdown + action buttons + note
-                        .child(
-                            view()
-                                .p_3()
-                                .gap_3()
-                                .child(when(
-                                    move || fields.with(|f| !f.is_empty()),
-                                    move || {
-                                        view().flex_row().flex_wrap().gap_3().child(each(
-                                            fields,
-                                            |(idx, _): &(usize, FeishuCardField)| *idx,
-                                            |f_sig, _| {
-                                                view()
-                                                    .min_w(px(140.0))
-                                                    .gap_0p5()
-                                                    .child(
-                                                        text(move || {
-                                                            f_sig.with(|(_, f)| {
-                                                                SharedString::from(f.label.clone())
-                                                            })
-                                                        })
-                                                        .text_xs()
-                                                        .text_color(ui::muted_fg),
-                                                    )
-                                                    .child(
-                                                        text(move || {
-                                                            f_sig.with(|(_, f)| {
-                                                                SharedString::from(f.value.clone())
-                                                            })
-                                                        })
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(ui::fg),
-                                                    )
-                                            },
-                                        ))
-                                    },
-                                ))
-                                .child(streaming_markdown_view(body_text, || false))
-                                .child(when(
-                                    move || actions.with(|a| !a.is_empty()),
-                                    move || {
-                                        view()
-                                            .pt_2()
-                                            .border_t_1()
-                                            .border_color(ui::border_color)
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .gap_2()
-                                            .child(each(
-                                                actions,
-                                                |(idx, _): &(usize, FeishuCardAction)| *idx,
-                                                |a_sig, _| {
-                                                    let is_primary =
-                                                        a_sig.get_untracked().1.primary;
-                                                    pill_badge(
-                                                        move || {
-                                                            a_sig.with(|(_, a)| {
-                                                                SharedString::from(a.label.clone())
-                                                            })
-                                                        },
-                                                        is_primary,
-                                                    )
-                                                },
-                                            ))
-                                    },
-                                ))
-                                .child(when(
-                                    move || {
-                                        card_sig.with(|c| {
-                                            c.as_ref()
-                                                .and_then(|x| x.note.as_deref())
-                                                .is_some_and(|n| !n.is_empty())
-                                        })
-                                    },
-                                    move || {
-                                        text(move || {
-                                            card_sig.with(|c| {
-                                                SharedString::from(
-                                                    c.as_ref()
-                                                        .and_then(|x| x.note.clone())
-                                                        .unwrap_or_default(),
-                                                )
-                                            })
-                                        })
-                                        .text_xs()
-                                        .text_color(ui::muted_fg)
-                                    },
-                                )),
-                        ),
-                )
-        },
-    )
-}
 
 fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoElement {
     let id_memo = outbox_id.clone();
@@ -292,16 +114,30 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
     let failed_write =
         computed(move || store.read(|app| app.failed_or_unknown_write_for_outbox(&id_failed)));
 
-    let feishu_card = computed(move || {
+    let id_card_sig = outbox_id.clone();
+    let id_mentions_sig = outbox_id.clone();
+    let id_live_hash = outbox_id.clone();
+    let is_feishu_channel = computed(move || {
         ob_memo.with(|opt| {
-            let ob = opt.as_ref()?;
-            if matches!(ob.channel, ChannelKind::FeishuChat | ChannelKind::FeishuDm) {
-                ob.meta.feishu_card.clone()
-            } else {
-                None
-            }
+            opt.as_ref()
+                .is_some_and(|ob| matches!(ob.channel, ChannelKind::FeishuChat | ChannelKind::FeishuDm))
         })
     });
+    let feishu_card = computed(move || {
+        if is_feishu_channel.get() {
+            store.read(|app| app.outbox_draft_card(&id_card_sig))
+        } else {
+            None
+        }
+    });
+    let feishu_mentions = computed(move || {
+        if is_feishu_channel.get() {
+            store.read(|app| app.outbox_draft_mentions(&id_mentions_sig))
+        } else {
+            Vec::new()
+        }
+    });
+    let live_hash = computed(move || store.read(|app| app.outbox_live_content_hash(&id_live_hash)));
     let checks = computed(move || {
         ob_memo.with(|opt| {
             opt.as_ref()
@@ -656,10 +492,44 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                         .text_color(ui::status_danger_color)
                                     },
                                 ))
-                                // Feishu structured card preview (Feishu channels only)
-                                .child(feishu_card_preview(feishu_card, move || {
-                                    card_body_memo.get()
-                                }))
+                                // Feishu structured card WYSIWYG preview (Feishu channels only)
+                                .child(feishu_card_preview_view(
+                                    store,
+                                    outbox_id.clone(),
+                                    feishu_card,
+                                    feishu_mentions,
+                                    move || card_body_memo.get(),
+                                ))
+                                // Controlled `@mention` editor (Feishu channels)
+                                .child(when(
+                                    move || is_feishu_channel.get(),
+                                    {
+                                        let id_m = outbox_id.clone();
+                                        move || {
+                                            feishu_mentions_editor_bar(
+                                                store,
+                                                id_m.clone(),
+                                                feishu_mentions,
+                                                is_editable,
+                                            )
+                                        }
+                                    },
+                                ))
+                                // Feishu Card 2.0 in-place structured editor (header/tone/metrics/fields/sections/actions/note)
+                                .child(when(
+                                    move || is_feishu_channel.get(),
+                                    {
+                                        let id_ce = outbox_id.clone();
+                                        move || {
+                                            feishu_card_editor_panel(
+                                                store,
+                                                id_ce.clone(),
+                                                feishu_card,
+                                                is_editable,
+                                            )
+                                        }
+                                    },
+                                ))
                                 // Body editor + live sha256 hash
                                 .child(
                                     view()
@@ -734,20 +604,29 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                         }))
                                                         .child(
                                                             text(move || {
-                                                                ob_memo.with(|opt| {
-                                                                    let Some(o) = opt else {
-                                                                        return SharedString::default();
-                                                                    };
-                                                                    let short: String =
-                                                                        o.content_hash.chars().take(12).collect();
+                                                                let dirty = has_unsaved.get();
+                                                                let current = live_hash.get().unwrap_or_default();
+                                                                let short: String =
+                                                                    current.chars().take(12).collect();
+                                                                if dirty {
+                                                                    SharedString::from(format!(
+                                                                        "校验码 {short}（实时预览·待保存）"
+                                                                    ))
+                                                                } else {
                                                                     SharedString::from(format!(
                                                                         "校验码 {short}"
                                                                     ))
-                                                                })
+                                                                }
                                                             })
                                                             .test_id("inspector-outbox-hash")
                                                             .text_xs()
-                                                            .text_color(ui::muted_fg),
+                                                            .text_color(move || {
+                                                                if has_unsaved.get() {
+                                                                    ui::status_pending_color()
+                                                                } else {
+                                                                    ui::muted_fg()
+                                                                }
+                                                            }),
                                                         ),
                                                 )
                                                 .child(
@@ -995,10 +874,18 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                 let Some(o) = opt else {
                                                     return SharedString::default();
                                                 };
+                                                let current = live_hash
+                                                    .get()
+                                                    .unwrap_or_else(|| o.content_hash.clone());
                                                 let short: String =
-                                                    o.content_hash.chars().take(8).collect();
+                                                    current.chars().take(8).collect();
+                                                let tag = if has_unsaved.get() {
+                                                    "（未保存）"
+                                                } else {
+                                                    ""
+                                                };
                                                 SharedString::from(format!(
-                                                    "草稿 v{} · 校验码 {short}",
+                                                    "草稿 v{} · 校验码 {short}{tag}",
                                                     o.draft_version
                                                 ))
                                             })
@@ -1537,6 +1424,14 @@ fn thread_artifact_inspector_body(store: AppStore) -> impl IntoElement {
                         _ => String::new(),
                     })
                 });
+                let html_suffix = computed(move || {
+                    active_tab.with(|t| match t {
+                        Some(ThreadArtifactTab::HtmlPreview { url_suffix, .. }) => {
+                            url_suffix.clone()
+                        }
+                        _ => None,
+                    })
+                });
                 let html_content = computed(move || {
                     active_tab.with(|t| match t {
                         Some(ThreadArtifactTab::HtmlPreview { html, .. }) => html.clone(),
@@ -1581,14 +1476,22 @@ fn thread_artifact_inspector_body(store: AppStore) -> impl IntoElement {
                     .child(when(
                         move || html_content.with(Option::is_some),
                         move || {
-                            let pages = computed(move || vec![html_path.get()]);
+                            let pages = computed(move || {
+                                vec![(html_path.get(), html_suffix.get())]
+                            });
                             view().flex_1().min_h(px(280.0)).child(each(
                                 pages,
-                                |p: &String| p.clone(),
+                                |(p, s): &(String, Option<String>)| {
+                                    format!("{p}{}", s.as_deref().unwrap_or(""))
+                                },
                                 move |p_sig, _| {
-                                    let p = p_sig.get_untracked();
+                                    let (p, suffix) = p_sig.get_untracked();
+                                    let ctx_root =
+                                        store.read_untracked(|app| app.artifact_browser.root.clone());
                                     html_artifact_webview_for_path(
                                         (!p.is_empty()).then_some(p),
+                                        suffix,
+                                        ctx_root,
                                         None,
                                         move || html_content.get().unwrap_or_default(),
                                     )
@@ -2616,6 +2519,8 @@ fn project_view_inspector_body(
                                 let (path, _, mtime) = page.get_untracked();
                                 html_artifact_webview_for_path(
                                     (!path.is_empty()).then_some(path),
+                                    None,
+                                    None,
                                     u64::try_from(mtime).ok(),
                                     move || {
                                         content.with(|c| {

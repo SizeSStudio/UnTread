@@ -509,7 +509,7 @@ pub(crate) struct ReplyContext {
 
 const REPLY_EXCERPT_CHARS: usize = 80;
 
-/// Card detail: header lines (subject, cc, what is replied to), then the exact body that will be sent.
+/// Card detail: header lines (subject, cc, reply context, mentions, card header/summary), then the exact body.
 pub(crate) fn approval_detail(
     meta: &OutboxMeta,
     reply: Option<&ReplyContext>,
@@ -524,6 +524,33 @@ pub(crate) fn approval_detail(
     }
     if let Some(r) = reply {
         d.push_str(&format!("回复 {} 的消息：「{}」\n", r.sender, r.excerpt));
+    }
+    if !meta.mentions.is_empty() {
+        let formatted: Vec<String> = meta
+            .mentions
+            .iter()
+            .map(|m| format!("@{}", m.trim().trim_start_matches('@')))
+            .filter(|m| m.len() > 1)
+            .collect();
+        if !formatted.is_empty() {
+            d.push_str(&format!("将真实 @ 提醒：{}\n", formatted.join("、")));
+        }
+    }
+    if let Some(card) = &meta.feishu_card {
+        let mut head = format!("飞书卡片：{}", card.header.trim());
+        if let Some(tag) = card.tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            head.push_str(&format!(" [{tag}]"));
+        }
+        d.push_str(&head);
+        d.push('\n');
+        if let Some(sub) = card
+            .subtitle
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            d.push_str(&format!("副标题：{sub}\n"));
+        }
     }
     if !d.is_empty() {
         d.push('\n');
@@ -815,6 +842,11 @@ fn check_text(what: &str, text: &str) -> Result<(), OutboxError> {
             "{what} contains an <at> tag; the card would show the tag while Feishu notifies people (even everyone)"
         )));
     }
+    if contains_broadcast_mention(text) {
+        return Err(OutboxError::Invalid(format!(
+            "{what} contains @all / @所有人 broadcast mention, which is hard-blocked"
+        )));
+    }
     Ok(())
 }
 
@@ -828,6 +860,123 @@ pub(crate) fn contains_at_tag(text: &str) -> bool {
             .next()
             .is_none_or(|c| c.is_whitespace() || c == '>' || c == '/')
     })
+}
+
+/// Hard-blocks `@all` / `@everyone` / `@here` / `@channel` / `@所有人` / `@全体成员` broadcast pings
+/// while avoiding false positives inside email addresses whose domain starts with `all`.
+pub(crate) fn contains_broadcast_mention(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    for (idx, _) in lower.match_indices('@') {
+        let prev_is_email_local = lower[..idx]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '+' | '-'));
+        if prev_is_email_local {
+            continue;
+        }
+        let rest = &lower[idx + 1..];
+        for kw in ["all", "everyone", "here", "channel"] {
+            if let Some(after) = rest.strip_prefix(kw) {
+                let boundary = after
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '-'));
+                if boundary {
+                    return true;
+                }
+            }
+        }
+        for zh in ["所有人", "全体成员"] {
+            if rest.starts_with(zh) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether a `meta.mentions` entry tries to broadcast-mention everyone.
+pub(crate) fn is_forbidden_broadcast_mention(raw: &str) -> bool {
+    let norm = raw.trim().trim_start_matches('@').trim().to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "all" | "everyone" | "here" | "channel" | "所有人" | "全体成员" | "全体"
+    )
+}
+
+fn validate_action_url(url: &str) -> Result<(), OutboxError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(OutboxError::Invalid(
+            "feishu_card.action.url contains control characters or whitespace".into(),
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("https://") && !lower.starts_with("http://") {
+        return Err(OutboxError::Invalid(
+            "feishu_card.action.url must start with https:// or http://".into(),
+        ));
+    }
+    if contains_internal_id(trimmed) {
+        return Err(OutboxError::Invalid(
+            "feishu_card.action.url contains an internal id".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Resolves every display name in `meta.mentions` to a verified Feishu `open_id` (`ou_...`) from the
+/// hub's own `names` / `project_bindings` tables. Refuses unknown, ambiguous, or `@all` mentions.
+pub(crate) fn resolve_mentions_in_tx(
+    conn: &rusqlite::Connection,
+    mentions: &[String],
+) -> Result<Vec<transport::ResolvedMention>, OutboxError> {
+    let mut seen = BTreeSet::new();
+    let mut resolved = Vec::new();
+    for raw in mentions {
+        let name = raw.trim().trim_start_matches('@').trim();
+        if name.is_empty() {
+            return Err(OutboxError::Invalid("mentions contains an empty name".into()));
+        }
+        if is_forbidden_broadcast_mention(name) {
+            return Err(OutboxError::Invalid(format!(
+                "mentions「{raw}」为全体提醒（@all/所有人），已硬拦截"
+            )));
+        }
+        check_text("mentions", name)?;
+        check_single_line("mentions", name)?;
+        if !seen.insert(name.to_owned()) {
+            continue;
+        }
+        let refs = refs_named(conn, "person", name)?;
+        match refs.as_slice() {
+            [open_id] => {
+                if !open_id.starts_with("ou_") || open_id.eq_ignore_ascii_case("all") {
+                    return Err(OutboxError::Invalid(format!(
+                        "@提醒成员「{name}」绑定的标识非飞书用户 open_id，已拒绝"
+                    )));
+                }
+                resolved.push(transport::ResolvedMention {
+                    display: name.to_owned(),
+                    open_id: open_id.clone(),
+                });
+            }
+            [] => {
+                return Err(OutboxError::Invalid(format!(
+                    "无法解析 @提醒成员「{name}」：请确认该成员已在飞书通讯录或历史群聊中出现"
+                )));
+            }
+            _ => {
+                return Err(OutboxError::Invalid(format!(
+                    "@提醒成员「{name}」匹配到多位同名联系人，已拒绝猜测"
+                )));
+            }
+        }
+    }
+    Ok(resolved)
 }
 
 fn check_single_line(what: &str, text: &str) -> Result<(), OutboxError> {
@@ -846,16 +995,34 @@ pub(crate) fn meta_contains_internal_id(meta: &OutboxMeta) -> bool {
     if meta.cc.iter().any(|c| contains_internal_id(c)) {
         return true;
     }
+    if meta.mentions.iter().any(|m| contains_internal_id(m)) {
+        return true;
+    }
     if let Some(card) = &meta.feishu_card
         && (contains_internal_id(&card.header)
+            || card.subtitle.as_deref().is_some_and(contains_internal_id)
             || card.tag.as_deref().is_some_and(contains_internal_id)
             || card.tone.as_deref().is_some_and(contains_internal_id)
             || card.note.as_deref().is_some_and(contains_internal_id)
+            || card.metrics.iter().any(|m| {
+                contains_internal_id(&m.label)
+                    || contains_internal_id(&m.value)
+                    || m.hint.as_deref().is_some_and(contains_internal_id)
+                    || m.tone.as_deref().is_some_and(contains_internal_id)
+            })
             || card
                 .fields
                 .iter()
                 .any(|f| contains_internal_id(&f.label) || contains_internal_id(&f.value))
-            || card.actions.iter().any(|a| contains_internal_id(&a.label)))
+            || card.sections.iter().any(|s| {
+                s.title.as_deref().is_some_and(contains_internal_id)
+                    || contains_internal_id(&s.markdown)
+                    || s.tone.as_deref().is_some_and(contains_internal_id)
+            })
+            || card.actions.iter().any(|a| {
+                contains_internal_id(&a.label)
+                    || a.url.as_deref().is_some_and(contains_internal_id)
+            }))
     {
         return true;
     }
@@ -875,6 +1042,26 @@ fn validate_content(
             "subject and cc are only supported for email".into(),
         ));
     }
+    if !meta.mentions.is_empty() {
+        if !matches!(channel, ChannelKind::FeishuChat | ChannelKind::FeishuDm) {
+            return Err(OutboxError::Invalid(
+                "mentions is only supported for Feishu channels".into(),
+            ));
+        }
+        for mention in &meta.mentions {
+            let trimmed = mention.trim().trim_start_matches('@').trim();
+            if trimmed.is_empty() {
+                return Err(OutboxError::Invalid("mentions contains an empty name".into()));
+            }
+            if is_forbidden_broadcast_mention(trimmed) {
+                return Err(OutboxError::Invalid(format!(
+                    "mentions「{mention}」为全体提醒（@all/所有人），已硬拦截"
+                )));
+            }
+            check_text("mentions", trimmed)?;
+            check_single_line("mentions", trimmed)?;
+        }
+    }
     if let Some(card) = &meta.feishu_card {
         if !matches!(channel, ChannelKind::FeishuChat | ChannelKind::FeishuDm) {
             return Err(OutboxError::Invalid(
@@ -885,6 +1072,9 @@ fn validate_content(
             return Err(OutboxError::Invalid("feishu_card.header is empty".into()));
         }
         check_text("feishu_card.header", &card.header)?;
+        if let Some(subtitle) = &card.subtitle {
+            check_text("feishu_card.subtitle", subtitle)?;
+        }
         if let Some(tag) = &card.tag {
             check_text("feishu_card.tag", tag)?;
         }
@@ -894,12 +1084,34 @@ fn validate_content(
         if let Some(note) = &card.note {
             check_text("feishu_card.note", note)?;
         }
+        for metric in &card.metrics {
+            check_text("feishu_card.metric.label", &metric.label)?;
+            check_text("feishu_card.metric.value", &metric.value)?;
+            if let Some(hint) = &metric.hint {
+                check_text("feishu_card.metric.hint", hint)?;
+            }
+            if let Some(tone) = &metric.tone {
+                check_text("feishu_card.metric.tone", tone)?;
+            }
+        }
         for field in &card.fields {
             check_text("feishu_card.field.label", &field.label)?;
             check_text("feishu_card.field.value", &field.value)?;
         }
+        for section in &card.sections {
+            if let Some(title) = &section.title {
+                check_text("feishu_card.section.title", title)?;
+            }
+            check_text("feishu_card.section.markdown", &section.markdown)?;
+            if let Some(tone) = &section.tone {
+                check_text("feishu_card.section.tone", tone)?;
+            }
+        }
         for action in &card.actions {
             check_text("feishu_card.action.label", &action.label)?;
+            if let Some(url) = &action.url {
+                validate_action_url(url)?;
+            }
         }
     }
     check_text("body", body)?;
@@ -1039,11 +1251,25 @@ pub struct Edited {
     pub superseded: Option<String>,
 }
 
-/// Edit inside an existing write transaction.
+/// Edit inside an existing write transaction (body only, keeping existing meta).
 pub(crate) fn edit_in_tx(
     tx: &WriteTx<'_>,
     row: &OutboxRow,
     body: &str,
+    by: EditBy,
+    by_ref: Option<&str>,
+) -> Result<Edited, OutboxError> {
+    edit_with_meta_in_tx(tx, row, body, None, None, by, by_ref)
+}
+
+/// Edit inside an existing write transaction, optionally updating `feishu_card` and `mentions`
+/// atomically alongside `body` so preview, `content_hash`, approval card, and wire payload never drift.
+pub(crate) fn edit_with_meta_in_tx(
+    tx: &WriteTx<'_>,
+    row: &OutboxRow,
+    body: &str,
+    new_feishu_card: Option<&ut_protocol::api::views::FeishuCardSpec>,
+    new_mentions: Option<&[String]>,
     by: EditBy,
     by_ref: Option<&str>,
 ) -> Result<Edited, OutboxError> {
@@ -1053,15 +1279,30 @@ pub(crate) fn edit_in_tx(
             status: row.status.clone(),
         });
     }
-    validate_content(row.channel, &row.meta, body)?;
-    let reply = reply_context(tx, row.channel, &row.target_ref, &row.meta)?;
+    let mut next_meta = row.meta.clone();
+    if let Some(card) = new_feishu_card {
+        next_meta.feishu_card = Some(Box::new(card.clone()));
+    }
+    if let Some(mentions) = new_mentions {
+        next_meta.mentions = mentions
+            .iter()
+            .map(|m| m.trim().trim_start_matches('@').trim().to_owned())
+            .filter(|m| !m.is_empty())
+            .collect();
+    }
+    validate_content(row.channel, &next_meta, body)?;
+    if !next_meta.mentions.is_empty() {
+        resolve_mentions_in_tx(tx, &next_meta.mentions)?;
+    }
+    let reply = reply_context(tx, row.channel, &row.target_ref, &next_meta)?;
     let v = row.draft_version + 1;
+    let meta_json = serde_json::to_string(&next_meta)?;
     let hash = content_hash(
         row.identity,
         row.channel,
         &row.target_ref,
         &row.target_display,
-        &row.meta,
+        &next_meta,
         body,
     );
     let now = tx.now();
@@ -1070,19 +1311,19 @@ pub(crate) fn edit_in_tx(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?
     .execute(params![row.id, v, body, hash, by.as_str(), by_ref, now])?;
-    // Back to the start: the old approval was for other text. Attempts and auth waits restart too (new
+    // Back to the start: the old approval was for other text/card. Attempts and auth waits restart too (new
     // content, new chances); `send_by` belonged to the old draft and its card.
     tx.prepare_cached(
-        "UPDATE outbox SET body = ?2, draft_version = ?3, content_hash = ?4, approved_hash = NULL,
-                preflight_json = NULL, status = 'queued_unsent', attempts = 0, auth_waits = 0,
-                next_try_at = NULL, error_json = NULL, send_by = NULL, updated_at = ?5
+        "UPDATE outbox SET body = ?2, meta_json = ?3, draft_version = ?4, content_hash = ?5,
+                approved_hash = NULL, preflight_json = NULL, status = 'queued_unsent', attempts = 0,
+                auth_waits = 0, next_try_at = NULL, error_json = NULL, send_by = NULL, updated_at = ?6
          WHERE id = ?1",
     )?
-    .execute(params![row.id, body, v, hash, now])?;
+    .execute(params![row.id, body, meta_json, v, hash, now])?;
     let mut approval_id = None;
     let mut superseded = None;
     if let Some(ap) = &row.approval_id {
-        // A new card for the new text; the old one (pending or decided) is superseded and points to it.
+        // A new card for the new text/card; the old one (pending or decided) is superseded and points to it.
         // `expires_at` is not copied: it was the old draft's deadline.
         let new_ap = ids::new_id("ap");
         tx.prepare_cached(
@@ -1096,7 +1337,7 @@ pub(crate) fn edit_in_tx(
             ap,
             new_ap,
             v,
-            approval_detail(&row.meta, reply.as_ref(), body),
+            approval_detail(&next_meta, reply.as_ref(), body),
             now
         ])?;
         tx.execute(
@@ -1333,6 +1574,9 @@ pub(crate) fn enqueue_in_tx(
     };
     let target_display =
         resolve_target_display(tx, req.project_id.as_deref(), req.channel, target_ref)?;
+    if !req.meta.mentions.is_empty() {
+        resolve_mentions_in_tx(tx, &req.meta.mentions)?;
+    }
     let reply = reply_context(tx, req.channel, target_ref, &req.meta)?;
     let id = ids::new_id("ob");
     let now = tx.now();
@@ -2062,6 +2306,28 @@ pub(crate) fn preflight_in_tx(
             }),
         });
     }
+    if !row.meta.mentions.is_empty() {
+        let mention_res = if matches!(row.channel, ChannelKind::FeishuChat | ChannelKind::FeishuDm)
+        {
+            resolve_mentions_in_tx(tx, &row.meta.mentions)
+        } else {
+            Err(OutboxError::Invalid(
+                "mentions 仅允许用于飞书群聊或飞书私聊渠道".into(),
+            ))
+        };
+        checks.push(PreflightCheck {
+            name: "mentions_resolved".to_owned(),
+            ok: mention_res.is_ok(),
+            detail: Some(match mention_res {
+                Ok(list) => {
+                    let names: Vec<String> =
+                        list.iter().map(|m| format!("@{}", m.display)).collect();
+                    format!("将真实 @ 提醒：{}（已解析 {} 人）", names.join("、"), list.len())
+                }
+                Err(e) => e.to_string(),
+            }),
+        });
+    }
     let ok = checks.iter().all(|c| c.ok);
     let now = tx.now();
     let preflight = Preflight {
@@ -2217,6 +2483,8 @@ pub struct ScriptDraftEntry {
     #[serde(default)]
     pub feishu_card: Option<ut_protocol::api::views::FeishuCardSpec>,
     #[serde(default)]
+    pub mentions: Vec<String>,
+    #[serde(default)]
     pub idem_key: Option<String>,
     #[serde(default)]
     pub send_by: Option<i64>,
@@ -2342,7 +2610,8 @@ pub fn ingest_script_drafts_in_tx(
             subject: entry.subject.clone(),
             cc: entry.cc.clone(),
             reply_to: entry.reply_to.clone(),
-            feishu_card: entry.feishu_card.clone(),
+            feishu_card: entry.feishu_card.clone().map(Box::new),
+            mentions: entry.mentions.clone(),
         };
 
         // Pre-validate git comment targets so broken drafts fail loudly instead of poisoning outbox.

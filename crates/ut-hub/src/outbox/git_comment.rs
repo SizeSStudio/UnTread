@@ -810,6 +810,7 @@ mod tests {
                 ..OutboxMeta::default()
             },
             body: body.into(),
+            resolved_mentions: Vec::new(),
             idem_key: "idem_1".into(),
         }
     }

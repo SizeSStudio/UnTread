@@ -9,6 +9,13 @@ use ut_protocol::api::views::{ChannelKind, FeishuCardSpec, Identity, OutboxMeta}
 
 use crate::feishu::openapi::{ApiCallError, BoxFut, OpenApi};
 
+/// A verified Feishu mention resolved on the hub from `OutboxMeta.mentions` (human display name → `ou_...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedMention {
+    pub display: String,
+    pub open_id: String,
+}
+
 /// One message to deliver, snapshotted from the row when it was claimed.
 #[derive(Debug, Clone)]
 pub struct OutboundMessage {
@@ -18,6 +25,8 @@ pub struct OutboundMessage {
     pub target_ref: String,
     pub meta: OutboxMeta,
     pub body: String,
+    /// Verified Feishu `@mention` bindings resolved inside `ut-hub` at claim time (never `@all`).
+    pub resolved_mentions: Vec<ResolvedMention>,
     /// Channel-side idempotency key (≤ 50 chars, [`super::channel_idem_key`]), the same on every retry.
     pub idem_key: String,
 }
@@ -195,58 +204,411 @@ pub(crate) fn map_api_error(e: ApiCallError) -> SendError {
     }
 }
 
-pub(crate) fn feishu_card_payload(card: &FeishuCardSpec) -> Value {
-    let mut elements = vec![json!({
-        "tag": "markdown",
-        "content": card.header,
-    })];
+fn normalize_header_template(tone: Option<&str>) -> &'static str {
+    match tone
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("blue" | "info") => "blue",
+        Some("wathet" | "sky" | "cyan") => "wathet",
+        Some("turquoise" | "teal") => "turquoise",
+        Some("green" | "success" | "ok") => "green",
+        Some("yellow") => "yellow",
+        Some("orange" | "amber" | "warn" | "warning") => "orange",
+        Some("red" | "danger" | "error") => "red",
+        Some("carmine" | "rose") => "carmine",
+        Some("violet") => "violet",
+        Some("purple") => "purple",
+        Some("indigo") => "indigo",
+        Some("grey" | "gray" | "neutral") => "grey",
+        _ => "blue",
+    }
+}
+
+fn header_tag_color(tone: Option<&str>) -> &'static str {
+    match normalize_header_template(tone) {
+        "blue" => "blue",
+        "wathet" => "wathet",
+        "turquoise" => "turquoise",
+        "green" => "green",
+        "yellow" => "yellow",
+        "orange" => "orange",
+        "red" => "red",
+        "carmine" => "carmine",
+        "violet" => "violet",
+        "purple" => "purple",
+        "indigo" => "indigo",
+        _ => "neutral",
+    }
+}
+
+fn section_bg_style(tone: Option<&str>) -> Option<&'static str> {
+    match tone
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("blue" | "info") => Some("blue-50"),
+        Some("wathet" | "sky" | "cyan") => Some("wathet-50"),
+        Some("turquoise" | "teal") => Some("turquoise-50"),
+        Some("green" | "success" | "ok") => Some("green-50"),
+        Some("yellow") => Some("yellow-50"),
+        Some("orange" | "amber" | "warn" | "warning") => Some("orange-50"),
+        Some("red" | "danger" | "error") => Some("red-50"),
+        Some("carmine" | "rose") => Some("carmine-50"),
+        Some("violet") => Some("violet-50"),
+        Some("purple") => Some("purple-50"),
+        Some("indigo") => Some("indigo-50"),
+        Some("grey" | "gray" | "neutral") => Some("grey-50"),
+        _ => None,
+    }
+}
+
+fn metric_font_color(tone: Option<&str>) -> Option<&'static str> {
+    match tone
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("blue" | "info") => Some("blue"),
+        Some("green" | "success" | "ok") => Some("green"),
+        Some("orange" | "amber" | "warn" | "warning") => Some("orange"),
+        Some("red" | "danger" | "error") => Some("red"),
+        Some("purple" | "violet" | "indigo") => Some("purple"),
+        Some("grey" | "gray" | "neutral") => Some("grey"),
+        _ => None,
+    }
+}
+
+fn safe_open_url(raw: Option<&str>) -> Option<&str> {
+    let url = raw?.trim();
+    if url.is_empty() || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let lower = url.to_ascii_lowercase();
+    (lower.starts_with("https://") || lower.starts_with("http://")).then_some(url)
+}
+
+fn is_valid_mention_open_id(open_id: &str) -> bool {
+    let id = open_id.trim();
+    !id.is_empty()
+        && !id.eq_ignore_ascii_case("all")
+        && id.starts_with("ou_")
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Replaces inline `@DisplayName` tokens with Feishu `<at ...>` tags in longest-name-first order.
+/// Marks each matched index in `placed` so callers know which mentions still need a leading mention.
+fn replace_inline_mentions(
+    text: &str,
+    mentions: &[ResolvedMention],
+    placed: &mut [bool],
+    card_markdown: bool,
+) -> String {
+    if mentions.is_empty() || text.is_empty() {
+        return text.to_owned();
+    }
+    let mut order: Vec<usize> = (0..mentions.len()).collect();
+    order.sort_by(|&a, &b| {
+        mentions[b]
+            .display
+            .len()
+            .cmp(&mentions[a].display.len())
+            .then_with(|| a.cmp(&b))
+    });
+    let mut out = text.to_owned();
+    for idx in order {
+        let m = &mentions[idx];
+        let name = m.display.trim();
+        if name.is_empty() || !is_valid_mention_open_id(&m.open_id) {
+            continue;
+        }
+        let needle = format!("@{name}");
+        if out.contains(&needle) {
+            let tag = if card_markdown {
+                format!(r#"<at id="{}"></at>"#, m.open_id)
+            } else {
+                format!(r#"<at user_id="{}">{name}</at>"#, m.open_id)
+            };
+            out = out.replace(&needle, &tag);
+            placed[idx] = true;
+        }
+    }
+    out
+}
+
+/// Renders a Feishu plain-text body with controlled `<at user_id="ou_xxx">Name</at>` tags.
+pub(crate) fn feishu_text_body(body: &str, mentions: &[ResolvedMention]) -> String {
+    if mentions.is_empty() {
+        return body.to_owned();
+    }
+    let mut placed = vec![false; mentions.len()];
+    let rendered = replace_inline_mentions(body, mentions, &mut placed, false);
+    let unplaced: Vec<String> = mentions
+        .iter()
+        .enumerate()
+        .filter(|(i, m)| !placed[*i] && is_valid_mention_open_id(&m.open_id))
+        .map(|(_, m)| format!(r#"<at user_id="{}">{}</at>"#, m.open_id, m.display.trim()))
+        .collect();
+    if unplaced.is_empty() {
+        rendered
+    } else {
+        format!("{} {rendered}", unplaced.join(" "))
+    }
+}
+
+/// Builds a Feishu Card JSON 2.0 payload (`schema: "2.0"`) from the single structured source of truth
+/// (`card` + `body` + hub-resolved `mentions`), matching the desktop WYSIWYG preview 1:1.
+pub(crate) fn feishu_card_payload(
+    card: &FeishuCardSpec,
+    body: &str,
+    mentions: &[ResolvedMention],
+) -> Value {
+    let template = normalize_header_template(card.tone.as_deref());
+    let mut placed = vec![false; mentions.len()];
+    let mut elements: Vec<Value> = Vec::new();
+
+    // 1. Metrics row (Card 2.0 column_set; never set `padding` on column_set/column to avoid 230099).
+    if !card.metrics.is_empty() {
+        let flex_mode = match card.metrics.len() {
+            2 => "bisect",
+            3 => "trisect",
+            _ => "none",
+        };
+        let columns: Vec<Value> = card
+            .metrics
+            .iter()
+            .map(|m| {
+                let mut md = format!("<font color='grey'>{}</font>\n", m.label.trim());
+                let val = m.value.trim();
+                if let Some(color) = metric_font_color(m.tone.as_deref()) {
+                    md.push_str(&format!("**<font color='{color}'>{val}</font>**"));
+                } else {
+                    md.push_str(&format!("**{val}**"));
+                }
+                if let Some(hint) = m.hint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    md.push_str(&format!("\n<font color='grey'>{hint}</font>"));
+                }
+                json!({
+                    "tag": "column",
+                    "width": "weighted",
+                    "weight": 1,
+                    "vertical_align": "top",
+                    "background_style": "grey-50",
+                    "elements": [{
+                        "tag": "markdown",
+                        "content": md,
+                    }],
+                })
+            })
+            .collect();
+        elements.push(json!({
+            "tag": "column_set",
+            "flex_mode": flex_mode,
+            "background_style": "grey-50",
+            "horizontal_spacing": "small",
+            "columns": columns,
+        }));
+    }
+
+    // 2. Key-value fields (2-up column_set rows with real single `\n` and Markdown rendering).
     if !card.fields.is_empty() {
-        elements.push(json!({
-            "tag": "div",
-            "fields": card.fields.iter().map(|field| json!({
-                "is_short": true,
-                "text": {"tag": "lark_md", "content": format!("**{}**\\n{}", field.label, field.value)},
-            })).collect::<Vec<_>>(),
-        }));
+        for chunk in card.fields.chunks(2) {
+            let columns: Vec<Value> = chunk
+                .iter()
+                .map(|field| {
+                    let val = replace_inline_mentions(&field.value, mentions, &mut placed, true);
+                    let content = format!("**{}**\n{}", field.label.trim(), val);
+                    json!({
+                        "tag": "column",
+                        "width": "weighted",
+                        "weight": 1,
+                        "vertical_align": "top",
+                        "elements": [{
+                            "tag": "markdown",
+                            "content": content,
+                        }],
+                    })
+                })
+                .collect();
+            elements.push(json!({
+                "tag": "column_set",
+                "flex_mode": if chunk.len() == 2 { "bisect" } else { "none" },
+                "horizontal_spacing": "medium",
+                "columns": columns,
+            }));
+        }
     }
-    if let Some(note) = &card.note {
+
+    // 3. Main Markdown body (never dropped!).
+    let body_trimmed = body.trim();
+    let body_idx = if !body_trimmed.is_empty() {
+        let rendered_body = replace_inline_mentions(body_trimmed, mentions, &mut placed, true);
+        let idx = elements.len();
         elements.push(json!({
-            "tag": "note",
-            "elements": [{"tag": "plain_text", "content": note}],
+            "tag": "markdown",
+            "content": rendered_body,
         }));
+        Some(idx)
+    } else {
+        None
+    };
+
+    // 4. Grouped Markdown sections (optional title + optional tinted callout background).
+    for section in &card.sections {
+        let rendered_md =
+            replace_inline_mentions(section.markdown.trim(), mentions, &mut placed, true);
+        let content = match section.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(title) if !rendered_md.is_empty() => format!("**{title}**\n{rendered_md}"),
+            Some(title) => format!("**{title}**"),
+            None => rendered_md,
+        };
+        if content.is_empty() {
+            continue;
+        }
+        if let Some(bg) = section_bg_style(section.tone.as_deref()) {
+            elements.push(json!({
+                "tag": "column_set",
+                "flex_mode": "none",
+                "background_style": bg,
+                "columns": [{
+                    "tag": "column",
+                    "width": "weighted",
+                    "weight": 1,
+                    "vertical_align": "top",
+                    "background_style": bg,
+                    "elements": [{
+                        "tag": "markdown",
+                        "content": content,
+                    }],
+                }],
+            }));
+        } else {
+            if !elements.is_empty() {
+                elements.push(json!({ "tag": "hr" }));
+            }
+            elements.push(json!({
+                "tag": "markdown",
+                "content": content,
+            }));
+        }
     }
+
+    // 5. Any explicitly requested mention not already placed inline is prepended so Feishu always pings them.
+    let unplaced: Vec<String> = mentions
+        .iter()
+        .enumerate()
+        .filter(|(i, m)| !placed[*i] && is_valid_mention_open_id(&m.open_id))
+        .map(|(_, m)| format!(r#"<at id="{}"></at>"#, m.open_id))
+        .collect();
+    if !unplaced.is_empty() {
+        let mention_el = json!({
+            "tag": "markdown",
+            "content": unplaced.join(" "),
+        });
+        let insert_at = body_idx.unwrap_or(0);
+        elements.insert(insert_at, mention_el);
+    }
+
+    // 6. Action buttons (Card 2.0 `button` with `behaviors: open_url` inside a horizontal column_set).
     if !card.actions.is_empty() {
+        if !elements.is_empty() {
+            elements.push(json!({ "tag": "hr" }));
+        }
+        let columns: Vec<Value> = card
+            .actions
+            .iter()
+            .map(|action| {
+                let mut btn = json!({
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": action.label},
+                    "type": if action.primary { "primary" } else { "default" },
+                });
+                if let Some(url) = safe_open_url(action.url.as_deref()) {
+                    btn["behaviors"] = json!([{
+                        "type": "open_url",
+                        "default_url": url,
+                        "pc_url": "",
+                        "ios_url": "",
+                        "android_url": "",
+                    }]);
+                }
+                json!({
+                    "tag": "column",
+                    "width": "auto",
+                    "elements": [btn],
+                })
+            })
+            .collect();
         elements.push(json!({
-            "tag": "action",
-            "actions": card.actions.iter().map(|action| json!({
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": action.label},
-                "type": if action.primary { "primary" } else { "default" },
-            })).collect::<Vec<_>>(),
+            "tag": "column_set",
+            "flex_mode": "none",
+            "horizontal_spacing": "small",
+            "columns": columns,
         }));
     }
+
+    // 7. Footer note (Card 2.0 notation markdown).
+    if let Some(note) = card.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        elements.push(json!({
+            "tag": "markdown",
+            "text_size": "notation",
+            "content": format!("<font color='grey'>{note}</font>"),
+        }));
+    }
+
+    let mut header = json!({
+        "template": template,
+        "title": {"tag": "plain_text", "content": card.header},
+    });
+    if let Some(sub) = card
+        .subtitle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        header["subtitle"] = json!({"tag": "plain_text", "content": sub});
+    }
+    if let Some(tag) = card.tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        header["text_tag_list"] = json!([{
+            "tag": "text_tag",
+            "text": {"tag": "plain_text", "content": tag},
+            "color": header_tag_color(card.tone.as_deref()),
+        }]);
+    }
+
     json!({
-        "config": {"wide_screen_mode": true},
-        "header": {
-            "template": card.tone.as_deref().unwrap_or("blue"),
-            "title": {"tag": "plain_text", "content": card.header},
-            "subtitle": card.tag.as_deref().unwrap_or_default(),
+        "schema": "2.0",
+        "config": {
+            "wide_screen_mode": true,
+            "update_multi": true,
         },
-        "elements": elements,
+        "header": header,
+        "body": {
+            "elements": elements,
+        },
     })
 }
 
-fn feishu_content(meta: &OutboxMeta, body: &str) -> Result<(String, &'static str), SendError> {
+fn feishu_content(
+    meta: &OutboxMeta,
+    body: &str,
+    mentions: &[ResolvedMention],
+) -> Result<(String, &'static str), SendError> {
     match &meta.feishu_card {
-        Some(card) => Ok((feishu_card_payload(card).to_string(), "interactive")),
-        None => Ok((json!({ "text": body }).to_string(), "text")),
+        Some(card) => Ok((feishu_card_payload(card, body, mentions).to_string(), "interactive")),
+        None => Ok((json!({ "text": feishu_text_body(body, mentions) }).to_string(), "text")),
     }
 }
 
 impl Transport for BotTransport {
     fn send<'a>(&'a self, msg: &'a OutboundMessage) -> BoxFut<'a, Result<String, SendError>> {
         Box::pin(async move {
-            let (content, msg_type) = feishu_content(&msg.meta, &msg.body)?;
+            let (content, msg_type) = feishu_content(&msg.meta, &msg.body, &msg.resolved_mentions)?;
             // With `reply_to` the target is the replied message's chat; the outbox checked at enqueue that
             // it is `target_ref` (and locked it into the hash), so the card names where the reply lands.
             let (path, query, body) = match (&msg.meta.reply_to, msg.channel) {

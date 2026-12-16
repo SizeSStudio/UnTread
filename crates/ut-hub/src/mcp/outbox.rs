@@ -157,6 +157,16 @@ impl EnqueueOutboxRequest {
                 "feishu_card is only supported for Feishu channels".into(),
             ));
         }
+        if !self.meta.mentions.is_empty()
+            && !matches!(
+                self.channel,
+                ChannelKind::FeishuChat | ChannelKind::FeishuDm
+            )
+        {
+            return Err(OutboxPortError::Invalid(
+                "mentions is only supported for Feishu channels".into(),
+            ));
+        }
         Ok(())
     }
 

@@ -29,6 +29,8 @@ impl DesktopAppState {
                     ob_id,
                     sync.expected_version,
                     sync.submitted_text,
+                    sync.submitted_card,
+                    sync.submitted_mentions,
                     sync.ack_seq,
                 );
             }
@@ -53,14 +55,8 @@ impl DesktopAppState {
                 .map(|draft| draft.base_text.clone())
                 .unwrap_or_default();
             self.set_ai_hunks(outbox_id.clone(), &before, &ob.text);
-            self.outbox_drafts.insert(
-                outbox_id.clone(),
-                OutboxDraftBuffer {
-                    base_version: ob.draft_version,
-                    base_text: ob.text.clone(),
-                    text: ob.text.clone(),
-                },
-            );
+            self.outbox_drafts
+                .insert(outbox_id.clone(), OutboxDraftBuffer::from_outbox(&ob));
             self.outbox_ai_instructions.remove(&outbox_id);
             if let Some(aid) = ob.approval_id
                 && let Some(appr) = self.session.store.approvals.get(&aid)

@@ -437,10 +437,15 @@ pub enum Command {
     },
     /// 改稿：同一行原地升版（`draft_version` 加一、写 `outbox_revisions`、重算哈希、清预检）；
     /// 已批的回到 `queued_unsent`，绑定的审批卡原地升版、要重新批，旧版本上的点击不生效。
+    /// 可选同步更新飞书卡片结构（`feishu_card`）与受控真 `@人` 名单（`mentions`）；省略则保持原值。
     OutboxEdit {
         outbox: OutboxId,
         draft_version: u32,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feishu_card: Option<Box<views::FeishuCardSpec>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mentions: Option<Vec<String>>,
     },
     OutboxPreflight {
         outbox: OutboxId,
