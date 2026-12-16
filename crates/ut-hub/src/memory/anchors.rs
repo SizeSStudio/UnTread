@@ -7,7 +7,12 @@
 //! is read.
 
 use jiff::tz::TimeZone;
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use ut_protocol::api::views::{
+    OutlookHorizonView, PersonalReviewKindView, PersonalReviewStatusView, SelfItemPolarityView,
+    SelfItemStatusView,
+};
 
 use super::dream::DreamDiff;
 use super::{MemoryError, MemoryRepo};
@@ -39,6 +44,7 @@ pub struct AnchorLimits {
     pub voice_max_chars: usize,
     pub outlook_max_chars: usize,
     pub dream_diff_max_chars: usize,
+    pub self_items_max_chars: usize,
 }
 
 impl Default for AnchorLimits {
@@ -48,8 +54,85 @@ impl Default for AnchorLimits {
             voice_max_chars: 600,
             outlook_max_chars: 400,
             dream_diff_max_chars: 300,
+            self_items_max_chars: 400,
         }
     }
+}
+
+/// Optional live hints loaded from owner-only SQLite life ledgers (`outlooks`, `self_items`,
+/// `personal_reviews`) so outlooks/habits/open reviews stay synced into owner personal turns even
+/// when created from UI or before markdown files exist (`DESIGN §读1.2`, `§觉2`, `§改1`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveOwnerAnchors {
+    pub month_outlook: Option<String>,
+    pub week_outlook: Option<String>,
+    pub confirmed_self_items: Vec<String>,
+    pub open_review_hint: Option<String>,
+}
+
+/// Queries SQLite life ledgers for concise owner-only anchor hints (never called outside
+/// `SelfScope::Full && Domain::Personal`).
+pub fn load_live_owner_anchors(conn: &Connection) -> LiveOwnerAnchors {
+    let mut out = LiveOwnerAnchors::default();
+    if let Ok(outlooks) = crate::life::list_outlooks(conn, 12) {
+        for ol in &outlooks {
+            let slot = match ol.horizon {
+                OutlookHorizonView::Month if out.month_outlook.is_none() => &mut out.month_outlook,
+                OutlookHorizonView::Week if out.week_outlook.is_none() => &mut out.week_outlook,
+                _ => continue,
+            };
+            let mut lines = Vec::new();
+            if !ol.intention_words.trim().is_empty() {
+                lines.push(format!("发心：{}", ol.intention_words.trim()));
+            }
+            for item in &ol.items {
+                lines.push(format!("- {}", item.text.trim()));
+            }
+            if !lines.is_empty() {
+                *slot = Some(format!("（{}）\n{}", ol.period, lines.join("\n")));
+            }
+            if out.month_outlook.is_some() && out.week_outlook.is_some() {
+                break;
+            }
+        }
+    }
+    // Only `Confirmed` items ride in anchors; `SeeOff` (送一程), `Faded` (淡了), `Dropped` (放下),
+    // `Contradicted` (对不上), and unconfirmed `Candidate` are strictly skipped (§寸3/§寸4/§改1).
+    if let Ok(items) = crate::life::list_self_items(conn, 24) {
+        for it in items
+            .into_iter()
+            .filter(|it| it.status == SelfItemStatusView::Confirmed)
+            .take(4)
+        {
+            let tag = match it.polarity {
+                SelfItemPolarityView::Drain => "耗",
+                SelfItemPolarityView::Nourish => "养",
+                SelfItemPolarityView::Neutral => "觉",
+            };
+            out.confirmed_self_items
+                .push(format!("- [{tag}] {}（{}）", it.title.trim(), it.id));
+        }
+    }
+    if let Ok(reviews) = crate::life::list_personal_reviews(conn, 6)
+        && let Some(open) = reviews.into_iter().find(|r| {
+            matches!(
+                r.status,
+                PersonalReviewStatusView::Drafted | PersonalReviewStatusView::InDialogue
+            )
+        })
+    {
+        let kind_zh = match open.kind {
+            PersonalReviewKindView::Daily => "日复盘",
+            PersonalReviewKindView::Weekly => "周复盘",
+            PersonalReviewKindView::Monthly => "月复盘",
+            PersonalReviewKindView::Matter => "事收复盘",
+        };
+        out.open_review_hint = Some(format!(
+            "当前有一场待续的{kind_zh}（id={}，周期 {}）：若主人回应可用 review_submit 落档；主人没提或不想聊则不追问。",
+            open.id, open.period
+        ));
+    }
+    out
 }
 
 /// [`build_owner_anchors_with`] at [`AnchorLimits::default`].
@@ -61,11 +144,12 @@ pub async fn build_owner_anchors(
     now_ms: i64,
     tz: &TimeZone,
 ) -> Result<Option<String>, MemoryError> {
-    build_owner_anchors_with(
+    build_owner_anchors_live(
         repo,
         scope,
         water_level,
         recent_dream_diff,
+        None,
         now_ms,
         tz,
         &AnchorLimits::default(),
@@ -84,24 +168,80 @@ pub async fn build_owner_anchors_with(
     tz: &TimeZone,
     limits: &AnchorLimits,
 ) -> Result<Option<String>, MemoryError> {
+    build_owner_anchors_live(
+        repo,
+        scope,
+        water_level,
+        recent_dream_diff,
+        None,
+        now_ms,
+        tz,
+        limits,
+    )
+    .await
+}
+
+/// Same as [`build_owner_anchors_with`], merging live SQLite [`LiveOwnerAnchors`] when supplied.
+#[allow(clippy::too_many_arguments)]
+pub async fn build_owner_anchors_live(
+    repo: &MemoryRepo,
+    scope: AnchorScope,
+    water_level: &WaterLevel,
+    recent_dream_diff: Option<&DreamDiff>,
+    live: Option<&LiveOwnerAnchors>,
+    now_ms: i64,
+    tz: &TimeZone,
+    limits: &AnchorLimits,
+) -> Result<Option<String>, MemoryError> {
     // Privacy gate first: nothing below runs for other scopes.
     if scope != AnchorScope::OwnerPersonal {
         return Ok(None);
     }
     let mut sections: Vec<String> = Vec::new();
-    let sources = [
+    for (path, title, max) in [
         (
             PRACTICE_PATH,
             "功课（这一阶段的主轴）",
             limits.practice_max_chars,
         ),
         (VOICE_PATH, "口吻", limits.voice_max_chars),
-        (OUTLOOK_MONTH_PATH, "本月前瞻要点", limits.outlook_max_chars),
-        (OUTLOOK_WEEK_PATH, "本周前瞻要点", limits.outlook_max_chars),
-    ];
-    for (path, title, max) in sources {
+    ] {
         if let Some(body) = read_body(repo, path).await? {
             sections.push(format!("【{title}】\n{}", truncate_chars(&body, max)));
+        }
+    }
+    // Month & week outlooks: file mirror first, falling back to live SQLite outlooks so UI/MCP
+    // creations always surface immediately on the next owner turn.
+    let month_body = match read_body(repo, OUTLOOK_MONTH_PATH).await? {
+        Some(b) => Some(b),
+        None => live.and_then(|l| l.month_outlook.clone()),
+    };
+    if let Some(body) = month_body {
+        sections.push(format!(
+            "【本月前瞻要点】\n{}",
+            truncate_chars(&body, limits.outlook_max_chars)
+        ));
+    }
+    let week_body = match read_body(repo, OUTLOOK_WEEK_PATH).await? {
+        Some(b) => Some(b),
+        None => live.and_then(|l| l.week_outlook.clone()),
+    };
+    if let Some(body) = week_body {
+        sections.push(format!(
+            "【本周前瞻要点】\n{}",
+            truncate_chars(&body, limits.outlook_max_chars)
+        ));
+    }
+    if let Some(live) = live {
+        if !live.confirmed_self_items.is_empty() && !water_level.is_rest() {
+            let joined = live.confirmed_self_items.join("\n");
+            sections.push(format!(
+                "【已认可的习气与节律（仅参考，不抢先说教）】\n{}",
+                truncate_chars(&joined, limits.self_items_max_chars)
+            ));
+        }
+        if let Some(hint) = live.open_review_hint.as_deref() {
+            sections.push(hint.to_owned());
         }
     }
     if water_level.is_rest() {
@@ -358,5 +498,118 @@ mod tests {
         let dream = got.split("\n\n").last().unwrap();
         let body = dream.split_once('\n').unwrap().1;
         assert_eq!(body.chars().count(), limits.dream_diff_max_chars);
+    }
+
+    #[tokio::test]
+    async fn live_sqlite_anchors_surface_outlooks_confirmed_items_and_open_reviews_for_owner_only()
+    {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap();
+        let repo = MemoryRepo::open_or_init(
+            dir.path().join("agent-home"),
+            store.clone(),
+            Arc::new(SecretRegistry::new()),
+        )
+        .unwrap();
+        store
+            .write(|tx| {
+                let items = vec![ut_protocol::api::views::OutlookItemView {
+                    text: "周三前收口一件小事".into(),
+                    why_refs: vec![],
+                    look_for: String::new(),
+                    revisit_at: None,
+                    owner_words: None,
+                    feeling: None,
+                    revisits: vec![],
+                }];
+                crate::life::create_outlook_in_tx(
+                    tx,
+                    OutlookHorizonView::Week,
+                    "2026-W51",
+                    "慢半拍看清再动",
+                    &items,
+                    &[],
+                )
+                .unwrap();
+                crate::life::save_self_item_in_tx(
+                    tx,
+                    None,
+                    ut_protocol::api::views::SelfItemKindView::Habit,
+                    SelfItemPolarityView::Drain,
+                    "晚上容易连开新任务",
+                    "10点后",
+                    Some(SelfItemStatusView::Confirmed),
+                    Some("确实"),
+                )
+                .unwrap();
+                crate::life::save_self_item_in_tx(
+                    tx,
+                    None,
+                    ut_protocol::api::views::SelfItemKindView::Habit,
+                    SelfItemPolarityView::Drain,
+                    "送一程的旧习气不应再注入",
+                    "",
+                    Some(SelfItemStatusView::SeeOff),
+                    None,
+                )
+                .unwrap();
+                crate::life::submit_personal_review_in_tx(
+                    tx,
+                    None,
+                    PersonalReviewKindView::Weekly,
+                    "2026-W51",
+                    Some("本周事件 3 条"),
+                    None,
+                    Some(PersonalReviewStatusView::Drafted),
+                )
+                .unwrap();
+                Ok::<_, crate::store::StoreError>(())
+            })
+            .await
+            .unwrap();
+
+        let live = store
+            .read(|c| Ok::<_, crate::store::StoreError>(load_live_owner_anchors(c)))
+            .await
+            .unwrap();
+
+        let got = build_owner_anchors_live(
+            &repo,
+            AnchorScope::OwnerPersonal,
+            &WaterLevel::Normal,
+            None,
+            Some(&live),
+            at(15, 10),
+            &tz(),
+            &AnchorLimits::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(got.contains("周三前收口一件小事"), "{got}");
+        assert!(got.contains("晚上容易连开新任务"), "{got}");
+        assert!(!got.contains("送一程的旧习气不应再注入"), "{got}");
+        assert!(got.contains("待续的周复盘"), "{got}");
+
+        // Non-owner scopes never see live anchors.
+        for scope in [
+            AnchorScope::WorkOnly,
+            AnchorScope::Others,
+            AnchorScope::System,
+        ] {
+            let hidden = build_owner_anchors_live(
+                &repo,
+                scope,
+                &WaterLevel::Normal,
+                None,
+                Some(&live),
+                at(15, 10),
+                &tz(),
+                &AnchorLimits::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(hidden, None, "{scope:?}");
+        }
     }
 }

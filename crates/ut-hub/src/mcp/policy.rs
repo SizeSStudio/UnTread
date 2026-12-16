@@ -237,6 +237,44 @@ pub fn evaluate_tool(origin: OriginKind, scope: SelfScope, tool: ToolId) -> Tool
                 ToolAccess::Deny("thread inspection is not available in other users' sessions")
             }
         },
+
+        // Five-ring companion / personal life ledgers (DESIGN §读5.1): strictly owner DM or client
+        // (`Owner + Full`). Denied everywhere else (groups, workbench, jobs, timers, others).
+        ToolId::LifeWorkbenchGet
+        | ToolId::LifeNoteAdd
+        | ToolId::BodyLogAdd
+        | ToolId::OutlookSubmit
+        | ToolId::OutlookRevisit
+        | ToolId::ReviewSubmit
+        | ToolId::SelfItemSave
+        | ToolId::NoticingRecord
+        | ToolId::LensCast
+        | ToolId::ReadingRevisit
+        | ToolId::CrosscheckCreate
+        | ToolId::CrosscheckRevisit => match (origin, scope) {
+            (Owner, Full) => ToolAccess::Full,
+            (Owner, Item) => ToolAccess::Deny(
+                "life / five-rings tools are only available in owner DM or client, not in group or workbench",
+            ),
+            (Job | System, _) => ToolAccess::Deny(
+                "life / five-rings tools are denied for timer/job/system runs (DESIGN §读5.1)",
+            ),
+            (Other, _) | (_, NoSelf) => {
+                ToolAccess::Deny("life / five-rings tools are not available outside owner sessions")
+            }
+        },
+
+        // One-shot follow-up reminders: owner-driven sessions only (never background jobs or others).
+        ToolId::FollowupSet => match (origin, scope) {
+            (Owner, Full) => ToolAccess::Full,
+            (Owner, Item) => ToolAccess::Scoped,
+            (Job | System, _) => ToolAccess::Deny(
+                "followup_set is denied for background job/system runs; only owner sessions may schedule follow-ups",
+            ),
+            (Other, _) | (_, NoSelf) => {
+                ToolAccess::Deny("followup_set is not available outside owner sessions")
+            }
+        },
     }
 }
 
