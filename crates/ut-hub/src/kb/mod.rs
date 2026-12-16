@@ -8,6 +8,8 @@ mod bridge;
 mod bridge_tests;
 mod capture;
 pub mod ontology_l3;
+pub mod ontology_view;
+pub mod person_profiles;
 mod router;
 pub mod sync;
 pub mod timeline;

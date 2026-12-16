@@ -12,7 +12,10 @@
 //!   rejected and counted rather than silently polluting the graph.
 
 use crate::model::RelationConfidence;
-use crate::ontology::{RelationInput, is_private_domain, merge_entity_tx, slugify, upsert_relation_tx};
+use crate::ontology::{
+    RelationInput, is_private_domain, merge_entity_tx, person_lookup_keys, slugify,
+    upsert_relation_tx,
+};
 use crate::store::{ReadPool, Store, StoreError};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -1180,7 +1183,10 @@ fn load_entity_resolution_index(
         by_kind_name: HashMap::new(),
         by_name: HashMap::new(),
     };
-    let mut stmt = tx.prepare("SELECT id, kind, name, aliases_json FROM entities")?;
+    let mut stmt = tx.prepare(
+        "SELECT id, kind, name, aliases_json FROM entities
+         ORDER BY CASE WHEN id='ent:person:owner' THEN 0 ELSE 1 END, id ASC",
+    )?;
     for row in stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -1198,6 +1204,14 @@ fn load_entity_resolution_index(
                 .or_insert_with(|| id.clone());
             idx.by_name.entry(nl).or_insert_with(|| id.clone());
         }
+        if kind == "person" {
+            for pk in person_lookup_keys(&name) {
+                idx.by_kind_name
+                    .entry((kind.clone(), pk.clone()))
+                    .or_insert_with(|| id.clone());
+                idx.by_name.entry(pk).or_insert_with(|| id.clone());
+            }
+        }
         let aliases: Vec<String> = serde_json::from_str(&aliases_json).unwrap_or_default();
         for a in aliases {
             let al = a.trim().to_ascii_lowercase();
@@ -1205,6 +1219,13 @@ fn load_entity_resolution_index(
                 idx.by_kind_name
                     .entry((kind.clone(), al.clone()))
                     .or_insert_with(|| id.clone());
+                if kind == "person" {
+                    for pk in person_lookup_keys(&a) {
+                        idx.by_kind_name
+                            .entry((kind.clone(), pk))
+                            .or_insert_with(|| id.clone());
+                    }
+                }
             }
         }
     }
@@ -1238,6 +1259,17 @@ fn resolve_or_upsert_l3_entity(
 
     let existing = if let Some(id) = index.by_id.get(raw_id) {
         Some(id.clone())
+    } else if kind == "person" {
+        person_lookup_keys(name)
+            .into_iter()
+            .find_map(|k| index.by_kind_name.get(&(kind.to_owned(), k)).cloned())
+            .or_else(|| {
+                prop.aliases.iter().find_map(|a| {
+                    person_lookup_keys(a)
+                        .into_iter()
+                        .find_map(|k| index.by_kind_name.get(&(kind.to_owned(), k)).cloned())
+                })
+            })
     } else {
         index.by_kind_name.get(&(kind.to_owned(), nl.clone())).cloned()
     };

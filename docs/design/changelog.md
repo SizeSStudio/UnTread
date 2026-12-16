@@ -2,6 +2,10 @@
 
 从新到旧。设计变了，同一个 PR 里改对应文件、`../DESIGN.md` 的索引和这里。旧条目照当时写的留着，不改口吻和编号；v0.26 之前的纯数字号查 `renumber-v026.md`。
 
+### v0.30 原生 KB 项目首页内置本体视图与 Owner 人物沟通画像（2026-12-16）
+- §读1.6 为 `ProjectView.views` 自动挂载内置 `kb-ontology` 项目视图，在 UnTread 客户端项目首页一键打开该项目的四泳道本体拓扑与原始资料（Artifacts）列表；强化人物归一化索引（支持中英文倒序、去空格/括号别名与 `ent:person:owner` 优先）。
+- 新增 Owner-only `agent-home/self/people.yaml` 人物生日/八字/性格与沟通偏好画像（复用 `tyme4rs` 计算八字/日主），仅 `KbScope::Owner`（客户端与本人飞书私聊）在 `kb_entity` / `kb_people` 与客户端活页中附带 `private_profile`，`WorkOnly` / `NonSensitive` 硬隔离不返回。
+
 ### v0.30 原生 KB 完整本体引擎（schema v4：L2 全源回补 + L3 强核验语义提炼，2026-12-16）
 - §读1.6 升级原生 KB 至 `schema_version = 4`，新增 `ontology_l3_runs` 与 `entity_merges` 表；扩展 L2 骨架提取覆盖飞书文档/Wiki、Git PR/Issue、项目事件干系人与仓库归属，并新增旧库 `graph_edges` 只读回补（`--backfill-legacy`）、泛词别名清理（`--clean-aliases`）与跨源实体安全归并。
 - 新增 `ut_kb::ontology_l3` 上下文包切分器与强引文核验写入器（`evidence_artifact` + `evidence_quote` 原文核验门禁），以及 `ut-hub` 后台空闲增量 L3 刷新循环（经 `NodeHub::one_shot`，默认 15 分钟轮询、无活跃 run 时处理脏包）与 `ut kb ontology --export-packs / --apply-l3 / --stats` CLI。

@@ -858,10 +858,39 @@ pub fn project(c: &Connection, id: &str) -> rusqlite::Result<Option<ProjectView>
         ))?
         .query_row([&id], |r| r.get(0))?;
     let automations = crate::boot::automations::views_for_project(c, &id, file.as_ref())?;
-    let views = file
+    let mut views = file
         .as_ref()
         .map(|f| project_view_entries(&root, f))
         .unwrap_or_default();
+    if !views
+        .iter()
+        .any(|v| v.id == crate::kb::ontology_view::KB_ONTOLOGY_VIEW_ID)
+        && let Some(db_path) = c.path()
+        && let Some(home_dir) = std::path::Path::new(db_path).parent()
+    {
+        let kb_db = home_dir.join("ut-kb.sqlite");
+        let aliases: Vec<String> = file
+            .as_ref()
+            .map(|f| f.aliases.clone())
+            .unwrap_or_default();
+        if kb_db.is_file()
+            && crate::kb::ontology_view::has_project_ontology(&kb_db, &id, &name, &aliases)
+        {
+            views.insert(
+                0,
+                ProjectViewEntry {
+                    id: crate::kb::ontology_view::KB_ONTOLOGY_VIEW_ID.into(),
+                    title: crate::kb::ontology_view::KB_ONTOLOGY_VIEW_TITLE.into(),
+                    kind: ProjectViewKind::HtmlFile,
+                    target: "ut-kb://ontology".into(),
+                    resolved_path: Some(kb_db.to_string_lossy().into_owned()),
+                    health_path: None,
+                    refresh_action: None,
+                    start_action: None,
+                },
+            );
+        }
+    }
     let activity_7d = project_activity_7d(c, &id)?;
     Ok(Some(ProjectView {
         id: ProjectId(id),
