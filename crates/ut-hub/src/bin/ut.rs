@@ -33,7 +33,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: ut status | ut kb status|import|ingest|parity ... | ut sources status|sync [--only mail|git|plugins] | ut pair-link [--node] | ut --version"
+                "usage: ut status | ut kb status|import|ingest|parity|ontology ... | ut sources status|sync [--only mail|git|plugins] | ut pair-link [--node] | ut --version"
             );
             ExitCode::from(2)
         }
@@ -57,7 +57,7 @@ struct CaptureState {
 
 fn kb_command(args: &[String]) -> ExitCode {
     let Some(subcommand) = args.first().map(String::as_str) else {
-        eprintln!("usage: ut kb status|import|ingest|parity ...");
+        eprintln!("usage: ut kb status|import|ingest|parity|ontology ...");
         return ExitCode::from(2);
     };
     match subcommand {
@@ -65,11 +65,136 @@ fn kb_command(args: &[String]) -> ExitCode {
         "import" => kb_import(&args[1..]),
         "ingest" => kb_ingest(&args[1..]),
         "parity" => kb_parity(&args[1..]),
+        "ontology" => kb_ontology(&args[1..]),
         other => {
             eprintln!("ut kb: unknown subcommand {other}");
             ExitCode::from(2)
         }
     }
+}
+
+fn kb_ontology(args: &[String]) -> ExitCode {
+    let kb_db = if let Some(path) = flag_value(args, "--kb-db") {
+        path
+    } else if let Ok(home) = kb_home(args) {
+        home.root().join("ut-kb.sqlite")
+    } else {
+        return fail_code("ut kb ontology: pass --kb-db or set UT_HOME / --home".into());
+    };
+    let as_json = has_flag(args, "--json");
+    if has_flag(args, "--build") {
+        let store = match ut_kb::Store::open(&kb_db) {
+            Ok(s) => s,
+            Err(e) => {
+                return fail_code(format!("ut kb ontology: opening {}: {e}", kb_db.display()));
+            }
+        };
+        let report = match ut_kb::materialize_skeleton(&store) {
+            Ok(r) => r,
+            Err(e) => return fail_code(format!("ut kb ontology: build failed: {e}")),
+        };
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+            );
+        } else {
+            println!("kb_db              {}", kb_db.display());
+            println!(
+                "scanned_artifacts  {} | entities_created {}",
+                report.scanned_artifacts, report.entities_created
+            );
+            println!(
+                "skeleton_edges     belongs_to={} participates_in={} interacts_with={} workstream={}",
+                report.belongs_to_edges,
+                report.participates_in_edges,
+                report.interacts_with_edges,
+                report.workstream_edges
+            );
+            println!("entities           {:?}", report.entity_counts);
+            println!("relations          {:?}", report.relation_counts);
+            if !report.alias_warnings.is_empty() {
+                println!("alias_warnings ({}):", report.alias_warnings.len());
+                for w in &report.alias_warnings {
+                    println!(
+                        "  {} ({}, {}) -> generic alias {:?}",
+                        w.entity_id, w.entity_name, w.entity_kind, w.generic_alias
+                    );
+                }
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let pool = match ut_kb::ReadPool::open(&kb_db) {
+        Ok(p) => p,
+        Err(e) => return fail_code(format!("ut kb ontology: opening {}: {e}", kb_db.display())),
+    };
+    if let Some(entity) = flag_value(args, "--entity") {
+        let query = entity.to_string_lossy();
+        let target = flag_value(args, "--to");
+        if let Some(to) = target {
+            let to_str = to.to_string_lossy();
+            let view = match ut_kb::graph_view(
+                &pool,
+                ut_kb::AccessScope::Owner,
+                &ut_kb::GraphQuery {
+                    start: &query,
+                    target: Some(&to_str),
+                    depth: 2,
+                    rel_filter: None,
+                    include_inferred: true,
+                    limit: 60,
+                },
+            ) {
+                Ok(v) => v,
+                Err(e) => return fail_code(format!("ut kb ontology: graph failed: {e}")),
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&view).unwrap_or_else(|_| "{}".into())
+            );
+        } else {
+            let card = match ut_kb::entity_card(&pool, ut_kb::AccessScope::Owner, &query, 30, true)
+            {
+                Ok(c) => c,
+                Err(e) => return fail_code(format!("ut kb ontology: entity failed: {e}")),
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&card).unwrap_or_else(|_| "null".into())
+            );
+        }
+        return ExitCode::SUCCESS;
+    }
+    if has_flag(args, "--people") {
+        let q = flag_value(args, "--query").map(|p| p.to_string_lossy().into_owned());
+        let people =
+            match ut_kb::people_directory(&pool, ut_kb::AccessScope::Owner, q.as_deref(), 40) {
+                Ok(p) => p,
+                Err(e) => return fail_code(format!("ut kb ontology: people failed: {e}")),
+            };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&people).unwrap_or_else(|_| "[]".into())
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let warnings = match ut_kb::detect_generic_aliases(&pool) {
+        Ok(w) => w,
+        Err(e) => return fail_code(format!("ut kb ontology: audit failed: {e}")),
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "kb_db": kb_db.display().to_string(),
+            "alias_warnings": warnings,
+            "usage": "ut kb ontology [--kb-db <path>] --build | --entity <id|name> [--to <id|name>] | --people [--query <name>]"
+        }))
+        .unwrap_or_else(|_| "{}".into())
+    );
+    ExitCode::SUCCESS
 }
 
 fn flag_value(args: &[String], name: &str) -> Option<PathBuf> {

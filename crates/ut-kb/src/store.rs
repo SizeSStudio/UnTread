@@ -129,7 +129,9 @@ pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
         CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, event_key TEXT UNIQUE, kind TEXT NOT NULL, domain TEXT NOT NULL, entity_id TEXT, ts TEXT NOT NULL, agent TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL, artifact_id TEXT, sensitivity TEXT NOT NULL DEFAULT 'standard');
         CREATE TABLE IF NOT EXISTS claims(id INTEGER PRIMARY KEY, claim_key TEXT UNIQUE, domain TEXT NOT NULL, entity_id TEXT, topic TEXT NOT NULL, text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', superseded_by TEXT, source_artifact TEXT, doc_date TEXT NOT NULL DEFAULT '', confidence REAL NOT NULL DEFAULT 0.8, sensitivity TEXT NOT NULL DEFAULT 'standard');
         CREATE TABLE IF NOT EXISTS views(id INTEGER PRIMARY KEY, view_key TEXT UNIQUE, domain TEXT NOT NULL, entity_id TEXT, observer TEXT NOT NULL, topic TEXT NOT NULL, text TEXT NOT NULL, source_artifact TEXT, sensitivity TEXT NOT NULL DEFAULT 'standard');
-        CREATE TABLE IF NOT EXISTS relations(src TEXT NOT NULL, dst TEXT NOT NULL, rel TEXT NOT NULL, weight REAL NOT NULL DEFAULT 1.0, PRIMARY KEY(src,dst,rel));
+        CREATE TABLE IF NOT EXISTS relations(src TEXT NOT NULL, dst TEXT NOT NULL, rel TEXT NOT NULL, weight REAL NOT NULL DEFAULT 1.0, confidence TEXT NOT NULL DEFAULT 'observed', evidence_artifact TEXT, evidence_version TEXT, evidence_quote TEXT NOT NULL DEFAULT '', meta_json TEXT NOT NULL DEFAULT '{}', first_seen TEXT NOT NULL DEFAULT '', last_seen TEXT NOT NULL DEFAULT '', PRIMARY KEY(src,dst,rel));
+        CREATE INDEX IF NOT EXISTS idx_relations_dst ON relations(dst, rel);
+        CREATE INDEX IF NOT EXISTS idx_relations_rel ON relations(rel);
         CREATE TABLE IF NOT EXISTS human_overrides(target_key TEXT PRIMARY KEY, target_kind TEXT NOT NULL, verdict TEXT NOT NULL, override_lifecycle TEXT, pin_canonical INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '');
         CREATE TABLE IF NOT EXISTS freshness(id TEXT PRIMARY KEY, last_source_seen_at TEXT, last_ingested_at TEXT, last_successful_sync_at TEXT, last_indexed_at TEXT, stale_reason TEXT, migration_epoch TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS source_cursors(source_ref TEXT PRIMARY KEY, cursor TEXT NOT NULL, observed_at TEXT NOT NULL DEFAULT '');
@@ -164,21 +166,57 @@ pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
                     UPDATE {table} SET source_version=(SELECT {version} FROM artifacts WHERE id=NEW.{source}) WHERE id=NEW.id;
                 END;"))?;
         }
+        for (column, definition) in [
+            ("confidence", "TEXT NOT NULL DEFAULT 'observed'"),
+            ("evidence_artifact", "TEXT"),
+            ("evidence_version", "TEXT"),
+            ("evidence_quote", "TEXT NOT NULL DEFAULT ''"),
+            ("meta_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("first_seen", "TEXT NOT NULL DEFAULT ''"),
+            ("last_seen", "TEXT NOT NULL DEFAULT ''"),
+        ] {
+            let present: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('relations') WHERE name=?)",
+                [column],
+                |row| row.get(0),
+            )?;
+            if !present {
+                conn.execute(
+                    &format!("ALTER TABLE relations ADD COLUMN {column} {definition}"),
+                    [],
+                )?;
+            }
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_relations_dst ON relations(dst, rel);
+             CREATE INDEX IF NOT EXISTS idx_relations_rel ON relations(rel);
+             CREATE INDEX IF NOT EXISTS idx_relations_evidence ON relations(evidence_artifact);",
+        )?;
+        let rel_version = "COALESCE(NULLIF(content_sha256,''),NULLIF(blob_sha256,''),'mtime:'||mtime||':'||version_label)";
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER IF NOT EXISTS bind_relations_version AFTER INSERT ON relations
+             WHEN NEW.evidence_artifact IS NOT NULL AND NEW.evidence_version IS NULL BEGIN
+                 UPDATE relations SET evidence_version=(SELECT {rel_version} FROM artifacts WHERE id=NEW.evidence_artifact)
+                 WHERE src=NEW.src AND dst=NEW.dst AND rel=NEW.rel;
+             END;"
+        ))?;
         // Contentless FTS deletes must use exactly the tokens inserted by this tokenizer version.
         let schema: String = conn.query_row(
             "SELECT COALESCE((SELECT value FROM meta WHERE key='schema_version'),'1')",
             [],
             |r| r.get(0),
         )?;
-        if !matches!(schema.as_str(), "1" | "2") {
+        if !matches!(schema.as_str(), "1" | "2" | "3") {
             return Err(StoreError::Invalid(format!(
                 "unsupported KB schema {schema}"
             )));
         }
         if schema == "1" {
             rebuild_fts(conn)?;
+        }
+        if schema != "3" {
             conn.execute(
-                "INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version','2')",
+                "INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version','3')",
                 [],
             )?;
         }

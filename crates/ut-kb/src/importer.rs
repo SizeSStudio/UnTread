@@ -390,19 +390,10 @@ impl Importer {
                 r.views += 1;
             }
         }
-        // 9 relations and 10 vault metadata are copied as part of source rows.
-        let relation_table = if table_exists(src, "doc_relations")? {
-            "doc_relations"
-        } else {
-            "graph_edges"
-        };
-        if table_exists(src, relation_table)? {
-            let sql = if relation_table == "doc_relations" {
-                "SELECT src_id,dst_id,rel_type,weight FROM doc_relations"
-            } else {
-                "SELECT src,dst,rel,weight FROM graph_edges"
-            };
-            let mut s = src.prepare(sql)?;
+        // 9 relations and 10 vault metadata: import both entity-level graph_edges and doc_relations
+        // so org/project/repo/person topology is never dropped when doc_relations also exists.
+        if table_exists(src, "graph_edges")? {
+            let mut s = src.prepare("SELECT src,dst,rel,weight FROM graph_edges")?;
             for row in s.query_map([], |x| {
                 Ok((
                     x.get::<_, String>(0)?,
@@ -413,8 +404,43 @@ impl Importer {
             })? {
                 let v = row?;
                 tx.execute(
-                    "INSERT OR REPLACE INTO relations(src,dst,rel,weight) VALUES(?,?,?,?)",
+                    "INSERT OR REPLACE INTO relations(src,dst,rel,weight,confidence) VALUES(?,?,?,?,'observed')",
                     params![v.0, v.1, v.2, v.3],
+                )?;
+                r.relations += 1;
+            }
+        }
+        if table_exists(src, "doc_relations")? {
+            let has_meta: bool = src.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('doc_relations') WHERE name='meta_json')",
+                [],
+                |row| row.get(0),
+            )?;
+            let has_updated: bool = src.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('doc_relations') WHERE name='updated_at')",
+                [],
+                |row| row.get(0),
+            )?;
+            let meta_col = if has_meta { "meta_json" } else { "'{}'" };
+            let updated_col = if has_updated { "updated_at" } else { "''" };
+            let sql = format!(
+                "SELECT src_id,dst_id,rel_type,weight,{meta_col},{updated_col} FROM doc_relations"
+            );
+            let mut s = src.prepare(&sql)?;
+            for row in s.query_map([], |x| {
+                Ok((
+                    x.get::<_, String>(0)?,
+                    x.get::<_, String>(1)?,
+                    x.get::<_, String>(2)?,
+                    x.get::<_, f64>(3)?,
+                    x.get::<_, String>(4)?,
+                    x.get::<_, String>(5)?,
+                ))
+            })? {
+                let v = row?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO relations(src,dst,rel,weight,confidence,meta_json,last_seen) VALUES(?,?,?,?,'observed',?,?)",
+                    params![v.0, v.1, v.2, v.3, v.4, v.5],
                 )?;
                 r.relations += 1;
             }

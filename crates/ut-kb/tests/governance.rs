@@ -164,7 +164,7 @@ fn schema_upgrade_reindexes_old_tokens_and_binds_evidence_only_once() {
     let info = overview(&pool, WorkOnly).unwrap();
     assert_eq!((info.claims, info.events), (0, 1));
     db.transaction(|c| {
-        c.execute("UPDATE meta SET value='3' WHERE key='schema_version'", [])?;
+        c.execute("UPDATE meta SET value='99' WHERE key='schema_version'", [])?;
         Ok(())
     })
     .unwrap();

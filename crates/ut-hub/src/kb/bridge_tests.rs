@@ -179,3 +179,86 @@ fn legacy_snapshot_enforces_overrides_versions_and_total_cost() {
     assert!(router.call(scope, "kb_read_chunk", &args).is_err());
     assert_eq!(router.status(scope).counts.documents, 0);
 }
+
+#[test]
+fn native_router_exposes_ontology_entity_graph_and_people() {
+    use serde_json::json;
+    use ut_kb::{RelationConfidence, RelationInput, Store, upsert_relation};
+    let tmp = tempfile::TempDir::new().unwrap();
+    let store = Store::create(tmp.path().join("native.sqlite")).unwrap();
+    store
+        .transaction(|tx| {
+            tx.execute_batch(
+                "INSERT INTO entities(id,kind,domain,name,summary,aliases_json,updated_at) VALUES
+                   ('ent:harbor','org','work:harbor','Harbor Group','Client','[\"Harbor\"]','2026-12-16'),
+                   ('ent:person:alice','person','work:harbor','Alice','Lead','[\"Alice\"]','2026-12-16'),
+                   ('ent:person:bob','person','work:harbor','Bob','Sim','[\"Bob\"]','2026-12-16'),
+                   ('ent:self:secret','topic','study:personal','Private','Hidden','[]','2026-12-16');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    upsert_relation(
+        &store,
+        &RelationInput {
+            src: "ent:person:alice".into(),
+            dst: "ent:harbor".into(),
+            rel: "belongs_to".into(),
+            weight: 1.0,
+            confidence: RelationConfidence::Observed,
+            evidence_artifact: None,
+            evidence_quote: "mail header".into(),
+            meta_json: "{}".into(),
+            observed_at: "2026-12-16".into(),
+        },
+    )
+    .unwrap();
+    upsert_relation(
+        &store,
+        &RelationInput {
+            src: "ent:person:alice".into(),
+            dst: "ent:person:bob".into(),
+            rel: "interacts_with".into(),
+            weight: 2.0,
+            confidence: RelationConfidence::Observed,
+            evidence_artifact: None,
+            evidence_quote: "chat".into(),
+            meta_json: "{}".into(),
+            observed_at: "2026-12-16".into(),
+        },
+    )
+    .unwrap();
+
+    let router = KbRouter::new(Some(NativeKbBridge::new(store.path())), None);
+    let card = router
+        .call(KbScope::WorkOnly, "kb_entity", &json!({"query": "Alice"}))
+        .unwrap();
+    assert_eq!(card["data"]["entity"]["id"], "ent:person:alice");
+    assert_eq!(card["data"]["outgoing"].as_array().unwrap().len(), 2);
+
+    // Private entity stays invisible under WorkOnly.
+    let private_card = router
+        .call(
+            KbScope::WorkOnly,
+            "kb_entity",
+            &json!({"entity_id": "ent:self:secret"}),
+        )
+        .unwrap();
+    assert!(private_card["data"].is_null());
+
+    let graph = router
+        .call(
+            KbScope::WorkOnly,
+            "kb_graph",
+            &json!({"query": "Harbor", "target_entity_id": "ent:person:bob", "depth": 2}),
+        )
+        .unwrap();
+    assert_eq!(graph["data"]["paths"].as_array().unwrap().len(), 1);
+    assert_eq!(graph["data"]["paths"][0]["hops"], 2);
+
+    let people = router
+        .call(KbScope::WorkOnly, "kb_people", &json!({"query": "Alice"}))
+        .unwrap();
+    assert_eq!(people["data"].as_array().unwrap().len(), 1);
+    assert_eq!(people["data"][0]["orgs"], json!(["Harbor Group"]));
+}
