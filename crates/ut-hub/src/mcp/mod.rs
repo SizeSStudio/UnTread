@@ -1,6 +1,7 @@
 //! Hub-side `untread` MCP service (`rmcp`), bridge token auth, capability matrix, and redaction
 //! (`docs/tech/12-rust-migration.md` §3.1, §3.2, §3.3).
 
+pub(crate) mod life;
 mod outbound;
 pub mod outbox;
 pub mod policy;

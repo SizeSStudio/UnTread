@@ -26,6 +26,7 @@ use ut_protocol::api::views::Identity;
 use ut_protocol::mcp::{SendArgs, TOOLS_LIST, ToolSpec, ToolsListResult};
 use ut_protocol::node::{McpCall, McpResult};
 
+use super::life as life_tools;
 use super::outbound::{SendContext, check_reply_to, record_sighting, resolve_target};
 use super::outbox::{
     EnqueueOutboxRequest, EnqueueOutboxResult, OutboxPort, OutboxPortError, OutboxTarget,
@@ -443,6 +444,85 @@ impl UntreadMcp {
                 let params: ut_protocol::mcp::ThreadSendArgs =
                     serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
                 tools::exec_thread_send(&self.store, run, &access, params, call_id).await
+            }
+            ToolId::LifeWorkbenchGet => {
+                let params: ut_protocol::mcp::LifeWorkbenchGetArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+                life_tools::exec_life_workbench_get(&self.store, run, &access, params).await
+            }
+            ToolId::LifeNoteAdd => {
+                let params: ut_protocol::mcp::LifeNoteAddArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+                life_tools::exec_life_note_add(&self.store, run, &access, params).await
+            }
+            ToolId::BodyLogAdd => {
+                let params: ut_protocol::mcp::BodyLogAddArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+                life_tools::exec_body_log_add(&self.store, run, &access, params).await
+            }
+            ToolId::OutlookSubmit => {
+                let params: ut_protocol::mcp::OutlookSubmitArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+                life_tools::exec_outlook_submit(
+                    &self.store,
+                    self.memory.as_ref(),
+                    run,
+                    &access,
+                    params,
+                )
+                .await
+            }
+            ToolId::OutlookRevisit => {
+                let params: ut_protocol::mcp::OutlookRevisitArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+                life_tools::exec_outlook_revisit(&self.store, run, &access, params).await
+            }
+            ToolId::ReviewSubmit => {
+                let params: ut_protocol::mcp::ReviewSubmitArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+                life_tools::exec_review_submit(&self.store, run, &access, params).await
+            }
+            ToolId::SelfItemSave => {
+                let params: ut_protocol::mcp::SelfItemSaveArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+                life_tools::exec_self_item_save(&self.store, run, &access, params).await
+            }
+            ToolId::NoticingRecord => {
+                let params: ut_protocol::mcp::NoticingRecordArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+                life_tools::exec_noticing_record(
+                    &self.store,
+                    self.memory.as_ref(),
+                    run,
+                    &access,
+                    params,
+                )
+                .await
+            }
+            ToolId::LensCast => {
+                let params: ut_protocol::mcp::LensCastArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+                life_tools::exec_lens_cast(&self.store, run, &access, params).await
+            }
+            ToolId::ReadingRevisit => {
+                let params: ut_protocol::mcp::ReadingRevisitArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+                life_tools::exec_reading_revisit(&self.store, run, &access, params).await
+            }
+            ToolId::CrosscheckCreate => {
+                let params: ut_protocol::mcp::CrosscheckCreateArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+                life_tools::exec_crosscheck_create(&self.store, run, &access, params).await
+            }
+            ToolId::CrosscheckRevisit => {
+                let params: ut_protocol::mcp::CrosscheckRevisitArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+                life_tools::exec_crosscheck_revisit(&self.store, run, &access, params).await
+            }
+            ToolId::FollowupSet => {
+                let params: ut_protocol::mcp::FollowupSetArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+                life_tools::exec_followup_set(&self.store, run, &access, params).await
             }
         }
     }

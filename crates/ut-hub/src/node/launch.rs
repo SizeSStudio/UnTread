@@ -348,23 +348,30 @@ async fn build_turn_context_prefix(
         .map(crate::api::Api::timezone)
         .unwrap_or_else(crate::soul::owner_timezone);
     let now = now_ms();
-    let (water_level, latest_dream) = hub
+    let (water_level, latest_dream, live_anchors) = hub
         .store()
         .read(move |c| {
             Ok::<_, crate::store::StoreError>((
                 crate::soul::get_water_level(c),
                 crate::soul::latest_active_dream_diff(c, now),
+                crate::memory::anchors::load_live_owner_anchors(c),
             ))
         })
         .await
-        .unwrap_or((crate::push::WaterLevel::Normal, None));
-    let block = match crate::memory::anchors::build_owner_anchors(
+        .unwrap_or((
+            crate::push::WaterLevel::Normal,
+            None,
+            crate::memory::anchors::LiveOwnerAnchors::default(),
+        ));
+    let block = match crate::memory::anchors::build_owner_anchors_live(
         &memory,
         crate::memory::anchors::AnchorScope::OwnerPersonal,
         &water_level,
         latest_dream.as_ref(),
+        Some(&live_anchors),
         now,
         &tz,
+        &crate::memory::anchors::AnchorLimits::default(),
     )
     .await
     {

@@ -311,6 +311,11 @@ pub(crate) async fn write(api: &Api, ctx: WriteCtx, session_id: u64, cmd: Comman
     match res {
         Ok((ack, effects)) => {
             run_effects(api, effects).await;
+            if let WriteResult::OutlookCreated { ref outlook } = ack.result
+                && let Some(mem) = api.memory()
+            {
+                crate::mcp::life::mirror_outlook_to_memory(mem, outlook).await;
+            }
             api.hooks().after_commit(&committed_cmd);
             Reply::Written(ack)
         }

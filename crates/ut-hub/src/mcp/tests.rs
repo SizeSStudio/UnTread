@@ -4008,3 +4008,335 @@ roles:
         );
     }
 }
+
+#[tokio::test]
+async fn companion_life_and_followup_mcp_tools_end_to_end_and_strict_privacy() {
+    let mut fx = TestFixture::new();
+    let mem = Arc::new(
+        crate::memory::MemoryRepo::open_or_init(
+            fx._dir.path().join("agent-home"),
+            fx.store.clone(),
+            fx.secrets.clone(),
+        )
+        .unwrap(),
+    );
+    fx.mcp = fx.mcp.clone().with_memory(mem);
+    let owner_client = fx
+        .issue("r_life_owner", OriginKind::Owner, Venue::Client, None)
+        .await;
+
+    // 1. Owner+Full sees every five-ring tool and followup_set in `tools/list`.
+    let tl = fx.call(&owner_client, "tools/list", json!({})).await;
+    assert!(tl.ok, "{tl:?}");
+    let list: ToolsListResult = serde_json::from_value(tl.result).unwrap();
+    let names: Vec<&str> = list.tools.iter().map(|t| t.name.as_str()).collect();
+    for expected in [
+        "life_workbench_get",
+        "life_note_add",
+        "body_log_add",
+        "outlook_submit",
+        "outlook_revisit",
+        "review_submit",
+        "self_item_save",
+        "noticing_record",
+        "lens_cast",
+        "reading_revisit",
+        "crosscheck_create",
+        "crosscheck_revisit",
+        "followup_set",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "owner client missing `{expected}` in {names:?}"
+        );
+    }
+
+    // 2. Drive the entire five-ring lifecycle from conversation tools.
+    let note = fx
+        .call(
+            &owner_client,
+            "life_note_add",
+            json!({ "text": "午后散步后脑子清楚很多", "domain": "personal" }),
+        )
+        .await;
+    assert!(note.ok, "{note:?}");
+    assert_eq!(note.result["text"], "午后散步后脑子清楚很多");
+
+    let body = fx
+        .call(
+            &owner_client,
+            "body_log_add",
+            json!({
+                "kind": "daily_summary",
+                "summary": "睡得踏实",
+                "sleep_minutes": 450,
+                "energy_level": 4
+            }),
+        )
+        .await;
+    assert!(body.ok, "{body:?}");
+    assert_eq!(body.result["sleep_minutes"], 450);
+
+    let cast = fx
+        .call(
+            &owner_client,
+            "lens_cast",
+            json!({
+                "question": "本周节奏留意什么",
+                "method": "numbers",
+                "numbers": [5, 7, 3]
+            }),
+        )
+        .await;
+    assert!(cast.ok, "{cast:?}");
+    let reading_id = cast.result["reading"]["id"].as_str().unwrap().to_owned();
+
+    let rr = fx
+        .call(
+            &owner_client,
+            "reading_revisit",
+            json!({
+                "id": reading_id,
+                "feeling": "resonant",
+                "owner_words": "确实前半周急了一点，停下来就好很多"
+            }),
+        )
+        .await;
+    assert!(rr.ok, "{rr:?}");
+
+    let xc = fx
+        .call(
+            &owner_client,
+            "crosscheck_create",
+            json!({
+                "kind": "outlook",
+                "question": "节奏为何容易拉满",
+                "sources": {
+                    "facts": "本周连续四天晚上十点后还在回消息",
+                    "reading_ids": [reading_id],
+                    "owner_words": "一看到未读就想马上清零"
+                },
+                "agreements": "事实与本人感受一致指向晚间收口偏晚",
+                "divergences": "白天精力尚可，但晚上惯性续做",
+                "blind_spots": "缺少本周睡眠客观对比数据",
+                "suggestion": "晚十点后把非紧急事项留给早报"
+            }),
+        )
+        .await;
+    assert!(xc.ok, "{xc:?}");
+    let xc_id = xc.result["id"].as_str().unwrap().to_owned();
+    let xcr = fx
+        .call(
+            &owner_client,
+            "crosscheck_revisit",
+            json!({
+                "id": xc_id,
+                "feeling": "resonant",
+                "owner_words": "十点后不再开新线程，第二天轻松不少"
+            }),
+        )
+        .await;
+    assert!(xcr.ok, "{xcr:?}");
+
+    // OutlookSubmit mirrors week outlook into `self/outlooks/current-week.md`.
+    let ol = fx
+        .call(
+            &owner_client,
+            "outlook_submit",
+            json!({
+                "horizon": "week",
+                "period": "2026-W51",
+                "intention_words": "少抢先手，重要回复先停三秒",
+                "items": [{
+                    "text": "周三前收口一件积压的小事",
+                    "why_refs": ["事实"],
+                    "look_for": "是否又在夜里加开新任务"
+                }]
+            }),
+        )
+        .await;
+    assert!(ol.ok, "{ol:?}");
+    let ol_id = ol.result["id"].as_str().unwrap().to_owned();
+    let mirrored = fx
+        .mcp
+        .memory()
+        .expect("memory attached")
+        .read_page(crate::memory::anchors::OUTLOOK_WEEK_PATH)
+        .await
+        .unwrap()
+        .expect("week outlook mirrored into agent-home");
+    assert!(mirrored.content.contains("周三前收口一件积压的小事"));
+
+    let olr = fx
+        .call(
+            &owner_client,
+            "outlook_revisit",
+            json!({
+                "id": ol_id,
+                "item_index": 0,
+                "feeling": "resonant",
+                "owner_words": "周二下午收口了"
+            }),
+        )
+        .await;
+    assert!(olr.ok, "{olr:?}");
+
+    let rev = fx
+        .call(
+            &owner_client,
+            "review_submit",
+            json!({
+                "kind": "weekly",
+                "period": "2026-W51",
+                "draft_facts": "本周处理 3 条外发",
+                "owner_reflection": "周四那次先停了一下再回，舒服很多"
+            }),
+        )
+        .await;
+    assert!(rev.ok, "{rev:?}");
+    assert_eq!(rev.result["status"], "done");
+
+    let item = fx
+        .call(
+            &owner_client,
+            "self_item_save",
+            json!({
+                "kind": "habit",
+                "polarity": "drain",
+                "title": "看到未读立刻想清零",
+                "detail": "晚间更容易发生",
+                "status": "confirmed",
+                "owner_words": "确实是这样"
+            }),
+        )
+        .await;
+    assert!(item.ok, "{item:?}");
+    let item_id = item.result["id"].as_str().unwrap().to_owned();
+
+    // 3 consecutive owner-first noticings auto-promote to `see_off` (送一程, §寸3).
+    for idx in 1..=3 {
+        let nr = fx
+            .call(
+                &owner_client,
+                "noticing_record",
+                json!({
+                    "self_item_id": item_id,
+                    "first_by_owner": true,
+                    "owner_words": format!("第 {idx} 次我自己先停住了")
+                }),
+            )
+            .await;
+        assert!(nr.ok, "{nr:?}");
+        if idx == 3 {
+            assert_eq!(nr.result["item_status"], "see_off");
+        }
+    }
+
+    let wb = fx
+        .call(&owner_client, "life_workbench_get", json!({ "limit": 10 }))
+        .await;
+    assert!(wb.ok, "{wb:?}");
+    assert_eq!(wb.result["life_notes"].as_array().unwrap().len(), 1);
+    assert_eq!(wb.result["body_entries"].as_array().unwrap().len(), 1);
+    assert_eq!(wb.result["readings"].as_array().unwrap().len(), 1);
+    assert_eq!(wb.result["crosschecks"].as_array().unwrap().len(), 1);
+    assert_eq!(wb.result["outlooks"].as_array().unwrap().len(), 1);
+    assert_eq!(wb.result["personal_reviews"].as_array().unwrap().len(), 1);
+    assert_eq!(wb.result["self_items"].as_array().unwrap().len(), 1);
+    assert_eq!(wb.result["noticings_month_owner_first"], 3);
+
+    // FollowupSet schedules a real TimerKind::Followup row.
+    let fu = fx
+        .call(
+            &owner_client,
+            "followup_set",
+            json!({ "text": "周三看对方是否确认排期", "after_minutes": 45 }),
+        )
+        .await;
+    assert!(fu.ok, "{fu:?}");
+    let timer_id = fu.result["timer_id"].as_str().unwrap().to_owned();
+    let timer_count: i64 = fx
+        .store
+        .read(move |c| {
+            c.query_row(
+                "SELECT count(*) FROM timers WHERE id = ?1 AND kind = 'followup' AND status = 'active'",
+                [&timer_id],
+                |r| r.get(0),
+            )
+            .map_err(StoreError::from)
+        })
+        .await
+        .unwrap();
+    assert_eq!(timer_count, 1);
+
+    // Every life tool call is audited into `self_access`, and targets contain zero raw private text.
+    let audits: Vec<(String, String, String)> = fx
+        .store
+        .read(|c| {
+            let mut st = c.prepare("SELECT tool, target, grant FROM self_access")?;
+            let rows = st
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok::<_, StoreError>(rows)
+        })
+        .await
+        .unwrap();
+    assert!(audits.len() >= 12, "audits: {audits:?}");
+    for (_, target, _) in &audits {
+        assert!(!target.contains("午后散步"), "raw note leaked into audit target: {target}");
+        assert!(!target.contains("睡得踏实"), "raw body leaked into audit target: {target}");
+    }
+
+    // 3. Privacy guardrail (DESIGN §读5.1): Owner+Item (Group/Workbench), Job, System, Other
+    //    NEVER see life tools in `tools/list` and are hard-denied on `tools/call`.
+    for (run_id, origin, venue) in [
+        ("r_life_group", OriginKind::Owner, Venue::Group),
+        ("r_life_wb", OriginKind::Owner, Venue::Workbench),
+        ("r_life_job", OriginKind::Job, Venue::Client),
+        ("r_life_sys", OriginKind::System, Venue::Client),
+        ("r_life_other", OriginKind::Other, Venue::Group),
+    ] {
+        let tok = fx.issue(run_id, origin, venue, None).await;
+        let tl = fx.call(&tok, "tools/list", json!({})).await;
+        assert!(tl.ok, "{tl:?}");
+        let list: ToolsListResult = serde_json::from_value(tl.result).unwrap();
+        let names: Vec<&str> = list.tools.iter().map(|t| t.name.as_str()).collect();
+        for forbidden in [
+            "life_workbench_get",
+            "life_note_add",
+            "body_log_add",
+            "outlook_submit",
+            "review_submit",
+            "self_item_save",
+            "noticing_record",
+            "lens_cast",
+            "crosscheck_create",
+        ] {
+            assert!(
+                !names.contains(&forbidden),
+                "{origin:?}/{venue:?} must not see `{forbidden}`"
+            );
+            let denied = fx.call(&tok, forbidden, json!({})).await;
+            assert!(!denied.ok, "{origin:?}/{venue:?} must deny `{forbidden}`");
+            assert!(
+                denied.result["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("denied:"),
+                "{origin:?}/{venue:?} `{forbidden}`: {denied:?}"
+            );
+        }
+        // Scoped owner cannot schedule cross-lane followups; Job/System/Other cannot schedule at all.
+        let fu_denied = fx
+            .call(
+                &tok,
+                "followup_set",
+                json!({ "text": "test", "after_minutes": 10, "lane": "console:main" }),
+            )
+            .await;
+        assert!(
+            !fu_denied.ok,
+            "{origin:?}/{venue:?} must deny cross-lane or non-owner followup_set: {fu_denied:?}"
+        );
+    }
+}
