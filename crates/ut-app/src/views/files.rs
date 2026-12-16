@@ -594,10 +594,16 @@ fn file_preview(store: AppStore) -> impl IntoElement {
         .child(when(
             move || matches!(body.get(), Some(PreviewBody::Html(_))),
             move || {
-                // Keyed by `(path, reload_tick)` so switching HTML files or pressing `刷新` reloads cleanly.
+                // Keyed by `(path, suffix, reload_tick)` so switching HTML files, anchors, or pressing `刷新` reloads cleanly.
                 let page = computed(move || {
                     let tick = store.read(|app| app.artifact_browser.reload_tick);
-                    vec![(path(), tick)]
+                    let suffix = store.read(|app| {
+                        app.artifact_browser
+                            .preview
+                            .as_ref()
+                            .and_then(|p| p.url_suffix.clone())
+                    });
+                    vec![(path(), suffix, tick)]
                 });
                 let fixed_width = computed(move || viewport.get().width());
                 view()
@@ -608,11 +614,17 @@ fn file_preview(store: AppStore) -> impl IntoElement {
                         move || {
                             view().flex_1().w_full().min_h(px(420.0)).child(each(
                                 page,
-                                |(p, t): &(String, u64)| format!("{p}#{t}"),
+                                |(p, s, t): &(String, Option<String>, u64)| {
+                                    format!("{p}{}#{t}", s.as_deref().unwrap_or(""))
+                                },
                                 move |entry, _| {
-                                    let (file_path, tick) = entry.get_untracked();
+                                    let (file_path, suffix, tick) = entry.get_untracked();
+                                    let ctx_root = store
+                                        .read_untracked(|app| app.artifact_browser.root.clone());
                                     html_artifact_webview_for_path(
                                         Some(file_path),
+                                        suffix,
+                                        ctx_root,
                                         Some(tick),
                                         move || {
                                             body.with(|b| match b {
@@ -635,11 +647,18 @@ fn file_preview(store: AppStore) -> impl IntoElement {
                                     .w(move || px(fixed_width.get().unwrap_or(1280.0)))
                                     .child(each(
                                         page,
-                                        |(p, t): &(String, u64)| format!("{p}#{t}"),
+                                        |(p, s, t): &(String, Option<String>, u64)| {
+                                            format!("{p}{}#{t}", s.as_deref().unwrap_or(""))
+                                        },
                                         move |entry, _| {
-                                            let (file_path, tick) = entry.get_untracked();
+                                            let (file_path, suffix, tick) = entry.get_untracked();
+                                            let ctx_root = store.read_untracked(|app| {
+                                                app.artifact_browser.root.clone()
+                                            });
                                             html_artifact_webview_for_path(
                                                 Some(file_path),
+                                                suffix,
+                                                ctx_root,
                                                 Some(tick),
                                                 move || {
                                                     body.with(|b| match b {

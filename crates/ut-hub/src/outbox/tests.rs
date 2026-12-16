@@ -4339,6 +4339,8 @@ async fn api_approval_decide_and_edit_wake_the_one_sender() {
             outbox: OutboxId(rec.outbox_id.clone()),
             draft_version: 9,
             text: "改过".into(),
+            feishu_card: None,
+            mentions: None,
         },
     )
     .await
@@ -4351,6 +4353,8 @@ async fn api_approval_decide_and_edit_wake_the_one_sender() {
                 outbox: OutboxId(rec.outbox_id.clone()),
                 draft_version: 1,
                 text: "改过".into(),
+                feishu_card: None,
+                mentions: None,
             },
         )
         .await,
@@ -4474,20 +4478,24 @@ async fn feishu_card_only_allowed_on_feishu_channels_and_enters_content_hash() {
     let r = rig().await;
     let card = FeishuCardSpec {
         header: "项目周报确认".into(),
+        subtitle: Some("交付总览".into()),
         tag: Some("里程碑".into()),
         tone: Some("blue".into()),
+        metrics: vec![],
         fields: vec![FeishuCardField {
             label: "完成度".into(),
             value: "95%".into(),
         }],
+        sections: vec![],
         note: Some("请在周五前核对".into()),
         actions: vec![FeishuCardAction {
             label: "查看详情".into(),
             primary: true,
+            url: Some("https://example.com/weekly".into()),
         }],
     };
     let card_meta = OutboxMeta {
-        feishu_card: Some(card.clone()),
+        feishu_card: Some(Box::new(card.clone())),
         ..OutboxMeta::default()
     };
 
@@ -4535,7 +4543,7 @@ async fn feishu_card_only_allowed_on_feishu_channels_and_enters_content_hash() {
     bad_card.note = Some("请联系 ou_fake_alex".into());
     let mut bad_req = request(Identity::Owner, true, "正文干净但卡片带内部 ID");
     bad_req.meta = OutboxMeta {
-        feishu_card: Some(bad_card),
+        feishu_card: Some(Box::new(bad_card)),
         ..OutboxMeta::default()
     };
     assert!(matches!(
@@ -4556,7 +4564,7 @@ async fn feishu_card_only_allowed_on_feishu_channels_and_enters_content_hash() {
     modified_card.header = "项目周报确认（修订）".into();
     let mut req_card2 = request(Identity::Owner, true, "同正文无卡片");
     req_card2.meta = OutboxMeta {
-        feishu_card: Some(modified_card),
+        feishu_card: Some(Box::new(modified_card)),
         ..OutboxMeta::default()
     };
     let rec_card2 = r.outbox.enqueue(req_card2).await.unwrap();
@@ -4642,14 +4650,10 @@ async fn outbox_preflight_passes_clean_draft_and_flags_internal_id_and_bad_card_
     // 1. Clean FeishuChat draft with feishu_card passes every check and writes `preflight_json` + change_log.
     let mut req = request(Identity::Owner, true, "周五评审按原计划推进");
     req.meta = OutboxMeta {
-        feishu_card: Some(FeishuCardSpec {
+        feishu_card: Some(Box::new(FeishuCardSpec {
             header: "评审同步".into(),
-            tag: None,
-            tone: None,
-            fields: vec![],
-            note: None,
-            actions: vec![],
-        }),
+            ..Default::default()
+        })),
         ..OutboxMeta::default()
     };
     let rec = r.outbox.enqueue(req).await.unwrap();
@@ -4720,14 +4724,10 @@ async fn outbox_preflight_passes_clean_draft_and_flags_internal_id_and_bad_card_
 
     // 3. Draft row on Email carrying `feishu_card` is flagged by `channel_card_compat`.
     let bad_meta = serde_json::to_string(&OutboxMeta {
-        feishu_card: Some(FeishuCardSpec {
+        feishu_card: Some(Box::new(FeishuCardSpec {
             header: "错渠道卡片".into(),
-            tag: None,
-            tone: None,
-            fields: vec![],
-            note: None,
-            actions: vec![],
-        }),
+            ..Default::default()
+        })),
         ..OutboxMeta::default()
     })
     .unwrap();
@@ -5011,4 +5011,273 @@ async fn approval_decide_conflict_includes_latest_approval_view() {
         .unwrap();
     assert_eq!(err.code, ErrorCode::Conflict);
     assert!(matches!(err.latest, Some(EntityView::Approval(_))));
+}
+
+#[test]
+fn feishu_card_payload_v2_preserves_body_fixes_newlines_and_injects_controlled_mentions() {
+    use super::transport::{ResolvedMention, feishu_card_payload, feishu_text_body};
+    use ut_protocol::api::views::{
+        FeishuCardAction, FeishuCardField, FeishuCardMetric, FeishuCardSection, FeishuCardSpec,
+    };
+
+    let card = FeishuCardSpec {
+        header: "香港 AA 交付文档推进".into(),
+        subtitle: Some("Week 16 节点核对".into()),
+        tag: Some("待确认".into()),
+        tone: Some("wathet".into()),
+        metrics: vec![
+            FeishuCardMetric {
+                label: "交付完成度".into(),
+                value: "86%".into(),
+                hint: Some("剩余 2 份待签".into()),
+                tone: Some("blue".into()),
+            },
+            FeishuCardMetric {
+                label: "风险项".into(),
+                value: "1 项".into(),
+                hint: None,
+                tone: Some("orange".into()),
+            },
+        ],
+        fields: vec![FeishuCardField {
+            label: "负责人".into(),
+            value: "@张敏 · 架构组".into(),
+        }],
+        sections: vec![FeishuCardSection {
+            title: Some("需重点核对".into()),
+            markdown: "- 接口契约已冻结\n- 请在周四 18:00 前反馈".into(),
+            tone: Some("blue".into()),
+        }],
+        note: Some("由 UnTread 发件箱核对后发出".into()),
+        actions: vec![FeishuCardAction {
+            label: "打开交付清单".into(),
+            primary: true,
+            url: Some("https://docs.example.com/aa-delivery".into()),
+        }],
+    };
+    let mentions = vec![
+        ResolvedMention {
+            display: "张敏".into(),
+            open_id: "ou_fake_zhangmin".into(),
+        },
+        ResolvedMention {
+            display: "李明".into(),
+            open_id: "ou_fake_liming".into(),
+        },
+    ];
+    let payload = feishu_card_payload(&card, "请各位按以下清单确认进度。", &mentions);
+    assert_eq!(payload["schema"], "2.0");
+    assert_eq!(payload["header"]["template"], "wathet");
+    assert_eq!(payload["header"]["title"]["content"], "香港 AA 交付文档推进");
+    assert_eq!(payload["header"]["subtitle"]["tag"], "plain_text");
+    assert_eq!(payload["header"]["subtitle"]["content"], "Week 16 节点核对");
+    assert_eq!(
+        payload["header"]["text_tag_list"][0]["text"]["content"],
+        "待确认"
+    );
+
+    let serialized = payload.to_string();
+    assert!(
+        serialized.contains("请各位按以下清单确认进度。"),
+        "body must never be dropped in feishu_card_payload"
+    );
+    assert!(
+        !serialized.contains(r#"\\n"#),
+        "must not emit literal backslash-n: {serialized}"
+    );
+    assert!(
+        serialized.contains(r#"<at id=\"ou_fake_zhangmin\"></at>"#),
+        "inline @张敏 must become Card 2.0 <at id=...>: {serialized}"
+    );
+    assert!(
+        serialized.contains(r#"<at id=\"ou_fake_liming\"></at>"#),
+        "unplaced mention 李明 must be injected into Card 2.0 elements: {serialized}"
+    );
+    assert!(
+        serialized.contains("open_url")
+            && serialized.contains("https://docs.example.com/aa-delivery"),
+        "action button must carry Card 2.0 open_url behavior: {serialized}"
+    );
+    // Guard against Card 2.0 error 230099: no `padding` key on column_set / column.
+    assert!(!serialized.contains(r#""padding""#));
+
+    let plain = feishu_text_body("请 @张敏 核对", &mentions);
+    assert_eq!(
+        plain,
+        r#"<at user_id="ou_fake_liming">李明</at> 请 <at user_id="ou_fake_zhangmin">张敏</at> 核对"#
+    );
+}
+
+#[tokio::test]
+async fn controlled_mentions_resolve_safely_block_all_and_outbox_edit_updates_card_and_mentions() {
+    use crate::api::{CommandHooks, WriteCtx};
+    use ut_protocol::api::types::{ClientOpId, DeviceId, OutboxId};
+    use ut_protocol::api::views::{FeishuCardAction, FeishuCardSpec};
+    use ut_protocol::api::{Command, WriteResult};
+
+    let r = rig().await;
+    r.outbox
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO names(kind, ref, display, updated_at) VALUES
+                 ('person', 'ou_fake_alice', '林小羽', 1),
+                 ('person', 'ou_fake_bob', '陈远航', 1),
+                 ('person', 'ou_fake_dup1', '王重名', 1),
+                 ('person', 'ou_fake_dup2', '王重名', 1)",
+                [],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+
+    // 1. Broadcast mentions (`@all`, `所有人`, raw `<at>`, bare `ou_`, unknown, duplicate) are hard-rejected.
+    for bad_mention in [
+        "all",
+        "@all",
+        "所有人",
+        "@全体成员",
+        "ou_fake_alice",
+        "<at id=all>",
+        "不存在的人",
+        "王重名",
+    ] {
+        let mut req = request(Identity::Owner, true, "正常正文");
+        req.meta.mentions = vec![bad_mention.into()];
+        assert!(
+            matches!(r.outbox.enqueue(req).await, Err(OutboxError::Invalid(_))),
+            "mention {bad_mention:?} must be rejected"
+        );
+    }
+    // `@all` in body text is also blocked, while an email whose domain starts with `all` is allowed.
+    let bad_body = request(Identity::Owner, true, "请 @all 立刻处理");
+    assert!(matches!(
+        r.outbox.enqueue(bad_body).await,
+        Err(OutboxError::Invalid(_))
+    ));
+    let synthetic_addr = format!("dev{}all-demo.local", '@');
+    let ok_email_text = request(
+        Identity::Owner,
+        true,
+        &format!("发件邮箱为 {synthetic_addr}，请核对"),
+    );
+    assert!(r.outbox.enqueue(ok_email_text).await.is_ok());
+
+    // 2. Valid card + controlled mention enqueues cleanly, passes preflight, and edits atomically.
+    let card_v1 = FeishuCardSpec {
+        header: "版本一标题".into(),
+        subtitle: Some("副标题一".into()),
+        tag: Some("草稿".into()),
+        tone: Some("blue".into()),
+        actions: vec![FeishuCardAction {
+            label: "看文档".into(),
+            primary: true,
+            url: Some("https://example.com/v1".into()),
+        }],
+        ..Default::default()
+    };
+    let mut req = request(Identity::Owner, true, "请 @林小羽 确认 v1");
+    req.meta.feishu_card = Some(Box::new(card_v1.clone()));
+    req.meta.mentions = vec!["林小羽".into()];
+    let rec = r.outbox.enqueue(req).await.unwrap();
+
+    let hooks = super::hooks::OutboxHooks::new(r.outbox.clone());
+    let run_cmd = |op_id: &str, cmd: Command| {
+        let store = r.outbox.store().clone();
+        let hooks = hooks.clone();
+        let op = op_id.to_owned();
+        async move {
+            store
+                .write(move |tx| {
+                    let ctx = WriteCtx {
+                        device: DeviceId("dev_owner".into()),
+                        client_op_id: ClientOpId(op),
+                        surface: "desktop".into(),
+                    };
+                    Ok::<_, StoreError>(hooks.write_in_tx(tx, &ctx, &cmd).unwrap())
+                })
+                .await
+                .unwrap()
+        }
+    };
+
+    let WriteResult::Preflight(pf) = run_cmd(
+        "op_pf_v1",
+        Command::OutboxPreflight {
+            outbox: OutboxId(rec.outbox_id.clone()),
+            draft_version: 1,
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected preflight");
+    };
+    assert!(pf.ok, "{pf:?}");
+    assert!(
+        pf.checks
+            .iter()
+            .any(|c| c.name == "mentions_resolved" && c.ok)
+    );
+
+    let hash_v1 = pf.content_hash.clone();
+
+    // Edit card title + body + mentions via `OutboxEdit` -> bumps v2, updates meta_json & content_hash.
+    let mut card_v2 = card_v1;
+    card_v2.header = "版本二标题".into();
+    card_v2.tone = Some("green".into());
+    let edit_res = run_cmd(
+        "op_edit_v2",
+        Command::OutboxEdit {
+            outbox: OutboxId(rec.outbox_id.clone()),
+            draft_version: 1,
+            text: "请 @陈远航 确认 v2".into(),
+            feishu_card: Some(Box::new(card_v2.clone())),
+            mentions: Some(vec!["陈远航".into()]),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(edit_res, WriteResult::Done));
+
+    let view_v2 = r
+        .outbox
+        .store()
+        .read({
+            let id = rec.outbox_id.clone();
+            move |c| Ok::<_, StoreError>(crate::api::views::outbox(c, &id)?.unwrap())
+        })
+        .await
+        .unwrap();
+    assert_eq!(view_v2.draft_version, 2);
+    assert_ne!(view_v2.content_hash, hash_v1);
+    assert_eq!(view_v2.meta.feishu_card.as_deref(), Some(&card_v2));
+    assert_eq!(view_v2.meta.mentions, vec!["陈远航".to_owned()]);
+
+    // Approve v2 and send through FakeTransport -> verify resolved_mentions carries ou_fake_bob!
+    let ap_v2 = view_v2.approval_id.clone().unwrap();
+    r.outbox
+        .decide(Click {
+            approval_id: ap_v2.0,
+            surface: Surface::Desktop,
+            actor_ref: "dev_owner".into(),
+            is_owner: true,
+            event_key: "ev_approve_v2".into(),
+            draft_version: 2,
+            decision: Decision::Approve { text: None },
+        })
+        .await
+        .unwrap();
+    let report = r.sender.pass().await.unwrap();
+    assert_eq!(report.sent, 1);
+    let sent = r.transport.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].body, "请 @陈远航 确认 v2");
+    assert_eq!(
+        sent[0].resolved_mentions,
+        vec![super::transport::ResolvedMention {
+            display: "陈远航".into(),
+            open_id: "ou_fake_bob".into(),
+        }]
+    );
 }

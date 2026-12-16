@@ -623,6 +623,41 @@ fn claim_in_tx(
             )?;
             continue;
         }
+        let meta: ut_protocol::api::views::OutboxMeta = serde_json::from_str(&row.meta)?;
+        let resolved_mentions = if !meta.mentions.is_empty()
+            && matches!(
+                channel,
+                ut_protocol::api::views::ChannelKind::FeishuChat
+                    | ut_protocol::api::views::ChannelKind::FeishuDm
+            ) {
+            match crate::outbox::resolve_mentions_in_tx(tx, &meta.mentions) {
+                Ok(list) => list,
+                Err(err) => {
+                    let reason = err.to_string();
+                    tx.execute(
+                        "UPDATE outbox SET status = 'failed', error_json = ?2, updated_at = ?3
+                         WHERE id = ?1 AND status IN ('approved', 'queued_unsent')",
+                        params![
+                            row.id,
+                            json!({"reason":"mentions_unresolved", "hint": reason}).to_string(),
+                            tx.now()
+                        ],
+                    )?;
+                    lane_event(
+                        tx,
+                        &row.lane,
+                        &format!("{}:v{}:mentions_unresolved", row.id, row.version),
+                        InputKind::Outbox,
+                        status_text(OutboxStatus::Failed, &row.display),
+                        json!({"outbox_id": row.id, "status":"failed", "reason":"mentions_unresolved"}),
+                        true,
+                    )?;
+                    continue;
+                }
+            }
+        } else {
+            Vec::new()
+        };
         // The guard is in the WHERE: a confirmed row only moves if its lock still matches its content.
         let n = tx.execute(
             "UPDATE outbox SET status = 'sending', error_json = ?3, updated_at = ?2
@@ -640,8 +675,9 @@ fn claim_in_tx(
                 identity,
                 channel,
                 target_ref: row.target_ref,
-                meta: serde_json::from_str(&row.meta)?,
+                meta,
                 body: row.body,
+                resolved_mentions,
                 idem_key: channel_idem_key(&row.idem, row.version),
             },
             origin_lane: row.lane,

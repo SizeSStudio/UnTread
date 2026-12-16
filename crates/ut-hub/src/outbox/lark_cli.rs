@@ -365,13 +365,17 @@ impl Transport for LarkCli {
                 ));
             }
             let args = Self::send_args(msg)?;
-            let content = msg
-                .meta
-                .feishu_card
-                .as_ref()
-                .map(crate::outbox::transport::feishu_card_payload)
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| msg.body.clone());
+            let content = match msg.meta.feishu_card.as_ref() {
+                Some(card) => crate::outbox::transport::feishu_card_payload(
+                    card,
+                    &msg.body,
+                    &msg.resolved_mentions,
+                )
+                .to_string(),
+                None => {
+                    crate::outbox::transport::feishu_text_body(&msg.body, &msg.resolved_mentions)
+                }
+            };
             match self.run(&args, Some(&content)).await {
                 Ok(out) => {
                     let v: Value = serde_json::from_str(&out).unwrap_or(Value::Null);

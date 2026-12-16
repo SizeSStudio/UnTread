@@ -782,6 +782,8 @@ mod tests {
                 outbox: OutboxId::from("ob_1"),
                 draft_version: 1,
                 text: "edited".to_owned(),
+                feishu_card: None,
+                mentions: None,
             },
             1_700_000_000_000,
         );

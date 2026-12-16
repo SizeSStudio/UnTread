@@ -240,15 +240,37 @@ impl DesktopAppState {
     pub fn set_outbox_draft(&mut self, id: OutboxId, text: String) {
         if let Some(buf) = self.outbox_drafts.get_mut(&id) {
             buf.text = text;
-        } else if let Some(server) = self.session.store.outbox.get(&id) {
-            self.outbox_drafts.insert(
-                id,
-                OutboxDraftBuffer {
-                    base_version: server.draft_version,
-                    base_text: server.text.clone(),
-                    text,
-                },
-            );
+        } else if let Some(server) = self.session.store.outbox.get(&id).cloned() {
+            let mut buf = OutboxDraftBuffer::from_outbox(&server);
+            buf.text = text;
+            self.outbox_drafts.insert(id, buf);
+        }
+    }
+
+    /// Updates the in-progress Feishu card draft in the local editor buffer (WYSIWYG live preview).
+    pub fn set_outbox_draft_card(&mut self, id: OutboxId, card: FeishuCardSpec) {
+        if let Some(buf) = self.outbox_drafts.get_mut(&id) {
+            buf.card = Some(card);
+        } else if let Some(server) = self.session.store.outbox.get(&id).cloned() {
+            let mut buf = OutboxDraftBuffer::from_outbox(&server);
+            buf.card = Some(card);
+            self.outbox_drafts.insert(id, buf);
+        }
+    }
+
+    /// Updates the in-progress controlled `@mention` display-name list in the local editor buffer.
+    pub fn set_outbox_draft_mentions(&mut self, id: OutboxId, mentions: Vec<String>) {
+        let cleaned: Vec<String> = mentions
+            .into_iter()
+            .map(|m| m.trim().trim_start_matches('@').trim().to_owned())
+            .filter(|m| !m.is_empty())
+            .collect();
+        if let Some(buf) = self.outbox_drafts.get_mut(&id) {
+            buf.mentions = cleaned;
+        } else if let Some(server) = self.session.store.outbox.get(&id).cloned() {
+            let mut buf = OutboxDraftBuffer::from_outbox(&server);
+            buf.mentions = cleaned;
+            self.outbox_drafts.insert(id, buf);
         }
     }
 
@@ -261,6 +283,55 @@ impl DesktopAppState {
             .unwrap_or_default()
     }
 
+    /// Returns the current edited (or server) `FeishuCardSpec` for live WYSIWYG preview & editing.
+    pub fn outbox_draft_card(&self, id: &OutboxId) -> Option<FeishuCardSpec> {
+        self.outbox_drafts
+            .get(id)
+            .map(|b| b.card.clone())
+            .unwrap_or_else(|| {
+                self.session
+                    .store
+                    .outbox
+                    .get(id)
+                    .and_then(|o| o.meta.feishu_card.as_deref().cloned())
+            })
+    }
+
+    /// Returns the current edited (or server) controlled `@mention` display-name list.
+    pub fn outbox_draft_mentions(&self, id: &OutboxId) -> Vec<String> {
+        self.outbox_drafts
+            .get(id)
+            .map(|b| b.mentions.clone())
+            .or_else(|| {
+                self.session
+                    .store
+                    .outbox
+                    .get(id)
+                    .map(|o| o.meta.mentions.clone())
+            })
+            .unwrap_or_default()
+    }
+
+    /// Computes a live preview hash of the current editor buffer (`text` + `card` + `mentions`).
+    /// When there are no unsaved edits, returns the authoritative server `content_hash`.
+    pub fn outbox_live_content_hash(&self, id: &OutboxId) -> Option<String> {
+        let ob = self.session.store.outbox.get(id)?;
+        if !self.outbox_has_unsaved_edits(id) {
+            return Some(ob.content_hash.clone());
+        }
+        let mut meta = ob.meta.clone();
+        meta.feishu_card = self.outbox_draft_card(id).map(Box::new);
+        meta.mentions = self.outbox_draft_mentions(id);
+        let body = self.outbox_draft_text(id);
+        Some(compute_outbox_hash(
+            ob.identity,
+            ob.channel,
+            &ob.target.display,
+            &meta,
+            &body,
+        ))
+    }
+
     /// Returns the exact `draft_version` that the outbox editor box is based on.
     pub fn outbox_rendered_version(&self, id: &OutboxId) -> Option<u32> {
         self.outbox_drafts
@@ -269,19 +340,19 @@ impl DesktopAppState {
             .or_else(|| self.session.store.outbox.get(id).map(|o| o.draft_version))
     }
 
-    /// True when the user edited text in the outbox editor box without saving yet (Case A).
+    /// True when the user edited text, card fields, or mentions without saving yet (Case A).
     pub fn outbox_has_unsaved_edits(&self, id: &OutboxId) -> bool {
         let Some(buf) = self.outbox_drafts.get(id) else {
             return false;
         };
-        let server_text = self
-            .session
-            .store
-            .outbox
-            .get(id)
-            .map(|o| o.text.as_str())
-            .unwrap_or(&buf.base_text);
-        buf.text != buf.base_text || buf.text != server_text
+        let server = self.session.store.outbox.get(id);
+        let server_text = server.map(|o| o.text.as_str()).unwrap_or(&buf.base_text);
+        let text_dirty = buf.text != buf.base_text || buf.text != server_text;
+        let card_dirty = buf.card != buf.base_card
+            || server.is_some_and(|o| buf.card.as_ref() != o.meta.feishu_card.as_deref());
+        let mentions_dirty = buf.mentions != buf.base_mentions
+            || server.is_some_and(|o| buf.mentions != o.meta.mentions);
+        text_dirty || card_dirty || mentions_dirty
     }
 
     /// True when an external `Durable` updated `id` to a newer version than what the editor shows (Case B).
@@ -352,14 +423,8 @@ impl DesktopAppState {
             return;
         };
         self.pending_save_syncs.remove(id);
-        self.outbox_drafts.insert(
-            id.clone(),
-            OutboxDraftBuffer {
-                base_version: server.draft_version,
-                base_text: server.text.clone(),
-                text: server.text.clone(),
-            },
-        );
+        self.outbox_drafts
+            .insert(id.clone(), OutboxDraftBuffer::from_outbox(&server));
         if let Some(aid) = &server.approval_id {
             if let Some(appr) = self.session.store.approvals.get(aid)
                 && appr.draft_version == server.draft_version
@@ -397,10 +462,27 @@ impl DesktopAppState {
             .write_queue
             .clear_failed_or_unknown_for_outbox(&outbox_id);
         let text = self.outbox_draft_text(&outbox_id);
+        let buf = self.outbox_drafts.get(&outbox_id);
+        let feishu_card = buf.and_then(|b| {
+            if b.card != b.base_card {
+                b.card.clone()
+            } else {
+                None
+            }
+        });
+        let mentions = buf.and_then(|b| {
+            if b.mentions != b.base_mentions {
+                Some(b.mentions.clone())
+            } else {
+                None
+            }
+        });
         match self.session.send_command(Command::OutboxEdit {
             outbox: outbox_id.clone(),
             draft_version: base_version,
             text: text.clone(),
+            feishu_card: feishu_card.clone().map(Box::new),
+            mentions: mentions.clone(),
         }) {
             Ok(op_id) => {
                 self.pending_actions.insert(
@@ -409,6 +491,8 @@ impl DesktopAppState {
                         outbox_id,
                         base_version,
                         submitted_text: text,
+                        submitted_card: feishu_card,
+                        submitted_mentions: mentions,
                     },
                 );
                 self.poll_events();
@@ -797,14 +881,8 @@ impl DesktopAppState {
             && ob.draft_version == appr.draft_version
         {
             self.pending_save_syncs.remove(&ob_id);
-            self.outbox_drafts.insert(
-                ob_id,
-                OutboxDraftBuffer {
-                    base_version: ob.draft_version,
-                    base_text: ob.text.clone(),
-                    text: ob.text.clone(),
-                },
-            );
+            self.outbox_drafts
+                .insert(ob_id, OutboxDraftBuffer::from_outbox(ob));
         }
         if self
             .conflict_notice

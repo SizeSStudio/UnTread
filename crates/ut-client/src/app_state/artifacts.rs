@@ -212,6 +212,8 @@ pub enum PreviewBody {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilePreview {
     pub path: String,
+    /// Optional `?query` / `#fragment` preserved for HTML preview links (Issue #483).
+    pub url_suffix: Option<String>,
     pub name: String,
     pub kind: FileKind,
     pub size: u64,
@@ -287,22 +289,56 @@ fn read_capped(path: &Path, limit: u64) -> Result<(String, bool), String> {
     Ok((String::from_utf8_lossy(&buf).into_owned(), truncated))
 }
 
+/// Extracts `?query` and/or `#fragment` from a `file://` URL or HTML path (e.g. `report.html#ch2`).
+pub(super) fn extract_url_suffix(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let from_file_url = trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file://"));
+    let body = if from_file_url { &trimmed[7..] } else { trimmed };
+    let q_idx = if from_file_url { body.find('?') } else { None };
+    let h_idx = body.find('#');
+    let start = match (q_idx, h_idx) {
+        (Some(q), Some(h)) => Some(q.min(h)),
+        (Some(q), None) => Some(q),
+        (None, Some(h)) => Some(h),
+        (None, None) => None,
+    }?;
+    let suffix = &body[start..];
+    (!suffix.is_empty()).then(|| suffix.to_owned())
+}
+
 /// Reads `raw` for the preview pane, within the limits above.
 pub fn read_preview(raw: &str) -> FilePreview {
-    let path = PathBuf::from(raw.trim());
+    let suffix = extract_url_suffix(raw);
+    let normalized = if raw
+        .trim()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+        || suffix.is_some()
+    {
+        normalize_file_target(raw).unwrap_or_else(|| raw.trim().to_owned())
+    } else {
+        raw.trim().to_owned()
+    };
+    let path = PathBuf::from(&normalized);
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| raw.to_owned());
+        .unwrap_or_else(|| normalized.clone());
     let kind = FileKind::of(&path);
     let mut preview = FilePreview {
-        path: raw.trim().to_owned(),
+        path: normalized.clone(),
+        url_suffix: (kind == FileKind::Html).then_some(suffix).flatten(),
         name,
         kind,
         size: 0,
         body: PreviewBody::Unsupported,
     };
-    let path = match safe_path(raw) {
+    let path = match safe_path(&normalized) {
         Ok(p) => p,
         Err(e) => {
             preview.body = PreviewBody::Error(e);
@@ -322,7 +358,7 @@ pub fn read_preview(raw: &str) -> FilePreview {
     };
     preview.size = meta.len();
     preview.body = match kind {
-        FileKind::Html if has_html_extension(&path) => match read_local_html_preview(raw) {
+        FileKind::Html if has_html_extension(&path) => match read_local_html_preview(&normalized) {
             Ok(html) => PreviewBody::Html(html),
             Err(e) => PreviewBody::Error(e),
         },
@@ -915,7 +951,14 @@ impl DesktopAppState {
                 self.open_files_inspector();
                 self.browse_root(abs);
             } else {
-                self.open_file_preview(abs);
+                let target = if has_html_extension(&resolved)
+                    && let Some(suffix) = extract_url_suffix(trimmed)
+                {
+                    format!("{abs}{suffix}")
+                } else {
+                    abs
+                };
+                self.open_file_preview(target);
             }
             return true;
         }

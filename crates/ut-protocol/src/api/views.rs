@@ -474,24 +474,53 @@ pub struct FeishuCardField {
     pub value: String,
 }
 
-/// 飞书结构化卡片的动作按钮描述。
+/// 飞书 Card 2.0 顶部/中段的多列指标卡条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FeishuCardMetric {
+    pub label: String,
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
+}
+
+/// 飞书 Card 2.0 分组 Markdown 内容块（可带小标题与语义底色）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FeishuCardSection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub markdown: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
+}
+
+/// 飞书结构化卡片的动作按钮描述（`url` 仅允许 `https://` / `http://`，发往飞书映射为 Card 2.0 `open_url`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct FeishuCardAction {
     pub label: String,
     #[serde(default)]
     pub primary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 /// 飞书结构化卡片元数据（仅飞书渠道使用，自动参与 `outbox_preimage_v2` 哈希锁）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct FeishuCardSpec {
     pub header: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tone: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metrics: Vec<FeishuCardMetric>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<FeishuCardField>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<FeishuCardSection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -512,7 +541,10 @@ pub struct OutboxMeta {
     pub reply_to: Option<String>,
     /// 飞书结构化卡片元数据（仅飞书渠道使用；`None` 时跳过序列化以保持既有哈希字节一致）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub feishu_card: Option<FeishuCardSpec>,
+    pub feishu_card: Option<Box<FeishuCardSpec>>,
+    /// 飞书受控真 `@人` 提醒名单（仅放人类显示名，禁止内部 ID 与 `@all`；实发时由 `ut-hub` 安全映射为 `<at id="ou_xxx">`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<String>,
 }
 
 /// 发件箱历史修订版本快照（`outbox_revisions` 表，支持活页回看与一键恢复）。

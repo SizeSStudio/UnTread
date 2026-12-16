@@ -268,20 +268,24 @@ async fn s12_s13_card_hash_locks_original_payload_and_uninstalled_channels_fail_
     }).await.unwrap();
     let card = FeishuCardSpec {
         header: "Review request".into(),
+        subtitle: None,
         tag: Some("fixture".into()),
         tone: Some("blue".into()),
+        metrics: vec![],
         fields: vec![FeishuCardField {
             label: "Status".into(),
             value: "ready".into(),
         }],
+        sections: vec![],
         note: Some("Approve only this exact draft".into()),
         actions: vec![FeishuCardAction {
             label: "Approve".into(),
             primary: true,
+            url: None,
         }],
     };
     let meta = OutboxMeta {
-        feishu_card: Some(card),
+        feishu_card: Some(Box::new(card)),
         ..Default::default()
     };
     let h1 = content_hash(
@@ -348,14 +352,10 @@ async fn s12_s13_card_hash_locks_original_payload_and_uninstalled_channels_fail_
     );
 
     let bad_meta = OutboxMeta {
-        feishu_card: Some(FeishuCardSpec {
+        feishu_card: Some(Box::new(FeishuCardSpec {
             header: "wrong channel".into(),
-            tag: None,
-            tone: None,
-            fields: vec![],
-            note: None,
-            actions: vec![],
-        }),
+            ..Default::default()
+        })),
         ..Default::default()
     };
     let err = outbox

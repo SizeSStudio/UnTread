@@ -1169,3 +1169,21 @@ WHEN NEW.status='done' AND NEW.kind='user' AND NEW.origin_kind='owner'
 BEGIN
   INSERT OR IGNORE INTO rule_inbox VALUES (NEW.id);
 END;
+
+-- @migration 15: allow editing outbox feishu_card and mentions via OutboxEdit while keeping target, identity, reply_to and confirm fixed (Issue #483)
+PRAGMA user_version = 15;
+DROP TRIGGER IF EXISTS outbox_body_u;
+CREATE TRIGGER outbox_body_u BEFORE UPDATE OF body, meta_json, content_hash ON outbox
+WHEN (NEW.body IS NOT OLD.body OR NEW.meta_json IS NOT OLD.meta_json OR NEW.content_hash IS NOT OLD.content_hash)
+ AND json_extract(NEW.meta_json, '$.reply_to') IS json_extract(OLD.meta_json, '$.reply_to')
+ AND (NEW.approved_hash IS NOT NULL OR NEW.status <> 'queued_unsent'
+      OR NEW.draft_version IS NOT OLD.draft_version + 1)
+BEGIN SELECT RAISE(ABORT, 'outbox: text changes only through an edit (new version, lock cleared)'); END;
+
+DROP TRIGGER IF EXISTS outbox_fixed_u;
+CREATE TRIGGER outbox_fixed_u BEFORE UPDATE ON outbox
+WHEN NEW.identity IS NOT OLD.identity OR NEW.channel IS NOT OLD.channel
+  OR NEW.target_ref IS NOT OLD.target_ref OR NEW.target_display IS NOT OLD.target_display
+  OR json_extract(NEW.meta_json, '$.reply_to') IS NOT json_extract(OLD.meta_json, '$.reply_to')
+  OR NEW.confirm_required < OLD.confirm_required
+BEGIN SELECT RAISE(ABORT, 'outbox: target, identity and confirmation are fixed once queued'); END;

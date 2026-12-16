@@ -402,20 +402,24 @@ mod tests {
 
         let card = FeishuCardSpec {
             header: "本周进度".into(),
+            subtitle: Some("香港 AA 交付线".into()),
             tag: Some("同步".into()),
             tone: Some("blue".into()),
+            metrics: vec![],
             fields: vec![FeishuCardField {
                 label: "状态".into(),
                 value: "正常".into(),
             }],
+            sections: vec![],
             note: Some("详情见周报".into()),
             actions: vec![FeishuCardAction {
                 label: "查看详情".into(),
                 primary: true,
+                url: Some("https://example.com/report".into()),
             }],
         };
         let with_card = OutboxMeta {
-            feishu_card: Some(card.clone()),
+            feishu_card: Some(Box::new(card.clone())),
             ..OutboxMeta::default()
         };
         let h_card = outbox_preimage_v2(
@@ -428,10 +432,25 @@ mod tests {
         );
         assert_ne!(base, h_card);
 
+        let with_mentions = OutboxMeta {
+            feishu_card: Some(Box::new(card.clone())),
+            mentions: vec!["张三".into()],
+            ..OutboxMeta::default()
+        };
+        let h_mentions = outbox_preimage_v2(
+            Identity::Owner,
+            ChannelKind::FeishuChat,
+            "t1",
+            "项目群",
+            &with_mentions,
+            "进度更新",
+        );
+        assert_ne!(h_card, h_mentions);
+
         let mut modified_card = card;
         modified_card.header = "下周计划".into();
         let with_other_header = OutboxMeta {
-            feishu_card: Some(modified_card),
+            feishu_card: Some(Box::new(modified_card)),
             ..OutboxMeta::default()
         };
         let h_other = outbox_preimage_v2(

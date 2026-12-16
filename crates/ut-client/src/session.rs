@@ -1583,6 +1583,8 @@ mod tests {
                 outbox: ob_id.clone(),
                 draft_version: 1,
                 text: "拆批测试新草稿".to_owned(),
+                feishu_card: None,
+                mentions: None,
             })
             .expect("send edit");
 

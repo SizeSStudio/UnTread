@@ -1645,6 +1645,8 @@
                 outbox_id: ob_id.clone(),
                 base_version: 1,
                 submitted_text: "old".to_owned(),
+                submitted_card: None,
+                submitted_mentions: None,
             },
         );
         app.handle_write_outcome(WriteOutcome::Failed {
@@ -1653,6 +1655,8 @@
                 outbox: ob_id.clone(),
                 draft_version: 1,
                 text: "old".to_owned(),
+                feishu_card: None,
+                mentions: None,
             },
             error: Box::new(ut_protocol::api::ApiError {
                 code: ErrorCode::Conflict,
@@ -1822,6 +1826,8 @@
                 outbox_id: ob_id.clone(),
                 base_version: 1,
                 submitted_text: "edit".to_owned(),
+                submitted_card: None,
+                submitted_mentions: None,
             },
         );
         app.handle_write_outcome(WriteOutcome::Failed {
@@ -1830,6 +1836,8 @@
                 outbox: ob_id.clone(),
                 draft_version: 1,
                 text: "edit".to_owned(),
+                feishu_card: None,
+                mentions: None,
             },
             error: Box::new(ut_protocol::api::ApiError {
                 code: ErrorCode::Conflict,
@@ -2241,6 +2249,7 @@
             Some(InspectorState::ThreadArtifact(
                 ThreadArtifactTab::HtmlPreview {
                     path: valid_str,
+                    url_suffix: None,
                     html: Some(body.to_owned()),
                     error: None,
                 }
@@ -2315,10 +2324,30 @@
             )) if e.contains("目录")
         ));
 
-        // 6. Reject file exceeding 2 MiB limit.
+        // 6a. Legitimate >2 MiB HTML (e.g. 3 MiB single-file report with embedded images) MUST open!
+        let large_ok = dir.path().join("report_3mb.html");
+        let mut ok_bytes = b"<!doctype html><html><body>".to_vec();
+        ok_bytes.resize(3 * 1024 * 1024, b'x');
+        ok_bytes.extend_from_slice(b"</body></html>");
+        std::fs::write(&large_ok, &ok_bytes).expect("write 3mb");
+        app.open_html_artifact_inspector(large_ok.to_string_lossy().into_owned());
+        assert!(matches!(
+            &app.inspector,
+            Some(InspectorState::ThreadArtifact(
+                ThreadArtifactTab::HtmlPreview {
+                    html: Some(_),
+                    error: None,
+                    ..
+                }
+            ))
+        ));
+
+        // 6b. Reject file exceeding 64 MiB hard ceiling (sparse file -> instant & zero bloat).
         let big_html = dir.path().join("huge.html");
-        let big_bytes = vec![b'a'; (MAX_HTML_PREVIEW_BYTES as usize) + 1];
-        std::fs::write(&big_html, &big_bytes).expect("write huge");
+        {
+            let f = std::fs::File::create(&big_html).expect("create huge");
+            f.set_len(MAX_HTML_PREVIEW_BYTES + 1).expect("set_len");
+        }
         app.open_html_artifact_inspector(big_html.to_string_lossy().into_owned());
         assert!(matches!(
             &app.inspector,
@@ -2328,8 +2357,33 @@
                     error: Some(e),
                     ..
                 }
-            )) if e.contains("2 MiB")
+            )) if e.contains("64 MiB")
         ));
+
+        // 6c. Chinese filename + `file://` URL + `#hash` anchor preserved in both inspector & file preview!
+        let cn_html = dir.path().join("香港AA交付总览.html");
+        std::fs::write(&cn_html, "<!doctype html><h2 id='sec2'>第二章</h2>").expect("write cn");
+        let cn_url = format!("file://{}#sec2", cn_html.display());
+        app.open_html_artifact_inspector(cn_url.clone());
+        assert!(matches!(
+            &app.inspector,
+            Some(InspectorState::ThreadArtifact(
+                ThreadArtifactTab::HtmlPreview {
+                    url_suffix: Some(s),
+                    html: Some(_),
+                    error: None,
+                    ..
+                }
+            )) if s == "#sec2"
+        ));
+        app.open_file_preview(cn_url);
+        assert_eq!(
+            app.artifact_browser
+                .preview
+                .as_ref()
+                .and_then(|p| p.url_suffix.as_deref()),
+            Some("#sec2")
+        );
 
         // 7. Reject invalid UTF-8 .html file.
         let bad_utf8 = dir.path().join("binary.html");
@@ -2948,14 +3002,10 @@
             let ob_id = OutboxId::from("ob_harbor_vendor_2"); // Email
             {
                 let ob = app.session.store.outbox.get_mut(&ob_id).unwrap();
-                ob.meta.feishu_card = Some(FeishuCardSpec {
+                ob.meta.feishu_card = Some(Box::new(FeishuCardSpec {
                     header: "不应发到邮件的卡片".to_owned(),
-                    tag: None,
-                    tone: None,
-                    fields: Vec::new(),
-                    note: None,
-                    actions: Vec::new(),
-                });
+                    ..Default::default()
+                }));
                 ob.content_hash = compute_outbox_hash(
                     ob.identity,
                     ob.channel,

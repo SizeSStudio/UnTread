@@ -2350,7 +2350,7 @@
           "type": "object"
         },
         {
-          "description": "改稿：同一行原地升版（`draft_version` 加一、写 `outbox_revisions`、重算哈希、清预检）；\n已批的回到 `queued_unsent`，绑定的审批卡原地升版、要重新批，旧版本上的点击不生效。",
+          "description": "改稿：同一行原地升版（`draft_version` 加一、写 `outbox_revisions`、重算哈希、清预检）；\n已批的回到 `queued_unsent`，绑定的审批卡原地升版、要重新批，旧版本上的点击不生效。\n可选同步更新飞书卡片结构（`feishu_card`）与受控真 `@人` 名单（`mentions`）；省略则保持原值。",
           "properties": {
             "cmd": {
               "const": "outbox_edit",
@@ -2360,6 +2360,25 @@
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
+            },
+            "feishu_card": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/FeishuCardSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "mentions": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
             },
             "outbox": {
               "$ref": "#/$defs/OutboxId"
@@ -5140,7 +5159,7 @@
       "type": "object"
     },
     "FeishuCardAction": {
-      "description": "飞书结构化卡片的动作按钮描述。",
+      "description": "飞书结构化卡片的动作按钮描述（`url` 仅允许 `https://` / `http://`，发往飞书映射为 Card 2.0 `open_url`）。",
       "properties": {
         "label": {
           "type": "string"
@@ -5148,6 +5167,12 @@
         "primary": {
           "default": false,
           "type": "boolean"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -5171,6 +5196,58 @@
       ],
       "type": "object"
     },
+    "FeishuCardMetric": {
+      "description": "飞书 Card 2.0 顶部/中段的多列指标卡条目。",
+      "properties": {
+        "hint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "tone": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "value"
+      ],
+      "type": "object"
+    },
+    "FeishuCardSection": {
+      "description": "飞书 Card 2.0 分组 Markdown 内容块（可带小标题与语义底色）。",
+      "properties": {
+        "markdown": {
+          "type": "string"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tone": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "markdown"
+      ],
+      "type": "object"
+    },
     "FeishuCardSpec": {
       "description": "飞书结构化卡片元数据（仅飞书渠道使用，自动参与 `outbox_preimage_v2` 哈希锁）。",
       "properties": {
@@ -5189,7 +5266,25 @@
         "header": {
           "type": "string"
         },
+        "metrics": {
+          "items": {
+            "$ref": "#/$defs/FeishuCardMetric"
+          },
+          "type": "array"
+        },
         "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sections": {
+          "items": {
+            "$ref": "#/$defs/FeishuCardSection"
+          },
+          "type": "array"
+        },
+        "subtitle": {
           "type": [
             "string",
             "null"
@@ -8085,6 +8180,13 @@
             }
           ],
           "description": "飞书结构化卡片元数据（仅飞书渠道使用；`None` 时跳过序列化以保持既有哈希字节一致）。"
+        },
+        "mentions": {
+          "description": "飞书受控真 `@人` 提醒名单（仅放人类显示名，禁止内部 ID 与 `@all`；实发时由 `ut-hub` 安全映射为 `<at id=\"ou_xxx\">`）。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "reply_to": {
           "description": "回复哪条（群消息、邮件、评论）；内部定位，不显示给人。",

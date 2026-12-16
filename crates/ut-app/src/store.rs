@@ -1764,6 +1764,18 @@ impl AppStore {
         self.mutate(|app| app.set_outbox_draft(id, text));
     }
 
+    pub(crate) fn set_outbox_draft_card(
+        self,
+        id: OutboxId,
+        card: ut_protocol::api::views::FeishuCardSpec,
+    ) {
+        self.mutate(|app| app.set_outbox_draft_card(id, card));
+    }
+
+    pub(crate) fn set_outbox_draft_mentions(self, id: OutboxId, mentions: Vec<String>) {
+        self.mutate(|app| app.set_outbox_draft_mentions(id, mentions));
+    }
+
     pub(crate) fn save_outbox_edit(self, id: OutboxId) {
         self.mutate(|app| app.save_outbox_edit(id));
     }
