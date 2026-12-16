@@ -22,6 +22,7 @@ pub mod cards;
 pub mod git_comment;
 pub mod hooks;
 pub mod lark_cli;
+pub mod mentions;
 pub mod port;
 pub mod sender;
 pub mod transport;
@@ -842,11 +843,6 @@ fn check_text(what: &str, text: &str) -> Result<(), OutboxError> {
             "{what} contains an <at> tag; the card would show the tag while Feishu notifies people (even everyone)"
         )));
     }
-    if contains_broadcast_mention(text) {
-        return Err(OutboxError::Invalid(format!(
-            "{what} contains @all / @所有人 broadcast mention, which is hard-blocked"
-        )));
-    }
     Ok(())
 }
 
@@ -862,46 +858,32 @@ pub(crate) fn contains_at_tag(text: &str) -> bool {
     })
 }
 
-/// Hard-blocks `@all` / `@everyone` / `@here` / `@channel` / `@所有人` / `@全体成员` broadcast pings
-/// while avoiding false positives inside email addresses whose domain starts with `all`.
-pub(crate) fn contains_broadcast_mention(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    for (idx, _) in lower.match_indices('@') {
-        let prev_is_email_local = lower[..idx]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '+' | '-'));
-        if prev_is_email_local {
-            continue;
+/// Whether `meta` or `body` contains an `@all` / `@所有人` / `@全体成员` mention (outside emails and
+/// code blocks). Used to enforce owner approval (`confirm_required = true`) on group broadcasts.
+pub(crate) fn requests_at_all_mention(meta: &OutboxMeta, body: &str) -> bool {
+    if meta.mentions.iter().any(|m| mentions::is_at_all_name(m)) {
+        return true;
+    }
+    if mentions::contains_at_all_mention(body) {
+        return true;
+    }
+    if let Some(card) = &meta.feishu_card {
+        if card
+            .fields
+            .iter()
+            .any(|f| mentions::contains_at_all_mention(&f.value))
+        {
+            return true;
         }
-        let rest = &lower[idx + 1..];
-        for kw in ["all", "everyone", "here", "channel"] {
-            if let Some(after) = rest.strip_prefix(kw) {
-                let boundary = after
-                    .chars()
-                    .next()
-                    .is_none_or(|c| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '-'));
-                if boundary {
-                    return true;
-                }
-            }
-        }
-        for zh in ["所有人", "全体成员"] {
-            if rest.starts_with(zh) {
-                return true;
-            }
+        if card
+            .sections
+            .iter()
+            .any(|s| mentions::contains_at_all_mention(&s.markdown))
+        {
+            return true;
         }
     }
     false
-}
-
-/// Whether a `meta.mentions` entry tries to broadcast-mention everyone.
-pub(crate) fn is_forbidden_broadcast_mention(raw: &str) -> bool {
-    let norm = raw.trim().trim_start_matches('@').trim().to_ascii_lowercase();
-    matches!(
-        norm.as_str(),
-        "all" | "everyone" | "here" | "channel" | "所有人" | "全体成员" | "全体"
-    )
 }
 
 fn validate_action_url(url: &str) -> Result<(), OutboxError> {
@@ -928,48 +910,69 @@ fn validate_action_url(url: &str) -> Result<(), OutboxError> {
     Ok(())
 }
 
-/// Resolves every display name in `meta.mentions` to a verified Feishu `open_id` (`ou_...`) from the
-/// hub's own `names` / `project_bindings` tables. Refuses unknown, ambiguous, or `@all` mentions.
+/// Resolves every explicit display name in `meta.mentions` to a verified Feishu target (`ou_...`,
+/// or `all` in a group chat), preferring current target chat members before global contacts.
 pub(crate) fn resolve_mentions_in_tx(
     conn: &rusqlite::Connection,
-    mentions: &[String],
+    channel: ChannelKind,
+    target_ref: &str,
+    mentions_list: &[String],
 ) -> Result<Vec<transport::ResolvedMention>, OutboxError> {
+    let catalog = mentions::collect_mention_catalog_in_tx(conn, channel, target_ref)?;
     let mut seen = BTreeSet::new();
     let mut resolved = Vec::new();
-    for raw in mentions {
+    for raw in mentions_list {
         let name = raw.trim().trim_start_matches('@').trim();
         if name.is_empty() {
             return Err(OutboxError::Invalid("mentions contains an empty name".into()));
         }
-        if is_forbidden_broadcast_mention(name) {
-            return Err(OutboxError::Invalid(format!(
-                "mentions「{raw}」为全体提醒（@all/所有人），已硬拦截"
-            )));
-        }
         check_text("mentions", name)?;
         check_single_line("mentions", name)?;
-        if !seen.insert(name.to_owned()) {
-            continue;
-        }
-        let refs = refs_named(conn, "person", name)?;
-        match refs.as_slice() {
-            [open_id] => {
-                if !open_id.starts_with("ou_") || open_id.eq_ignore_ascii_case("all") {
-                    return Err(OutboxError::Invalid(format!(
-                        "@提醒成员「{name}」绑定的标识非飞书用户 open_id，已拒绝"
-                    )));
-                }
+        if mentions::is_at_all_name(name) {
+            if channel != ChannelKind::FeishuChat {
+                return Err(OutboxError::Invalid(
+                    "mentions 中的 @all 仅允许用于飞书群聊".into(),
+                ));
+            }
+            if seen.insert("all".to_owned()) {
                 resolved.push(transport::ResolvedMention {
-                    display: name.to_owned(),
-                    open_id: open_id.clone(),
+                    display: "all".to_owned(),
+                    open_id: "all".to_owned(),
                 });
             }
-            [] => {
-                return Err(OutboxError::Invalid(format!(
-                    "无法解析 @提醒成员「{name}」：请确认该成员已在飞书通讯录或历史群聊中出现"
-                )));
+            continue;
+        }
+        if !seen.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
+        match mentions::resolve_explicit_mention_in_catalog(name, &catalog) {
+            mentions::ExplicitMentionLookup::Found(m) => resolved.push(m),
+            mentions::ExplicitMentionLookup::NotFound => {
+                // Fallback to exact `refs_named` check so any non-`ou_` binding gets a clear error.
+                let refs = refs_named(conn, "person", name)?;
+                match refs.as_slice() {
+                    [id] if !mentions::is_valid_user_open_id(id) => {
+                        return Err(OutboxError::Invalid(format!(
+                            "@提醒成员「{name}」绑定的标识非飞书用户 open_id，已拒绝"
+                        )));
+                    }
+                    [id] => resolved.push(transport::ResolvedMention {
+                        display: name.to_owned(),
+                        open_id: id.clone(),
+                    }),
+                    [] => {
+                        return Err(OutboxError::Invalid(format!(
+                            "无法解析 @提醒成员「{name}」：请确认该成员已在飞书通讯录或历史群聊中出现"
+                        )));
+                    }
+                    _ => {
+                        return Err(OutboxError::Invalid(format!(
+                            "@提醒成员「{name}」匹配到多位同名联系人，已拒绝猜测"
+                        )));
+                    }
+                }
             }
-            _ => {
+            mentions::ExplicitMentionLookup::Ambiguous => {
                 return Err(OutboxError::Invalid(format!(
                     "@提醒成员「{name}」匹配到多位同名联系人，已拒绝猜测"
                 )));
@@ -1053,10 +1056,10 @@ fn validate_content(
             if trimmed.is_empty() {
                 return Err(OutboxError::Invalid("mentions contains an empty name".into()));
             }
-            if is_forbidden_broadcast_mention(trimmed) {
-                return Err(OutboxError::Invalid(format!(
-                    "mentions「{mention}」为全体提醒（@all/所有人），已硬拦截"
-                )));
+            if mentions::is_at_all_name(trimmed) && channel != ChannelKind::FeishuChat {
+                return Err(OutboxError::Invalid(
+                    "mentions 中的 @all 仅允许用于飞书群聊".into(),
+                ));
             }
             check_text("mentions", trimmed)?;
             check_single_line("mentions", trimmed)?;
@@ -1292,7 +1295,7 @@ pub(crate) fn edit_with_meta_in_tx(
     }
     validate_content(row.channel, &next_meta, body)?;
     if !next_meta.mentions.is_empty() {
-        resolve_mentions_in_tx(tx, &next_meta.mentions)?;
+        resolve_mentions_in_tx(tx, row.channel, &row.target_ref, &next_meta.mentions)?;
     }
     let reply = reply_context(tx, row.channel, &row.target_ref, &next_meta)?;
     let v = row.draft_version + 1;
@@ -1575,7 +1578,7 @@ pub(crate) fn enqueue_in_tx(
     let target_display =
         resolve_target_display(tx, req.project_id.as_deref(), req.channel, target_ref)?;
     if !req.meta.mentions.is_empty() {
-        resolve_mentions_in_tx(tx, &req.meta.mentions)?;
+        resolve_mentions_in_tx(tx, req.channel, target_ref, &req.meta.mentions)?;
     }
     let reply = reply_context(tx, req.channel, target_ref, &req.meta)?;
     let id = ids::new_id("ob");
@@ -1586,7 +1589,12 @@ pub(crate) fn enqueue_in_tx(
             ChannelKind::GithubComment | ChannelKind::GitlabComment
         )
         && !git_comment::has_bot_credentials(req.channel);
-    let confirm = req.identity == Identity::Owner || req.confirm || git_missing_bot_creds;
+    let broadcast_at_all =
+        req.channel == ChannelKind::FeishuChat && requests_at_all_mention(&req.meta, &req.body);
+    let confirm = req.identity == Identity::Owner
+        || req.confirm
+        || git_missing_bot_creds
+        || broadcast_at_all;
     let meta_json = serde_json::to_string(&req.meta)?;
     let hash = content_hash(
         req.identity,
@@ -2309,7 +2317,7 @@ pub(crate) fn preflight_in_tx(
     if !row.meta.mentions.is_empty() {
         let mention_res = if matches!(row.channel, ChannelKind::FeishuChat | ChannelKind::FeishuDm)
         {
-            resolve_mentions_in_tx(tx, &row.meta.mentions)
+            resolve_mentions_in_tx(tx, row.channel, &row.target_ref, &row.meta.mentions)
         } else {
             Err(OutboxError::Invalid(
                 "mentions 仅允许用于飞书群聊或飞书私聊渠道".into(),

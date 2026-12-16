@@ -8,8 +8,13 @@ use serde_json::{Value, json};
 use ut_protocol::api::views::{ChannelKind, FeishuCardSpec, Identity, OutboxMeta};
 
 use crate::feishu::openapi::{ApiCallError, BoxFut, OpenApi};
+use crate::outbox::mentions::{
+    MentionCatalog, MentionRenderMode, is_valid_mention_target, render_feishu_text,
+    replace_mentions_inline,
+};
 
-/// A verified Feishu mention resolved on the hub from `OutboxMeta.mentions` (human display name → `ou_...`).
+/// A verified Feishu mention resolved on the hub from `OutboxMeta.mentions`
+/// (human display name → `ou_...`, or `"all"` in group chats).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedMention {
     pub display: String,
@@ -25,8 +30,11 @@ pub struct OutboundMessage {
     pub target_ref: String,
     pub meta: OutboxMeta,
     pub body: String,
-    /// Verified Feishu `@mention` bindings resolved inside `ut-hub` at claim time (never `@all`).
+    /// Verified Feishu `@mention` bindings resolved inside `ut-hub` at claim time.
     pub resolved_mentions: Vec<ResolvedMention>,
+    /// Two-tier candidate catalog (target chat members first, then known contacts) used by the
+    /// Feishu outbound renderer to resolve inline `@DisplayName` mentions automatically.
+    pub mention_catalog: MentionCatalog,
     /// Channel-side idempotency key (≤ 50 chars, [`super::channel_idem_key`]), the same on every retry.
     pub idem_key: String,
 }
@@ -293,80 +301,42 @@ fn safe_open_url(raw: Option<&str>) -> Option<&str> {
     (lower.starts_with("https://") || lower.starts_with("http://")).then_some(url)
 }
 
-fn is_valid_mention_open_id(open_id: &str) -> bool {
-    let id = open_id.trim();
-    !id.is_empty()
-        && !id.eq_ignore_ascii_case("all")
-        && id.starts_with("ou_")
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-/// Replaces inline `@DisplayName` tokens with Feishu `<at ...>` tags in longest-name-first order.
-/// Marks each matched index in `placed` so callers know which mentions still need a leading mention.
-fn replace_inline_mentions(
-    text: &str,
-    mentions: &[ResolvedMention],
-    placed: &mut [bool],
-    card_markdown: bool,
-) -> String {
-    if mentions.is_empty() || text.is_empty() {
-        return text.to_owned();
-    }
-    let mut order: Vec<usize> = (0..mentions.len()).collect();
-    order.sort_by(|&a, &b| {
-        mentions[b]
-            .display
-            .len()
-            .cmp(&mentions[a].display.len())
-            .then_with(|| a.cmp(&b))
-    });
-    let mut out = text.to_owned();
-    for idx in order {
-        let m = &mentions[idx];
-        let name = m.display.trim();
-        if name.is_empty() || !is_valid_mention_open_id(&m.open_id) {
-            continue;
-        }
-        let needle = format!("@{name}");
-        if out.contains(&needle) {
-            let tag = if card_markdown {
-                format!(r#"<at id="{}"></at>"#, m.open_id)
-            } else {
-                format!(r#"<at user_id="{}">{name}</at>"#, m.open_id)
-            };
-            out = out.replace(&needle, &tag);
-            placed[idx] = true;
-        }
-    }
-    out
-}
-
-/// Renders a Feishu plain-text body with controlled `<at user_id="ou_xxx">Name</at>` tags.
+/// Renders a Feishu plain-text body with controlled + automatic inline `<at user_id="...">` tags.
+#[cfg(test)]
 pub(crate) fn feishu_text_body(body: &str, mentions: &[ResolvedMention]) -> String {
-    if mentions.is_empty() {
-        return body.to_owned();
-    }
-    let mut placed = vec![false; mentions.len()];
-    let rendered = replace_inline_mentions(body, mentions, &mut placed, false);
-    let unplaced: Vec<String> = mentions
-        .iter()
-        .enumerate()
-        .filter(|(i, m)| !placed[*i] && is_valid_mention_open_id(&m.open_id))
-        .map(|(_, m)| format!(r#"<at user_id="{}">{}</at>"#, m.open_id, m.display.trim()))
-        .collect();
-    if unplaced.is_empty() {
-        rendered
-    } else {
-        format!("{} {rendered}", unplaced.join(" "))
-    }
+    feishu_text_body_with_catalog(body, mentions, &MentionCatalog::default(), true)
+}
+
+/// Renders a Feishu plain-text body with both explicit `mentions` and automatic inline `@DisplayName`
+/// / `@all` resolution backed by `catalog`.
+pub(crate) fn feishu_text_body_with_catalog(
+    body: &str,
+    mentions: &[ResolvedMention],
+    catalog: &MentionCatalog,
+    allow_at_all: bool,
+) -> String {
+    render_feishu_text(body, mentions, catalog, allow_at_all)
 }
 
 /// Builds a Feishu Card JSON 2.0 payload (`schema: "2.0"`) from the single structured source of truth
 /// (`card` + `body` + hub-resolved `mentions`), matching the desktop WYSIWYG preview 1:1.
+#[cfg(test)]
 pub(crate) fn feishu_card_payload(
     card: &FeishuCardSpec,
     body: &str,
     mentions: &[ResolvedMention],
+) -> Value {
+    feishu_card_payload_with_catalog(card, body, mentions, &MentionCatalog::default(), true)
+}
+
+/// Builds a Feishu Card JSON 2.0 payload (`schema: "2.0"`) with automatic inline `@DisplayName` /
+/// `@all` resolution backed by `catalog`.
+pub(crate) fn feishu_card_payload_with_catalog(
+    card: &FeishuCardSpec,
+    body: &str,
+    mentions: &[ResolvedMention],
+    catalog: &MentionCatalog,
+    allow_at_all: bool,
 ) -> Value {
     let template = normalize_header_template(card.tone.as_deref());
     let mut placed = vec![false; mentions.len()];
@@ -421,7 +391,14 @@ pub(crate) fn feishu_card_payload(
             let columns: Vec<Value> = chunk
                 .iter()
                 .map(|field| {
-                    let val = replace_inline_mentions(&field.value, mentions, &mut placed, true);
+                    let val = replace_mentions_inline(
+                        &field.value,
+                        mentions,
+                        &mut placed,
+                        catalog,
+                        MentionRenderMode::CardMarkdown,
+                        allow_at_all,
+                    );
                     let content = format!("**{}**\n{}", field.label.trim(), val);
                     json!({
                         "tag": "column",
@@ -447,7 +424,14 @@ pub(crate) fn feishu_card_payload(
     // 3. Main Markdown body (never dropped!).
     let body_trimmed = body.trim();
     let body_idx = if !body_trimmed.is_empty() {
-        let rendered_body = replace_inline_mentions(body_trimmed, mentions, &mut placed, true);
+        let rendered_body = replace_mentions_inline(
+            body_trimmed,
+            mentions,
+            &mut placed,
+            catalog,
+            MentionRenderMode::CardMarkdown,
+            allow_at_all,
+        );
         let idx = elements.len();
         elements.push(json!({
             "tag": "markdown",
@@ -460,8 +444,14 @@ pub(crate) fn feishu_card_payload(
 
     // 4. Grouped Markdown sections (optional title + optional tinted callout background).
     for section in &card.sections {
-        let rendered_md =
-            replace_inline_mentions(section.markdown.trim(), mentions, &mut placed, true);
+        let rendered_md = replace_mentions_inline(
+            section.markdown.trim(),
+            mentions,
+            &mut placed,
+            catalog,
+            MentionRenderMode::CardMarkdown,
+            allow_at_all,
+        );
         let content = match section.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(title) if !rendered_md.is_empty() => format!("**{title}**\n{rendered_md}"),
             Some(title) => format!("**{title}**"),
@@ -502,8 +492,14 @@ pub(crate) fn feishu_card_payload(
     let unplaced: Vec<String> = mentions
         .iter()
         .enumerate()
-        .filter(|(i, m)| !placed[*i] && is_valid_mention_open_id(&m.open_id))
-        .map(|(_, m)| format!(r#"<at id="{}"></at>"#, m.open_id))
+        .filter(|(i, m)| !placed[*i] && is_valid_mention_target(&m.open_id, allow_at_all))
+        .map(|(_, m)| {
+            if m.open_id.eq_ignore_ascii_case("all") {
+                r#"<at id="all"></at>"#.to_owned()
+            } else {
+                format!(r#"<at id="{}"></at>"#, m.open_id)
+            }
+        })
         .collect();
     if !unplaced.is_empty() {
         let mention_el = json!({
@@ -595,20 +591,39 @@ pub(crate) fn feishu_card_payload(
 }
 
 fn feishu_content(
+    channel: ChannelKind,
     meta: &OutboxMeta,
     body: &str,
     mentions: &[ResolvedMention],
+    catalog: &MentionCatalog,
 ) -> Result<(String, &'static str), SendError> {
+    let allow_at_all = channel == ChannelKind::FeishuChat;
     match &meta.feishu_card {
-        Some(card) => Ok((feishu_card_payload(card, body, mentions).to_string(), "interactive")),
-        None => Ok((json!({ "text": feishu_text_body(body, mentions) }).to_string(), "text")),
+        Some(card) => Ok((
+            feishu_card_payload_with_catalog(card, body, mentions, catalog, allow_at_all)
+                .to_string(),
+            "interactive",
+        )),
+        None => Ok((
+            json!({
+                "text": feishu_text_body_with_catalog(body, mentions, catalog, allow_at_all)
+            })
+            .to_string(),
+            "text",
+        )),
     }
 }
 
 impl Transport for BotTransport {
     fn send<'a>(&'a self, msg: &'a OutboundMessage) -> BoxFut<'a, Result<String, SendError>> {
         Box::pin(async move {
-            let (content, msg_type) = feishu_content(&msg.meta, &msg.body, &msg.resolved_mentions)?;
+            let (content, msg_type) = feishu_content(
+                msg.channel,
+                &msg.meta,
+                &msg.body,
+                &msg.resolved_mentions,
+                &msg.mention_catalog,
+            )?;
             // With `reply_to` the target is the replied message's chat; the outbox checked at enqueue that
             // it is `target_ref` (and locked it into the hash), so the card names where the reply lands.
             let (path, query, body) = match (&msg.meta.reply_to, msg.channel) {

@@ -196,6 +196,35 @@ impl LarkCli {
         Ok(items)
     }
 
+    /// Lists human members of a Feishu chat as the owner (`lark-cli im +chat-members-list`).
+    pub async fn chat_members_as_user(
+        &self,
+        chat_id: &str,
+    ) -> Result<Vec<crate::outbox::mentions::MentionCandidate>, LarkCliError> {
+        let out = self
+            .run(
+                &[
+                    "im",
+                    "+chat-members-list",
+                    "--as",
+                    "user",
+                    "--chat-id",
+                    chat_id,
+                    "--member-types",
+                    "user",
+                    "--page-all",
+                    "--json",
+                ],
+                None,
+            )
+            .await?;
+        let v: Value = serde_json::from_str(&out).map_err(|e| LarkCliError::Failed {
+            code: Some(0),
+            output: format!("unreadable chat-members output: {e}"),
+        })?;
+        Ok(crate::outbox::mentions::parse_feishu_chat_members_json(&v))
+    }
+
     fn send_args(msg: &OutboundMessage) -> Result<Vec<&str>, SendError> {
         let mut args = match (&msg.meta.reply_to, msg.channel) {
             (Some(reply_to), ChannelKind::FeishuChat | ChannelKind::FeishuDm) => {
@@ -213,25 +242,13 @@ impl LarkCli {
                 )));
             }
         };
-        args.extend([
-            "--as",
-            "user",
-            if msg.meta.feishu_card.is_some() {
-                "--content"
-            } else {
-                "--text"
-            },
-            "-",
-            "--idempotency-key",
-            msg.idem_key.as_str(),
-            "--json",
-        ]);
+        args.extend(["--as", "user"]);
         if msg.meta.feishu_card.is_some() {
-            args.splice(
-                args.len() - 2..args.len() - 2,
-                ["--msg-type", "interactive"],
-            );
+            args.extend(["--msg-type", "interactive", "--content", "-"]);
+        } else {
+            args.extend(["--text", "-"]);
         }
+        args.extend(["--idempotency-key", msg.idem_key.as_str(), "--json"]);
         Ok(args)
     }
 }
@@ -365,16 +382,22 @@ impl Transport for LarkCli {
                 ));
             }
             let args = Self::send_args(msg)?;
+            let allow_at_all = msg.channel == ChannelKind::FeishuChat;
             let content = match msg.meta.feishu_card.as_ref() {
-                Some(card) => crate::outbox::transport::feishu_card_payload(
+                Some(card) => crate::outbox::transport::feishu_card_payload_with_catalog(
                     card,
                     &msg.body,
                     &msg.resolved_mentions,
+                    &msg.mention_catalog,
+                    allow_at_all,
                 )
                 .to_string(),
-                None => {
-                    crate::outbox::transport::feishu_text_body(&msg.body, &msg.resolved_mentions)
-                }
+                None => crate::outbox::transport::feishu_text_body_with_catalog(
+                    &msg.body,
+                    &msg.resolved_mentions,
+                    &msg.mention_catalog,
+                    allow_at_all,
+                ),
             };
             match self.run(&args, Some(&content)).await {
                 Ok(out) => {
@@ -491,6 +514,95 @@ mod tests {
         assert_eq!(
             classify_failure(Some(127), "sh: lark-cli: not found"),
             Some(AuthProblem::CliMissing)
+        );
+    }
+
+    #[test]
+    fn send_args_keeps_idempotency_key_and_interactive_flags_well_formed() {
+        use ut_protocol::api::views::{FeishuCardSpec, OutboxMeta};
+
+        let base = |channel: ChannelKind, reply_to: Option<&str>, card: bool| OutboundMessage {
+            outbox_id: "ob_test_1".into(),
+            identity: Identity::Owner,
+            channel,
+            target_ref: if channel == ChannelKind::FeishuDm {
+                "ou_fake_user_1".into()
+            } else {
+                "oc_fake_chat_1".into()
+            },
+            meta: OutboxMeta {
+                reply_to: reply_to.map(str::to_owned),
+                feishu_card: card.then(|| {
+                    Box::new(FeishuCardSpec {
+                        header: "状态同步".into(),
+                        ..Default::default()
+                    })
+                }),
+                ..Default::default()
+            },
+            body: "hello".into(),
+            resolved_mentions: Vec::new(),
+            mention_catalog: Default::default(),
+            idem_key: "mcp:abc123:v3".into(),
+        };
+
+        let chat_text = base(ChannelKind::FeishuChat, None, false);
+        assert_eq!(
+            LarkCli::send_args(&chat_text).unwrap(),
+            vec![
+                "im",
+                "+messages-send",
+                "--chat-id",
+                "oc_fake_chat_1",
+                "--as",
+                "user",
+                "--text",
+                "-",
+                "--idempotency-key",
+                "mcp:abc123:v3",
+                "--json",
+            ]
+        );
+
+        // Regression test: interactive card must NOT split `--idempotency-key` from its value.
+        let chat_card = base(ChannelKind::FeishuChat, None, true);
+        assert_eq!(
+            LarkCli::send_args(&chat_card).unwrap(),
+            vec![
+                "im",
+                "+messages-send",
+                "--chat-id",
+                "oc_fake_chat_1",
+                "--as",
+                "user",
+                "--msg-type",
+                "interactive",
+                "--content",
+                "-",
+                "--idempotency-key",
+                "mcp:abc123:v3",
+                "--json",
+            ]
+        );
+
+        let reply_card = base(ChannelKind::FeishuChat, Some("om_fake_msg_9"), true);
+        assert_eq!(
+            LarkCli::send_args(&reply_card).unwrap(),
+            vec![
+                "im",
+                "+messages-reply",
+                "--message-id",
+                "om_fake_msg_9",
+                "--as",
+                "user",
+                "--msg-type",
+                "interactive",
+                "--content",
+                "-",
+                "--idempotency-key",
+                "mcp:abc123:v3",
+                "--json",
+            ]
         );
     }
 }

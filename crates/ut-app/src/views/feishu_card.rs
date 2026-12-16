@@ -719,7 +719,7 @@ pub(crate) fn feishu_mentions_editor_bar(
         move |raw: String| {
             let mut next = store.read_untracked(|app| app.outbox_draft_mentions(&id));
             let mut added = false;
-            for piece in raw.split([',', '，', '、', '\n', ' ']) {
+            for piece in raw.split([',', '，', '、', '\n']) {
                 let name = piece.trim().trim_start_matches('@').trim();
                 if name.is_empty() {
                     continue;
@@ -754,7 +754,7 @@ pub(crate) fn feishu_mentions_editor_bar(
                 .child(when(
                     move || has_forbidden.get(),
                     || {
-                        text("禁止 @all / @所有人，保存将被硬拦截")
+                        text("包含 @all 全体提醒，批准发出前请确认")
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ui::status_danger_color)
@@ -831,7 +831,7 @@ pub(crate) fn feishu_mentions_editor_bar(
                     .gap_1p5()
                     .child(ime_input_field(
                         "outbox-mention-input",
-                        "输入同事飞书姓名后回车添加（支持逗号分隔，严禁 @all）…",
+                        "输入同事飞书姓名后回车添加（支持逗号分隔、含空格英文名及 @all）…",
                         || false,
                         move || draft_input.get(),
                         move |v| draft_input.set(v.to_owned()),
@@ -915,26 +915,12 @@ pub(crate) fn feishu_card_editor_panel(
                             false,
                             || false,
                             move || {
-                                let default_title = store
-                                    .read_untracked(|app| app.outbox_draft_text(&id_c))
-                                    .lines()
-                                    .next()
-                                    .unwrap_or("进度同步")
-                                    .chars()
-                                    .take(28)
-                                    .collect::<String>();
-                                store.set_outbox_draft_card(
-                                    id_c.clone(),
-                                    FeishuCardSpec {
-                                        header: if default_title.trim().is_empty() {
-                                            "进度同步".to_owned()
-                                        } else {
-                                            default_title
-                                        },
-                                        tone: Some("blue".to_owned()),
-                                        ..Default::default()
-                                    },
-                                );
+                                let raw = store
+                                    .read_untracked(|app| app.outbox_draft_text(&id_c));
+                                let (card, formatted_body) = auto_layout_feishu_card(&raw);
+                                store.set_outbox_draft(id_c.clone(), formatted_body);
+                                store.set_outbox_draft_card(id_c.clone(), card);
+                                expanded.set(false);
                             },
                         ))
                 },
@@ -943,6 +929,7 @@ pub(crate) fn feishu_card_editor_panel(
             .child(when(
                 move || card_sig.with(Option::is_some),
                 move || {
+                    let id_reformat = id_ed.clone();
                     let id_h = id_ed.clone();
                     let id_sub = id_ed.clone();
                     let id_tag = id_ed.clone();
@@ -970,20 +957,51 @@ pub(crate) fn feishu_card_editor_panel(
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
-                                .child(section_label("卡片结构编辑 · 修改实时刷新上方预览与校验码"))
-                                .child(quiet_button(
-                                    "feishu-card-editor-toggle",
-                                    move || {
-                                        if expanded.get() {
-                                            "收起"
-                                        } else {
-                                            "展开编辑"
-                                        }
-                                    },
-                                    || false,
-                                    || false,
-                                    move || expanded.set(!expanded.get_untracked()),
-                                )),
+                                .gap_2()
+                                .child(section_label("卡片结构 · 修改实时刷新上方预览与校验码"))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(quiet_button(
+                                            "feishu-card-auto-layout-btn",
+                                            "自动重排",
+                                            || false,
+                                            || false,
+                                            move || {
+                                                let raw = store.read_untracked(|app| {
+                                                    let body = app.outbox_draft_text(&id_reformat);
+                                                    let cur = app.outbox_draft_card(&id_reformat);
+                                                    flatten_card_to_text(cur.as_ref(), &body)
+                                                });
+                                                let (card, formatted_body) =
+                                                    auto_layout_feishu_card(&raw);
+                                                store.set_outbox_draft(
+                                                    id_reformat.clone(),
+                                                    formatted_body,
+                                                );
+                                                store.set_outbox_draft_card(
+                                                    id_reformat.clone(),
+                                                    card,
+                                                );
+                                                expanded.set(false);
+                                            },
+                                        ))
+                                        .child(quiet_button(
+                                            "feishu-card-editor-toggle",
+                                            move || {
+                                                if expanded.get() {
+                                                    "收起"
+                                                } else {
+                                                    "展开微调"
+                                                }
+                                            },
+                                            || false,
+                                            || false,
+                                            move || expanded.set(!expanded.get_untracked()),
+                                        )),
+                                ),
                         )
                         .child(when(move || expanded.get(), move || {
                             let id_h = id_h.clone();
@@ -1624,4 +1642,664 @@ pub(crate) fn feishu_card_editor_panel(
                 },
             ))
     })
+}
+
+/// Recombines an existing structured card + body back into plain structured text so repeated
+/// clicks on "自动重排" are lossless and idempotent.
+pub(crate) fn flatten_card_to_text(card: Option<&FeishuCardSpec>, body: &str) -> String {
+    let Some(c) = card else {
+        return body.to_owned();
+    };
+    let mut parts: Vec<String> = Vec::new();
+    let header = c.header.trim();
+    if !header.is_empty() {
+        parts.push(format!("# {header}"));
+    }
+    for f in &c.fields {
+        let k = f.label.trim();
+        let v = f.value.trim();
+        if !k.is_empty() && !v.is_empty() {
+            parts.push(format!("{k}：{v}"));
+        }
+    }
+    let body_trimmed = body.trim();
+    if !body_trimmed.is_empty() && body_trimmed != header {
+        parts.push(String::new());
+        parts.push(body_trimmed.to_owned());
+    }
+    for s in &c.sections {
+        parts.push(String::new());
+        if let Some(t) = s.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            parts.push(format!("{t}："));
+        }
+        let md = s.markdown.trim();
+        if !md.is_empty() {
+            parts.push(md.to_owned());
+        }
+    }
+    for a in &c.actions {
+        if let Some(url) = a.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+            let label = a.label.trim();
+            if label.is_empty() {
+                parts.push(url.to_owned());
+            } else {
+                parts.push(format!("{label}：{url}"));
+            }
+        }
+    }
+    if let Some(note) = c.note.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        parts.push(format!("备注：{note}"));
+    }
+    parts.join("\n").trim().to_owned()
+}
+
+/// Automatically restructures a plain Feishu draft into a clean, ready-to-send Card 2.0 layout
+/// (`header`, `tone`, `tag`, `fields`, `sections`, `actions`, `note`) plus a deduplicated primary
+/// `body` that preserves all `@mentions` and never becomes empty.
+pub(crate) fn auto_layout_feishu_card(raw_text: &str) -> (FeishuCardSpec, String) {
+    let normalized = raw_text.replace("\r\n", "\n");
+    let trimmed_all = normalized.trim();
+    if trimmed_all.is_empty() {
+        return (
+            FeishuCardSpec {
+                header: "进度同步".to_owned(),
+                tone: Some("blue".to_owned()),
+                tag: Some("同步".to_owned()),
+                ..Default::default()
+            },
+            String::new(),
+        );
+    }
+
+    let (tone, tag) = infer_card_tone_and_tag(trimmed_all);
+    let mut lines: Vec<&str> = trimmed_all.lines().collect();
+
+    // 1. Extract trailing `备注：` / `注：` / `PS:` / `Note:` line into footer note.
+    let mut note: Option<String> = None;
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    if let Some(&last) = lines.last()
+        && let Some(n) = extract_note_line(last.trim())
+    {
+        note = Some(n);
+        lines.pop();
+    }
+
+    // 2. Extract standalone header line when the first line is a title (`# ...`, `【...】`,
+    //    `主题：...`, or a concise title line followed by further content). Keep leading `@mention`
+    //    greeting lines inside `body` so outbound `@mention` resolution always pings them.
+    let mut header: Option<String> = None;
+    let mut header_line_idx: Option<usize> = None;
+    let first_non_empty = lines.iter().position(|l| !l.trim().is_empty());
+    if let Some(idx) = first_non_empty {
+        let first = lines[idx].trim();
+        let has_more_content = lines[idx + 1..].iter().any(|l| !l.trim().is_empty());
+        if let Some(h) = extract_explicit_title(first) {
+            header = Some(h);
+            header_line_idx = Some(idx);
+        } else if is_mention_greeting_line(first) {
+            // Look at the next non-empty line for a title while preserving the greeting line.
+            if let Some(rel) = lines[idx + 1..].iter().position(|l| !l.trim().is_empty()) {
+                let next_idx = idx + 1 + rel;
+                let next = lines[next_idx].trim();
+                let more_after = lines[next_idx + 1..].iter().any(|l| !l.trim().is_empty());
+                if let Some(h) = extract_explicit_title(next) {
+                    header = Some(h);
+                    header_line_idx = Some(next_idx);
+                } else if more_after && is_concise_title_line(next) {
+                    header = Some(clean_title_text(next));
+                    header_line_idx = Some(next_idx);
+                }
+            }
+        } else if has_more_content && is_concise_title_line(first) {
+            header = Some(clean_title_text(first));
+            header_line_idx = Some(idx);
+        }
+    }
+
+    // 3. Scan remaining lines: extract standalone URL actions and concise `Key: Value` fields.
+    let mut fields: Vec<FeishuCardField> = Vec::new();
+    let mut actions: Vec<FeishuCardAction> = Vec::new();
+    let mut remaining: Vec<String> = Vec::new();
+    let mut in_fence = false;
+
+    for (idx, raw_line) in lines.iter().enumerate() {
+        if header_line_idx == Some(idx) {
+            continue;
+        }
+        let line_trim = raw_line.trim();
+        if line_trim.starts_with("```") || line_trim.starts_with("~~~") {
+            in_fence = !in_fence;
+            remaining.push((*raw_line).to_owned());
+            continue;
+        }
+        if !in_fence {
+            if actions.len() < 3
+                && let Some((label, url)) = extract_standalone_link(line_trim)
+            {
+                actions.push(FeishuCardAction {
+                    label,
+                    primary: actions.is_empty(),
+                    url: Some(url),
+                });
+                continue;
+            }
+            if fields.len() < 6
+                && let Some((label, value)) = extract_kv_field(line_trim)
+            {
+                fields.push(FeishuCardField { label, value });
+                continue;
+            }
+        }
+        remaining.push((*raw_line).to_owned());
+    }
+
+    // 4. Split remaining text into primary `body` (intro / @mentions) + structured `sections`.
+    let (mut body, sections) = split_body_and_sections(&remaining);
+
+    let final_header = header.unwrap_or_else(|| derive_fallback_header(trimmed_all));
+    if body.trim().is_empty() {
+        // Outbox requires non-empty `body`: promote first section or keep concise summary.
+        body = if let Some(first_sec) = sections.first() {
+            first_sec
+                .title
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| final_header.clone())
+        } else {
+            final_header.clone()
+        };
+    }
+
+    let card = FeishuCardSpec {
+        header: final_header,
+        subtitle: None,
+        tag: Some(tag.to_owned()),
+        tone: Some(tone.to_owned()),
+        metrics: Vec::new(),
+        fields,
+        sections,
+        actions,
+        note,
+    };
+    (card, body)
+}
+
+fn infer_card_tone_and_tag(text: &str) -> (&'static str, &'static str) {
+    let lower = text.to_ascii_lowercase();
+    if [
+        "紧急",
+        "阻塞",
+        "告警",
+        "故障",
+        "风险",
+        "urgent",
+        "blocker",
+        "critical",
+        "incident",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return ("red", "重点关注");
+    }
+    if [
+        "待确认",
+        "请确认",
+        "请核对",
+        "审批",
+        "截止",
+        "deadline",
+        "confirm",
+        "action required",
+        "compliance",
+        "合规",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return ("orange", "待确认");
+    }
+    if [
+        "已完成",
+        "已上线",
+        "已发布",
+        "已通过",
+        "已解决",
+        "completed",
+        "approved",
+        "shipped",
+        "resolved",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return ("green", "已完成");
+    }
+    ("blue", "同步")
+}
+
+fn extract_note_line(line: &str) -> Option<String> {
+    for prefix in ["备注：", "备注:", "注：", "注:", "PS：", "PS:", "P.S.", "Note:", "NOTE:"] {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            let v = rest.trim();
+            if !v.is_empty() {
+                return Some(v.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn extract_explicit_title(line: &str) -> Option<String> {
+    if let Some(rest) = line.strip_prefix('#') {
+        let cleaned = clean_title_text(rest.trim_start_matches('#').trim());
+        if !cleaned.is_empty() {
+            return Some(truncate_title(&cleaned, 36));
+        }
+    }
+    if line.starts_with('【') && line.ends_with('】') {
+        let inner = clean_title_text(&line['【'.len_utf8()..line.len() - '】'.len_utf8()]);
+        if !inner.is_empty() {
+            return Some(truncate_title(&inner, 36));
+        }
+    }
+    for prefix in ["主题：", "主题:", "标题：", "标题:", "Subject:", "Title:"] {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            let cleaned = clean_title_text(rest);
+            if !cleaned.is_empty() {
+                return Some(truncate_title(&cleaned, 36));
+            }
+        }
+    }
+    None
+}
+
+fn is_mention_greeting_line(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with('@')
+        || t.starts_with("Hi ")
+        || t.starts_with("Hello ")
+        || t.starts_with("大家好")
+        || t.starts_with("各位好")
+        || t.starts_with("各位")
+}
+
+fn is_concise_title_line(line: &str) -> bool {
+    let t = line.trim();
+    let count = t.chars().count();
+    if !(2..=36).contains(&count) {
+        return false;
+    }
+    if t.contains('@')
+        || t.contains("http://")
+        || t.contains("https://")
+        || t.starts_with('-')
+        || t.starts_with('*')
+        || t.starts_with('•')
+        || t.ends_with('。')
+        || t.ends_with('？')
+        || t.ends_with('?')
+        || t.ends_with('：')
+        || t.ends_with(':')
+    {
+        return false;
+    }
+    // Avoid mistaking `Key: Value` lines for the main card header.
+    extract_kv_field(t).is_none()
+}
+
+fn clean_title_text(raw: &str) -> String {
+    raw.trim()
+        .trim_matches('*')
+        .trim_matches('_')
+        .trim()
+        .to_owned()
+}
+
+fn truncate_title(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_owned();
+    }
+    let mut cut: String = s.chars().take(max_chars).collect();
+    if cut.is_ascii()
+        && let Some(pos) = cut.rfind(' ')
+        && pos > max_chars / 2
+    {
+        cut.truncate(pos);
+    }
+    format!("{}…", cut.trim_end())
+}
+
+fn derive_fallback_header(text: &str) -> String {
+    for line in text.lines() {
+        let mut s = line.trim();
+        if s.is_empty() {
+            continue;
+        }
+        // Strip leading `@Name` tokens when deriving a clean header title.
+        while s.starts_with('@') {
+            if let Some(idx) = s.find(['，', ',', '：', ':', '\n']) {
+                s = s[idx + 1..].trim();
+                break;
+            }
+            if let Some(sp) = s.find(' ') {
+                s = s[sp + 1..].trim();
+            } else {
+                s = "";
+                break;
+            }
+        }
+        for greet in ["Hi ", "Hello ", "大家好，", "大家好,", "各位好，", "各位，", "请帮忙", "请"] {
+            if let Some(rest) = s.strip_prefix(greet) {
+                let r = rest.trim();
+                if r.chars().count() >= 4 {
+                    s = r;
+                }
+            }
+        }
+        let first_clause = s
+            .split(['。', '！', '!', '\n'])
+            .next()
+            .unwrap_or(s)
+            .trim();
+        let cleaned = clean_title_text(first_clause);
+        if cleaned.chars().count() >= 2 {
+            return truncate_title(&cleaned, 28);
+        }
+    }
+    "进度同步".to_owned()
+}
+
+fn extract_standalone_link(line: &str) -> Option<(String, String)> {
+    let t = line.trim();
+    if t.is_empty() {
+        return None;
+    }
+    // Markdown link: `[Label](https://...)`
+    if let Some(rest) = t.strip_prefix('[')
+        && let Some((label, after)) = rest.split_once("](")
+        && let Some(url) = after.strip_suffix(')')
+        && is_http_url(url)
+    {
+        let label = label.trim();
+        let label = if label.is_empty() {
+            "查看链接".to_owned()
+        } else {
+            truncate_title(label, 18)
+        };
+        return Some((label, url.trim().to_owned()));
+    }
+    // `标签：https://...` or `Label: https://...`
+    for sep in ['：', ':'] {
+        if let Some((k, v)) = t.split_once(sep) {
+            let v = v.trim();
+            let k = k.trim().trim_start_matches(['-', '*', '•', ' ']);
+            if is_http_url(v) && !k.is_empty() && k.chars().count() <= 18 {
+                return Some((k.to_owned(), v.to_owned()));
+            }
+        }
+    }
+    // Bare URL on its own line
+    if is_http_url(t) {
+        return Some(("打开链接".to_owned(), t.to_owned()));
+    }
+    None
+}
+
+fn is_http_url(s: &str) -> bool {
+    let t = s.trim();
+    (t.starts_with("https://") || t.starts_with("http://"))
+        && !t.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn extract_kv_field(line: &str) -> Option<(String, String)> {
+    let t = line.trim();
+    if t.is_empty()
+        || t.starts_with('-')
+        || t.starts_with('*')
+        || t.starts_with('•')
+        || t.starts_with('#')
+        || t.starts_with('>')
+    {
+        return None;
+    }
+    let (k, v) = if let Some((k, v)) = t.split_once('：') {
+        (k, v)
+    } else if let Some((k, v)) = t.split_once(": ") {
+        (k, v)
+    } else {
+        return None;
+    };
+    let label = clean_title_text(k);
+    let value = v.trim();
+    let label_chars = label.chars().count();
+    let value_chars = value.chars().count();
+    if !(2..=14).contains(&label_chars) || value_chars == 0 || value_chars > 80 {
+        return None;
+    }
+    if label.contains('@')
+        || label.contains('。')
+        || label.contains('，')
+        || label.contains(',')
+        || label.eq_ignore_ascii_case("http")
+        || label.eq_ignore_ascii_case("https")
+        || label.eq_ignore_ascii_case("note")
+        || label.eq_ignore_ascii_case("ps")
+        || matches!(label.as_str(), "备注" | "注")
+        || is_http_url(value)
+    {
+        return None;
+    }
+    Some((label, value.to_owned()))
+}
+
+fn parse_section_heading(line: &str) -> Option<String> {
+    let t = line.trim();
+    if t.is_empty() || t.contains('@') {
+        return None;
+    }
+    if let Some(rest) = t.strip_prefix("##") {
+        let h = clean_title_text(rest.trim_start_matches('#'));
+        if !h.is_empty() {
+            return Some(h);
+        }
+    }
+    if t.starts_with("**")
+        && t.ends_with("**")
+        && t.len() > 4
+        && !t[2..t.len() - 2].contains("**")
+        && t.chars().count() <= 32
+    {
+        return Some(t[2..t.len() - 2].trim().to_owned());
+    }
+    if (t.ends_with('：') || t.ends_with(':'))
+        && !t.starts_with('-')
+        && !t.starts_with('*')
+        && !t.starts_with('•')
+        && t.chars().count() >= 3
+        && t.chars().count() <= 20
+    {
+        let stripped = t.trim_end_matches(['：', ':']).trim();
+        if !stripped.contains('。') && !stripped.contains('，') {
+            return Some(stripped.to_owned());
+        }
+    }
+    None
+}
+
+fn infer_section_tone(title: Option<&str>, markdown: &str) -> Option<String> {
+    let combined = format!(
+        "{} {}",
+        title.unwrap_or_default().to_ascii_lowercase(),
+        markdown.to_ascii_lowercase()
+    );
+    if ["风险", "阻塞", "告警", "risk", "blocker", "urgent"]
+        .iter()
+        .any(|kw| combined.contains(kw))
+    {
+        return Some("red".to_owned());
+    }
+    if ["待确认", "行动", "下一步", "截止", "todo", "action", "next step", "confirm"]
+        .iter()
+        .any(|kw| combined.contains(kw))
+    {
+        return Some("orange".to_owned());
+    }
+    if ["结论", "已完成", "进展", "亮点", "summary", "done"]
+        .iter()
+        .any(|kw| combined.contains(kw))
+    {
+        return Some("blue".to_owned());
+    }
+    None
+}
+
+fn split_body_and_sections(lines: &[String]) -> (String, Vec<FeishuCardSection>) {
+    let mut intro: Vec<String> = Vec::new();
+    let mut sections: Vec<FeishuCardSection> = Vec::new();
+    let mut cur_title: Option<String> = None;
+    let mut cur_lines: Vec<String> = Vec::new();
+    let mut in_sections = false;
+    let mut in_fence = false;
+
+    let flush_section = |title: &mut Option<String>,
+                         buf: &mut Vec<String>,
+                         out: &mut Vec<FeishuCardSection>| {
+        let md = buf.join("\n").trim().to_owned();
+        if title.is_some() || !md.is_empty() {
+            let t = title.take();
+            let tone = infer_section_tone(t.as_deref(), &md);
+            out.push(FeishuCardSection {
+                title: t,
+                markdown: md,
+                tone,
+            });
+        }
+        buf.clear();
+    };
+
+    for line in lines {
+        let t = line.trim();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_fence = !in_fence;
+        }
+        if !in_fence && let Some(heading) = parse_section_heading(t) {
+            if in_sections {
+                flush_section(&mut cur_title, &mut cur_lines, &mut sections);
+            }
+            in_sections = true;
+            cur_title = Some(heading);
+            continue;
+        }
+        if in_sections {
+            cur_lines.push(line.clone());
+        } else {
+            intro.push(line.clone());
+        }
+    }
+    if in_sections {
+        flush_section(&mut cur_title, &mut cur_lines, &mut sections);
+    }
+
+    let body = intro.join("\n").trim().to_owned();
+
+    // When there were no explicit headings, split multi-paragraph drafts (>= 2 paragraphs where
+    // later paragraphs are bullet lists or distinct blocks) into clean Card 2.0 sections.
+    if sections.is_empty() && !body.is_empty() {
+        let blocks: Vec<String> = body
+            .split("\n\n")
+            .map(|b| b.trim().to_owned())
+            .filter(|b| !b.is_empty())
+            .collect();
+        if blocks.len() >= 2 {
+            let lead = blocks[0].clone();
+            let rest_sections: Vec<FeishuCardSection> = blocks[1..]
+                .iter()
+                .map(|blk| FeishuCardSection {
+                    title: None,
+                    markdown: blk.clone(),
+                    tone: infer_section_tone(None, blk),
+                })
+                .collect();
+            return (lead, rest_sections);
+        }
+    }
+
+    (body, sections)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_layout_structures_work_update_without_manual_form_filling() {
+        let raw = concat!(
+            "@Elena Vance @Marcus Thorne\n",
+            "# 合规声明交付更新\n",
+            "负责人：林知远\n",
+            "截止时间：周五 18:00\n",
+            "\n",
+            "请确认以下最新合规声明条款是否无误。\n",
+            "\n",
+            "待确认事项：\n",
+            "- 条款 A 已补齐测试报告\n",
+            "- 条款 B 待法务复核\n",
+            "\n",
+            "查看完整清单：https://docs.example.com/compliance-v2\n",
+            "备注：如无异议将在周五晚自动归档"
+        );
+        let (card, body) = auto_layout_feishu_card(raw);
+        assert_eq!(card.header, "合规声明交付更新");
+        assert_eq!(card.tone.as_deref(), Some("orange"));
+        assert_eq!(card.tag.as_deref(), Some("待确认"));
+        assert_eq!(card.fields.len(), 2);
+        assert_eq!(card.fields[0].label, "负责人");
+        assert_eq!(card.fields[0].value, "林知远");
+        assert_eq!(card.sections.len(), 1);
+        assert_eq!(card.sections[0].title.as_deref(), Some("待确认事项"));
+        assert_eq!(card.sections[0].tone.as_deref(), Some("orange"));
+        assert_eq!(card.actions.len(), 1);
+        assert_eq!(card.actions[0].label, "查看完整清单");
+        assert_eq!(
+            card.actions[0].url.as_deref(),
+            Some("https://docs.example.com/compliance-v2")
+        );
+        assert_eq!(card.note.as_deref(), Some("如无异议将在周五晚自动归档"));
+        assert!(body.contains("@Elena Vance @Marcus Thorne"), "{body}");
+        assert!(body.contains("请确认以下最新合规声明条款是否无误。"), "{body}");
+        assert!(!body.contains("# 合规声明交付更新"), "{body}");
+    }
+
+    #[test]
+    fn auto_layout_keeps_non_empty_body_for_short_plain_draft() {
+        let (card, body) = auto_layout_feishu_card("@林知远 请帮忙确认明天排班");
+        assert!(!card.header.is_empty());
+        assert!(!body.trim().is_empty());
+        assert!(body.contains("@林知远"));
+    }
+
+    #[test]
+    fn flatten_and_re_layout_is_lossless() {
+        let raw = concat!(
+            "# 迭代发布同步\n",
+            "负责人：林知远\n",
+            "截止时间：周四 18:00\n\n",
+            "请 @Elena Vance 核对上线清单。\n\n",
+            "风险提示：\n- 需先备份数据库\n\n",
+            "发布文档：https://docs.example.com/release\n",
+            "备注：上线窗口 22:00"
+        );
+        let (card1, body1) = auto_layout_feishu_card(raw);
+        let flattened = flatten_card_to_text(Some(&card1), &body1);
+        let (card2, body2) = auto_layout_feishu_card(&flattened);
+        assert_eq!(card2.header, card1.header);
+        assert_eq!(card2.fields, card1.fields);
+        assert_eq!(card2.sections, card1.sections);
+        assert_eq!(card2.actions, card1.actions);
+        assert_eq!(card2.note, card1.note);
+        assert!(body2.contains("@Elena Vance"), "{body2}");
+    }
 }

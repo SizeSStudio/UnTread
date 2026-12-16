@@ -23,10 +23,12 @@ use std::time::Duration;
 use rusqlite::params;
 use serde_json::json;
 use tokio::sync::Notify;
-use tracing::{info, warn};
-use ut_protocol::api::views::{Identity, OutboxStatus};
+use tracing::{debug, info, warn};
+use ut_protocol::api::views::{ChannelKind, Identity, OutboxStatus};
 
+use crate::feishu::openapi::BoxFut;
 use crate::lane::InputKind;
+use crate::outbox::mentions::{MentionCandidate, text_has_candidate_mention};
 use crate::outbox::transport::{AuthState, OutboundMessage, SendError, Transport};
 use crate::outbox::{
     Outbox, OutboxError, channel_idem_key, content_hash, lane_event, parse_tag, status_text, tag,
@@ -80,9 +82,46 @@ pub struct PassReport {
     pub record_errors: usize,
 }
 
+/// Best-effort live Feishu chat member fetcher invoked outside DB transactions before sending a
+/// message that contains `@...` mentions, so group members who have not spoken yet (and their
+/// nicknames / i18n aliases) still resolve accurately inside Scope 1.
+pub trait ChatMemberResolver: Send + Sync {
+    fn fetch_chat_members<'a>(
+        &'a self,
+        identity: Identity,
+        chat_id: &'a str,
+    ) -> BoxFut<'a, Result<Vec<MentionCandidate>, String>>;
+}
+
+const LIVE_MEMBER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn msg_has_candidate_mention(msg: &OutboundMessage) -> bool {
+    if text_has_candidate_mention(&msg.body) {
+        return true;
+    }
+    if let Some(card) = &msg.meta.feishu_card {
+        if card
+            .fields
+            .iter()
+            .any(|f| text_has_candidate_mention(&f.value))
+        {
+            return true;
+        }
+        if card
+            .sections
+            .iter()
+            .any(|s| text_has_candidate_mention(&s.markdown))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub struct Sender {
     outbox: Outbox,
     transport: Arc<dyn Transport>,
+    member_resolver: Option<Arc<dyn ChatMemberResolver>>,
     cfg: SenderConfig,
     kick: Arc<Notify>,
     // One pass at a time: two overlapping passes could not double-send (the claim is atomic) but would make
@@ -133,9 +172,17 @@ impl Sender {
             kick: outbox.sender_signal(),
             outbox,
             transport,
+            member_resolver: None,
             cfg,
             pass: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Attaches a best-effort live Feishu chat member resolver for Scope 1 `@mention` enrichment.
+    #[must_use]
+    pub fn with_member_resolver(mut self, resolver: Arc<dyn ChatMemberResolver>) -> Self {
+        self.member_resolver = Some(resolver);
+        self
     }
 
     /// Held while a pass runs: taking it waits for the pass in progress (shutdown).
@@ -283,7 +330,7 @@ impl Sender {
                 break;
             }
             let mut auth_hit: Vec<(Identity, String)> = Vec::new();
-            for c in claimed {
+            for mut c in claimed {
                 let outcome = if content_hash(
                     c.msg.identity,
                     c.msg.channel,
@@ -298,6 +345,32 @@ impl Sender {
                         "content hash mismatch at send time".into(),
                     ))
                 } else {
+                    if c.msg.channel == ChannelKind::FeishuChat
+                        && msg_has_candidate_mention(&c.msg)
+                        && let Some(resolver) = &self.member_resolver
+                    {
+                        match tokio::time::timeout(
+                            LIVE_MEMBER_LOOKUP_TIMEOUT,
+                            resolver.fetch_chat_members(c.msg.identity, &c.msg.target_ref),
+                        )
+                        .await
+                        {
+                            Ok(Ok(live)) => c.msg.mention_catalog.merge_chat_members(live),
+                            Ok(Err(e)) => {
+                                debug!(
+                                    outbox = %c.msg.outbox_id,
+                                    error = %e,
+                                    "live Feishu chat member lookup failed; falling back to local mention catalog"
+                                );
+                            }
+                            Err(_) => {
+                                debug!(
+                                    outbox = %c.msg.outbox_id,
+                                    "live Feishu chat member lookup timed out; falling back to local mention catalog"
+                                );
+                            }
+                        }
+                    }
                     match self.transport.send(&c.msg).await {
                         Ok(r) => Outcome::Sent(r),
                         Err(e) => Outcome::Failed(e),
@@ -624,13 +697,14 @@ fn claim_in_tx(
             continue;
         }
         let meta: ut_protocol::api::views::OutboxMeta = serde_json::from_str(&row.meta)?;
-        let resolved_mentions = if !meta.mentions.is_empty()
-            && matches!(
+        let is_feishu = matches!(channel, ChannelKind::FeishuChat | ChannelKind::FeishuDm);
+        let resolved_mentions = if !meta.mentions.is_empty() && is_feishu {
+            match crate::outbox::resolve_mentions_in_tx(
+                tx,
                 channel,
-                ut_protocol::api::views::ChannelKind::FeishuChat
-                    | ut_protocol::api::views::ChannelKind::FeishuDm
+                &row.target_ref,
+                &meta.mentions,
             ) {
-            match crate::outbox::resolve_mentions_in_tx(tx, &meta.mentions) {
                 Ok(list) => list,
                 Err(err) => {
                     let reason = err.to_string();
@@ -658,6 +732,11 @@ fn claim_in_tx(
         } else {
             Vec::new()
         };
+        let mention_catalog = if is_feishu {
+            crate::outbox::mentions::collect_mention_catalog_in_tx(tx, channel, &row.target_ref)?
+        } else {
+            Default::default()
+        };
         // The guard is in the WHERE: a confirmed row only moves if its lock still matches its content.
         let n = tx.execute(
             "UPDATE outbox SET status = 'sending', error_json = ?3, updated_at = ?2
@@ -678,6 +757,7 @@ fn claim_in_tx(
                 meta,
                 body: row.body,
                 resolved_mentions,
+                mention_catalog,
                 idem_key: channel_idem_key(&row.idem, row.version),
             },
             origin_lane: row.lane,

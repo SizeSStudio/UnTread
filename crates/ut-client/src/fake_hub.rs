@@ -3393,21 +3393,22 @@ impl FakeHub {
                             "mentions 仅允许用于飞书群聊或飞书私聊渠道",
                         ));
                     }
-                    if cleaned.iter().any(|m| is_forbidden_broadcast_mention(m)) {
+                    if updated.channel != ChannelKind::FeishuChat
+                        && cleaned.iter().any(|m| is_forbidden_broadcast_mention(m))
+                    {
                         return Err(api_err(
                             ErrorCode::Forbidden,
-                            "禁止 @all / @所有人 全体提醒，已硬拦截",
+                            "私聊不支持 @all / @所有人 全体提醒",
                         ));
                     }
                     updated.meta.mentions = cleaned;
                 }
-                if text_contains_broadcast_mention(&text)
-                    || outbox_meta_contains_internal_id(&updated.meta)
+                if outbox_meta_contains_internal_id(&updated.meta)
                     || text_contains_internal_id(&text)
                 {
                     return Err(api_err(
                         ErrorCode::Forbidden,
-                        "内容包含禁止的 @all 全体提醒或内部 ID，已硬拦截",
+                        "内容包含未解析的内部 ID，已硬拦截",
                     ));
                 }
                 updated.draft_version += 1;
@@ -3560,11 +3561,11 @@ impl FakeHub {
                         ob.channel,
                         ChannelKind::FeishuChat | ChannelKind::FeishuDm
                     );
-                    let safe_ok = !ob
-                        .meta
-                        .mentions
-                        .iter()
-                        .any(|m| is_forbidden_broadcast_mention(m) || text_contains_internal_id(m));
+                    let safe_ok = !ob.meta.mentions.iter().any(|m| {
+                        text_contains_internal_id(m)
+                            || (ob.channel != ChannelKind::FeishuChat
+                                && is_forbidden_broadcast_mention(m))
+                    });
                     let ok = feishu_ok && safe_ok;
                     checks.push(PreflightCheck {
                         name: "mentions_resolved".to_owned(),
@@ -3572,7 +3573,7 @@ impl FakeHub {
                         detail: Some(if !feishu_ok {
                             "mentions 仅允许用于飞书群聊或飞书私聊渠道".to_owned()
                         } else if !safe_ok {
-                            "mentions 包含禁止的 @all / 内部 ID".to_owned()
+                            "mentions 包含内部 ID 或私聊不支持的 @all".to_owned()
                         } else {
                             let names: Vec<String> = ob
                                 .meta

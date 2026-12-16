@@ -47,7 +47,7 @@ pub(crate) fn request(identity: Identity, confirm: bool, body: &str) -> SendRequ
 /// The lane the sends come from, and the names the outbox looks targets up in.
 pub(crate) async fn seed(store: &Store) {
     store
-        .write(|tx| {
+        .write(move |tx| {
             ensure_lane(
                 tx,
                 &LaneSpec::new(LANE, ThreadKind::General, Domain::Work, RoleName::Main),
@@ -5132,17 +5132,8 @@ async fn controlled_mentions_resolve_safely_block_all_and_outbox_edit_updates_ca
         .await
         .unwrap();
 
-    // 1. Broadcast mentions (`@all`, `所有人`, raw `<at>`, bare `ou_`, unknown, duplicate) are hard-rejected.
-    for bad_mention in [
-        "all",
-        "@all",
-        "所有人",
-        "@全体成员",
-        "ou_fake_alice",
-        "<at id=all>",
-        "不存在的人",
-        "王重名",
-    ] {
+    // 1. Unsafe / unresolvable explicit mentions (raw `<at>`, bare `ou_`, unknown, duplicate) are still rejected.
+    for bad_mention in ["ou_fake_alice", "<at id=all>", "不存在的人", "王重名"] {
         let mut req = request(Identity::Owner, true, "正常正文");
         req.meta.mentions = vec![bad_mention.into()];
         assert!(
@@ -5150,10 +5141,21 @@ async fn controlled_mentions_resolve_safely_block_all_and_outbox_edit_updates_ca
             "mention {bad_mention:?} must be rejected"
         );
     }
-    // `@all` in body text is also blocked, while an email whose domain starts with `all` is allowed.
-    let bad_body = request(Identity::Owner, true, "请 @all 立刻处理");
+    // `@all` is allowed in FeishuChat and always forces human confirmation even on bot sends without confirm;
+    // in FeishuDm, explicit `@all` in `meta.mentions` is rejected.
+    let mut bot_at_all = request(Identity::Bot, false, "请 @all 立刻处理");
+    bot_at_all.channel = ChannelKind::FeishuChat;
+    let rec_all = r.outbox.enqueue(bot_at_all).await.unwrap();
+    assert!(
+        rec_all.approval_id.is_some(),
+        "group @all must force confirmation"
+    );
+    let mut dm_at_all = request(Identity::Owner, true, "私聊正文");
+    dm_at_all.channel = ChannelKind::FeishuDm;
+    dm_at_all.target_ref = "ou_fake_alice".into();
+    dm_at_all.meta.mentions = vec!["all".into()];
     assert!(matches!(
-        r.outbox.enqueue(bad_body).await,
+        r.outbox.enqueue(dm_at_all).await,
         Err(OutboxError::Invalid(_))
     ));
     let synthetic_addr = format!("dev{}all-demo.local", '@');
@@ -5279,5 +5281,392 @@ async fn controlled_mentions_resolve_safely_block_all_and_outbox_edit_updates_ca
             display: "陈远航".into(),
             open_id: "ou_fake_bob".into(),
         }]
+    );
+}
+
+#[tokio::test]
+async fn outbound_auto_mentions_work_for_owner_bot_reply_card_live_members_and_parenthetical_chat_names() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    use super::lark_cli::{LarkCli, LarkCliConfig};
+    use super::mentions::MentionCandidate;
+    use super::sender::{ChatMemberResolver, Sender, SenderConfig};
+    use super::transport::{BotTransport, Router};
+    use crate::feishu::openapi::{BoxFut, OpenApi};
+    use crate::feishu::redact::{Redactor, SecretString};
+    use crate::mcp::outbox::{EnqueueOutboxRequest, OutboxPort, OutboxTarget};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use ut_protocol::api::types::{LaneId, OriginKind, RunId};
+    use ut_protocol::api::views::FeishuCardSpec;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("ut.db"), Default::default()).unwrap();
+    let chat_name = "Demo Compliance Group (statement of compliance)";
+    let chat_id = "oc_fake_compliance_1";
+    let reply_msg_id = "om_fake_reply_src";
+    store
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO lanes(id, kind, domain, role, created_at)
+                 VALUES ('console:main', 'main', 'personal', 'main', 1)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO runs(id, lane, attempt, origin_kind, origin_label, role, agent_json, status, started_at)
+                 VALUES ('r_auto_at', 'console:main', 1, 'owner', 'owner@console', 'main', '{}', 'running', 1)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO names(kind, ref, display, updated_at) VALUES
+                 ('chat', ?1, ?2, 1),
+                 ('person', 'ou_fake_elena', 'Elena Vance', 1),
+                 ('person', 'ou_fake_marcus', 'Marcus Thorne', 1),
+                 ('person', 'ou_fake_zhang_here', '张伟', 1),
+                 ('person', 'ou_fake_zhang_elsewhere', '张伟', 1),
+                 ('person', 'ou_fake_dup_1', '重名同事', 1),
+                 ('person', 'ou_fake_dup_2', '重名同事', 1),
+                 ('person', 'ou_fake_contact_only', '林小羽', 1)",
+                params![chat_id, chat_name],
+            )?;
+            // `ou_fake_elena`, `ou_fake_marcus`, and `ou_fake_zhang_here` have participated in this chat.
+            tx.execute(
+                "INSERT INTO messages(surface, chat_ref, msg_ref, sender_ref, sender_kind, ts, text, media_json, mention_refs)
+                 VALUES
+                 ('feishu', ?1, ?2, 'ou_fake_elena', 'known', 10, 'hi', '{\"chat_type\":\"group\"}', '[\"ou_fake_marcus\"]'),
+                 ('feishu', ?1, 'om_fake_msg_2', 'ou_fake_zhang_here', 'known', 11, 'ok', '{\"chat_type\":\"group\"}', NULL)",
+                params![chat_id, reply_msg_id],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+
+    // Fake `lark-cli` script that logs argv + stdin to files and validates flags (rejecting broken flag order).
+    let argv_log = dir.path().join("argv.log");
+    let stdin_log = dir.path().join("stdin.log");
+    let script = dir.path().join("fake-lark-cli");
+    let body_sh = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "{argv}"
+if [ "$1" = "im" ] && [ "$2" = "+messages-send" -o "$2" = "+messages-reply" ]; then
+  # Reject broken `--idempotency-key --msg-type` ordering (regression for interactive card flag splice bug).
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--idempotency-key" ] && [ "${{arg#--}}" != "$arg" ]; then
+      echo '{{"ok":false,"error":{{"message":"positional arguments are not supported"}}}}' >&2
+      exit 5
+    fi
+    prev="$arg"
+  done
+  cat >> "{stdin}"
+  printf '\n---END---\n' >> "{stdin}"
+  echo '{{"ok":true,"data":{{"message_id":"om_fake_owner_sent"}}}}'
+  exit 0
+fi
+exit 1
+"#,
+        argv = argv_log.display(),
+        stdin = stdin_log.display()
+    );
+    std::fs::write(&script, body_sh).unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    // Local mock HTTP server capturing `BotTransport` OpenAPI sends (including reply endpoint).
+    let bot_reqs: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured = bot_reqs.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let captured = captured.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    let n = match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break p + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let target = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_owned();
+                let path = target.split('?').next().unwrap_or("").to_owned();
+                let len = head
+                    .lines()
+                    .skip(1)
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < head_end + len {
+                    let n = match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let body: serde_json::Value =
+                    serde_json::from_slice(&buf[head_end..head_end + len]).unwrap_or_default();
+                let resp = if path.contains("tenant_access_token") {
+                    serde_json::json!({
+                        "code": 0,
+                        "tenant_access_token": "t-fake-token",
+                        "expire": 7200
+                    })
+                } else {
+                    captured.lock().unwrap().push((path, body));
+                    serde_json::json!({
+                        "code": 0,
+                        "data": { "message_id": "om_fake_bot_sent" }
+                    })
+                };
+                let resp_bytes = resp.to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    resp_bytes.len(),
+                    resp_bytes
+                );
+                let _ = sock.write_all(http.as_bytes()).await;
+            });
+        }
+    });
+
+    struct FakeLiveMembers;
+    impl ChatMemberResolver for FakeLiveMembers {
+        fn fetch_chat_members<'a>(
+            &'a self,
+            _identity: Identity,
+            _chat_id: &'a str,
+        ) -> BoxFut<'a, Result<Vec<MentionCandidate>, String>> {
+            Box::pin(async {
+                Ok(vec![MentionCandidate::with_aliases(
+                    "ou_fake_quiet_member",
+                    "陈小北",
+                    vec!["North Chen".into(), "小北".into()],
+                )])
+            })
+        }
+    }
+
+    let outbox = Outbox::new(store.clone());
+    let lark = LarkCli::new(
+        LarkCliConfig {
+            bin: script,
+            home: dir.path().join("lark-home"),
+            timeout: Duration::from_secs(5),
+        },
+        Redactor::new(Vec::<String>::new()),
+    );
+    let api = OpenApi::new(
+        Some(&format!("http://{addr}")),
+        "cli_fake_app_001",
+        SecretString::new("fake-secret"),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let router: Arc<dyn Transport> = Arc::new(Router {
+        owner: Arc::new(lark),
+        bot: Arc::new(BotTransport::new(api)),
+        git_comment: None,
+    });
+    let sender = Sender::new(outbox.clone(), router, SenderConfig::default())
+        .with_member_resolver(Arc::new(FakeLiveMembers));
+
+    // Case 1: Owner sends plain text by parenthetical group display name (no explicit `meta.mentions`).
+    // Covers spaced English names, live member i18n alias, Scope-1 disambiguation of `张伟`, Scope-2 fallback `林小羽`,
+    // `@all`, email protection, inline/fenced code protection, unknown & ambiguous names preserved verbatim.
+    let email_sample = format!("foo{}bar.local", '@');
+    let body_owner = format!(
+        "@Elena Vance @Marcus Thorne 请和 @North Chen @张伟 @林小羽 确认，抄送 @all。\n\
+         保留项：{email_sample}、`@Elena Vance`、@重名同事、@不存在的人。\n\
+         ```\n@Marcus Thorne @all\n```"
+    );
+    let rec1 = store
+        .write({
+            let ob = outbox.clone();
+            move |tx| {
+                ob.enqueue_tx(
+                    tx,
+                    EnqueueOutboxRequest {
+                        project_id: None,
+                        origin_lane: LaneId("console:main".into()),
+                        origin_run: RunId("r_auto_at".into()),
+                        origin_kind: OriginKind::Owner,
+                        origin_label: "owner@console".into(),
+                        outbound_id: None,
+                        channel: ChannelKind::FeishuChat,
+                        target: OutboxTarget::Name(chat_name.into()),
+                        identity: Identity::Owner,
+                        confirm_required: true,
+                        body: body_owner.clone(),
+                        meta: OutboxMeta::default(),
+                        send_by: None,
+                        idem_key: "mcp:auto-at-owner-1".into(),
+                    },
+                )
+            }
+        })
+        .await
+        .unwrap();
+
+    // Approval card detail must NEVER contain raw `ou_` internal IDs.
+    let ap1 = rec1.approval_id.clone().unwrap().0;
+    let detail1: String = store
+        .read({
+            let ap = ap1.clone();
+            move |c| Ok::<_, StoreError>(c.query_row("SELECT detail FROM approvals WHERE id = ?1", [ap], |r| r.get(0))?)
+        })
+        .await
+        .unwrap();
+    assert!(!contains_internal_id(&detail1), "card leaked id: {detail1}");
+
+    // Case 2: Owner sends interactive Feishu card by parenthetical display name.
+    let rec2 = store
+        .write({
+            let ob = outbox.clone();
+            move |tx| {
+                ob.enqueue_tx(
+                    tx,
+                    EnqueueOutboxRequest {
+                        project_id: None,
+                        origin_lane: LaneId("console:main".into()),
+                        origin_run: RunId("r_auto_at".into()),
+                        origin_kind: OriginKind::Owner,
+                        origin_label: "owner@console".into(),
+                        outbound_id: None,
+                        channel: ChannelKind::FeishuChat,
+                        target: OutboxTarget::Name(chat_name.into()),
+                        identity: Identity::Owner,
+                        confirm_required: true,
+                        body: "请 @Elena Vance 核对卡片与 @all".into(),
+                        meta: OutboxMeta {
+                            feishu_card: Some(Box::new(FeishuCardSpec {
+                                header: "Compliance Update".into(),
+                                tone: Some("wathet".into()),
+                                ..Default::default()
+                            })),
+                            ..Default::default()
+                        },
+                        send_by: None,
+                        idem_key: "mcp:auto-at-owner-card".into(),
+                    },
+                )
+            }
+        })
+        .await
+        .unwrap();
+
+    // Case 3: Bot replies in group chat (`reply_to`) with auto inline mentions.
+    let rec3 = outbox
+        .enqueue(SendRequest {
+            origin_lane: "console:main".into(),
+            origin_run: Some("r_auto_at".into()),
+            origin: Origin {
+                kind: OriginKind::Owner,
+                label: "owner@console".into(),
+            },
+            project_id: None,
+            outbound_id: None,
+            channel: ChannelKind::FeishuChat,
+            target_ref: chat_id.into(),
+            identity: Identity::Bot,
+            confirm: false,
+            body: "@Elena Vance 收到，已同步 @小北".into(),
+            meta: OutboxMeta {
+                reply_to: Some(reply_msg_id.into()),
+                ..Default::default()
+            },
+            send_by: None,
+        })
+        .await
+        .unwrap();
+    assert!(rec3.approval_id.is_none());
+
+    // Approve both owner drafts and run sender pass.
+    for (idx, ap_id) in [ap1, rec2.approval_id.unwrap().0].into_iter().enumerate() {
+        outbox
+            .decide(Click {
+                approval_id: ap_id,
+                surface: Surface::Desktop,
+                actor_ref: "dev_owner".into(),
+                is_owner: true,
+                event_key: format!("ev_approve_auto_{idx}"),
+                draft_version: 1,
+                decision: Decision::Approve { text: None },
+            })
+            .await
+            .unwrap();
+    }
+
+    let report = sender.pass().await.unwrap();
+    assert_eq!(report.sent, 3, "{report:?}");
+    assert_eq!(report.failed, 0, "{report:?}");
+
+    // Verify Owner sends via `lark-cli`.
+    let argv_all = std::fs::read_to_string(&argv_log).unwrap();
+    assert!(
+        argv_all.contains("--msg-type interactive --content - --idempotency-key mcp:auto-at-owner-card --json"),
+        "owner card args must be well-formed: {argv_all}"
+    );
+    let stdin_all = std::fs::read_to_string(&stdin_log).unwrap();
+    let payloads: Vec<&str> = stdin_all
+        .split("\n---END---\n")
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    assert_eq!(payloads.len(), 2, "{payloads:?}");
+
+    let owner_text = payloads[0];
+    assert!(owner_text.contains(r#"<at user_id="ou_fake_elena">Elena Vance</at>"#), "{owner_text}");
+    assert!(owner_text.contains(r#"<at user_id="ou_fake_marcus">Marcus Thorne</at>"#), "{owner_text}");
+    assert!(owner_text.contains(r#"<at user_id="ou_fake_quiet_member">陈小北</at>"#), "{owner_text}");
+    assert!(owner_text.contains(r#"<at user_id="ou_fake_zhang_here">张伟</at>"#), "{owner_text}");
+    assert!(owner_text.contains(r#"<at user_id="ou_fake_contact_only">林小羽</at>"#), "{owner_text}");
+    assert!(owner_text.contains(r#"<at user_id="all"></at>"#), "{owner_text}");
+    assert!(owner_text.contains(&email_sample), "{owner_text}");
+    assert!(owner_text.contains("`@Elena Vance`"), "{owner_text}");
+    assert!(owner_text.contains("@重名同事"), "{owner_text}");
+    assert!(owner_text.contains("@不存在的人"), "{owner_text}");
+    assert!(owner_text.contains("```\n@Marcus Thorne @all\n```"), "{owner_text}");
+
+    let owner_card: serde_json::Value = serde_json::from_str(payloads[1]).unwrap();
+    let owner_card_md = owner_card["body"]["elements"][0]["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        owner_card_md.contains(r#"<at id="ou_fake_elena"></at>"#),
+        "{owner_card_md}"
+    );
+    assert!(
+        owner_card_md.contains(r#"<at id="all"></at>"#),
+        "{owner_card_md}"
+    );
+
+    // Verify Bot reply via OpenAPI.
+    let bot_sent = bot_reqs.lock().unwrap().clone();
+    assert_eq!(bot_sent.len(), 1, "{bot_sent:?}");
+    assert_eq!(
+        bot_sent[0].0,
+        format!("/open-apis/im/v1/messages/{reply_msg_id}/reply")
+    );
+    let bot_content = bot_sent[0].1["content"].as_str().unwrap();
+    let bot_text: serde_json::Value = serde_json::from_str(bot_content).unwrap();
+    assert_eq!(
+        bot_text["text"],
+        r#"<at user_id="ou_fake_elena">Elena Vance</at> 收到，已同步 <at user_id="ou_fake_quiet_member">陈小北</at>"#
     );
 }
