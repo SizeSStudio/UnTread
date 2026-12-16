@@ -980,11 +980,16 @@ pub(crate) async fn exec_projects_list(store: &Store) -> Result<Value, String> {
     let projects = store
         .read(|c| {
             let mut stmt = c.prepare_cached(
-                "SELECT id, slug, name, group_name, node_id, root_path, default_role, summary
+                "SELECT id, slug, name, group_name, node_id, root_path, default_role, summary, config_json
                  FROM projects WHERE archived_at IS NULL
                  ORDER BY updated_at DESC, id ASC",
             )?;
             let rows = stmt.query_map([], |r| {
+                let config_json: Option<String> = r.get(8)?;
+                let aliases = config_json
+                    .as_deref()
+                    .map(crate::config::project::project_aliases)
+                    .unwrap_or_default();
                 Ok(json!({
                     "id": r.get::<_, String>(0)?,
                     "slug": r.get::<_, String>(1)?,
@@ -994,6 +999,7 @@ pub(crate) async fn exec_projects_list(store: &Store) -> Result<Value, String> {
                     "root_path": r.get::<_, String>(5)?,
                     "default_role": r.get::<_, String>(6)?,
                     "summary": r.get::<_, Option<String>>(7)?,
+                    "aliases": aliases,
                 }))
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -1005,6 +1011,85 @@ pub(crate) async fn exec_projects_list(store: &Store) -> Result<Value, String> {
         "count": projects.len(),
         "projects": projects,
     }))
+}
+
+fn project_record_json(rec: &crate::config::hooks::ProjectRecord) -> Value {
+    json!({
+        "id": rec.id,
+        "slug": rec.slug,
+        "name": rec.name,
+        "group": rec.group,
+        "summary": rec.summary,
+        "root_path": rec.root_path,
+        "node_id": rec.node_id,
+        "default_role": rec.default_role,
+        "aliases": rec.aliases,
+        "config_path": rec.config_path,
+        "config_error": rec.config_error,
+    })
+}
+
+/// `project_create`: create an active work project, reusing `config/hooks.rs` transaction logic.
+/// Restricted to owner sessions (enforced both by `policy::evaluate_tool` and here).
+pub(crate) async fn exec_project_create(
+    store: &Store,
+    run: &VerifiedRun,
+    args: ut_protocol::mcp::ProjectCreateArgs,
+) -> Result<Value, String> {
+    if run.origin_kind != OriginKind::Owner {
+        return Err("denied: project_create is restricted to owner sessions".to_owned());
+    }
+    let run_live = run.clone();
+    let rec = store
+        .write(move |tx| {
+            ensure_run_live(tx, &run_live)
+                .map_err(|e| ProjectEventError::Refused(format!("run no longer live: {e}")))?;
+            let input = crate::config::hooks::ProjectCreateInput {
+                root_path: args.root_path.as_deref(),
+                node: None,
+                name: args.name.as_deref(),
+                group: args.group.as_deref(),
+                summary: args.summary.as_deref(),
+                aliases: args.aliases.as_deref(),
+                require_path: false,
+            };
+            crate::config::hooks::create_project_in_tx(tx, &input)
+                .map_err(|err| ProjectEventError::Refused(err.message))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(project_record_json(&rec))
+}
+
+/// `project_update`: update an existing active work project's metadata, reusing `config/hooks.rs`.
+/// Restricted to owner sessions (enforced both by `policy::evaluate_tool` and here).
+pub(crate) async fn exec_project_update(
+    store: &Store,
+    run: &VerifiedRun,
+    args: ut_protocol::mcp::ProjectUpdateArgs,
+) -> Result<Value, String> {
+    if run.origin_kind != OriginKind::Owner {
+        return Err("denied: project_update is restricted to owner sessions".to_owned());
+    }
+    let run_live = run.clone();
+    let rec = store
+        .write(move |tx| {
+            ensure_run_live(tx, &run_live)
+                .map_err(|e| ProjectEventError::Refused(format!("run no longer live: {e}")))?;
+            let target = resolve_project_row(tx, &args.project)?;
+            let input = crate::config::hooks::ProjectUpdateInput {
+                name: args.name.as_deref(),
+                group: args.group.as_deref(),
+                summary: args.summary.as_deref(),
+                root_path: args.root_path.as_deref(),
+                aliases: args.aliases.as_deref(),
+            };
+            crate::config::hooks::update_project_in_tx(tx, &ProjectId(target.id), &input)
+                .map_err(|err| ProjectEventError::Refused(err.message))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(project_record_json(&rec))
 }
 
 /// `thread_launch`: create a top-level ACP thread under a project (or inherit the caller's project)

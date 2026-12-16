@@ -414,6 +414,16 @@ impl UntreadMcp {
                 tools::exec_waiting_list(&self.store, run, &access, params.limit).await
             }
             ToolId::ProjectsList => tools::exec_projects_list(&self.store).await,
+            ToolId::ProjectCreate => {
+                let params: ut_protocol::mcp::ProjectCreateArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+                tools::exec_project_create(&self.store, run, params).await
+            }
+            ToolId::ProjectUpdate => {
+                let params: ut_protocol::mcp::ProjectUpdateArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+                tools::exec_project_update(&self.store, run, params).await
+            }
             ToolId::ThreadLaunch => {
                 let params: ut_protocol::mcp::ThreadLaunchArgs =
                     serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;

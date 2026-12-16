@@ -203,6 +203,18 @@ pub fn evaluate_tool(origin: OriginKind, scope: SelfScope, tool: ToolId) -> Tool
             Other => ToolAccess::Deny("projects_list is not available in other users' sessions"),
         },
 
+        // Project creation and metadata updates: owner-driven sessions only (never background
+        // Job/System or other users' sessions). Projects hold work metadata, never `self/` data.
+        ToolId::ProjectCreate | ToolId::ProjectUpdate => match (origin, scope) {
+            (Owner, Full | Item) => ToolAccess::Full,
+            (Job | System, _) => ToolAccess::Deny(
+                "project_create / project_update is denied for background job/system runs; only owner sessions may create or update projects",
+            ),
+            (Other, _) | (_, NoSelf) => {
+                ToolAccess::Deny("project management is not available in other users' sessions")
+            }
+        },
+
         // Thread creation & cross-thread send: owner-driven sessions only (never background Job/System,
         // preventing runaway recursive process spawning). `Full` may create personal or work project
         // threads; `Scoped` is confined to active work-domain projects/threads.

@@ -586,24 +586,25 @@ async fn timer_run_with_owner_interjection_still_denies_self_profile() {
 /// Columns follow `ToolId::ALL`: whoami send self_profile self_read self_write self_list
 /// memory_read memory_write memory_search rules_read rules_write progress_update progress_get
 /// events_query messages_search waiting_list roles_list project_event_add
-/// projects_list thread_launch thread_list thread_read thread_send. F = full, S = scoped, D = denied.
+/// projects_list project_create project_update thread_launch thread_list thread_read thread_send.
+/// F = full, S = scoped, D = denied.
 const MATRIX: [(OriginKind, Venue, &str); 16] = [
-    (OriginKind::Owner, Venue::Client, "FFFFFFFFFFFFFFFFFFFFFFF"),
-    (OriginKind::Owner, Venue::Dm, "FFFFFFFFFFFFFFFFFFFFFFF"),
-    (OriginKind::Owner, Venue::Group, "FFDSDSSSSFDFSSSSFSFSSSS"),
-    (OriginKind::Owner, Venue::Workbench, "FFDSDSSSSFDFSSSSFSFSSSS"),
-    (OriginKind::Job, Venue::Client, "FFDDDSSSSFDFSSSSFSFDSSD"),
-    (OriginKind::Job, Venue::Dm, "FFDDDSSSSFDFSSSSFSFDSSD"),
-    (OriginKind::Job, Venue::Group, "FFDDDSSSSFDFSSSSFSFDSSD"),
-    (OriginKind::Job, Venue::Workbench, "FFDDDSSSSFDFSSSSFSFDSSD"),
-    (OriginKind::System, Venue::Client, "FFDDDSSSSFDFSSSSFSFDSSD"),
-    (OriginKind::System, Venue::Dm, "FFDDDSSSSFDFSSSSFSFDSSD"),
-    (OriginKind::System, Venue::Group, "FFDDDSSSSFDFSSSSFSFDSSD"),
-    (OriginKind::System, Venue::Workbench, "FFDDDSSSSFDFSSSSFSFDSSD"),
-    (OriginKind::Other, Venue::Client, "FDDDDDDDDDDDDDDDDDDDDDD"),
-    (OriginKind::Other, Venue::Dm, "FDDDDDDDDDDDDDDDDDDDDDD"),
-    (OriginKind::Other, Venue::Group, "FDDDDDDDDDDDDDDDDDDDDDD"),
-    (OriginKind::Other, Venue::Workbench, "FDDDDDDDDDDDDDDDDDDDDDD"),
+    (OriginKind::Owner, Venue::Client, "FFFFFFFFFFFFFFFFFFFFFFFFF"),
+    (OriginKind::Owner, Venue::Dm, "FFFFFFFFFFFFFFFFFFFFFFFFF"),
+    (OriginKind::Owner, Venue::Group, "FFDSDSSSSFDFSSSSFSFFFSSSS"),
+    (OriginKind::Owner, Venue::Workbench, "FFDSDSSSSFDFSSSSFSFFFSSSS"),
+    (OriginKind::Job, Venue::Client, "FFDDDSSSSFDFSSSSFSFDDDSSD"),
+    (OriginKind::Job, Venue::Dm, "FFDDDSSSSFDFSSSSFSFDDDSSD"),
+    (OriginKind::Job, Venue::Group, "FFDDDSSSSFDFSSSSFSFDDDSSD"),
+    (OriginKind::Job, Venue::Workbench, "FFDDDSSSSFDFSSSSFSFDDDSSD"),
+    (OriginKind::System, Venue::Client, "FFDDDSSSSFDFSSSSFSFDDDSSD"),
+    (OriginKind::System, Venue::Dm, "FFDDDSSSSFDFSSSSFSFDDDSSD"),
+    (OriginKind::System, Venue::Group, "FFDDDSSSSFDFSSSSFSFDDDSSD"),
+    (OriginKind::System, Venue::Workbench, "FFDDDSSSSFDFSSSSFSFDDDSSD"),
+    (OriginKind::Other, Venue::Client, "FDDDDDDDDDDDDDDDDDDDDDDDD"),
+    (OriginKind::Other, Venue::Dm, "FDDDDDDDDDDDDDDDDDDDDDDDD"),
+    (OriginKind::Other, Venue::Group, "FDDDDDDDDDDDDDDDDDDDDDDDD"),
+    (OriginKind::Other, Venue::Workbench, "FDDDDDDDDDDDDDDDDDDDDDDDD"),
 ];
 
 #[tokio::test]
@@ -3720,4 +3721,290 @@ async fn projects_list_and_thread_launch_list_read_send_enforce_scope_and_idempo
         job_launch.result.to_string().contains("denied"),
         "{job_launch:?}"
     );
+}
+
+#[tokio::test]
+async fn project_create_and_update_crud_yaml_validation_and_owner_only() {
+    let fx = TestFixture::new();
+    let owner_client = fx
+        .issue("r_proj_owner_c", OriginKind::Owner, Venue::Client, None)
+        .await;
+    let owner_wb = fx
+        .issue("r_proj_owner_wb", OriginKind::Owner, Venue::Workbench, None)
+        .await;
+
+    // 1. Virtual project (no root_path) with name, group, summary, aliases (deduped case-insensitively).
+    let created = fx
+        .call(
+            &owner_client,
+            "project_create",
+            json!({
+                "name": "Harbor Dispatch",
+                "group": "Core Ops",
+                "summary": "Port crane & berth scheduling.",
+                "aliases": ["Harbor", "harbor", "港口调度", "  "]
+            }),
+        )
+        .await;
+    assert!(created.ok, "{created:?}");
+    let pid = created.result["id"].as_str().unwrap().to_owned();
+    assert!(pid.starts_with("pj_"), "{pid}");
+    assert_eq!(created.result["slug"], "harbor-dispatch");
+    assert_eq!(created.result["name"], "Harbor Dispatch");
+    assert_eq!(created.result["group"], "Core Ops");
+    assert_eq!(created.result["summary"], "Port crane & berth scheduling.");
+    assert_eq!(created.result["root_path"], "");
+    assert_eq!(created.result["aliases"], json!(["Harbor", "港口调度"]));
+
+    // Visible in `projects_list` (including aliases), `views::project`, and emitted to `change_log`.
+    let listed = fx.call(&owner_client, "projects_list", json!({})).await;
+    assert!(listed.ok, "{listed:?}");
+    let item = listed.result["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == pid)
+        .unwrap();
+    assert_eq!(item["aliases"], json!(["Harbor", "港口调度"]));
+    assert_eq!(item["group"], "Core Ops");
+
+    let view = fx
+        .store
+        .read({
+            let id = pid.clone();
+            move |c| Ok::<_, StoreError>(crate::api::views::project(c, &id)?.unwrap())
+        })
+        .await
+        .unwrap();
+    assert_eq!(view.name, "Harbor Dispatch");
+    assert_eq!(view.group.as_deref(), Some("Core Ops"));
+    assert_eq!(view.summary.as_deref(), Some("Port crane & berth scheduling."));
+
+    let change_count: i64 = fx
+        .store
+        .read({
+            let id = pid.clone();
+            move |c| {
+                c.query_row(
+                    "SELECT count(*) FROM change_log WHERE entity = 'project' AND ref = ?1",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .map_err(StoreError::from)
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(change_count, 1);
+
+    // Duplicate display name gets a unique slug (`harbor-dispatch-2`).
+    let dup = fx
+        .call(&owner_wb, "project_create", json!({ "name": "Harbor Dispatch" }))
+        .await;
+    assert!(dup.ok, "{dup:?}");
+    assert_eq!(dup.result["slug"], "harbor-dispatch-2");
+    assert_ne!(dup.result["id"], pid);
+
+    // 2. Project backed by `root_path` with `ut-project.yaml` reuses hooks YAML loader.
+    let yaml_dir = fx._dir.path().join("dock-repo");
+    std::fs::create_dir_all(&yaml_dir).unwrap();
+    std::fs::write(
+        yaml_dir.join("ut-project.yaml"),
+        r#"
+version: 1
+name: Dock Ledger
+group: Infra
+aliases:
+  - Dock-Alpha
+roles:
+  default: review
+"#,
+    )
+    .unwrap();
+    let from_yaml = fx
+        .call(
+            &owner_client,
+            "project_create",
+            json!({
+                "root_path": yaml_dir.to_string_lossy(),
+                "summary": "Loaded from ut-project.yaml"
+            }),
+        )
+        .await;
+    assert!(from_yaml.ok, "{from_yaml:?}");
+    let yaml_pid = from_yaml.result["id"].as_str().unwrap().to_owned();
+    assert_eq!(from_yaml.result["name"], "Dock Ledger");
+    assert_eq!(from_yaml.result["slug"], "dock-ledger");
+    assert_eq!(from_yaml.result["group"], "Infra");
+    assert_eq!(from_yaml.result["default_role"], "review");
+    assert_eq!(from_yaml.result["aliases"], json!(["Dock-Alpha"]));
+    assert!(from_yaml.result["config_path"].as_str().is_some());
+    assert!(from_yaml.result["config_error"].is_null());
+
+    // 3. `project_update` by slug: partial update keeps untouched fields, clears group/summary/aliases,
+    //    and reloads `ut-project.yaml` when `root_path` is updated.
+    let upd_partial = fx
+        .call(
+            &owner_wb,
+            "project_update",
+            json!({
+                "project": "harbor-dispatch",
+                "name": "Harbor Dispatch v2",
+                "summary": "Updated berth scheduling."
+            }),
+        )
+        .await;
+    assert!(upd_partial.ok, "{upd_partial:?}");
+    assert_eq!(upd_partial.result["id"], pid);
+    assert_eq!(upd_partial.result["slug"], "harbor-dispatch");
+    assert_eq!(upd_partial.result["name"], "Harbor Dispatch v2");
+    assert_eq!(upd_partial.result["group"], "Core Ops");
+    assert_eq!(upd_partial.result["summary"], "Updated berth scheduling.");
+    assert_eq!(upd_partial.result["aliases"], json!(["Harbor", "港口调度"]));
+
+    // Attach `root_path` with YAML & replace aliases + clear group (verify `views::project` sees None!).
+    let upd_clear = fx
+        .call(
+            &owner_client,
+            "project_update",
+            json!({
+                "project": pid,
+                "group": "",
+                "summary": "   ",
+                "root_path": yaml_dir.to_string_lossy(),
+                "aliases": ["Berth-1", "泊位调度"]
+            }),
+        )
+        .await;
+    assert!(upd_clear.ok, "{upd_clear:?}");
+    assert_eq!(upd_clear.result["group"], Value::Null);
+    assert_eq!(upd_clear.result["summary"], Value::Null);
+    assert_eq!(
+        upd_clear.result["root_path"],
+        yaml_dir.to_string_lossy().as_ref()
+    );
+    assert_eq!(upd_clear.result["default_role"], "review");
+    assert_eq!(upd_clear.result["aliases"], json!(["Berth-1", "泊位调度"]));
+
+    let cleared_view = fx
+        .store
+        .read({
+            let id = pid.clone();
+            move |c| Ok::<_, StoreError>(crate::api::views::project(c, &id)?.unwrap())
+        })
+        .await
+        .unwrap();
+    assert_eq!(cleared_view.group, None);
+    assert_eq!(cleared_view.summary, None);
+
+    // Clear aliases and root_path explicitly.
+    let upd_clear_more = fx
+        .call(
+            &owner_client,
+            "project_update",
+            json!({
+                "project": "Harbor Dispatch v2",
+                "root_path": "",
+                "aliases": []
+            }),
+        )
+        .await;
+    assert!(upd_clear_more.ok, "{upd_clear_more:?}");
+    assert_eq!(upd_clear_more.result["root_path"], "");
+    assert_eq!(upd_clear_more.result["aliases"], json!([]));
+    assert!(upd_clear_more.result["config_path"].is_null());
+
+    // 4. Validation rejections.
+    for (tool, args, needle) in [
+        ("project_create", json!({}), "name or root_path"),
+        (
+            "project_create",
+            json!({ "name": "oc_0123456789abcdef" }),
+            "internal id",
+        ),
+        (
+            "project_create",
+            json!({ "name": "Good", "aliases": ["ou_0123456789abcdef"] }),
+            "internal id",
+        ),
+        (
+            "project_create",
+            json!({ "name": "Bad\nName" }),
+            "control characters",
+        ),
+        (
+            "project_update",
+            json!({ "project": yaml_pid }),
+            "at least one field",
+        ),
+        (
+            "project_update",
+            json!({ "project": yaml_pid, "name": "   " }),
+            "cannot be empty",
+        ),
+        (
+            "project_update",
+            json!({ "project": yaml_pid, "aliases": ["om_0123456789abcdef"] }),
+            "internal id",
+        ),
+        (
+            "project_update",
+            json!({ "project": "pj_nonexistent", "name": "X" }),
+            "unknown project",
+        ),
+        (
+            "project_create",
+            json!({ "name": "UnknownField", "bogus": 1 }),
+            "invalid arguments",
+        ),
+    ] {
+        let bad = fx.call(&owner_client, tool, args).await;
+        assert!(!bad.ok, "expected refusal for {tool}: {bad:?}");
+        assert!(
+            bad.result.to_string().contains(needle),
+            "tool={tool}, expected `{needle}`, got {bad:?}"
+        );
+    }
+
+    // 5. Non-owner sessions (`Job`, `System`, `Other`) are denied and do not see the tools in `tools/list`.
+    for (run_id, origin, venue) in [
+        ("r_proj_job", OriginKind::Job, Venue::Workbench),
+        ("r_proj_sys", OriginKind::System, Venue::Client),
+        ("r_proj_other", OriginKind::Other, Venue::Group),
+    ] {
+        let tok = fx.issue(run_id, origin, venue, None).await;
+        let tl = fx.call(&tok, "tools/list", json!({})).await;
+        assert!(tl.ok, "{tl:?}");
+        let list: ToolsListResult = serde_json::from_value(tl.result).unwrap();
+        let names: Vec<&str> = list.tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(!names.contains(&"project_create"), "{origin:?}: {names:?}");
+        assert!(!names.contains(&"project_update"), "{origin:?}: {names:?}");
+
+        let c_res = fx
+            .call(&tok, "project_create", json!({ "name": "Denied" }))
+            .await;
+        assert!(!c_res.ok);
+        assert!(
+            c_res.result["error"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("denied:"),
+            "{origin:?} create: {c_res:?}"
+        );
+        let u_res = fx
+            .call(
+                &tok,
+                "project_update",
+                json!({ "project": yaml_pid, "name": "Denied" }),
+            )
+            .await;
+        assert!(!u_res.ok);
+        assert!(
+            u_res.result["error"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("denied:"),
+            "{origin:?} update: {u_res:?}"
+        );
+    }
 }

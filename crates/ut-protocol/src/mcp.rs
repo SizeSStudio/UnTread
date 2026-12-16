@@ -41,6 +41,8 @@ pub enum McpTool {
     RolesList,
     ProjectEventAdd,
     ProjectsList,
+    ProjectCreate,
+    ProjectUpdate,
     ThreadLaunch,
     ThreadList,
     ThreadRead,
@@ -49,7 +51,7 @@ pub enum McpTool {
 
 impl McpTool {
     /// 固定的列出顺序。
-    pub const ALL: [McpTool; 23] = [
+    pub const ALL: [McpTool; 25] = [
         Self::Whoami,
         Self::Send,
         Self::SelfProfile,
@@ -69,6 +71,8 @@ impl McpTool {
         Self::RolesList,
         Self::ProjectEventAdd,
         Self::ProjectsList,
+        Self::ProjectCreate,
+        Self::ProjectUpdate,
         Self::ThreadLaunch,
         Self::ThreadList,
         Self::ThreadRead,
@@ -100,6 +104,8 @@ impl McpTool {
             Self::RolesList => "roles_list",
             Self::ProjectEventAdd => "project_event_add",
             Self::ProjectsList => "projects_list",
+            Self::ProjectCreate => "project_create",
+            Self::ProjectUpdate => "project_update",
             Self::ThreadLaunch => "thread_launch",
             Self::ThreadList => "thread_list",
             Self::ThreadRead => "thread_read",
@@ -131,6 +137,8 @@ impl McpTool {
             "roles_list" => Some(Self::RolesList),
             "project_event_add" => Some(Self::ProjectEventAdd),
             "projects_list" => Some(Self::ProjectsList),
+            "project_create" => Some(Self::ProjectCreate),
+            "project_update" => Some(Self::ProjectUpdate),
             "thread_launch" | "thread_create" => Some(Self::ThreadLaunch),
             "thread_list" => Some(Self::ThreadList),
             "thread_read" => Some(Self::ThreadRead),
@@ -156,6 +164,8 @@ impl McpTool {
                 | Self::RulesWrite
                 | Self::ProgressUpdate
                 | Self::ProjectEventAdd
+                | Self::ProjectCreate
+                | Self::ProjectUpdate
                 | Self::ThreadLaunch
                 | Self::ThreadSend
         )
@@ -212,7 +222,13 @@ impl McpTool {
                 "Record a project timeline event (decision, blocker, progress, milestone, note, other) on a work project."
             }
             Self::ProjectsList => {
-                "List active work projects (id, slug, name, group, root_path, default_role, node_id) for targeting threads or project events."
+                "List active work projects (id, slug, name, group, root_path, default_role, node_id, aliases) for targeting threads or project events."
+            }
+            Self::ProjectCreate => {
+                "Create a new active work project (name, optional group, summary, root_path, aliases). Loads ut-project.yaml when root_path contains one. Owner sessions only."
+            }
+            Self::ProjectUpdate => {
+                "Update an existing active work project's metadata (name, group, summary, root_path, aliases). Pass empty string to clear group/summary/root_path or [] to clear aliases. Owner sessions only."
             }
             Self::ThreadLaunch => {
                 "Create a new top-level ACP thread/process under a project (or inherit this thread's project) and optionally send an initial message to start its run immediately. Reuse client_request_id on retry for idempotency. Owner sessions only."
@@ -249,6 +265,8 @@ impl McpTool {
             Self::MessagesSearch => schema_of::<MessagesSearchArgs>(),
             Self::WaitingList => schema_of::<WaitingListArgs>(),
             Self::ProjectEventAdd => schema_of::<ProjectEventAddArgs>(),
+            Self::ProjectCreate => schema_of::<ProjectCreateArgs>(),
+            Self::ProjectUpdate => schema_of::<ProjectUpdateArgs>(),
             Self::ThreadLaunch => schema_of::<ThreadLaunchArgs>(),
             Self::ThreadList => schema_of::<ThreadListArgs>(),
             Self::ThreadRead => schema_of::<ThreadReadArgs>(),
@@ -389,6 +407,50 @@ pub struct ProjectEventAddArgs {
     /// Unix ms; defaults to now.
     #[serde(default)]
     pub occurred_at: Option<TsMs>,
+}
+
+/// `project_create`：新建一个活跃工作项目（仅 owner 会话可调）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectCreateArgs {
+    /// Display name of the project (max 120 chars; required unless `root_path` is provided).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Optional sidebar group name (max 48 chars).
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Optional project summary / definition (max 20,000 chars).
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// Optional local workspace directory path (loads `ut-project.yaml` when present).
+    #[serde(default)]
+    pub root_path: Option<String>,
+    /// Optional display-name aliases used by triage and KB matching (no internal Feishu IDs).
+    #[serde(default)]
+    pub aliases: Option<Vec<String>>,
+}
+
+/// `project_update`：更新已有活跃工作项目的元数据（仅 owner 会话可调）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectUpdateArgs {
+    /// Target project id, slug, or display name (from `projects_list`).
+    pub project: String,
+    /// Optional new display name (max 120 chars; must be non-empty when set).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Optional sidebar group name (max 48 chars; pass `""` to clear).
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Optional project summary / definition (max 20,000 chars; pass `""` to clear).
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// Optional local workspace directory path (pass `""` to clear; loads `ut-project.yaml` when present).
+    #[serde(default)]
+    pub root_path: Option<String>,
+    /// Optional replacement list of display-name aliases (pass `[]` to clear; no internal Feishu IDs).
+    #[serde(default)]
+    pub aliases: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -671,5 +733,30 @@ mod tests {
             .collect();
         assert!(req.contains(&"channel") && req.contains(&"body"));
         assert!(!req.contains(&"target"));
+    }
+
+    #[test]
+    fn project_create_and_update_schemas_expose_expected_fields() {
+        assert!(!McpTool::ProjectCreate.read_only());
+        assert!(!McpTool::ProjectUpdate.read_only());
+
+        let create = McpTool::ProjectCreate.input_schema();
+        let create_props = create["properties"].as_object().unwrap();
+        for key in ["name", "group", "summary", "root_path", "aliases"] {
+            assert!(create_props.contains_key(key), "project_create missing `{key}`");
+        }
+
+        let update = McpTool::ProjectUpdate.input_schema();
+        let update_props = update["properties"].as_object().unwrap();
+        for key in ["project", "name", "group", "summary", "root_path", "aliases"] {
+            assert!(update_props.contains_key(key), "project_update missing `{key}`");
+        }
+        let req: Vec<&str> = update["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(req, vec!["project"]);
     }
 }
