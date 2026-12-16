@@ -389,7 +389,11 @@ async fn hub_diagnostics_reply(api: &Api) -> HubDiagnosticsView {
 }
 
 fn classify_self_page(path: &str) -> &'static str {
-    if path.starts_with("self/reviews/") {
+    if path == "VOICE.md" {
+        "voice"
+    } else if path == "self/practice.md" {
+        "practice"
+    } else if path.starts_with("self/reviews/") {
         "review"
     } else if path.starts_with("self/outlooks/") {
         "outlook"
@@ -423,7 +427,24 @@ pub(crate) async fn owner_chart_reply(api: &Api) -> OwnerChartView {
             None
         }
     };
-    let self_pages: Vec<SelfPageSummaryView> = mem
+    let mut self_pages: Vec<SelfPageSummaryView> = Vec::new();
+    if let Ok(Some(voice)) = mem.read_page("VOICE.md").await {
+        let title = voice
+            .content
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("# "))
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "口吻约定".to_owned());
+        self_pages.push(SelfPageSummaryView {
+            category: "voice".to_owned(),
+            title,
+            summary: Some("口吻 · 说话风格".to_owned()),
+            size_bytes: voice.bytes as u64,
+            path: "VOICE.md".to_owned(),
+        });
+    }
+    let mut nested: Vec<SelfPageSummaryView> = mem
         .list_prefix("self")
         .await
         .unwrap_or_default()
@@ -441,15 +462,19 @@ pub(crate) async fn owner_chart_reply(api: &Api) -> OwnerChartView {
             path: it.path,
         })
         .collect();
+    // Surface `self/practice.md` right behind `VOICE.md` so the owner's current focus is always easy to reach.
+    nested.sort_by_key(|p| if p.path == "self/practice.md" { 0 } else { 1 });
+    self_pages.extend(nested);
     crate::chart::build_owner_chart(profile.as_ref(), self_pages, notice)
 }
 
 async fn owner_self_page_reply(api: &Api, raw_path: &str) -> Reply {
     let path = raw_path.trim().trim_start_matches('/');
-    if !path.starts_with("self/") || path.contains("..") || !path.ends_with(".md") {
+    let allowed = path == "VOICE.md" || (path.starts_with("self/") && path.ends_with(".md"));
+    if !allowed || path.contains("..") {
         return Reply::Error(api_error(
             ErrorCode::BadRequest,
-            "仅支持读取 self/ 目录下的 Markdown 页面",
+            "仅支持读取 self/ 目录下的 Markdown 页面或 VOICE.md",
         ));
     }
     let Some(mem) = api.memory() else {

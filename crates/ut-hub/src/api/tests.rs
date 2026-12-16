@@ -2840,7 +2840,7 @@ async fn s3_owner_chart_five_rings_and_browser_mcp_queries() {
         HubKeys::generate().unwrap(),
         opts,
     )
-    .with_memory(mem)
+    .with_memory(Arc::clone(&mem))
     .build();
     let (addr, _task) = loopback::serve(api.clone(), "127.0.0.1:0".parse().unwrap())
         .await
@@ -2910,6 +2910,41 @@ async fn s3_owner_chart_five_rings_and_browser_mcp_queries() {
         })
         .await;
     assert!(matches!(bad, Reply::Error(e) if e.code == ErrorCode::BadRequest));
+    let bad_agents = c
+        .query(Query::OwnerSelfPage {
+            path: "AGENTS.md".into(),
+        })
+        .await;
+    assert!(matches!(bad_agents, Reply::Error(e) if e.code == ErrorCode::BadRequest));
+
+    // VOICE.md and self/practice.md are surfaced in OwnerChart and readable via OwnerSelfPage.
+    mem.write_page("VOICE.md", "# 口吻\n说透，不绕。\n", "seed voice")
+        .await
+        .unwrap();
+    mem.write_page("self/practice.md", "# 功课\n先停三秒再回。\n", "seed practice")
+        .await
+        .unwrap();
+    let Reply::Ok {
+        result: QueryResult::OwnerChart(with_voice),
+    } = c.query(Query::OwnerChart).await
+    else {
+        panic!("expected OwnerChart");
+    };
+    assert_eq!(with_voice.self_pages[0].path, "VOICE.md");
+    assert_eq!(with_voice.self_pages[0].category, "voice");
+    assert_eq!(with_voice.self_pages[1].path, "self/practice.md");
+    assert_eq!(with_voice.self_pages[1].category, "practice");
+    let Reply::Ok {
+        result: QueryResult::OwnerSelfPage(voice_page),
+    } = c
+        .query(Query::OwnerSelfPage {
+            path: "VOICE.md".into(),
+        })
+        .await
+    else {
+        panic!("expected OwnerSelfPage for VOICE.md");
+    };
+    assert!(voice_page.content.contains("说透，不绕"));
 
     // 4. FiveRingsSummary returns all 5 canonical rings with live non-zero counts from SQLite.
     let Reply::Ok {

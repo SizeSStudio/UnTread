@@ -2009,6 +2009,64 @@ fn self_items_block(store: AppStore) -> impl IntoElement {
     )
 }
 
+fn ring_dialogue_prompt(ring: &'static str) -> (&'static str, &'static str) {
+    match ring {
+        "do" => (
+            "平时在主对话里随口派活、起局或收口，这里只安静呈现近 7 天事实。",
+            "看看本周办事节奏，有没有该起局或收口的事？",
+        ),
+        "read" => (
+            "不需要专门打卡：在主对话里随口说身体状态或感受，会自动沉淀到这里。",
+            "帮我回顾一下最近的随手记、身体状态和时间线节奏。",
+        ),
+        "cross" => (
+            "把事实、感受、身体和镜头放在一起对照，最值钱的是看清哪里对不上。",
+            "结合最近的事实、我的感受和镜头视角，帮我做一次多视角互参。",
+        ),
+        "aware" => (
+            "复盘是一场对话，不是表单；周日与月末会在主对话轻轻起头，不想聊就不追。",
+            "我们聊聊这阵子的复盘，也顺便看看接下来的前瞻。",
+        ),
+        _ => (
+            "习气与节律会在对话和夜间沉淀里慢慢浮出来，由你认了才算、连三次自己先看见就送一程。",
+            "对照最近的对话和记录，看看有哪些习气、节律或功课值得留意？",
+        ),
+    }
+}
+
+fn ring_dialogue_bar(store: AppStore, ring: &'static str) -> impl IntoElement {
+    let (hint, starter) = ring_dialogue_prompt(ring);
+    view()
+        .test_id(&format!("life-dialogue-bar-{ring}"))
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap_3()
+        .px_4()
+        .py_3()
+        .rounded(px(ui::tokens::CORNER_GROUP))
+        .border_curve(BorderCurve::Continuous)
+        .bg(ui::tokens::settings_card_fill)
+        .child(
+            text(hint)
+                .flex_1()
+                .min_w(px(200.0))
+                .text_xs()
+                .line_height(px(18.0))
+                .text_color(ui::muted_fg),
+        )
+        .child(action_button(
+            &format!("life-chat-{ring}"),
+            "在主对话里聊",
+            false,
+            || false,
+            move || {
+                store.open_main_chat();
+                store.set_composer_draft(starter.to_owned());
+            },
+        ))
+}
+
 /// The focused ring's workbench under its card; waits quietly for the first load.
 fn life_panel(store: AppStore, ring: &'static str) -> impl IntoElement {
     let loaded = move || store.read(|app| app.life_workbench.is_some());
@@ -2016,6 +2074,7 @@ fn life_panel(store: AppStore, ring: &'static str) -> impl IntoElement {
     view()
         .test_id(&format!("life-panel-{ring}"))
         .gap_3()
+        .child(ring_dialogue_bar(store, ring))
         .child(when(
             move || !loaded() && loading(),
             || empty_state("正在载入…"),
@@ -2154,11 +2213,18 @@ pub(crate) fn five_rings_view(store: AppStore) -> AnyElement {
                                 .text_color(ui::fg),
                         )
                         .child(
-                            text("办 · 读 · 参 · 觉 · 改 五环实时态势")
+                            text("办 · 读 · 参 · 觉 · 改 — 在日常对话中自然沉淀，随时回头照见")
                                 .text_sm()
                                 .text_color(ui::muted_fg),
                         ),
                 )
+                .child(action_button(
+                    "five-rings-open-chat-btn",
+                    "去主对话聊聊",
+                    false,
+                    || false,
+                    move || store.open_main_chat(),
+                ))
                 .child(
                     text(move || {
                         let generated_at =
