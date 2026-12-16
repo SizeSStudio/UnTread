@@ -41,9 +41,12 @@ pub fn build_managed_rules(
     raw_markdown: &str,
     secrets: &SecretRegistry,
 ) -> Result<ManagedRules, RulesError> {
-    if raw_markdown.len() > MAX_RULES_BYTES {
+    // Include the final LF written by the repo so a valid write always passes the next read.
+    let managed = mcp::managed_rules(raw_markdown);
+    let persisted_bytes = managed.text.len() + usize::from(!managed.text.is_empty());
+    if persisted_bytes > MAX_RULES_BYTES {
         return Err(RulesError::TooLarge {
-            actual: raw_markdown.len(),
+            actual: persisted_bytes,
             max: MAX_RULES_BYTES,
         });
     }
@@ -53,5 +56,5 @@ pub fn build_managed_rules(
     if raw_markdown.contains("UT:MANAGED:START") || raw_markdown.contains("UT:MANAGED:END") {
         return Err(RulesError::ContainsManagedMarker);
     }
-    Ok(mcp::managed_rules(raw_markdown))
+    Ok(managed)
 }

@@ -1638,14 +1638,13 @@ pub fn load_recent_kb_work_mails(kb_db: &Path) -> Result<Vec<MailRecord>, rusqli
     }
     let conn = Connection::open(kb_db)?;
     let cutoff_ms = now_ms() - BACKFILL_LOOKBACK_MS;
-    let mut stmt = conn.prepare(
-        "SELECT id, domain, title, mtime
-         FROM artifacts
-         WHERE kind = 'feishu_mail'
-           AND domain LIKE 'work:%'
-           AND (CASE WHEN mtime > 100000000000 THEN mtime ELSE mtime * 1000 END) >= ?1
-         ORDER BY (CASE WHEN mtime > 100000000000 THEN mtime ELSE mtime * 1000 END) ASC",
-    )?;
+    let visible = ut_kb::search::artifact_filter(ut_kb::AccessScope::WorkOnly, "a");
+    let mut stmt = conn.prepare(&format!(
+        "SELECT a.id, a.domain, a.title, a.mtime FROM artifacts a
+         WHERE a.kind = 'feishu_mail' AND {visible}
+           AND (CASE WHEN a.mtime > 100000000000 THEN a.mtime ELSE a.mtime * 1000 END) >= ?1
+         ORDER BY (CASE WHEN a.mtime > 100000000000 THEN a.mtime ELSE a.mtime * 1000 END) ASC"
+    ))?;
     let artifacts: Vec<(String, String, String, i64)> = stmt
         .query_map([cutoff_ms], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
@@ -1993,6 +1992,14 @@ mod tests {
         assert_eq!(loaded[0].from_addr, "lin@localhost");
         assert_eq!(loaded[0].attachments, vec!["合同.docx".to_owned()]);
         assert!(loaded[0].body.contains("超期未收到视为无异议"));
+        let conn = Connection::open(&kb_path).unwrap();
+        conn.execute("UPDATE artifacts SET lifecycle='superseded'", [])
+            .unwrap();
+        assert!(load_recent_kb_work_mails(&kb_path).unwrap().is_empty());
+        conn.execute("UPDATE artifacts SET lifecycle='canonical'", [])
+            .unwrap();
+        conn.execute("INSERT INTO human_overrides(target_key,target_kind,verdict,updated_at) SELECT 'doc:'||id,'doc','noise','2026-01-01' FROM artifacts", []).unwrap();
+        assert!(load_recent_kb_work_mails(&kb_path).unwrap().is_empty());
     }
 
     #[test]

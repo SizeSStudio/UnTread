@@ -236,6 +236,16 @@ impl Boot {
     /// before it has done anything else.
     pub async fn open(&self, store: &Store) -> Result<Core, BootError> {
         let memory = agent_home::open(&self.home, store.clone(), self.registry.clone()).await?;
+        // Read-only KB queries may precede the first ingest, including on hubs with sync off.
+        let kb_path = native_kb_db_path(self.home.root());
+        if kb_path.is_file()
+            && !matches!(
+                tokio::task::spawn_blocking(move || upgrade_native_kb(&kb_path)).await,
+                Ok(Ok(()))
+            )
+        {
+            tracing::warn!("native KB upgrade unavailable; hub startup continues");
+        }
         // The owner is addressable (`owner`, their name) from the first send on, even on a fresh
         // database where no Feishu message has named anyone yet.
         if let Some(open_id) = self.settings.owner_feishu.clone() {
@@ -488,6 +498,12 @@ impl Boot {
             rt_handle.subscribe(),
             shutdown_tx.subscribe(),
         ));
+        tasks.push(crate::rule_review::spawn(
+            deps.store.clone(),
+            self.registry.clone(),
+            rt_handle.subscribe(),
+            shutdown_tx.subscribe(),
+        ));
         tasks.push(crate::soul::spawn_soul_wake_loop(
             deps.store.clone(),
             rt_handle.subscribe(),
@@ -558,6 +574,27 @@ fn parse_kb_sync_secs(raw: Option<&str>) -> Option<Duration> {
             );
             Some(Duration::from_secs(DEFAULT_KB_SYNC_SECS))
         }
+    }
+}
+
+fn upgrade_native_kb(path: &Path) -> Result<(), ut_kb::StoreError> {
+    // Check the native layout read-only before opening a writer. A legacy KB is never a target.
+    let conn = ut_kb::ReadPool::open(path)?.connection()?;
+    let version: String = conn.query_row(
+        "SELECT value FROM meta WHERE key='schema_version'
+         AND EXISTS(SELECT 1 FROM pragma_table_info('artifacts') WHERE name='lifecycle')
+         AND EXISTS(SELECT 1 FROM pragma_table_info('chunks') WHERE name='ordinal')",
+        [],
+        |r| r.get(0),
+    )?;
+    match version.as_str() {
+        "1" => {
+            drop(conn);
+            ut_kb::Store::open(path)?;
+            Ok(())
+        }
+        "2" => Ok(()),
+        _ => Err(ut_kb::StoreError::Invalid("unsupported KB schema".into())),
     }
 }
 
@@ -651,6 +688,39 @@ mod kb_sync_tests {
     use ut_kb::model::AccessScope;
     use ut_kb::search;
     use ut_kb::store::{ReadPool, Store as KbStore};
+
+    #[test]
+    fn native_kb_upgrade_before_first_query_preserves_legacy_and_missing_dbs() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("index");
+        assert!(upgrade_native_kb(&path).is_err());
+        assert!(!path.exists());
+        let db = KbStore::create(&path).unwrap();
+        db.transaction(|tx| {
+            tx.execute("UPDATE meta SET value='1' WHERE key='schema_version'", [])?;
+            Ok(())
+        })
+        .unwrap();
+        drop(db);
+        upgrade_native_kb(&path).unwrap();
+        let conn = ReadPool::open(&path).unwrap().connection().unwrap();
+        let version: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key='schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, "2");
+        let legacy = dir.path().join("legacy");
+        rusqlite::Connection::open(&legacy).unwrap().execute_batch(
+            "CREATE TABLE meta(key TEXT,value TEXT); INSERT INTO meta VALUES('schema_version','1');
+             CREATE TABLE artifacts(lifecycle_status TEXT); CREATE TABLE chunks(ord INTEGER);"
+        ).unwrap();
+        let before = std::fs::read(&legacy).unwrap();
+        assert!(upgrade_native_kb(&legacy).is_err());
+        assert_eq!(std::fs::read(&legacy).unwrap(), before);
+    }
 
     #[test]
     fn parse_kb_sync_secs_defaults_disables_and_recovers() {

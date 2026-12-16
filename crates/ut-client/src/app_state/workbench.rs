@@ -198,6 +198,8 @@ impl DesktopAppState {
             project_view_health_loading: BTreeSet::new(),
             soul_status: None,
             soul_loading: false,
+            rule_candidates: Vec::new(),
+            rule_candidates_loading: false,
             learned_items: Vec::new(),
             learned_loading: false,
             dream_history: Vec::new(),
@@ -2146,6 +2148,7 @@ impl DesktopAppState {
         self.save_active_draft();
         self.confirming_action = None;
         self.route = DesktopRoute::Waiting;
+        self.refresh_rule_candidates();
     }
 
     /// Opens the centered `席位 · 配对 · 规则` modal on `tab`, over the current route.
@@ -2639,6 +2642,8 @@ impl DesktopAppState {
         self.project_view_health_loading.clear();
         self.soul_status = None;
         self.soul_loading = false;
+        self.rule_candidates.clear();
+        self.rule_candidates_loading = false;
         self.learned_items.clear();
         self.learned_loading = false;
         self.dream_history.clear();
@@ -2668,6 +2673,7 @@ impl DesktopAppState {
             &mut self.archived_loading,
             &mut self.project_view_loading,
             &mut self.soul_loading,
+            &mut self.rule_candidates_loading,
             &mut self.learned_loading,
             &mut self.dream_loading,
             &mut self.life_workbench_loading,
@@ -2751,6 +2757,68 @@ impl DesktopAppState {
             Err(err) => {
                 self.project_view_health_loading.remove(&key);
                 self.project_view_error = Some(err.to_string());
+                false
+            }
+        }
+    }
+
+    /// Loads S28 rule candidates for the owner desktop card. The reply stays in memory only.
+    pub fn refresh_rule_candidates(&mut self) -> bool {
+        if self.rule_review_busy() {
+            return false;
+        }
+        self.rule_candidates_loading = true;
+        if self
+            .session
+            .query(ut_protocol::api::Query::RuleCandidates)
+            .is_err()
+        {
+            self.rule_candidates_loading = false;
+            self.rule_candidates.clear();
+            self.push_toast("读取规则候选失败", ToastTone::Danger);
+            return false;
+        }
+        self.ingest_view_replies();
+        true
+    }
+
+    pub fn rule_review_busy(&self) -> bool {
+        self.rule_candidates_loading
+            || !self.session.connection.state().is_connected()
+            || self
+                .pending_actions
+                .values()
+                .any(|a| matches!(a, PendingWriteAction::RuleDecision { .. }))
+    }
+
+    /// Applies one owner decision to a daily rule candidate.
+    pub fn decide_rule_candidate(
+        &mut self,
+        id: String,
+        decision: ut_protocol::api::views::RuleDecision,
+    ) -> bool {
+        use ut_protocol::api::views::RuleDecision;
+        if !self.require_paired_for_write()
+            || self.rule_review_busy()
+            || !self.rule_candidates.iter().any(|item| {
+                item.id == id && item.accepted == matches!(decision, RuleDecision::Undo)
+            })
+            || matches!(&decision, RuleDecision::Rewrite { text } if text.trim().is_empty())
+        {
+            return false;
+        }
+        match self.session.send_command(Command::RuleDecision {
+            id: id.clone(),
+            decision,
+        }) {
+            Ok(op_id) => {
+                self.pending_actions
+                    .insert(op_id, PendingWriteAction::RuleDecision { id });
+                self.poll_events();
+                true
+            }
+            Err(err) => {
+                self.push_toast(err.to_string(), ToastTone::Danger);
                 false
             }
         }

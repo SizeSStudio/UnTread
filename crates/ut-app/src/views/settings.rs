@@ -17,8 +17,8 @@ use ut_protocol::api::views::{
     FeishuObserverStatusView, FeishuSettingsView, GitSourcePatch, GitSourceSettingView,
     GitlabRepoView, HubSettingsPatch, HubSettingsView, KnownFeishuChatView, LearnedItemView,
     LearnedKindView, LearnedStatusView, LearningDomainView, MailAccountPatch,
-    MailSourceSettingView, PluginSourcePatch, PluginSourceSettingView, ScheduledJobView,
-    WaterLevelMode, WaterLevelView,
+    MailSourceSettingView, PluginSourcePatch, PluginSourceSettingView, RuleCandidateView,
+    RuleDecision, ScheduledJobView, WaterLevelMode, WaterLevelView,
 };
 
 use crate::store::{AppStore, SOUL_SETTINGS_SECTION};
@@ -65,8 +65,19 @@ const BROWSER_SEARCH_TERMS: [&str; 8] = [
 ];
 
 /// Extra search words for the soul groups (水位、学到的、夜间记忆沉淀), which live in 通用.
-const SOUL_SEARCH_TERMS: [&str; 9] = [
-    "水位", "省心", "提醒节奏", "学到的", "风格", "记忆", "遗忘", "沉淀", "dream",
+const SOUL_SEARCH_TERMS: [&str; 12] = [
+    "水位",
+    "省心",
+    "提醒节奏",
+    "学到的",
+    "风格",
+    "记忆",
+    "遗忘",
+    "沉淀",
+    "dream",
+    "规则候选",
+    "长期规则",
+    "每日复盘",
 ];
 
 /// [`SettingsSection::search`] plus the browser words (技能与 MCP) and the soul words (通用).
@@ -590,6 +601,7 @@ fn soul_groups(store: AppStore) -> impl IntoElement {
         .test_id("settings-soul")
         .gap_6()
         .child(water_level_group(store))
+        .child(rule_candidates_group(store))
         .child(learned_group(store))
         .child(dream_group(store))
 }
@@ -643,6 +655,247 @@ fn water_level_group(store: AppStore) -> impl IntoElement {
             ),
         ],
     )
+}
+
+fn rule_candidate_row(store: AppStore, item: ReadSignal<RuleCandidateView>) -> impl IntoElement {
+    let id = item.with_untracked(|i| i.id.clone());
+    let slug = sanitize_id(&id);
+    let rewrite = signal(String::new());
+    let source_lines = computed(move || {
+        let offset = store.read(|app| app.timeline_utc_offset_minutes);
+        let today = store.read(|app| app.timeline_today());
+        item.with(|i| {
+            i.sources
+                .iter()
+                .map(|source| {
+                    let lane = store
+                        .read(|app| {
+                            app.session
+                                .store
+                                .threads
+                                .get(&LaneId::from(source.lane.as_str()))
+                                .and_then(|t| t.title.as_deref())
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_else(|| source.lane.clone());
+                    format!(
+                        "{} · {}",
+                        redact_ids(&lane),
+                        format_when(source.ts_ms, offset, today)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    });
+    let button_id = move |action: &str| {
+        item.with_untracked(|i| format!("settings-rule-{action}-{}", sanitize_id(&i.id)))
+    };
+    let decide = move |decision| {
+        store.decide_rule_candidate(item.with_untracked(|i| i.id.clone()), decision)
+    };
+    let busy = move || store.read(|app| app.rule_review_busy());
+    let accepted = move || item.with(|i| i.accepted);
+    view()
+        .test_id(&format!("settings-rule-candidate-{slug}"))
+        .gap_2()
+        .px_4()
+        .py_3()
+        .border_t_1()
+        .border_color(ui::border_color)
+        .child(
+            text(move || item.with(|i| SharedString::from(i.text.clone())))
+                .text_sm()
+                .text_color(ui::fg),
+        )
+        .child(
+            text(move || SharedString::from(source_lines.get()))
+                .text_xs()
+                .text_color(ui::muted_fg),
+        )
+        .child(when(accepted, move || {
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(pill_badge("已收下", false))
+                .child(quiet_button(
+                    &button_id("undo"),
+                    "撤销收下",
+                    || false,
+                    busy,
+                    move || decide(RuleDecision::Undo),
+                ))
+        }))
+        .child(when(
+            move || !accepted(),
+            move || {
+                let editing = signal(false);
+                let submit = move || {
+                    let text = rewrite.get_untracked().trim().to_owned();
+                    if !text.is_empty() {
+                        decide(RuleDecision::Rewrite { text });
+                    }
+                };
+                view()
+                    .gap_2()
+                    .child(when(
+                        move || !editing.get(),
+                        move || {
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(action_button(
+                                    &button_id("accept"),
+                                    "收下",
+                                    false,
+                                    busy,
+                                    move || decide(RuleDecision::Accept),
+                                ))
+                                .child(quiet_button(
+                                    &button_id("edit"),
+                                    "改写",
+                                    || false,
+                                    busy,
+                                    move || {
+                                        rewrite.set(item.with_untracked(|i| i.text.clone()));
+                                        editing.set(true);
+                                    },
+                                ))
+                                .child(quiet_button(
+                                    &button_id("reject"),
+                                    "不要",
+                                    || false,
+                                    busy,
+                                    move || decide(RuleDecision::Reject),
+                                ))
+                        },
+                    ))
+                    .child(when(
+                        move || editing.get(),
+                        move || {
+                            view()
+                                .flex_row()
+                                .gap_2()
+                                .child(ime_input_field(
+                                    &button_id("rewrite"),
+                                    "写下希望保留的规则",
+                                    busy,
+                                    move || rewrite.get(),
+                                    move |v| rewrite.set(v.to_owned()),
+                                    move |_| submit(),
+                                ))
+                                .child(action_button(
+                                    &button_id("rewrite-submit"),
+                                    "改写并收下",
+                                    false,
+                                    move || busy() || rewrite.get().trim().is_empty(),
+                                    submit,
+                                ))
+                                .child(quiet_button(
+                                    &format!("{}-cancel", button_id("rewrite")),
+                                    "取消",
+                                    || false,
+                                    busy,
+                                    move || editing.set(false),
+                                ))
+                        },
+                    ))
+            },
+        ))
+}
+
+fn rule_candidates_group(store: AppStore) -> impl IntoElement {
+    let items = computed(move || store.read(|app| app.rule_candidates.clone()));
+    let pending = computed(move || items.with(|xs| xs.iter().filter(|i| !i.accepted).count()));
+    view()
+        .test_id("settings-rule-candidates-section")
+        .w_full()
+        .gap_2()
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    text("每日复盘 · 规则候选")
+                        .px_1()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ui::muted_fg),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(when(
+                            move || pending.get() > 0,
+                            move || {
+                                pill_badge(
+                                    move || SharedString::from(format!("待审 {}", pending.get())),
+                                    true,
+                                )
+                            },
+                        ))
+                        .child(quiet_button(
+                            "settings-rule-candidates-refresh",
+                            "刷新",
+                            || false,
+                            move || store.read(|app| app.rule_review_busy()),
+                            move || store.refresh_rule_candidates(),
+                        )),
+                ),
+        )
+        .child(when(
+            move || pending.get() > 0,
+            move || {
+                text("以下初稿整理自你在对话中的纠正。今后遇到类似情况，你希望我怎么做？可以跳过。")
+                    .test_id("settings-rule-candidates-question")
+                    .text_xs()
+                    .text_color(ui::muted_fg)
+            },
+        ))
+        .child(when(
+            move || items.with(Vec::is_empty),
+            move || {
+                text(move || {
+                    store.read(|app| {
+                        SharedString::from(if app.rule_candidates_loading {
+                            "正在读取规则…"
+                        } else if !app.session.connection.state().is_connected() {
+                            "连接主端后可查看。"
+                        } else {
+                            "暂无规则候选。"
+                        })
+                    })
+                })
+                .test_id("settings-rule-candidates-empty")
+                .px_4()
+                .py_3()
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(ui::border_color)
+                .text_xs()
+                .text_color(ui::muted_fg)
+            },
+        ))
+        .child(when(
+            move || items.with(|xs| !xs.is_empty()),
+            move || {
+                list_card(
+                    "settings-rule-candidates-list",
+                    each(
+                        items,
+                        |i: &RuleCandidateView| i.id.clone(),
+                        move |item, _| rule_candidate_row(store, item),
+                    ),
+                )
+            },
+        ))
 }
 
 fn learned_group(store: AppStore) -> impl IntoElement {

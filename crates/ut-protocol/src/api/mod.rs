@@ -245,6 +245,7 @@ pub enum Query {
     },
     /// Wave 2 魂层总览（水位、最近 dream 变动、学到的数量、今日主动推送配额）。
     SoulStatus,
+    RuleCandidates,
     /// 读取「学到的」清单（可按域过滤与决定是否包含已否决条目，DESIGN §进3.2）。
     LearnedList {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -302,6 +303,7 @@ pub enum QueryResult {
     ProjectViewContent(ProjectViewContentView),
     ProjectViewHealth(ProjectViewHealthView),
     SoulStatus(Box<SoulStatusView>),
+    RuleCandidates(RuleCandidatesReply),
     LearnedList(Vec<LearnedItemView>),
     DreamHistory(Vec<DreamRunView>),
     LifeWorkbench(Box<LifeWorkbenchView>),
@@ -642,6 +644,11 @@ pub enum Command {
     PresenceHeartbeat {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         viewing_ref: Option<String>,
+    },
+    /// 只由本人客户端决定是否修改同步给各节点的长期规则。
+    RuleDecision {
+        id: String,
+        decision: views::RuleDecision,
     },
     /// 按编号回滚一次夜间 `dream` 记忆改动（若本人之后手改过文件则拒绝覆盖，DESIGN §读1.3）。
     DreamRollback {

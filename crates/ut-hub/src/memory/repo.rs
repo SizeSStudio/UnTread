@@ -24,7 +24,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -32,6 +32,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gix::objs::tree::EntryKind;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, watch};
 use ut_protocol::node::ManagedRules;
 
@@ -69,6 +70,10 @@ pub enum MemoryError {
     /// The caller's guard refused inside the indexing transaction; the commit was rolled back.
     #[error("refused: {0}")]
     Refused(String),
+    #[error(
+        "conflict: `{0}` changed or already exists. Re-read it and merge using expected_content_hash before retrying"
+    )]
+    Conflict(String),
     #[error("agent-home is locked by another hub process")]
     Locked,
     #[error("rules validation failed: {0}")]
@@ -135,6 +140,7 @@ impl MemoryVisibility {
 pub struct WritePageResult {
     pub path: String,
     pub commit_sha: String,
+    pub content_hash: String,
     pub bytes: usize,
     pub visibility: MemoryVisibility,
 }
@@ -166,6 +172,26 @@ pub struct MemorySearchHit {
     pub title: String,
     pub visibility: String,
     pub snippet: String,
+    /// The commit whose indexed body produced this hit.
+    pub revision: String,
+    pub content_hash: String,
+    /// The on-disk bytes differ, are missing or could not be verified.
+    pub dirty: bool,
+    pub snippet_truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemorySearchCoverage {
+    pub status: String,
+    pub reasons: Vec<String>,
+    pub returned: usize,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemorySearchResult {
+    pub hits: Vec<MemorySearchHit>,
+    pub coverage: MemorySearchCoverage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +212,36 @@ pub struct SelfProfileDoc {
 /// Runs inside the `ut.db` transaction that indexes a write. An `Err` rolls the commit back
 /// (round 2 N10: the run must still be live and its seat epoch unchanged when the write lands).
 pub type WriteGuard = Box<dyn FnOnce(&WriteTx<'_>) -> Result<(), String> + Send>;
+
+/// Hash the exact file bytes, including line endings. The normalized node rules hash has a
+/// different purpose and cannot detect whitespace-only owner edits.
+pub(crate) fn content_hash(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+pub(crate) enum WriteBase {
+    /// For trusted internal replacements only. MCP and read-modify-write paths always use `Match`.
+    Unconditional,
+    Match(Option<String>),
+}
+
+impl WriteBase {
+    fn from_content(expected: Option<&str>) -> Self {
+        Self::Match(expected.map(|s| content_hash(s.as_bytes())))
+    }
+
+    fn check(&self, rel: &str, disk: Option<&[u8]>, tracked: bool) -> Result<(), MemoryError> {
+        let matches = match self {
+            Self::Unconditional => true,
+            Self::Match(None) => disk.is_none() && !tracked,
+            Self::Match(Some(hash)) => disk.is_some_and(|bytes| content_hash(bytes) == *hash),
+        };
+        if !matches {
+            return Err(MemoryError::Conflict(rel.to_owned()));
+        }
+        Ok(())
+    }
+}
 
 /// Manages the `agent-home` git repository and its SQLite FTS5 mirror.
 #[derive(Clone)]
@@ -304,6 +360,48 @@ impl MemoryRepo {
         commit_message: &str,
         guard: Option<WriteGuard>,
     ) -> Result<WritePageResult, MemoryError> {
+        self.write_with_base(
+            raw_path,
+            content,
+            commit_message,
+            WriteBase::Unconditional,
+            guard,
+        )
+        .await
+    }
+
+    pub(super) async fn write_page_if_unchanged(
+        &self,
+        path: &str,
+        content: &str,
+        msg: &str,
+        expected: Option<&str>,
+    ) -> Result<WritePageResult, MemoryError> {
+        self.write_with_base(path, content, msg, WriteBase::from_content(expected), None)
+            .await
+    }
+
+    pub(crate) async fn write_with_base(
+        &self,
+        raw_path: &str,
+        content: &str,
+        commit_message: &str,
+        base: WriteBase,
+        guard: Option<WriteGuard>,
+    ) -> Result<WritePageResult, MemoryError> {
+        let _lock = self.write_lock.lock().await;
+        self.write_locked(raw_path, content, commit_message, base, guard)
+            .await
+    }
+
+    async fn write_locked(
+        &self,
+        raw_path: &str,
+        content: &str,
+        commit_message: &str,
+        base: WriteBase,
+        guard: Option<WriteGuard>,
+    ) -> Result<WritePageResult, MemoryError> {
         let rel = normalize_rel_path(raw_path).ok_or(MemoryError::InvalidPath)?;
         let msg = if commit_message.trim().is_empty() {
             format!("memory: update {rel}")
@@ -311,7 +409,6 @@ impl MemoryRepo {
             commit_message.trim().to_owned()
         };
 
-        let _guard = self.write_lock.lock().await;
         let visibility = MemoryVisibility::for_path(&rel);
         let bytes = content.len();
         let doc = IndexedDoc {
@@ -333,10 +430,12 @@ impl MemoryRepo {
         let indexed = self
             .store
             .write(move |tx| {
-                if let Some(check) = guard {
-                    check(tx).map_err(MemoryError::Refused)?;
-                }
-                let journal = commit_and_place(&root, &rel_clone, &content_owned, &msg)?;
+                let journal = commit_and_place(&root, &rel_clone, &content_owned, &msg, &base, || {
+                    if let Some(check) = guard {
+                        check(tx).map_err(MemoryError::Refused)?;
+                    }
+                    Ok(())
+                })?;
                 if let Ok(mut s) = slot.lock() {
                     *s = Some(journal.clone());
                 }
@@ -404,6 +503,7 @@ impl MemoryRepo {
             return Ok(WritePageResult {
                 path: rel,
                 commit_sha: journal.new,
+                content_hash: content_hash(content.as_bytes()),
                 bytes,
                 visibility,
             });
@@ -416,6 +516,7 @@ impl MemoryRepo {
         Ok(WritePageResult {
             path: rel,
             commit_sha: journal.new,
+            content_hash: content_hash(content.as_bytes()),
             bytes,
             visibility,
         })
@@ -487,46 +588,97 @@ impl MemoryRepo {
         visibilities: &[&str],
         limit: u32,
     ) -> Result<Vec<MemorySearchHit>, MemoryError> {
+        Ok(self
+            .search_with_coverage(query, visibilities, limit)
+            .await?
+            .hits)
+    }
+
+    pub async fn search_with_coverage(
+        &self,
+        query: &str,
+        visibilities: &[&str],
+        limit: u32,
+    ) -> Result<MemorySearchResult, MemoryError> {
         let q = query.to_owned();
         let vis: Vec<String> = visibilities.iter().map(|s| (*s).to_owned()).collect();
         let cap = limit.clamp(1, 50);
-
-        let rows = self
+        let q_lower = query.to_lowercase();
+        let (mut hits, indexed_head, indexed_count, vis) = self
             .store
             .read(move |conn| {
                 let refs: Vec<&str> = vis.iter().map(String::as_str).collect();
-                let paths = fts::search_memory(conn, &q, &refs, cap)?;
-                let mut rows = Vec::with_capacity(paths.len());
-                for path in paths {
-                    let meta: Option<(String, String)> = conn
-                        .query_row(
-                            "SELECT COALESCE(title, ''), visibility FROM memory_docs WHERE path = ?1",
-                            params![path],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
-                        )
-                        .optional()?;
-                    if let Some((title, visibility)) = meta {
-                        rows.push((path, title, visibility));
+                let hits = fts::memory_matches(conn, &q, &refs, cap + 1, |row| {
+                    let body = row.get_ref(4)?.as_str()?;
+                    let (snippet, snippet_truncated) = extract_snippet(body, &q_lower);
+                    Ok(MemorySearchHit {
+                        path: row.get(0)?,
+                        title: row.get(1)?,
+                        visibility: row.get(2)?,
+                        revision: row.get(3)?,
+                        content_hash: content_hash(body.as_bytes()),
+                        snippet,
+                        snippet_truncated,
+                        dirty: false,
+                    })
+                })?;
+                let mut count = 0;
+                for bucket in ["work", "owner", "personal"] {
+                    if refs.contains(&bucket) {
+                        count += conn.query_row(
+                            "SELECT count(*) FROM memory_docs WHERE visibility=?1",
+                            [bucket],
+                            |r| r.get::<_, i64>(0).map(|n| n.max(0) as usize),
+                        )?;
                     }
                 }
-                Ok::<_, StoreError>(rows)
+                Ok::<_, StoreError>((hits, read_indexed_head(conn)?, count, vis))
             })
             .await?;
-
+        let mut reasons = Vec::new();
+        if !["work", "owner", "personal"]
+            .iter()
+            .all(|v| visibilities.contains(v))
+        {
+            reasons.push("scope_restricted".to_owned());
+        }
+        if hits.len() > cap as usize {
+            hits.truncate(cap as usize);
+            reasons.push("result_limit".to_owned());
+        }
+        if hits.iter().any(|h| h.snippet.is_empty()) {
+            reasons.push("title_only".to_owned());
+        }
+        if hits.iter().any(|h| h.snippet_truncated) {
+            reasons.push("snippet_truncated".to_owned());
+        }
         let root = self.root.clone();
-        let q_lower = query.to_lowercase();
         tokio::task::spawn_blocking(move || {
-            rows.into_iter()
-                .map(|(path, title, visibility)| {
-                    let body = fs::read_to_string(root.join(&path)).unwrap_or_default();
-                    MemorySearchHit {
-                        snippet: extract_snippet(&body, &q_lower),
-                        path,
-                        title,
-                        visibility,
-                    }
-                })
-                .collect()
+            for hit in &mut hits {
+                hit.dirty = !read_search_file(&root.join(&hit.path))
+                    .is_some_and(|bytes| content_hash(&bytes) == hit.content_hash);
+            }
+            // A dirty page can also contain a new term the index has never seen.
+            match scope_in_sync(&root, indexed_head.as_deref(), &vis, indexed_count) {
+                Ok(true) if !hits.iter().any(|h| h.dirty) => {}
+                Ok(_) => reasons.push("working_tree_changed_since_index".to_owned()),
+                Err(_) => reasons.push("index_verification_failed".to_owned()),
+            }
+            let status = if !reasons.is_empty() {
+                "partial"
+            } else if hits.is_empty() {
+                reasons.push("no_match".to_owned());
+                "not_found"
+            } else {
+                "complete"
+            };
+            let coverage = MemorySearchCoverage {
+                status: status.to_owned(),
+                reasons,
+                returned: hits.len(),
+                limit: cap,
+            };
+            MemorySearchResult { hits, coverage }
         })
         .await
         .map_err(|e| MemoryError::Join(e.to_string()))
@@ -539,8 +691,9 @@ impl MemoryRepo {
     /// file is never overwritten. Returns whether anything was settled or rebuilt.
     pub async fn reconcile(&self) -> Result<bool, MemoryError> {
         let mut changed = false;
+        // Keep HEAD and the indexed base stable through the entire reconciliation.
+        let _guard = self.write_lock.lock().await;
         {
-            let _guard = self.write_lock.lock().await;
             let root = self.root.clone();
             let journal = tokio::task::spawn_blocking(move || read_journal(&root))
                 .await
@@ -564,7 +717,6 @@ impl MemoryRepo {
             return Ok(changed);
         }
         tracing::info!(indexed = ?indexed, head = %head, "agent-home index out of date; syncing from HEAD");
-        let _guard = self.write_lock.lock().await;
         let root = self.root.clone();
         let prev = indexed.clone();
         let head_clone = head.clone();
@@ -648,12 +800,18 @@ impl MemoryRepo {
     /// Reads `rules.md` and returns the validated [`ManagedRules`] for `NodeCmd::RulesSync`.
     /// Returns an empty `ManagedRules` if `rules.md` does not exist yet.
     pub async fn read_managed_rules(&self) -> Result<ManagedRules, MemoryError> {
-        let raw = self
-            .read_page(LONG_TERM_RULES_PATH)
-            .await?
-            .map(|p| p.content)
-            .unwrap_or_default();
-        Ok(build_managed_rules(&raw, &self.secrets)?)
+        Ok(self.read_rules_with_hash().await?.0)
+    }
+
+    pub(crate) async fn read_rules_with_hash(
+        &self,
+    ) -> Result<(ManagedRules, Option<String>), MemoryError> {
+        let raw = self.read_page(LONG_TERM_RULES_PATH).await?;
+        let text = raw.as_ref().map(|p| p.content.as_str());
+        Ok((
+            build_managed_rules(text.unwrap_or_default(), &self.secrets)?,
+            text.map(|s| content_hash(s.as_bytes())),
+        ))
     }
 
     /// Validates `content` (rejects secrets and marker injection), commits `rules.md`, and signals
@@ -674,6 +832,29 @@ impl MemoryRepo {
         commit_message: Option<&str>,
         guard: Option<WriteGuard>,
     ) -> Result<(WritePageResult, ManagedRules), MemoryError> {
+        self.write_rules_with_base(content, commit_message, WriteBase::Unconditional, guard)
+            .await
+    }
+
+    /// Compare against the exact previous file text (`None` means create only). The guard runs
+    /// after this check, in the same transaction as the Git journal's `memory.head` decision.
+    pub async fn write_rules_if_unchanged(
+        &self,
+        text: &str,
+        expected: Option<&str>,
+        guard: Option<WriteGuard>,
+    ) -> Result<(WritePageResult, ManagedRules), MemoryError> {
+        self.write_rules_with_base(text, None, WriteBase::from_content(expected), guard)
+            .await
+    }
+
+    pub(crate) async fn write_rules_with_base(
+        &self,
+        content: &str,
+        commit_message: Option<&str>,
+        base: WriteBase,
+        guard: Option<WriteGuard>,
+    ) -> Result<(WritePageResult, ManagedRules), MemoryError> {
         // Validate BEFORE touching disk or git so a rejected edit leaves the repo untouched.
         let managed = build_managed_rules(content, &self.secrets)?;
         let msg = commit_message
@@ -684,8 +865,10 @@ impl MemoryRepo {
         } else {
             format!("{}\n", managed.text)
         };
+        // Keep notification order identical to commit order for concurrent updates.
+        let _lock = self.write_lock.lock().await;
         let write_res = self
-            .write_page_guarded(LONG_TERM_RULES_PATH, &persisted, msg, guard)
+            .write_locked(LONG_TERM_RULES_PATH, &persisted, msg, base, guard)
             .await?;
         self.rules_tx.send_replace(Some(managed.clone()));
         Ok((write_res, managed))
@@ -1038,6 +1221,8 @@ fn commit_and_place(
     rel: &str,
     content: &str,
     commit_message: &str,
+    base: &WriteBase,
+    guard: impl FnOnce() -> Result<(), MemoryError>,
 ) -> Result<Journal, MemoryError> {
     let repo = open_gix_repo(root)?;
     if repo
@@ -1065,6 +1250,14 @@ fn commit_and_place(
     check_case_collision(&old_index, rel)?;
     check_path_kind(&old_index, root, rel)?;
     let head_bytes = blob_at(&repo, parent, rel)?.map(|(_, b)| b);
+    let read_disk = || match fs::read(root.join(rel)) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(MemoryError::Io(e)),
+    };
+    let disk = read_disk()?;
+    base.check(rel, disk.as_deref(), head_bytes.is_some())?;
+    guard()?;
 
     let sig = signature_now();
     let mut time_buf = gix::date::parse::TimeBuf::default();
@@ -1092,27 +1285,23 @@ fn commit_and_place(
     let mut tip_tree = base_tree;
     let mut tip = parent;
     let mut saved = None;
-    match fs::read(root.join(rel)) {
-        Ok(disk) if Some(&disk) != head_bytes.as_ref() => {
-            let (_, tree) = upsert(tip_tree, &disk)?;
-            let id = repo
-                .new_commit_as(
-                    sig_ref,
-                    sig_ref,
-                    format!("保存 owner 未提交的改动：{rel}"),
-                    tree,
-                    tip,
-                )
-                .map_err(|e| git_err("commit owner edit")(&e))?
-                .id;
-            saved = Some(id);
-            tip = Some(id);
-            tip_tree = tree;
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        // Unreadable: refuse rather than risk overwriting something we could not save.
-        Err(e) => return Err(e.into()),
+    if let Some(bytes) = &disk
+        && Some(bytes) != head_bytes.as_ref()
+    {
+        let (_, tree) = upsert(tip_tree, bytes)?;
+        let id = repo
+            .new_commit_as(
+                sig_ref,
+                sig_ref,
+                format!("保存 owner 未提交的改动：{rel}"),
+                tree,
+                tip,
+            )
+            .map_err(|e| git_err("commit owner edit")(&e))?
+            .id;
+        saved = Some(id);
+        tip = Some(id);
+        tip_tree = tree;
     }
     let (blob, tree) = upsert(tip_tree, content.as_bytes())?;
     let new = repo
@@ -1127,6 +1316,10 @@ fn commit_and_place(
         new: new.to_hex().to_string(),
         state: "pending".to_owned(),
     };
+    // An editor does not take the hub lock. Check again after the guard and Git object writes.
+    if read_disk()? != disk {
+        return Err(MemoryError::Conflict(rel.to_owned()));
+    }
     write_journal(root, &journal)?;
     if let Err(e) = move_head(&repo, parent, Some(new), "ut: memory write") {
         let _ = remove_journal(root);
@@ -1691,24 +1884,146 @@ fn extract_title(rel_path: &str, body: &str) -> String {
         .unwrap_or(stem)
 }
 
-/// The first line containing a query term, cut to 160 chars. Callers only search visibilities the
-/// run may read in full, so a matching line is not a leak; no match → empty, never a body cut.
-fn extract_snippet(body: &str, query_lower: &str) -> String {
-    let terms: Vec<&str> = query_lower.split_whitespace().collect();
-    for line in body.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let lower = trimmed.to_lowercase();
-        if terms.iter().any(|t| lower.contains(t)) {
-            let cut: String = trimmed.chars().take(160).collect();
-            return if trimmed.chars().count() > 160 {
-                format!("{cut}…")
-            } else {
-                cut
-            };
+/// Compare only regular, bounded files. Never return disk text as evidence for an indexed hit.
+fn read_search_file(path: &Path) -> Option<Vec<u8>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_INDEX_BLOB_BYTES as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(MAX_INDEX_BLOB_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= MAX_INDEX_BLOB_BYTES).then_some(bytes)
+}
+
+/// Compare the scoped working tree with the indexed Git tree, including non-hits. Use the Git
+/// stat cache only for unchanged tracked files and hash any uncertain content. A changed file
+/// outside this search scope must never influence its coverage.
+fn scope_in_sync(
+    root: &Path,
+    indexed: Option<&str>,
+    vis: &[String],
+    indexed_count: usize,
+) -> Result<bool, MemoryError> {
+    let visible = |path: &str| vis.iter().any(|v| v == memory_visibility(path));
+    let repo = open_gix_repo(root)?;
+    let tree = match indexed {
+        None | Some(UNBORN) => repo.empty_tree().id,
+        Some(sha) => repo
+            .find_commit(oid(sha)?)
+            .map_err(|e| git_err("indexed commit")(&e))?
+            .tree_id()
+            .map_err(|e| git_err("indexed tree")(&e))?
+            .detach(),
+    };
+    let indexed = repo
+        .index_from_tree(&tree)
+        .map_err(|e| git_err("indexed files")(&e))?;
+    let cache = repo.open_index().ok();
+    let mut expected = HashMap::new();
+    for entry in indexed.entries() {
+        let path = entry.path(&indexed).to_string();
+        if visible(&path) {
+            expected.insert(path, entry.id);
         }
     }
-    String::new()
+    // A tree blob excluded by the text index (binary, oversized or unreadable) leaves a gap.
+    if expected.len() != indexed_count {
+        return Err(MemoryError::Git("incomplete scoped text index".into()));
+    }
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for item in fs::read_dir(&dir)? {
+            let item = item?;
+            let name = item.file_name();
+            let name = name.to_string_lossy();
+            if fold_path(&name) == ".git" || name.starts_with(".ut-tmp-") {
+                continue;
+            }
+            let path = item.path();
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|_| MemoryError::InvalidPath)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if item.file_type()?.is_dir() {
+                if visible(&format!("{rel}/_")) || vis.iter().any(|v| v == "owner") {
+                    dirs.push(path);
+                }
+                continue;
+            }
+            if !visible(&rel) {
+                continue;
+            }
+            let Some(id) = expected.remove(&rel) else {
+                return Ok(false);
+            };
+            if !item.file_type()?.is_file() {
+                return Ok(false);
+            }
+            if let Some(entry) = cache
+                .as_ref()
+                .and_then(|idx| idx.entry_by_path(rel.as_str().into()))
+                && entry.id == id
+                && let Ok(meta) = gix::index::fs::Metadata::from_path_no_follow(&path)
+                && let Ok(stat) = gix::index::entry::Stat::from_fs(&meta)
+                && stat == entry.stat
+            {
+                continue;
+            }
+            let Some(bytes) = read_search_file(&path) else {
+                return Ok(false);
+            };
+            if gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, &bytes).ok()
+                != Some(id)
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(expected.is_empty())
+}
+
+/// Locate the term before clipping. Lowercase mappings such as `İ` may expand to multiple
+/// scalars, so a byte offset into the folded line cannot index the original line.
+fn extract_snippet(body: &str, query_lower: &str) -> (String, bool) {
+    const WINDOW: usize = 160;
+    for line in body.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = line.to_lowercase();
+        let Some((offset, width)) = query_lower
+            .split_whitespace()
+            .filter_map(|term| lower.find(term).map(|at| (at, term.chars().count())))
+            .min()
+        else {
+            continue;
+        };
+        let mut remaining = offset;
+        let start = line
+            .chars()
+            .take_while(|c| {
+                let len: usize = c.to_lowercase().map(char::len_utf8).sum();
+                if remaining < len {
+                    return false;
+                }
+                remaining -= len;
+                true
+            })
+            .count()
+            .saturating_sub(WINDOW.saturating_sub(width) / 2);
+        let mut chars = line.chars().skip(start);
+        let mut snippet = String::new();
+        if start > 0 {
+            snippet.push('…');
+        }
+        snippet.extend(chars.by_ref().take(WINDOW));
+        let more = chars.next().is_some();
+        if more {
+            snippet.push('…');
+        }
+        return (snippet, start > 0 || more);
+    }
+    (String::new(), false)
 }

@@ -41,6 +41,10 @@ pub struct ParityReport {
     pub vault_blobs_missing_local: u64,
     pub private_self_work_only_zero: bool,
     pub zero_hit_differences: Vec<String>,
+    #[serde(default)]
+    pub positive_probes: usize,
+    #[serde(default)]
+    pub positive_misses: usize,
 }
 
 fn count(c: &Connection, table: &str) -> Result<u64, rusqlite::Error> {
@@ -86,26 +90,29 @@ pub fn compare_with_vault(
     let native_conn = native.connection()?;
     let old = counts(&legacy, "chunks")?;
     let new = counts(&native_conn, "chunks")?;
-    let lifecycle_match = legacy
-        .query_row(
-            "SELECT count(*) FROM artifacts WHERE lifecycle_status='canonical'",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(-1)
-        == native_conn
-            .query_row(
-                "SELECT count(*) FROM artifacts WHERE lifecycle='canonical'",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(-2);
+    let identities = |conn: &Connection,
+                      field: &str|
+     -> rusqlite::Result<Vec<(String, String, Option<String>)>> {
+        conn.prepare(&format!(
+            "SELECT id,{field},superseded_by FROM artifacts ORDER BY id"
+        ))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect()
+    };
+    let lifecycle_match =
+        identities(&legacy, "lifecycle_status")? == identities(&native_conn, "lifecycle")?;
     let private_self_work_only_zero = work_only_has_no_private_hits(native)?;
     let vault_hashes_match = compare_vault_hashes(&legacy, &native_conn)?;
     let (vault_blobs_verified_local, vault_blobs_missing_local, vault_files_match) = vault_dir
         .map_or(Ok((0, 0, true)), |dir| {
             verify_vault_files(&native_conn, dir)
         })?;
+    let (positive_probes, positive_misses) = positive_probes(&legacy, &native_conn)?;
+    let mut zero_hit_differences = compare_zero_hit_queries(&legacy, &native_conn)?;
+    // The existing CLI gates on this list. Do not print corpus terms or paths in diagnostics.
+    if positive_misses > 0 {
+        zero_hit_differences.push(format!("missing_expected_hits:{positive_misses}"));
+    }
     Ok(ParityReport {
         counts_match: old == new,
         legacy: old,
@@ -115,7 +122,9 @@ pub fn compare_with_vault(
         vault_blobs_verified_local,
         vault_blobs_missing_local,
         private_self_work_only_zero,
-        zero_hit_differences: compare_zero_hit_queries(&legacy, &native_conn)?,
+        zero_hit_differences,
+        positive_probes,
+        positive_misses,
     })
 }
 
@@ -226,26 +235,49 @@ fn work_only_has_no_private_hits(native: &ReadPool) -> Result<bool, ParityError>
     Ok(true)
 }
 
+/// Verify a deterministic sample of actual legacy FTS matches against the same artifact, not just any hit.
+fn positive_probes(legacy: &Connection, native: &Connection) -> rusqlite::Result<(usize, usize)> {
+    let mut sample=legacy.prepare("SELECT c.cid,c.artifact_id,c.heading,c.raw_text FROM chunks c JOIN artifacts a ON c.artifact_id=a.id WHERE a.lifecycle_status='canonical' AND a.domain LIKE 'work:%' AND a.sensitivity!='private_self' ORDER BY c.cid LIMIT 64")?;
+    let mut rows = sample.query([])?;
+    let mut old =
+        legacy.prepare("SELECT 1 FROM chunks_fts WHERE rowid=? AND chunks_fts MATCH ?")?;
+    let mut new=native.prepare("SELECT 1 FROM chunks_fts JOIN chunks c ON c.id=chunks_fts.rowid WHERE c.artifact_id=? AND chunks_fts MATCH ?")?;
+    let mut probes = 0;
+    let mut misses = 0;
+    while let Some(row) = rows.next()? {
+        let (id, artifact, heading, text): (i64, String, String, String) =
+            (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
+        for term in crate::search::cjk_tokens(&format!("{heading} {text}"))
+            .into_iter()
+            .rev()
+        {
+            let expr = format!("\"{term}\"");
+            if old.exists(rusqlite::params![id, expr])? {
+                probes += 1;
+                misses += usize::from(!new.exists(rusqlite::params![artifact, expr])?);
+                break;
+            }
+        }
+    }
+    Ok((probes, misses))
+}
+
 fn compare_zero_hit_queries(
     legacy: &Connection,
     native: &Connection,
 ) -> Result<Vec<String>, rusqlite::Error> {
     let mut differences = Vec::new();
     for term in ["__parity_zero_hit_work__", "__parity_zero_hit_private__"] {
-        let old = legacy
-            .query_row(
-                "SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH ?",
-                [term],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0);
-        let new = native
-            .query_row(
-                "SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH ?",
-                [term],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0);
+        let old = legacy.query_row(
+            "SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH ?",
+            [format!("\"{term}\"")],
+            |r| r.get::<_, i64>(0),
+        )?;
+        let new = native.query_row(
+            "SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH ?",
+            [format!("\"{term}\"")],
+            |r| r.get::<_, i64>(0),
+        )?;
         if old != new {
             differences.push(term.to_owned());
         }

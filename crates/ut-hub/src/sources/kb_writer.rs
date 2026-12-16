@@ -294,11 +294,15 @@ pub fn upsert_source_records(
         _ => ProjectIndex::default(),
     };
     let kb = open_or_create_kb(kb_db)?;
-    let (mut report, timeline) = upsert_into_kb(kb_db, &kb, &projects, items)?;
+    let (mut report, timeline, removed) = upsert_into_kb(kb_db, &kb, &projects, items)?;
     if let Some(h) = hub
-        && !timeline.is_empty()
+        && (!timeline.is_empty() || !removed.is_empty())
     {
-        report.project_events = h.write(move |c, now| write_project_events(c, now, &timeline))?;
+        report.project_events = h.write(move |c, now| {
+            let added = write_project_events(c, now, &timeline)?;
+            let deleted = delete_project_events(c, now, &removed)?;
+            Ok(added + deleted)
+        })?;
     }
     Ok(report)
 }
@@ -340,9 +344,10 @@ fn upsert_into_kb(
     kb: &KbStore,
     projects: &ProjectIndex,
     items: &[SourceItem],
-) -> Result<(WriteReport, Vec<TimelineRow>), SourceError> {
+) -> Result<(WriteReport, Vec<TimelineRow>, BTreeSet<String>), SourceError> {
     let now_ms = crate::store::now_ms();
     let mut timeline = Vec::new();
+    let mut removed = BTreeSet::new();
     let report = kb.transaction(|tx| {
         let mut report = WriteReport::default();
         let mut mounts = BTreeSet::new();
@@ -442,6 +447,13 @@ fn upsert_into_kb(
                 )?,
                 None => event_state(tx, &item.id, &hash)?,
             };
+            if let Some(id)=&artifact_id {
+                ut_kb::curation::apply_record_override(tx,id)?;
+            } else {
+                // A source can retract its body while retaining an event.
+                tx.execute("UPDATE artifacts SET lifecycle='legacy', lifecycle_source='ingest_missing',superseded_by=NULL,content_sha256='' WHERE id=? AND category='external_source'",[&item.id])?;
+            }
+            mounts.insert(mount.clone());
             let event_summary = if summary.eq_ignore_ascii_case(&title) {
                 title.clone()
             } else {
@@ -461,12 +473,12 @@ fn upsert_into_kb(
                         report.updated += 1;
                     }
                     tx.execute(
-                        "INSERT INTO events(event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity)
-                         VALUES(?,?,?,?,?,?,?,?,?)
+                        "INSERT INTO events(event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity,source_version)
+                         VALUES(?,?,?,?,?,?,?,?,?,?)
                          ON CONFLICT(event_key) DO UPDATE SET kind=excluded.kind, domain=excluded.domain,
                            entity_id=excluded.entity_id, ts=excluded.ts, agent=excluded.agent,
                            summary=excluded.summary, artifact_id=excluded.artifact_id,
-                           sensitivity=excluded.sensitivity",
+                           sensitivity=excluded.sensitivity,source_version=excluded.source_version",
                         params![
                             format!("src:{}", item.id),
                             event_kind,
@@ -476,10 +488,10 @@ fn upsert_into_kb(
                             format!("{mount}#{hash}"),
                             event_summary,
                             artifact_id,
-                            p.sensitivity.as_str()
+                            p.sensitivity.as_str(),artifact_id.as_ref().map(|_| &hash)
                         ],
                     )?;
-                    mounts.insert(mount);
+
                 }
             }
             // Re-checked here although `place` never attributes personal items: the timeline is work-only.
@@ -487,9 +499,12 @@ fn upsert_into_kb(
                 && item.emit_project_event
                 && !item.kind.eq_ignore_ascii_case("sdlc_item")
                 && let Some(proj) = &p.project
+                && tx.query_row(&format!("SELECT EXISTS(SELECT 1 FROM events e WHERE e.event_key=? AND {})",ut_kb::search::event_filter(ut_kb::AccessScope::WorkOnly,"e",false)),[format!("src:{}",item.id)],|row|row.get::<_,bool>(0))?
             {
+                let id = project_event_id(&item.id);
+                removed.remove(&id);
                 timeline.push(TimelineRow {
-                    id: project_event_id(&item.id),
+                    id,
                     project_id: proj.id.clone(),
                     category: cat.clone().unwrap_or_else(|| "external".into()),
                     title: title.clone(),
@@ -500,6 +515,8 @@ fn upsert_into_kb(
                     source_url: item.url.clone(),
                     occurred_at: ts,
                 });
+            } else {
+                removed.insert(project_event_id(&item.id));
             }
         }
         let now = now_ms.div_euclid(1000).to_string();
@@ -515,7 +532,7 @@ fn upsert_into_kb(
         }
         Ok(report)
     })?;
-    Ok((report, timeline))
+    Ok((report, timeline, removed))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -725,6 +742,46 @@ fn write_project_events(c: &Connection, now: i64, rows: &[TimelineRow]) -> rusql
     Ok(n)
 }
 
+/// Revoke only the projection for the observed source when it stops qualifying for work.
+fn delete_project_events(
+    c: &Connection,
+    now: i64,
+    ids: &BTreeSet<String>,
+) -> rusqlite::Result<u64> {
+    let exists: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_events')",
+        [],
+        |r| r.get(0),
+    )?;
+    if ids.is_empty() || !exists {
+        return Ok(0);
+    }
+    let mut delete = c.prepare("DELETE FROM project_events WHERE id=? RETURNING project_id")?;
+    let mut touched = BTreeSet::new();
+    let mut deleted = 0;
+    for id in ids {
+        if let Some(project) = delete
+            .query_row([id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+        {
+            deleted += 1;
+            touched.insert(project);
+        }
+    }
+    for project in touched {
+        c.execute(
+            "INSERT INTO change_log(ts,entity,ref,op) VALUES (?,?,?,?)",
+            params![
+                now,
+                entity_str(EntityKind::Project),
+                project,
+                ChangeOp::Upsert.as_str()
+            ],
+        )?;
+    }
+    Ok(deleted)
+}
+
 /// Which of `ids` already exist as KB artifacts (read-only; a missing KB has none).
 pub fn existing_artifact_ids(kb_db: &Path, ids: &[String]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
@@ -887,6 +944,37 @@ mod tests {
         assert_eq!(kb_count(&kb_db, "artifacts"), 1);
         assert_eq!(kb_count(&kb_db, "events"), 1);
         assert_eq!(kb_count(&kb_db, "claims"), 0);
+    }
+
+    #[tokio::test]
+    async fn reobserved_source_revokes_projection_and_sync_never_recaptures_it() {
+        let (dir, hub) = hub_with_projects().await;
+        tokio::task::spawn_blocking(move || {
+            let path = dir.path().join("ut-kb.sqlite");
+            let mut item = work("plugin:sample", "PRJ-9001 acceptance");
+            assert_eq!(upsert_source_record(&path,Some(&hub),&item).unwrap().project_events,1);
+            assert_eq!(crate::kb::sync_project_events_into_kb(dir.path(), &path).unwrap().synced,0);
+            let pool = ut_kb::store::ReadPool::open(&path).unwrap();
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("INSERT INTO human_overrides(target_key,target_kind,verdict) VALUES('doc:plugin:sample','artifact','noise');
+              UPDATE freshness SET stale_reason='test';").unwrap();
+            for n in 0..2 {
+                if n==1 { item.body.push_str(" updated"); }
+                let report = upsert_source_record(&path,Some(&hub),&item).unwrap();
+                assert_eq!(report.unchanged,1-n);
+                let docs = search::overview(&pool,AccessScope::WorkOnly).unwrap();
+                assert_eq!((docs.events, docs.artifacts),(0,0));
+                assert_eq!(hub.read(|c| c.query_row("SELECT count(*) FROM project_events",[],|r|r.get::<_,i64>(0))).unwrap(),0);
+                assert!(conn.query_row("SELECT stale_reason IS NULL FROM freshness",[],|r|r.get::<_,bool>(0)).unwrap());
+            }
+            conn.execute("DELETE FROM human_overrides",[]).unwrap();
+            upsert_source_record(&path,Some(&hub),&item).unwrap();
+            assert_eq!(search::overview(&pool,AccessScope::WorkOnly).unwrap().events,1);
+            item.body.clear();
+            upsert_source_record(&path,Some(&hub),&item).unwrap();
+            let visible = search::overview(&pool,AccessScope::WorkOnly).unwrap();
+            assert_eq!((visible.artifacts,visible.events),(0,1));
+        }).await.unwrap();
     }
 
     #[tokio::test]

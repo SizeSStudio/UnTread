@@ -123,6 +123,7 @@ impl WriteQueue {
             // Never persist owner-personal / birth / self / Wave 3 life ledger payloads or
             // ephemeral heartbeats to client `cache.json`.
             Command::OwnerSelfProfileSave { .. }
+            | Command::RuleDecision { .. }
             | Command::MemoryForget { .. }
             | Command::PresenceHeartbeat { .. }
             | Command::DevicePushTokenSet { .. }

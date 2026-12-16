@@ -586,6 +586,10 @@ impl DesktopAppState {
                             ToastTone::Positive,
                         );
                     }
+                    (Some(PendingWriteAction::RuleDecision { id }), WriteResult::Done) => {
+                        self.rule_candidates.retain(|item| item.id != id);
+                        self.refresh_rule_candidates();
+                    }
                     (
                         Some(PendingWriteAction::LearnedVeto { id }),
                         WriteResult::LearnedVetoed { .. },
@@ -851,6 +855,10 @@ impl DesktopAppState {
                 }
             }
             WriteOutcome::Failed { error, .. } => match action {
+                Some(PendingWriteAction::RuleDecision { .. }) => {
+                    self.refresh_rule_candidates();
+                    self.push_toast(format!("规则未更新：{}", error.message), ToastTone::Danger);
+                }
                 Some(PendingWriteAction::SendMessage {
                     lane,
                     text,

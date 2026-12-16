@@ -21,6 +21,7 @@ pub mod node;
 pub mod outbox;
 pub mod pair_link;
 pub mod push;
+mod rule_review;
 pub mod skills;
 pub mod soul;
 pub mod sources;

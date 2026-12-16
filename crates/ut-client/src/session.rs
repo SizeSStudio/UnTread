@@ -289,6 +289,7 @@ pub const fn is_view_query(query: &Query) -> bool {
             | Query::ProjectViewContent { .. }
             | Query::ProjectViewHealth { .. }
             | Query::SoulStatus
+            | Query::RuleCandidates
             | Query::LearnedList { .. }
             | Query::DreamHistory { .. }
             | Query::LifeWorkbench { .. }

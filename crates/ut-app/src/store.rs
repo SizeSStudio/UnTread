@@ -24,7 +24,7 @@ use ut_protocol::api::types::{
 use ut_protocol::api::views::{
     BodyEntryKindView, CrosscheckSourcesView, HubSettingsPatch, LearningDomainView,
     OutlookHorizonView, OutlookItemView, PersonalReviewKindView, PersonalReviewStatusView,
-    ProjectEventCategory, ProjectEventView, RevisitFeelingView, SelfItemKindView,
+    ProjectEventCategory, ProjectEventView, RevisitFeelingView, RuleDecision, SelfItemKindView,
     SelfItemPolarityView, SelfItemStatusView, SnoozePresetKind,
 };
 
@@ -920,12 +920,25 @@ impl AppStore {
         });
     }
 
-    /// Everything the settings soul groups show (water level, learned list, dream history).
+    pub(crate) fn refresh_rule_candidates(self) {
+        self.mutate(|app| {
+            app.refresh_rule_candidates();
+        });
+    }
+
+    pub(crate) fn decide_rule_candidate(self, id: String, decision: RuleDecision) {
+        self.mutate(|app| {
+            app.decide_rule_candidate(id, decision);
+        });
+    }
+
+    /// Refresh the memory and reminder settings together.
     pub(crate) fn refresh_soul_panel(self, domain: Option<LearningDomainView>) {
         if self.read_untracked(DesktopAppState::is_unpaired) {
             return;
         }
         self.refresh_soul_status();
+        self.refresh_rule_candidates();
         self.refresh_learned_items(domain, false);
         self.refresh_dream_history(Some(10));
     }

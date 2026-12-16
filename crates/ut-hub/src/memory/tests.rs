@@ -796,6 +796,316 @@ async fn reconcile_without_a_journal_never_overwrites_files() {
     assert_eq!(fx.memory.search("v2", &["work"], 5).await.unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn expected_content_conflict_is_create_only_and_preserves_latest() {
+    let fx = MemFixture::new();
+    fx.memory
+        .write_page("work/cas.md", "one", "one")
+        .await
+        .unwrap();
+    let err = fx
+        .memory
+        .write_with_base(
+            "work/cas.md",
+            "two",
+            "two",
+            crate::memory::repo::WriteBase::Match(None),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MemoryError::Conflict(path) if path == "work/cas.md"));
+    assert_eq!(
+        fx.memory
+            .read_page("work/cas.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .content,
+        "one"
+    );
+    fx.memory
+        .write_long_term_rules("- old", None)
+        .await
+        .unwrap();
+    let err = fx
+        .memory
+        .write_rules_if_unchanged("- two", None, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MemoryError::Conflict(path) if path == "rules.md"));
+}
+
+#[tokio::test]
+async fn guarded_rules_decision_rolls_back_sql_and_git_together() {
+    let fx = MemFixture::new();
+    let (original, _) = fx
+        .memory
+        .write_rules_if_unchanged("- old", None, None)
+        .await
+        .unwrap();
+    let rx = fx.memory.subscribe_rules();
+    let stale = fx
+        .memory
+        .write_rules_if_unchanged(
+            "- new",
+            Some("- old"),
+            Some(Box::new(|_| panic!("guard ran before raw baseline check"))),
+        )
+        .await;
+    assert!(matches!(stale, Err(MemoryError::Conflict(_))));
+    let decision = || -> WriteGuard {
+        Box::new(|tx| {
+            tx.execute(
+                "INSERT INTO kv(key,value_json,updated_at) VALUES ('cas-test','1',0)",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    };
+    // Force failure after the guard returned Ok and Git already moved HEAD.
+    fx.base.sql("CREATE TRIGGER fail_rules BEFORE UPDATE ON memory_docs WHEN NEW.path='rules.md' BEGIN SELECT RAISE(ABORT, 'injected'); END", vec![]).await;
+    let saved = fx
+        .memory
+        .write_rules_if_unchanged("- new", Some("- old\n"), Some(decision()))
+        .await;
+    assert!(matches!(saved, Err(MemoryError::Store(_))));
+    assert_eq!(head_of(&fx), original.commit_sha);
+    assert_eq!(fx.indexed_head().await.unwrap(), original.commit_sha);
+    assert_eq!(
+        fx.memory
+            .read_page("rules.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .content,
+        "- old\n"
+    );
+    assert!(!rx.has_changed().unwrap());
+    assert_eq!(
+        fx.base
+            .count("SELECT count(*) FROM kv WHERE key='cas-test'")
+            .await,
+        0
+    );
+    fx.base.sql("DROP TRIGGER fail_rules", vec![]).await;
+    let (write, _) = fx
+        .memory
+        .write_rules_if_unchanged("- new", Some("- old\n"), Some(decision()))
+        .await
+        .unwrap();
+    assert_eq!(fx.indexed_head().await.unwrap(), write.commit_sha);
+    assert!(rx.has_changed().unwrap());
+    assert_eq!(
+        fx.base
+            .count("SELECT count(*) FROM kv WHERE key='cas-test'")
+            .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn memory_search_reports_revision_and_dirty_scope_without_disk_snippets() {
+    let fx = MemFixture::new();
+    let full = &["owner", "personal", "work"];
+    let write = fx
+        .memory
+        .write_page("work/search.md", "# 项目说明\n旧排班方案\n", "search")
+        .await
+        .unwrap();
+    let result = fx
+        .memory
+        .search_with_coverage("旧", full, 10)
+        .await
+        .unwrap();
+    assert_eq!(result.hits[0].revision, write.commit_sha);
+    assert_eq!(result.hits[0].content_hash, write.content_hash);
+    assert_eq!(result.hits[0].snippet, "旧排班方案");
+    assert_eq!(result.coverage.status, "complete");
+    std::fs::write(
+        fx.memory.root().join("work/search.md"),
+        "# 改动\n旧记录已改成新版本",
+    )
+    .unwrap();
+    let dirty = fx
+        .memory
+        .search_with_coverage("旧", full, 10)
+        .await
+        .unwrap();
+    assert_eq!(dirty.coverage.status, "partial");
+    assert!(dirty.hits[0].dirty);
+    assert_eq!(dirty.hits[0].title, "项目说明");
+    assert_eq!(dirty.hits[0].snippet, "旧排班方案");
+    assert_eq!(dirty.hits[0].revision, write.commit_sha);
+    let missing = fx
+        .memory
+        .search_with_coverage("新版本", full, 10)
+        .await
+        .unwrap();
+    assert!(missing.hits.is_empty());
+    assert_eq!(missing.coverage.status, "partial");
+    assert_eq!(
+        missing.coverage.reasons,
+        ["working_tree_changed_since_index"]
+    );
+}
+
+#[tokio::test]
+async fn mcp_writes_require_the_entire_raw_base_even_for_sliced_reads() {
+    let fx = MemFixture::new();
+    let owner = fx
+        .issue("cas_owner", OriginKind::Owner, Venue::Client)
+        .await;
+    for (write, read, path) in [
+        ("memory_write", "memory_read", "work/cas.md"),
+        ("self_write", "self_read", "self/cas.md"),
+    ] {
+        let created = fx
+            .call(&owner, write, json!({"path":path,"content":"原文🍋\n"}))
+            .await;
+        assert!(created.ok, "{created:?}");
+        let base = fx
+            .call(&owner, read, json!({"path":path,"max_chars":1}))
+            .await;
+        assert_eq!(base.result["content_hash"], created.result["content_hash"]);
+        let hash = base.result["content_hash"].as_str().unwrap();
+        assert_eq!(hash.len(), 64);
+        let write_one = json!({"path":path,"content":"一","expected_content_hash":hash});
+        let write_two = json!({"path":path,"content":"二","expected_content_hash":hash});
+        let (one, two) = tokio::join!(
+            fx.call(&owner, write, write_one),
+            fx.call(&owner, write, write_two)
+        );
+        assert_ne!(one.ok, two.ok, "{one:?} {two:?}");
+        let legacy = fx
+            .call(&owner, write, json!({"path":path,"content":"stale"}))
+            .await;
+        assert!(
+            !legacy.ok
+                && legacy.result["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("conflict")
+        );
+        assert_eq!(
+            fx.memory.read_page(path).await.unwrap().unwrap().content,
+            if one.ok { "一" } else { "二" }
+        );
+    }
+    let new_rules = fx.call(&owner, "rules_read", json!({})).await;
+    assert!(new_rules.result["content_hash"].is_null());
+    let original = fx
+        .call(&owner, "rules_write", json!({"content":"- rule"}))
+        .await;
+    let read = fx.call(&owner, "rules_read", json!({})).await;
+    assert_eq!(read.result["content_hash"], original.result["content_hash"]);
+    assert_ne!(
+        read.result["content_hash"],
+        read.result["managed_rules"]["hash"]
+    );
+    std::fs::write(fx.memory.root().join("rules.md"), "- rule\r\n").unwrap();
+    let mut args =
+        json!({"content":"- changed","expected_content_hash":read.result["content_hash"]});
+    assert!(!fx.call(&owner, "rules_write", args.clone()).await.ok);
+    args["path"] = json!("rules.md");
+    assert!(!fx.call(&owner, "memory_write", args.clone()).await.ok);
+    let latest = fx.call(&owner, "rules_read", json!({})).await;
+    args["expected_content_hash"] = latest.result["content_hash"].clone();
+    assert!(fx.call(&owner, "memory_write", args).await.ok);
+    assert!(
+        !fx.call(&owner, "rules_write", json!({"content":"- legacy"}))
+            .await
+            .ok
+    );
+}
+
+#[tokio::test]
+async fn search_coverage_scopes_limits_and_late_unicode() {
+    let fx = MemFixture::new();
+    let owner = fx
+        .issue("search_owner", OriginKind::Owner, Venue::Client)
+        .await;
+    let job = fx
+        .issue("search_job", OriginKind::Job, Venue::Workbench)
+        .await;
+    fx.memory
+        .write_page(
+            "work/a.md",
+            &format!("{}夜排班细则", "İ🍋旧".repeat(300)),
+            "late",
+        )
+        .await
+        .unwrap();
+    fx.memory
+        .write_page("self/private.md", "私有证据", "private")
+        .await
+        .unwrap();
+    std::fs::write(fx.memory.root().join("self/private.md"), "未收录私有变化").unwrap();
+    let result = fx
+        .call(&job, "memory_search", json!({"query":"夜排班 细则"}))
+        .await
+        .result;
+    assert_eq!(result["coverage"]["status"], "partial");
+    assert_eq!(
+        result["coverage"]["reasons"],
+        json!(["scope_restricted", "snippet_truncated"])
+    );
+    assert!(
+        result["hits"][0]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("夜排班细则")
+    );
+    assert_eq!(result["hits"][0]["dirty"], false);
+    assert!(!result.to_string().contains("private.md"));
+    fx.memory
+        .write_page("work/b.md", "夜排班", "second")
+        .await
+        .unwrap();
+    let limited = fx
+        .call(&owner, "memory_search", json!({"query":"夜排班","limit":1}))
+        .await
+        .result;
+    assert_eq!(limited["hits"].as_array().unwrap().len(), 1);
+    assert!(
+        limited["coverage"]["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("result_limit"))
+    );
+    fx.memory
+        .write_page("self/private.md", "私有证据", "restore")
+        .await
+        .unwrap();
+    let none = fx
+        .call(&owner, "memory_search", json!({"query":"没有这个词"}))
+        .await
+        .result;
+    assert_eq!(none["coverage"]["status"], "not_found");
+    assert_eq!(none["coverage"]["reasons"], json!(["no_match"]));
+}
+
+#[tokio::test]
+async fn normalized_rules_limit_includes_persisted_newline() {
+    let fx = MemFixture::new();
+    let text = "x".repeat(MAX_RULES_BYTES - 1);
+    let (write, managed) = fx
+        .memory
+        .write_long_term_rules(&format!("{text}  \r\n"), None)
+        .await
+        .unwrap();
+    assert_eq!(write.bytes, MAX_RULES_BYTES);
+    assert_eq!(managed, fx.memory.read_managed_rules().await.unwrap());
+    assert!(matches!(
+        fx.memory
+            .write_long_term_rules(&"x".repeat(MAX_RULES_BYTES), None)
+            .await,
+        Err(MemoryError::Rules(RulesError::TooLarge { .. }))
+    ));
+    assert_eq!(head_of(&fx), write.commit_sha);
+}
+
 /// Round 2 N13: only `rules.md` itself goes through the rules channel; `rules/…` is an ordinary
 /// (owner-visibility) path and never rewrites `rules.md`.
 #[tokio::test]

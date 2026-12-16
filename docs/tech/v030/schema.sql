@@ -1129,3 +1129,43 @@ CREATE TABLE body_entries (
   note            TEXT
 ) STRICT;
 CREATE INDEX body_entries_date_time ON body_entries(date DESC, ts DESC);
+
+-- @migration 14: owner correction review (12 §4.3, S28)
+PRAGMA user_version = 14;
+
+CREATE TABLE rule_reviews (
+  day TEXT PRIMARY KEY,
+  filtered INTEGER NOT NULL,
+  reviewed_at INTEGER NOT NULL
+) STRICT;
+
+-- Only references and a grouping key, never a second copy of the conversation.
+CREATE TABLE rule_sources (
+  input_id INTEGER PRIMARY KEY,
+  fingerprint TEXT NOT NULL
+) STRICT;
+CREATE INDEX rule_sources_key ON rule_sources(fingerprint, input_id);
+
+CREATE TABLE rule_candidates (
+  id TEXT PRIMARY KEY,
+  fingerprint TEXT NOT NULL UNIQUE,
+  day TEXT NOT NULL,
+  first_input INTEGER NOT NULL,
+  second_input INTEGER NOT NULL CHECK(second_input <> first_input),
+  text TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('pending','accepted','rejected','unanswered','undone')),
+  decided_at INTEGER,
+  rules_hash TEXT
+) STRICT;
+CREATE INDEX rule_cards ON rule_candidates(status, day);
+
+-- Enqueue on completion, including turns which crossed local midnight.
+CREATE TABLE rule_inbox (input_id INTEGER PRIMARY KEY) STRICT;
+INSERT INTO rule_inbox SELECT id FROM inputs WHERE kind='user' AND origin_kind='owner'
+  AND source IN ('console','feishu') AND status='done';
+CREATE TRIGGER rule_input_done AFTER UPDATE OF status ON inputs
+WHEN NEW.status='done' AND NEW.kind='user' AND NEW.origin_kind='owner'
+  AND NEW.source IN ('console','feishu')
+BEGIN
+  INSERT OR IGNORE INTO rule_inbox VALUES (NEW.id);
+END;

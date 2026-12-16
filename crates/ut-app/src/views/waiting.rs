@@ -869,6 +869,24 @@ pub(crate) fn waiting_view(store: AppStore) -> impl IntoElement {
                         .p_3()
                         .gap_1()
                         .child(when(
+                            move || {
+                                store.read(|app| {
+                                    app.rule_candidates.iter().any(|item| !item.accepted)
+                                })
+                            },
+                            move || {
+                                sidebar_row(
+                                    "waiting-rule-candidates",
+                                    "每日复盘 · 规则候选",
+                                    "查看纠正出处，决定哪些写入长期规则",
+                                    || false,
+                                    move || {
+                                        store.open_settings(crate::store::SOUL_SETTINGS_SECTION)
+                                    },
+                                )
+                            },
+                        ))
+                        .child(when(
                             move || items.with(|list| list.is_empty()),
                             || empty_state("当前分类无待处理事项"),
                         ))

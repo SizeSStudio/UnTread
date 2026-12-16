@@ -177,7 +177,7 @@ CARGO_TARGET_DIR=/Users/sizes-studio/.cache/ut-v030-target \
 | S25 | deferred-s2 | — | 打包、替换、重启和本机安装 |
 | S26 | partial | `rules_progress.rs::s4_3_rules_sync_only_touches_user_files_and_keeps_repo_git_status_clean` | 跨真实会话的长期规则体验 |
 | S27 | partial | `regression_s01_s30.rs::s27_legacy_kb_scopes_fail_closed_and_capture_is_idempotent_and_isolated` | 偏好呈现和 HTML 浏览器行为的人判 |
-| S28 | partial | 规则同步与审计 seam | 纠正整理成候选卡并由 owner 一键收下 |
+| S28 | pass | `cargo test -p ut-hub --lib s28_rule_review` 覆盖每日归并、过滤、未聊、双端并发和撤销，另有 `ut-app` 的 `wave2_soul_ui` 卡片操作测试 | 候选是否符合本人意愿仍需人判 |
 | S29 | pass | `regression_node_s01_s30.rs::s29_fence_cancels_acp_without_retry_or_late_events`; `acp_d21_oneshot.rs::d21_auto_allows_always_with_audit_log_and_no_card` | 真实权限工具集的完整覆盖 |
 | S30 | pass | `regression_s01_s30.rs::s16_waiting_includes_deliveries_and_s30_jobs_keep_structured_domains`; `timers/tests.rs::lane_timer_posts_once_per_due_and_catches_up_once`; `mcp/tests.rs::timer_run_with_owner_interjection_still_denies_self_profile` | 真实定时源和 owner 插话验收 |
 

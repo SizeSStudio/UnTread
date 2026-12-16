@@ -4567,6 +4567,76 @@
     }
 
     #[test]
+    fn rule_candidates_accept_rewrite_reject_and_undo_refresh_from_hub() {
+        use ut_protocol::api::views::RuleDecision;
+        for decision in [
+            RuleDecision::Accept,
+            RuleDecision::Reject,
+            RuleDecision::Rewrite {
+                text: "先列调整的班次和日期".into(),
+            },
+        ] {
+            let mut app = DesktopAppState::new_connected_demo();
+            assert!(app.rule_candidates.is_empty());
+            assert!(app.refresh_rule_candidates());
+            let candidate = app.rule_candidates[0].clone();
+            assert_eq!(candidate.sources.len(), 2);
+            assert!(!app.decide_rule_candidate(candidate.id.clone(), RuleDecision::Undo));
+            assert!(!app.decide_rule_candidate(
+                candidate.id.clone(),
+                RuleDecision::Rewrite { text: "  ".into() }
+            ));
+            assert!(app.decide_rule_candidate(candidate.id.clone(), decision.clone()));
+            if decision != RuleDecision::Reject {
+                assert!(app.rule_candidates[0].accepted);
+                assert_eq!(app.rule_candidates[0].sources, candidate.sources);
+                if let RuleDecision::Rewrite { text } = decision {
+                    assert_eq!(app.rule_candidates[0].text, text);
+                }
+                assert!(app.decide_rule_candidate(candidate.id, RuleDecision::Undo));
+            }
+            assert!(app.rule_candidates.is_empty());
+            assert!(app.refresh_rule_candidates());
+            assert!(app.rule_candidates.is_empty());
+        }
+    }
+
+    #[test]
+    fn rule_candidates_deferred_rewrite_is_memory_only_and_waits_for_ack() {
+        use ut_protocol::api::views::RuleDecision;
+        let dir = TempDir::new().unwrap();
+        let cache = HubCacheStore::new(dir.path());
+        let mut app = DesktopAppState::new_connected_demo_with_cache(cache.clone());
+        assert!(app.refresh_rule_candidates());
+        let before = app.rule_candidates[0].clone();
+        let text = "仅作测试的规则改写正文".to_owned();
+        app.session.transport.expect_fake().set_deferred(true);
+        assert!(app.decide_rule_candidate(
+            before.id.clone(),
+            RuleDecision::Rewrite { text: text.clone() }
+        ));
+        assert!(!app.decide_rule_candidate(before.id.clone(), RuleDecision::Accept));
+        assert!(app.rule_review_busy());
+        assert_eq!(app.rule_candidates[0], before);
+        let snapshot =
+            std::fs::read_to_string(cache.cache_path(&app.session.store.hub_id).unwrap()).unwrap();
+        for private in [&before.id, &before.text, &text] {
+            assert!(!snapshot.contains(private));
+        }
+        assert_eq!(app.session.transport.expect_fake().deliver_all(), 1);
+        assert!(app.poll_events());
+        assert!(app.rule_candidates_loading);
+        assert_eq!(app.session.transport.expect_fake().deliver_all(), 1);
+        assert!(app.poll_events());
+        assert!(!app.rule_review_busy());
+        assert_eq!(app.rule_candidates[0].text, text);
+        assert!(app.rule_candidates[0].accepted);
+        app.unpair_current_hub();
+        assert!(app.rule_candidates.is_empty());
+        assert!(!app.refresh_rule_candidates());
+    }
+
+    #[test]
     fn wave2_soul_water_level_snooze_dream_rollback_and_learned_veto_roundtrip() {
         let mut app = DesktopAppState::new_connected_demo();
 

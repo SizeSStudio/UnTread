@@ -115,6 +115,18 @@ pub fn search_memory(
     visibilities: &[&str],
     limit: u32,
 ) -> rusqlite::Result<Vec<String>> {
+    memory_matches(conn, q, visibilities, limit, |row| row.get(0))
+}
+
+/// Keep ranking, visibility, revision and snippet source in a single SQLite snapshot. Map each
+/// match immediately so up to 51 full page bodies never have to be retained by the caller.
+pub(crate) fn memory_matches<T>(
+    conn: &Connection,
+    q: &str,
+    visibilities: &[&str],
+    limit: u32,
+    map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<Vec<T>> {
     let Some(query) = TextQuery::parse(q) else {
         return Ok(Vec::new());
     };
@@ -122,7 +134,8 @@ pub fn search_memory(
         return Ok(Vec::new());
     }
     let mut sql = String::from(
-        "SELECT d.path FROM memory_fts JOIN memory_docs d ON d.path = memory_fts.path WHERE 1",
+        "SELECT d.path, COALESCE(d.title, ''), d.visibility, d.commit_sha, memory_fts.body
+         FROM memory_fts JOIN memory_docs d ON d.path = memory_fts.path WHERE 1",
     );
     let mut args: Vec<Value> = Vec::new();
     let fts = query.fts_match();
@@ -142,13 +155,13 @@ pub fn search_memory(
     sql.push(')');
     args.extend(visibilities.iter().map(|v| Value::Text((*v).to_owned())));
     sql.push_str(if fts.is_some() {
-        " ORDER BY memory_fts.rank, d.updated_at DESC LIMIT ?"
+        " ORDER BY memory_fts.rank, d.updated_at DESC, d.path LIMIT ?"
     } else {
-        " ORDER BY d.updated_at DESC LIMIT ?"
+        " ORDER BY d.updated_at DESC, d.path LIMIT ?"
     });
     args.push(Value::Integer(i64::from(limit)));
     let mut stmt = conn.prepare_cached(&sql)?;
-    let rows = stmt.query_map(params_from_iter(args.iter()), |r| r.get(0))?;
+    let rows = stmt.query_map(params_from_iter(args.iter()), map)?;
     rows.collect()
 }
 

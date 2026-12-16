@@ -43,6 +43,7 @@ use super::token::{
 use super::tools;
 use crate::config::roles::RolesHandle;
 use crate::kb::{KbRouter, KbScope, LegacyKbBridge, evaluate_kb_scope};
+use crate::memory::repo::{WriteBase, content_hash};
 use crate::memory::{LONG_TERM_RULES_PATH, MemoryRepo, render_managed_block};
 use crate::store::{Store, StoreError};
 
@@ -551,6 +552,7 @@ impl UntreadMcp {
             "bytes": page.bytes,
         });
         if access == ToolAccess::Full {
+            out["content_hash"] = json!(content_hash(page.content.as_bytes()));
             out["content"] = json!(slice_chars(
                 &page.content,
                 params.offset.unwrap_or(0),
@@ -589,12 +591,19 @@ impl UntreadMcp {
             .commit_message
             .unwrap_or_else(|| format!("self: update {rel}"));
         let res = mem
-            .write_page_guarded(&rel, &params.content, &msg, Some(live_run_guard(run)))
+            .write_with_base(
+                &rel,
+                &params.content,
+                &msg,
+                WriteBase::Match(params.expected_content_hash),
+                Some(live_run_guard(run)),
+            )
             .await
             .map_err(|e| e.to_string())?;
         Ok(json!({
             "path": res.path,
             "commit_sha": res.commit_sha,
+            "content_hash": res.content_hash,
             "bytes": res.bytes,
         }))
     }
@@ -678,6 +687,7 @@ impl UntreadMcp {
             "title": page.title,
             "visibility": page.visibility,
             "bytes": page.bytes,
+            "content_hash": content_hash(page.content.as_bytes()),
             "content": slice_chars(
                 &page.content,
                 params.offset.unwrap_or(0),
@@ -707,9 +717,10 @@ impl UntreadMcp {
                 );
             }
             let (res, managed) = mem
-                .write_long_term_rules_guarded(
+                .write_rules_with_base(
                     &params.content,
                     params.commit_message.as_deref(),
+                    WriteBase::Match(params.expected_content_hash),
                     Some(live_run_guard(run)),
                 )
                 .await
@@ -717,6 +728,7 @@ impl UntreadMcp {
             return Ok(json!({
                 "path": res.path,
                 "commit_sha": res.commit_sha,
+                "content_hash": res.content_hash,
                 "bytes": res.bytes,
                 "managed_rules": managed,
             }));
@@ -742,12 +754,19 @@ impl UntreadMcp {
             .commit_message
             .unwrap_or_else(|| format!("memory: update {rel}"));
         let res = mem
-            .write_page_guarded(&rel, &params.content, &msg, Some(live_run_guard(run)))
+            .write_with_base(
+                &rel,
+                &params.content,
+                &msg,
+                WriteBase::Match(params.expected_content_hash),
+                Some(live_run_guard(run)),
+            )
             .await
             .map_err(|e| e.to_string())?;
         Ok(json!({
             "path": res.path,
             "commit_sha": res.commit_sha,
+            "content_hash": res.content_hash,
             "bytes": res.bytes,
             "visibility": res.visibility,
         }))
@@ -758,10 +777,11 @@ impl UntreadMcp {
         let params: ut_protocol::mcp::MemorySearchArgs =
             serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
         let vis = allowed_memory_visibilities(run.origin_kind, run.self_scope);
-        let hits = mem
-            .search(&params.query, vis, params.limit.unwrap_or(20))
+        let search = mem
+            .search_with_coverage(&params.query, vis, params.limit.unwrap_or(20))
             .await
             .map_err(|e| e.to_string())?;
+        let hits = &search.hits;
         // N9: a `Full` search that returns owner-private snippets is a `self/` read like any other;
         // no audit row, no result.
         for hit in hits.iter().filter(|h| h.visibility == "owner") {
@@ -776,17 +796,23 @@ impl UntreadMcp {
             .await?;
         }
         Ok(json!({
+            "source": "agent_home",
             "visibilities": vis,
             "hits": hits,
+            "coverage": search.coverage,
         }))
     }
 
     async fn exec_rules_read(&self) -> Result<Value, String> {
         let mem = self.require_memory()?;
-        let managed = mem.read_managed_rules().await.map_err(|e| e.to_string())?;
+        let (managed, hash) = mem
+            .read_rules_with_hash()
+            .await
+            .map_err(|e| e.to_string())?;
         let block = render_managed_block(&managed);
         Ok(json!({
             "path": LONG_TERM_RULES_PATH,
+            "content_hash": hash,
             "managed_rules": managed,
             "managed_block": block,
         }))
@@ -797,9 +823,10 @@ impl UntreadMcp {
         let params: ut_protocol::mcp::RulesWriteArgs =
             serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
         let (res, managed) = mem
-            .write_long_term_rules_guarded(
+            .write_rules_with_base(
                 &params.content,
                 params.commit_message.as_deref(),
+                WriteBase::Match(params.expected_content_hash),
                 Some(live_run_guard(run)),
             )
             .await
@@ -808,6 +835,7 @@ impl UntreadMcp {
         Ok(json!({
             "path": res.path,
             "commit_sha": res.commit_sha,
+            "content_hash": res.content_hash,
             "bytes": res.bytes,
             "managed_rules": managed,
             "managed_block": block,
@@ -1063,6 +1091,10 @@ fn kb_schema(name: &str) -> Value {
         }
         "kb_outline" | "kb_read_chunk" => {
             props.insert("artifact_id".into(), json!({"type":"string"}));
+            props.insert(
+                "expected_version".into(),
+                json!({"type":"string","description":"Use the version from the kb_search hit (search.version) to read the same revision."}),
+            );
             if name == "kb_read_chunk" {
                 props.insert("chunk_id".into(), json!({"type":"integer"}));
             }
@@ -1091,7 +1123,7 @@ fn tool_definition_kb(name: &str) -> Tool {
     let mut tool = Tool::new(
         Cow::Owned(name.to_owned()),
         Cow::Borrowed(
-            "Read-only legacy TypeScript KB query with provenance and scope enforcement.",
+            "Read-only KB query, native Rust first with legacy fallback. For kb_outline and kb_read_chunk, pass the kb_search hit's version as expected_version.",
         ),
         Arc::new(match kb_schema(name) {
             Value::Object(m) => m,
