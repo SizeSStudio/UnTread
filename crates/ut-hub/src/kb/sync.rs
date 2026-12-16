@@ -425,6 +425,87 @@ pub fn sync_project_events_into_kb(
     Ok(report)
 }
 
+const ONTOLOGY_SKELETON_FP_KEY: &str = "ontology_skeleton_fp";
+const ONTOLOGY_SKELETON_FP_VERSION: &str = "v1";
+
+fn compute_ontology_fingerprint(conn: &Connection) -> rusqlite::Result<(i64, i64, String)> {
+    let (art_cnt, art_mtime_sum, ent_cnt, ovr_cnt, ovr_max_ts): (i64, i64, i64, i64, String) = conn
+        .query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM artifacts),
+                COALESCE((SELECT SUM(mtime) FROM artifacts), 0),
+                (SELECT COUNT(*) FROM entities),
+                (SELECT COUNT(*) FROM human_overrides),
+                COALESCE((SELECT MAX(updated_at) FROM human_overrides), '')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+    let fp = format!(
+        "{ONTOLOGY_SKELETON_FP_VERSION}:{art_cnt}:{art_mtime_sum}:{ent_cnt}:{ovr_cnt}:{ovr_max_ts}"
+    );
+    Ok((art_cnt, ent_cnt, fp))
+}
+
+/// Incrementally materializes the L2 ontology skeleton in `kb_db` whenever artifacts,
+/// entities, or `human_overrides` have changed since the last build.
+///
+/// The fast path opens SQLite strictly read-only and returns `Ok(None)` without taking a
+/// write lock when the fingerprint matches. Legacy TS databases or unknown future schemas
+/// are skipped safely without mutation.
+pub fn sync_ontology_skeleton_if_needed(
+    kb_db: &Path,
+) -> Result<Option<ut_kb::OntologyReport>, SyncError> {
+    if !kb_db.is_file() {
+        return Ok(None);
+    }
+
+    let needs_build = {
+        let pool = ut_kb::store::ReadPool::open(kb_db)?;
+        let conn = pool.connection()?;
+        let native_version: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key='schema_version'
+                 AND EXISTS(SELECT 1 FROM pragma_table_info('artifacts') WHERE name='lifecycle')
+                 AND EXISTS(SELECT 1 FROM pragma_table_info('chunks') WHERE name='ordinal')",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        match native_version.as_deref() {
+            Some("1" | "2" | "3") => {}
+            _ => return Ok(None),
+        }
+
+        let (art_cnt, ent_cnt, fp) = compute_ontology_fingerprint(&conn)?;
+        if art_cnt == 0 && ent_cnt == 0 {
+            return Ok(None);
+        }
+        let stored_fp: String = conn.query_row(
+            "SELECT COALESCE((SELECT value FROM meta WHERE key = ?1), '')",
+            [ONTOLOGY_SKELETON_FP_KEY],
+            |r| r.get(0),
+        )?;
+        stored_fp != fp
+    };
+
+    if !needs_build {
+        return Ok(None);
+    }
+
+    let store = KbStore::open(kb_db)?;
+    let report = ut_kb::materialize_skeleton(&store)?;
+    store.transaction(|tx| {
+        // Recompute after materialization because skeleton extraction may create new entities.
+        let (_, _, post_fp) = compute_ontology_fingerprint(tx)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+            rusqlite::params![ONTOLOGY_SKELETON_FP_KEY, post_fp],
+        )?;
+        Ok(())
+    })?;
+    Ok(Some(report))
+}
+
 /// Human-readable formatting for `ut kb parity`, including local vault verification metrics.
 pub fn format_parity_text(report: &ParityReport) -> String {
     let diffs = if report.zero_hit_differences.is_empty() {
@@ -1391,6 +1472,63 @@ mod tests {
         );
         assert!(rendered.contains("counts_match       true"));
         assert!(rendered.contains("private_self_zero  true"));
+    }
+
+    #[test]
+    fn ontology_skeleton_sync_is_idempotent_and_rebuilds_on_new_artifact() {
+        let dir = TempDir::new().unwrap();
+        let kb_db = dir.path().join("ut-kb.sqlite");
+        assert!(sync_ontology_skeleton_if_needed(&kb_db).unwrap().is_none());
+
+        let store = KbStore::create(&kb_db).unwrap();
+        // Empty KB skips cleanly.
+        assert!(sync_ontology_skeleton_if_needed(&kb_db).unwrap().is_none());
+
+        let sender = ["alex", "acme-ops.io"].join("@");
+        let recipient = ["sam", "acme-ops.io"].join("@");
+        let mail_text = format!(
+            "# Mail\n- 发件人: Alex Lin <{sender}>\n- 收件人: Sam Chen <{recipient}>\n"
+        );
+        store
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO artifacts(id, kind, category, domain, uri, title, summary, mtime, sensitivity, lifecycle)
+                     VALUES ('art:mail:1', 'feishu_mail', 'online', 'work:acme', 'mail://1', '[飞书邮件] Alpha Rollout', 'from test', 1765000000, 'public_work', 'canonical')",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO chunks(artifact_id, domain, entity_id, ordinal, heading, raw_text, est_tokens)
+                     VALUES ('art:mail:1', 'work:acme', NULL, 0, 'Mail', ?1, 20)",
+                    [&mail_text],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+
+        let first = sync_ontology_skeleton_if_needed(&kb_db)
+            .unwrap()
+            .expect("first sync should materialize skeleton");
+        assert!(first.belongs_to_edges >= 2);
+        assert!(first.interacts_with_edges >= 1);
+
+        // Second sync with unchanged fingerprint is a read-only no-op.
+        assert!(sync_ontology_skeleton_if_needed(&kb_db).unwrap().is_none());
+
+        // Adding a human override invalidates the fingerprint and triggers a rebuild.
+        let store = KbStore::open(&kb_db).unwrap();
+        store
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO human_overrides(target_key, target_kind, verdict, note, updated_at)
+                     VALUES ('rel:test', 'relation', 'confirm', 'verified', '2026-12-16T00:00:00Z')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        assert!(sync_ontology_skeleton_if_needed(&kb_db).unwrap().is_some());
     }
 
     fn read_all_capture_rows(path: &Path) -> Vec<(i64, String, String, String, Option<i64>)> {
