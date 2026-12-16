@@ -4,6 +4,8 @@
 
 ## 断点
 
+- **记忆、KB 与纠正复盘（2026-12-16，12 §4.3、§9.3）**。`ut.db` 迁移 14，原生 KB schema v2。旧 agent 更新既有记忆页前需先读并回传 `expected_content_hash`。KB 来源版本在升级时按当时的文档绑定，历史归因无法事后还原。S28 用明确纠正句式归并，不推断语义近似；回归见 `v030/regression/README.md`。
+
 - **S2 安卓客户端首版真机跑通（12-14，`feat/v030-android-client`，`12 §5.2`，`longbridge/nsh v0.8.1` / `98b97b1`）**：
   - 纯 Rust 打包 `UnTread.apk`（`arm64-v8a`，`21 MB`，`targetSdk=35`，`allowBackup=false`，APK v2+v3 验签通过，脚本 `scripts/build-android-v030.sh`，无需 Gradle）；`ut-client` 补齐 JNI `AndroidKeyStore`（AES-256-GCM 硬件主钥封装 Ed25519 设备私钥，磁盘零明文）、`Context.getFilesDir()` 应用私域存储与 `ACTION_VIEW` 外链拉起；`ut-app` 新增单列触控壳 `mobile.rs`（底部四页签 `今日 / 项目 / 主对话 / 连接`、`safe_area()` 边到边避让、Android Back 返回栈、全屏 `活页` 核对/改稿/一键发出、窄屏 `今日` 看板与输入栏折行适配）。
   - 真机实测（`arm64-v8a`，Android 17 / API 37，`1272×2768`，经回环转发连本机活跃 `ut-hub`）：首启、全屏 `活页`、四页签切换、项目档案与线程页、配对写入 `AndroidKeyStore`、`am force-stop` 冷重启自动解封私钥并 Noise NK + Ed25519 重连同步全部通过，logcat 0 崩溃 0 JNI 异常。实机截图当场查出并修掉 7 处窄屏体验问题（`主对话`/线程自动弹软键盘遮挡、`今日` 副标题与「分类队列」右侧裁切、全屏 `活页` 底栏与席位徽章溢出、项目档案与线程页输入胶囊/子顶栏/待处理条挤压、以及档案页直点 `连接` 页签未退出项目路由）。

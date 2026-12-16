@@ -184,7 +184,7 @@ impl McpTool {
             }
             Self::MemoryWrite => "Write and commit a page into agent-home memory git repo.",
             Self::MemorySearch => {
-                "Full-text search agent-home memory filtered by caller visibility."
+                "Search the agent-home text index only. Check coverage and each hit's revision. For partial results, narrow the query or read the current page before relying on the snippet."
             }
             Self::RulesRead => {
                 "Read the single-source-of-truth long-term rules (§4.3) and its managed hash."
@@ -338,6 +338,9 @@ pub struct PathWriteArgs {
     pub path: String,
     /// Full UTF-8 content to write and commit.
     pub content: String,
+    /// Raw file SHA-256 (`content_hash` from memory_read or full self_read). Omit only to create. On conflict, re-read and merge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_content_hash: Option<String>,
     /// Short git commit message describing why this change was made.
     #[serde(default)]
     pub commit_message: Option<String>,
@@ -354,6 +357,9 @@ pub struct MemorySearchArgs {
 pub struct RulesWriteArgs {
     /// Full Markdown body for the single-source-of-truth long-term rules (§4.3).
     pub content: String,
+    /// Raw file `content_hash` from rules_read (distinct from managed_rules.hash). Omit only to create. On conflict, re-read and merge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_content_hash: Option<String>,
     #[serde(default)]
     pub commit_message: Option<String>,
 }

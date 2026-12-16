@@ -218,6 +218,11 @@ pub(crate) async fn write(api: &Api, ctx: WriteCtx, session_id: u64, cmd: Comman
     if let Command::DevicePushTokenSet { token } = cmd {
         return write_device_push_token_set(api, &ctx, token).await;
     }
+    if let Command::RuleDecision { id, decision } = &cmd
+        && !matches!(decision, ut_protocol::api::views::RuleDecision::Reject)
+    {
+        return decide_rule(api, &ctx, &cmd, id, decision).await;
+    }
     if let Command::DreamRollback { run_id } = &cmd {
         return write_dream_rollback(api, &ctx, &cmd, run_id).await;
     }
@@ -836,6 +841,16 @@ fn apply(
                 until_ms,
             }
         }
+        Command::RuleDecision {
+            id,
+            decision: ut_protocol::api::views::RuleDecision::Reject,
+        } => {
+            if tx.execute("UPDATE rule_candidates SET status='rejected',decided_at=?2 WHERE id=?1 AND status='pending'",params![id,tx.now()])? != 1 {
+                return Err(err(ErrorCode::Conflict,"这条候选已处理或过期"));
+            }
+            WriteResult::Done
+        }
+        Command::RuleDecision { .. } => return Err(err(ErrorCode::BadRequest, "unexpected")),
         Command::LearnedVeto { id, reason } => {
             let found = crate::soul::veto_learned_item_in_tx(tx, id, reason.clone())?;
             if !found {
@@ -2104,6 +2119,109 @@ async fn record_client_op(
         })
         .await
         .map_err(|e| Box::new(internal(e)))
+}
+
+async fn decide_rule(
+    api: &Api,
+    ctx: &WriteCtx,
+    cmd: &Command,
+    id: &str,
+    decision: &ut_protocol::api::views::RuleDecision,
+) -> Reply {
+    use crate::{
+        memory::{LONG_TERM_RULES_PATH, MemoryError},
+        rule_review,
+    };
+    use ut_protocol::api::views::RuleDecision;
+    let hash = request_hash(cmd);
+    match check_client_op_replay(api, ctx, &hash).await {
+        Ok(Some(ack)) => return Reply::Written(ack),
+        Err(e) => return Reply::Error(*e),
+        Ok(None) => {}
+    }
+    let Some(repo) = api.memory() else {
+        return Reply::Error(api_error(ErrorCode::Unavailable, "记忆仓库尚未挂载"));
+    };
+    let undo = matches!(decision, RuleDecision::Undo);
+    let key = id.to_owned();
+    let prior = match api
+        .store()
+        .read(move |c| rule_review::active(c, &key, undo).map_err(StoreError::from))
+        .await
+    {
+        Ok(Some(text)) => text,
+        Ok(None) => return Reply::Error(api_error(ErrorCode::Conflict, "这条候选已处理或过期")),
+        Err(e) => return Reply::Error(internal(e)),
+    };
+    let text = match decision {
+        RuleDecision::Rewrite { text } => text.trim().to_owned(),
+        _ => prior.clone(),
+    };
+    if !undo && !rule_review::eligible(&text) {
+        return Reply::Error(api_error(
+            ErrorCode::BadRequest,
+            "请填写一条具体的做事偏好，权限、预算和审批只能由本人直接设置",
+        ));
+    }
+    let base = match repo.read_page(LONG_TERM_RULES_PATH).await {
+        Ok(page) => page.map(|p| p.content),
+        Err(_) => return Reply::Error(api_error(ErrorCode::Unavailable, "读取长期规则失败")),
+    };
+    let Some(next) = rule_review::edit(base.as_deref().unwrap_or_default(), id, &text, undo) else {
+        return Reply::Error(api_error(
+            ErrorCode::Conflict,
+            "这条规则已经存在或被修改，请核对长期规则",
+        ));
+    };
+    let rules_hash = ut_protocol::mcp::hash_rules_text(&next);
+    let key = id.to_owned();
+    let request = ctx.clone();
+    let op_hash = hash.clone();
+    // The Git journal recovers according to this same transaction's memory.head.
+    let guard = move |tx: &WriteTx<'_>| -> Result<(), String> {
+        let commit = || -> Result<(), StoreError> {
+            let status = if undo { "undone" } else { "accepted" };
+            let from = if undo { "accepted" } else { "pending" };
+            if tx.execute("UPDATE rule_candidates SET status=?1,decided_at=?2,text=?3,rules_hash=?4
+                WHERE id=?5 AND status=?6 AND text=?7 AND EXISTS(SELECT 1 FROM devices WHERE id=?8 AND role='client' AND removed_at IS NULL)",
+                params![status,tx.now(),text,rules_hash,key,from,prior,request.device.0])? != 1 {
+                return Err(StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows));
+            }
+            tx.execute(
+                "INSERT INTO client_ops(device_id,client_op_id,request_hash,result_json,seq,ts)
+                SELECT ?1,?2,?3,?4,COALESCE(MAX(seq),0),?5 FROM change_log",
+                params![
+                    request.device.0,
+                    request.client_op_id.0,
+                    op_hash,
+                    serde_json::to_string(&WriteResult::Done)?,
+                    tx.now()
+                ],
+            )?;
+            Ok(())
+        };
+        commit().map_err(|_| "规则决定未提交".to_owned())
+    };
+    let saved = repo
+        .write_rules_if_unchanged(&next, base.as_deref(), Some(Box::new(guard)))
+        .await;
+    match check_client_op_replay(api, ctx, &hash).await {
+        Ok(Some(ack)) => Reply::Written(ack),
+        Err(e) => Reply::Error(*e),
+        Ok(None) => match saved {
+            Err(MemoryError::Rules(_)) => Reply::Error(api_error(
+                ErrorCode::BadRequest,
+                "内容不符合长期规则的保存要求",
+            )),
+            Err(MemoryError::Io(_) | MemoryError::Store(_) | MemoryError::Git(_)) => Reply::Error(
+                api_error(ErrorCode::Unavailable, "保存长期规则失败，请重试"),
+            ),
+            _ => Reply::Error(api_error(
+                ErrorCode::Conflict,
+                "候选已处理或长期规则已改变，请刷新",
+            )),
+        },
+    }
 }
 
 async fn write_dream_rollback(api: &Api, ctx: &WriteCtx, cmd: &Command, run_id: &str) -> Reply {

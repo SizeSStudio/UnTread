@@ -1,5 +1,6 @@
 //! Governed search and hierarchical reads over the native store.
 
+use crate::curation::{lifecycle_sql, noise_sql};
 use crate::model::{AccessScope, Lifecycle};
 use crate::policy::allows;
 use crate::store::{ReadPool, StoreError};
@@ -18,6 +19,8 @@ pub enum SearchError {
     Sqlite(#[from] rusqlite::Error),
     #[error("invalid query")]
     InvalidQuery,
+    #[error("KB source version changed, repeat search")]
+    VersionChanged,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -31,12 +34,17 @@ pub struct SearchHit {
     pub snippet: String,
     pub score: f64,
     pub est_tokens: i64,
+    pub version: String,
+    pub updated_at: String,
+    pub lifecycle: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Completeness {
     pub status: String,
     pub returned: usize,
     pub token_budget: i64,
+    pub used_tokens: i64,
+    pub reasons: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SearchResult {
@@ -84,7 +92,7 @@ pub fn cjk_tokens(input: &str) -> Vec<String> {
     }
     out.sort();
     out.dedup();
-    out.truncate(32);
+
     out
 }
 pub fn estimate_tokens(text: &str) -> i64 {
@@ -120,34 +128,50 @@ pub fn search(
                 status: "empty query".into(),
                 returned: 0,
                 token_budget,
+                used_tokens: 0,
+                reasons: vec!["empty_query".into()],
             },
         });
     }
     let conn = pool.connection()?;
-    let mut sql = String::from(
-        "SELECT c.id,c.artifact_id,a.title,a.kind,a.domain,c.heading,c.raw_text,c.est_tokens,bm25(chunks_fts) FROM chunks_fts JOIN chunks c ON c.id=chunks_fts.rowid JOIN artifacts a ON a.id=c.artifact_id WHERE chunks_fts MATCH ? AND a.lifecycle='canonical'",
-    );
-    sql.push_str(" AND ");
-    sql.push_str(&scope_sql(scope, "a"));
-    if let Some(d) = domain {
+    let mut sql = format!("SELECT c.id,c.artifact_id,a.title,a.kind,a.domain,c.heading,c.raw_text,c.est_tokens,bm25(chunks_fts),{},CAST(a.mtime AS TEXT)
+        FROM chunks_fts JOIN chunks c ON c.id=chunks_fts.rowid JOIN artifacts a ON a.id=c.artifact_id
+        WHERE chunks_fts MATCH ? AND {}",version_sql("a"),artifact_filter(scope,"a"));
+    if domain.is_some() {
         sql.push_str(" AND a.domain=?");
-        let _ = d;
     }
-    sql.push_str(" ORDER BY bm25(chunks_fts) LIMIT ?");
+    sql.push_str(" ORDER BY bm25(chunks_fts),c.id LIMIT ?");
     let cap = i64::from(limit.clamp(1, 50));
     let mut stmt = conn.prepare(&sql)?;
     let mut hits = Vec::new();
     let mut rows = if let Some(d) = domain {
-        stmt.query(params![expr, d, cap])?
+        stmt.query(params![expr, d, cap + 1])?
     } else {
-        stmt.query(params![expr, cap])?
+        stmt.query(params![expr, cap + 1])?
     };
+    let mut used_tokens = 0i64;
+    let mut reasons = Vec::new();
+    let mut examined = 0;
     while let Some(r) = rows.next()? {
+        if examined == cap {
+            reasons.push("limit".to_owned());
+            break;
+        }
+        examined += 1;
         let text: String = r.get(6)?;
-        let est: i64 = r.get(7)?;
-        if token_budget > 0 && est > token_budget {
+        let est = r.get::<_, i64>(7)?;
+        let est = if est > 0 {
+            est
+        } else {
+            estimate_tokens(&text).max(1)
+        };
+        if token_budget > 0 && est > token_budget - used_tokens {
+            if !reasons.iter().any(|r| r == "token_budget") {
+                reasons.push("token_budget".into());
+            }
             continue;
         }
+        used_tokens = used_tokens.saturating_add(est);
         hits.push(SearchHit {
             chunk_id: r.get(0)?,
             artifact_id: r.get(1)?,
@@ -158,9 +182,15 @@ pub fn search(
             snippet: text.chars().take(280).collect(),
             score: r.get::<_, f64>(8)?.abs(),
             est_tokens: est,
+            version: r.get(9)?,
+            updated_at: r.get(10)?,
+            lifecycle: "canonical".into(),
         });
     }
-    let partial = hits.len() >= cap as usize;
+    if hits.is_empty() && reasons.is_empty() {
+        reasons.push("no_match".into());
+    }
+    let partial = reasons.iter().any(|r| r != "no_match");
     let n = hits.len();
     Ok(SearchResult {
         query: query.into(),
@@ -169,6 +199,8 @@ pub fn search(
             status: if partial { "partial" } else { "complete" }.into(),
             returned: n,
             token_budget,
+            used_tokens,
+            reasons,
         },
     })
 }
@@ -182,6 +214,8 @@ pub struct BrowseItem {
     pub entity_id: Option<String>,
     pub lifecycle: String,
     pub mtime: i64,
+    pub superseded_by: Option<String>,
+    pub version: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -195,24 +229,22 @@ pub struct Overview {
 
 pub fn overview(pool: &ReadPool, scope: AccessScope) -> Result<Overview, SearchError> {
     let conn = pool.connection()?;
-    let artifact_filter = scope_sql(scope, "a");
+    let artifact_filter = artifact_filter(scope, "a");
     let entity_filter = entity_scope_sql(scope, "e");
-    let event_filter = scope_sql(scope, "ev");
-    let claim_filter = scope_sql(scope, "c");
+    let event_filter = event_filter(scope, "ev", false);
+    let claim_filter = claim_filter(scope, false);
     let entities = conn.query_row(
         &format!("SELECT count(*) FROM entities e WHERE {entity_filter}"),
         [],
         |r| r.get::<_, i64>(0),
     )?;
     let artifacts = conn.query_row(
-        &format!(
-            "SELECT count(*) FROM artifacts a WHERE {artifact_filter} AND a.lifecycle='canonical'"
-        ),
+        &format!("SELECT count(*) FROM artifacts a WHERE {artifact_filter}"),
         [],
         |r| r.get::<_, i64>(0),
     )?;
     let chunks = conn.query_row(
-        &format!("SELECT count(*) FROM chunks c JOIN artifacts a ON a.id=c.artifact_id WHERE {artifact_filter} AND a.lifecycle='canonical'"),
+        &format!("SELECT count(*) FROM chunks c JOIN artifacts a ON a.id=c.artifact_id WHERE {artifact_filter}"),
         [],
         |r| r.get::<_, i64>(0),
     )?;
@@ -255,6 +287,109 @@ fn scope_sql(scope: AccessScope, alias: &str) -> String {
     }
 }
 
+pub fn version_sql(alias: &str) -> String {
+    format!(
+        "COALESCE(NULLIF({alias}.content_sha256,''),NULLIF({alias}.blob_sha256,''),'mtime:'||{alias}.mtime||':'||{alias}.version_label)"
+    )
+}
+
+fn visible_sql(scope: AccessScope, alias: &str) -> String {
+    format!("{} AND NOT {}", scope_sql(scope, alias), noise_sql(alias))
+}
+
+/// SQL aliases are constants at the call site. Apply before LIMIT to avoid losing eligible hits.
+pub fn artifact_filter(scope: AccessScope, alias: &str) -> String {
+    format!(
+        "{} AND ({})='canonical'",
+        visible_sql(scope, alias),
+        lifecycle_sql(alias, false)
+    )
+}
+
+fn evidence_filter(
+    scope: AccessScope,
+    alias: &str,
+    source: &str,
+    kind: &str,
+    bundle: bool,
+) -> String {
+    let mut filter = scope_sql(scope, alias);
+    let mut artifact = artifact_filter(scope, "a");
+    if bundle {
+        filter.push_str(&format!(" AND {alias}.sensitivity!='private_self'"));
+        artifact.push_str(" AND a.sensitivity!='private_self' AND a.kind NOT IN ('feishu_mail','feishu_chat','feishu_dm')");
+    }
+    format!("{filter} AND NOT EXISTS(SELECT 1 FROM human_overrides h WHERE h.verdict='noise' AND h.target_key IN ('{kind}:'||{alias}.id,'{kind}:'||{alias}.{kind}_key))
+      AND ({alias}.{source} IS NULL OR EXISTS(SELECT 1 FROM artifacts a WHERE a.id={alias}.{source} AND {artifact} AND {alias}.source_version={}))",version_sql("a"))
+}
+
+pub fn event_filter(scope: AccessScope, alias: &str, bundle: bool) -> String {
+    evidence_filter(scope, alias, "artifact_id", "event", bundle)
+}
+fn claim_filter(scope: AccessScope, bundle: bool) -> String {
+    format!(
+        "c.status IN ('active','disputed') AND COALESCE(c.superseded_by,'')='' AND {}",
+        evidence_filter(scope, "c", "source_artifact", "claim", bundle)
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Revision {
+    pub lifecycle: String,
+    pub superseded_by: Option<String>,
+    pub version: String,
+    pub historical: bool,
+    pub version_label: String,
+}
+
+// A pin can change the winner before the next scan. Never expose an inaccessible successor ID.
+fn successor_sql(scope: AccessScope) -> String {
+    format!(
+        "(SELECT replacement.id FROM artifacts replacement
+        WHERE replacement.id<>a.id AND {} AND
+          ((a.doc_family_id<>'' AND replacement.doc_family_id=a.doc_family_id)
+           OR (a.doc_family_id='' AND replacement.id=a.superseded_by))
+        ORDER BY replacement.mtime DESC,replacement.id DESC LIMIT 1)",
+        artifact_filter(scope, "replacement")
+    )
+}
+
+fn revision(
+    conn: &rusqlite::Connection,
+    scope: AccessScope,
+    id: &str,
+    expected: Option<&str>,
+) -> Result<Option<Revision>, SearchError> {
+    let row = conn
+        .query_row(
+            &format!(
+                "SELECT {},{}, {},a.version_label FROM artifacts a WHERE a.id=? AND {}",
+                lifecycle_sql("a", false),
+                successor_sql(scope),
+                version_sql("a"),
+                visible_sql(scope, "a")
+            ),
+            [id],
+            |r| {
+                let lifecycle: String = r.get(0)?;
+                Ok(Revision {
+                    historical: lifecycle != "canonical",
+                    lifecycle,
+                    superseded_by: r.get(1)?,
+                    version: r.get(2)?,
+                    version_label: r.get(3)?,
+                })
+            },
+        )
+        .optional()?;
+    if let Some(expected) = expected
+        && row.as_ref().is_none_or(|rev| rev.version != expected)
+    {
+        return Err(SearchError::VersionChanged);
+    }
+    Ok(row)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Outline {
     pub artifact_id: String,
@@ -264,6 +399,10 @@ pub struct Outline {
     pub uri: String,
     pub lifecycle: String,
     pub chunks: Vec<(i64, i64, String, i64, String)>,
+    pub version: String,
+    pub superseded_by: Option<String>,
+    pub historical: bool,
+    pub version_label: String,
 }
 
 pub fn outline(
@@ -271,14 +410,27 @@ pub fn outline(
     scope: AccessScope,
     artifact_id: &str,
 ) -> Result<Option<Outline>, SearchError> {
+    outline_version(pool, scope, artifact_id, None)
+}
+
+pub fn outline_version(
+    pool: &ReadPool,
+    scope: AccessScope,
+    artifact_id: &str,
+    expected: Option<&str>,
+) -> Result<Option<Outline>, SearchError> {
     let conn = pool.connection()?;
-    let filter = scope_sql(scope, "a");
+    let conn = conn.unchecked_transaction()?;
+    let Some(rev) = revision(&conn, scope, artifact_id, expected)? else {
+        return Ok(None);
+    };
+    let filter = visible_sql(scope, "a");
     let artifact = conn.query_row(
         &format!("SELECT a.id,a.title,a.kind,a.domain,a.uri,a.lifecycle FROM artifacts a WHERE a.id=? AND {filter}"),
         [artifact_id],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?)),
     ).optional()?;
-    let Some((id, title, kind, domain, uri, lifecycle)) = artifact else {
+    let Some((id, title, kind, domain, uri, _)) = artifact else {
         return Ok(None);
     };
     let mut stmt = conn.prepare("SELECT id,ordinal,heading,est_tokens,substr(raw_text,1,120) FROM chunks WHERE artifact_id=? ORDER BY ordinal")?;
@@ -293,7 +445,11 @@ pub fn outline(
         kind,
         domain,
         uri,
-        lifecycle,
+        lifecycle: rev.lifecycle,
+        version: rev.version,
+        superseded_by: rev.superseded_by,
+        historical: rev.historical,
+        version_label: rev.version_label,
         chunks,
     }))
 }
@@ -309,6 +465,7 @@ pub struct ClaimRow {
     pub doc_date: String,
     pub superseded_by: Option<String>,
     pub source_artifact: Option<String>,
+    pub source_version: Option<String>,
 }
 
 pub fn claims(
@@ -320,8 +477,8 @@ pub fn claims(
 ) -> Result<Vec<ClaimRow>, SearchError> {
     let conn = pool.connection()?;
     let mut sql = format!(
-        "SELECT c.id,c.domain,c.entity_id,c.topic,c.text,c.status,c.doc_date,c.superseded_by,c.source_artifact FROM claims c WHERE {}",
-        scope_sql(scope, "c")
+        "SELECT c.id,c.domain,c.entity_id,c.topic,c.text,c.status,c.doc_date,c.superseded_by,c.source_artifact,c.source_version FROM claims c WHERE {}",
+        claim_filter(scope, false)
     );
     if entity_id.is_some() {
         sql.push_str(" AND c.entity_id=?");
@@ -357,6 +514,7 @@ pub fn claims(
             doc_date: r.get(6)?,
             superseded_by: r.get(7)?,
             source_artifact: r.get(8)?,
+            source_version: r.get(9)?,
         });
     }
     Ok(out)
@@ -371,32 +529,30 @@ pub fn browse(
     limit: u32,
 ) -> Result<Vec<BrowseItem>, SearchError> {
     let conn = pool.connection()?;
-    let mut sql = String::from(
-        "SELECT id,title,kind,domain,entity_id,lifecycle,mtime FROM artifacts WHERE 1=1",
+    let mut sql = format!(
+        "SELECT a.id,a.title,a.kind,a.domain,a.entity_id,{} AS effective,a.mtime,{},{} FROM artifacts a WHERE {} AND effective=?",
+        lifecycle_sql("a", false),
+        successor_sql(scope),
+        version_sql("a"),
+        visible_sql(scope, "a")
     );
-    sql.push_str(" AND ");
-    sql.push_str(&scope_sql(scope, "artifacts"));
-    if let Some(x) = entity {
-        sql.push_str(" AND entity_id=?");
-        let _ = x;
+    if entity.is_some() {
+        sql.push_str(" AND a.entity_id=?");
     }
-    if let Some(x) = domain {
-        sql.push_str(" AND domain=?");
-        let _ = x;
+    if domain.is_some() {
+        sql.push_str(" AND a.domain=?");
     }
-    if let Some(x) = kind {
-        sql.push_str(" AND kind=?");
-        let _ = x;
+    if kind.is_some() {
+        sql.push_str(" AND a.kind=?");
     }
-    if let Some(x) = lifecycle {
-        sql.push_str(" AND lifecycle=?");
-        let _ = x;
-    } else {
-        sql.push_str(" AND lifecycle='canonical'");
-    }
-    sql.push_str(" ORDER BY mtime DESC LIMIT ?");
+    sql.push_str(" ORDER BY a.mtime DESC,a.id LIMIT ?");
     let mut stmt = conn.prepare(&sql)?;
-    let mut owned_args: Vec<String> = Vec::new();
+    let mut owned_args = vec![
+        lifecycle
+            .unwrap_or(Lifecycle::Canonical)
+            .as_str()
+            .to_owned(),
+    ];
     if let Some(value) = entity {
         owned_args.push(value.to_owned());
     }
@@ -405,9 +561,6 @@ pub fn browse(
     }
     if let Some(value) = kind {
         owned_args.push(value.to_owned());
-    }
-    if let Some(value) = lifecycle {
-        owned_args.push(value.as_str().to_owned());
     }
     let cap = limit.clamp(1, 100) as i64;
     let mut args: Vec<&dyn rusqlite::ToSql> = owned_args
@@ -426,6 +579,8 @@ pub fn browse(
             entity_id: r.get(4)?,
             lifecycle: r.get(5)?,
             mtime: r.get(6)?,
+            superseded_by: r.get(7)?,
+            version: r.get(8)?,
         });
     }
     Ok(out)
@@ -437,7 +592,25 @@ pub fn read_chunk(
     artifact_id: &str,
     chunk_id: Option<i64>,
 ) -> Result<Vec<(i64, String, String)>, SearchError> {
+    let result = read_chunk_version(pool, scope, artifact_id, chunk_id, None)?;
+    Ok(result
+        .filter(|(rev, _)| !rev.historical)
+        .map_or_else(Vec::new, |(_, chunks)| chunks))
+}
+
+pub type ChunkRead = (Revision, Vec<(i64, String, String)>);
+pub fn read_chunk_version(
+    pool: &ReadPool,
+    scope: AccessScope,
+    artifact_id: &str,
+    chunk_id: Option<i64>,
+    expected: Option<&str>,
+) -> Result<Option<ChunkRead>, SearchError> {
     let c = pool.connection()?;
+    let c = c.unchecked_transaction()?;
+    let Some(rev) = revision(&c, scope, artifact_id, expected)? else {
+        return Ok(None);
+    };
     let mut sql="SELECT c.id,c.heading,c.raw_text FROM chunks c JOIN artifacts a ON a.id=c.artifact_id WHERE c.artifact_id=?".to_owned();
     sql.push_str(" AND ");
     sql.push_str(&scope_sql(scope, "a"));
@@ -456,7 +629,7 @@ pub fn read_chunk(
     while let Some(r) = rows.next()? {
         out.push((r.get(0)?, r.get(1)?, r.get(2)?));
     }
-    Ok(out)
+    Ok(Some((rev, out)))
 }
 
 pub fn evidence_bundle(
@@ -466,6 +639,7 @@ pub fn evidence_bundle(
     max_docs: u32,
 ) -> Result<serde_json::Value, SearchError> {
     let c = pool.connection()?;
+    let c = c.unchecked_transaction()?;
     let ent: Option<(String, String, String, String)> = c
         .query_row(
             &format!(
@@ -482,13 +656,13 @@ pub fn evidence_bundle(
     if domain == "study:personal" || !allows(scope, &domain, crate::model::Sensitivity::Standard) {
         return Ok(serde_json::json!({"entity":null,"docs":[],"claims":[],"events":[]}));
     }
-    let doc_filter = scope_sql(scope, "a");
-    let mut s = c.prepare(&format!("SELECT id,title,kind,domain,uri FROM artifacts a WHERE entity_id=? AND lifecycle='canonical' AND {} AND kind NOT IN ('feishu_mail','feishu_chat','feishu_dm') ORDER BY mtime DESC LIMIT ?", doc_filter))?;
-    let docs = s.query_map(params![id,max_docs.clamp(1,50)], |r| Ok(serde_json::json!({"artifact_id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?,"domain":r.get::<_,String>(3)?,"uri":r.get::<_,String>(4)?})))?.collect::<Result<Vec<_>,_>>()?;
-    let mut claim_stmt = c.prepare(&format!("SELECT id,topic,text,status,doc_date,source_artifact FROM claims c WHERE entity_id=? AND status IN ('active','disputed') AND {} ORDER BY doc_date DESC LIMIT 25", scope_sql(scope, "c")))?;
-    let claims = claim_stmt.query_map([entity_id], |r| Ok(serde_json::json!({"id":r.get::<_,i64>(0)?,"topic":r.get::<_,String>(1)?,"text":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"doc_date":r.get::<_,String>(4)?,"source_artifact":r.get::<_,Option<String>>(5)?})))?.collect::<Result<Vec<_>,_>>()?;
-    let mut event_stmt = c.prepare(&format!("SELECT id,kind,ts,summary,artifact_id FROM events ev WHERE entity_id=? AND {} ORDER BY ts DESC LIMIT 25", scope_sql(scope, "ev")))?;
-    let events = event_stmt.query_map([entity_id], |r| Ok(serde_json::json!({"id":r.get::<_,i64>(0)?,"kind":r.get::<_,String>(1)?,"ts":r.get::<_,String>(2)?,"summary":r.get::<_,String>(3)?,"artifact_id":r.get::<_,Option<String>>(4)?})))?.collect::<Result<Vec<_>,_>>()?;
+    let doc_filter = artifact_filter(scope, "a");
+    let mut s = c.prepare(&format!("SELECT id,title,kind,domain,uri,{} FROM artifacts a WHERE entity_id=? AND sensitivity!='private_self' AND {} AND kind NOT IN ('feishu_mail','feishu_chat','feishu_dm') ORDER BY mtime DESC LIMIT ?",version_sql("a"), doc_filter))?;
+    let docs = s.query_map(params![id,max_docs.clamp(1,50)], |r| Ok(serde_json::json!({"artifact_id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?,"domain":r.get::<_,String>(3)?,"uri":r.get::<_,String>(4)?,"version":r.get::<_,String>(5)?,"lifecycle":"canonical"})))?.collect::<Result<Vec<_>,_>>()?;
+    let mut claim_stmt = c.prepare(&format!("SELECT id,topic,text,status,doc_date,source_artifact,source_version FROM claims c WHERE entity_id=? AND {} ORDER BY doc_date DESC LIMIT 25", claim_filter(scope,true)))?;
+    let claims = claim_stmt.query_map([entity_id], |r| Ok(serde_json::json!({"id":r.get::<_,i64>(0)?,"topic":r.get::<_,String>(1)?,"text":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"doc_date":r.get::<_,String>(4)?,"source_artifact":r.get::<_,Option<String>>(5)?,"source_version":r.get::<_,Option<String>>(6)?})))?.collect::<Result<Vec<_>,_>>()?;
+    let mut event_stmt = c.prepare(&format!("SELECT id,kind,ts,summary,artifact_id,source_version FROM events ev WHERE entity_id=? AND {} ORDER BY ts DESC LIMIT 25", event_filter(scope,"ev",true)))?;
+    let events = event_stmt.query_map([entity_id], |r| Ok(serde_json::json!({"id":r.get::<_,i64>(0)?,"kind":r.get::<_,String>(1)?,"ts":r.get::<_,String>(2)?,"summary":r.get::<_,String>(3)?,"artifact_id":r.get::<_,Option<String>>(4)?,"source_version":r.get::<_,Option<String>>(5)?})))?.collect::<Result<Vec<_>,_>>()?;
     Ok(
         serde_json::json!({"entity":{"id":id,"kind":kind,"domain":domain,"name":name},"docs":docs,"claims":claims,"events":events}),
     )

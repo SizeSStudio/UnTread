@@ -197,10 +197,19 @@ pub enum DreamError {
         requested: usize,
         allowed: usize,
     },
-    #[error("`{path}` changed since the dream run; not rolling back over it")]
+    #[error("`{path}` changed since it was read. Please review the latest page")]
     Conflict { path: String },
     #[error(transparent)]
-    Memory(#[from] MemoryError),
+    Memory(MemoryError),
+}
+
+impl From<MemoryError> for DreamError {
+    fn from(error: MemoryError) -> Self {
+        match error {
+            MemoryError::Conflict(path) => Self::Conflict { path },
+            other => Self::Memory(other),
+        }
+    }
 }
 
 const NOTE_DIRS: [&str; 5] = ["people", "groups", "projects", "topics", "sources"];
@@ -395,6 +404,7 @@ pub fn validate_dream_op(op: &DreamOp) -> Result<(), DreamError> {
 
 /// One page being edited in memory.
 struct PageEdit {
+    existed: bool,
     before: String,
     lines: Vec<String>,
     original_non_empty: usize,
@@ -405,10 +415,13 @@ struct PageEdit {
 }
 
 impl PageEdit {
-    fn new(before: String) -> Self {
+    fn new(before: Option<String>) -> Self {
+        let existed = before.is_some();
+        let before = before.unwrap_or_default();
         let lines: Vec<String> = before.lines().map(str::to_owned).collect();
         let original_non_empty = lines.iter().filter(|l| !l.trim().is_empty()).count();
         Self {
+            existed,
             before,
             lines,
             original_non_empty,
@@ -489,19 +502,21 @@ async fn write_archives(
 ) -> Result<Vec<String>, MemoryError> {
     let mut paths = Vec::new();
     for (apath, add) in entries {
-        let mut body = repo
-            .read_page(apath)
-            .await?
-            .map(|p| p.content)
-            .unwrap_or_default();
+        let before = repo.read_page(apath).await?.map(|p| p.content);
+        let mut body = before.as_deref().unwrap_or_default().to_owned();
         if body.is_empty() {
             body.push_str("# 已删除的记忆（可回滚）\n\n");
         } else if !body.ends_with('\n') {
             body.push('\n');
         }
         body.push_str(add);
-        repo.write_page(apath, &body, &format!("{commit_prefix}: archive → {apath}"))
-            .await?;
+        repo.write_page_if_unchanged(
+            apath,
+            &body,
+            &format!("{commit_prefix}: archive → {apath}"),
+            before.as_deref(),
+        )
+        .await?;
         paths.push(apath.clone());
     }
     Ok(paths)
@@ -528,11 +543,7 @@ pub async fn apply_dream_batch(
     for op in ops {
         let path = op.path().to_owned();
         if !pages.contains_key(&path) {
-            let before = repo
-                .read_page(&path)
-                .await?
-                .map(|p| p.content)
-                .unwrap_or_default();
+            let before = repo.read_page(&path).await?.map(|p| p.content);
             pages.insert(path.clone(), PageEdit::new(before));
         }
         let Some(page) = pages.get_mut(&path) else {
@@ -649,7 +660,11 @@ pub async fn apply_dream_batch(
             page.added.len(),
             page.removed.len()
         );
-        match repo.write_page(path, &after, &msg).await {
+        let expected = page.existed.then_some(page.before.as_str());
+        match repo
+            .write_page_if_unchanged(path, &after, &msg, expected)
+            .await
+        {
             Ok(res) => commits.push(res.commit_sha),
             Err(e) => {
                 restore_written(repo, &files, &run_id).await;
@@ -698,10 +713,11 @@ pub async fn apply_dream_batch(
 async fn restore_written(repo: &MemoryRepo, files: &[DreamFileDiff], run_id: &str) {
     for f in files.iter().rev() {
         if let Err(e) = repo
-            .write_page(
+            .write_page_if_unchanged(
                 &f.path,
                 &f.before_content,
                 &format!("{run_id}: undo {} after failed write", f.path),
+                Some(&f.after_content),
             )
             .await
         {
@@ -776,7 +792,7 @@ pub async fn owner_forget_entry(
         .await?
         .map(|p| p.content)
         .ok_or_else(|| not_found(path, &want))?;
-    let mut page = PageEdit::new(before);
+    let mut page = PageEdit::new(Some(before));
     let i = page.find(&want).ok_or_else(|| not_found(path, &want))?;
     let old = page.lines.remove(i);
     let after = page.render();
@@ -786,17 +802,31 @@ pub async fn owner_forget_entry(
     } else {
         reason.trim()
     };
-    repo.write_page(path, &after, &format!("forget (owner): {path} −1"))
-        .await?;
+    repo.write_page_if_unchanged(
+        path,
+        &after,
+        &format!("forget (owner): {path} −1"),
+        Some(&page.before),
+    )
+    .await?;
     let mut archive = BTreeMap::new();
     archive.insert(
         archive_path_for(path, &date),
         archive_record(&date, path, reason, &old, "owner"),
     );
     if let Err(e) = write_archives(repo, &archive, "forget (owner)").await {
-        let _ = repo
-            .write_page(path, &page.before, &format!("forget (owner): undo {path}"))
-            .await;
+        if let Err(restore_error) = repo
+            .write_page_if_unchanged(
+                path,
+                &page.before,
+                &format!("forget (owner): undo {path}"),
+                Some(&after),
+            )
+            .await
+        {
+            tracing::warn!(path, error = %restore_error, "forget: cannot restore page after archive failure");
+            return Err(restore_error.into());
+        }
         return Err(e.into());
     }
     Ok(DreamFileDiff {
@@ -818,11 +848,14 @@ pub async fn rollback_dream_diff(
 ) -> Result<Vec<String>, DreamError> {
     let mut to_restore: Vec<&DreamFileDiff> = Vec::new();
     for f in &diff.files {
-        let current = repo
-            .read_page(&f.path)
-            .await?
-            .map(|p| p.content)
-            .unwrap_or_default();
+        let Some(current) = repo.read_page(&f.path).await?.map(|p| p.content) else {
+            if f.before_content.is_empty() {
+                continue;
+            }
+            return Err(DreamError::Conflict {
+                path: f.path.clone(),
+            });
+        };
         if current == f.before_content {
             continue;
         }
@@ -837,10 +870,11 @@ pub async fn rollback_dream_diff(
     let mut rolled_back: Vec<&DreamFileDiff> = Vec::new();
     for f in to_restore {
         match repo
-            .write_page(
+            .write_page_if_unchanged(
                 &f.path,
                 &f.before_content,
                 &format!("rollback {}: restore {}", diff.run_id, f.path),
+                Some(&f.after_content),
             )
             .await
         {
@@ -851,10 +885,14 @@ pub async fn rollback_dream_diff(
             Err(e) => {
                 for done in rolled_back.into_iter().rev() {
                     if let Err(re) = repo
-                        .write_page(
+                        .write_page_if_unchanged(
                             &done.path,
                             &done.after_content,
-                            &format!("rollback {}: undo partial restore {}", diff.run_id, done.path),
+                            &format!(
+                                "rollback {}: undo partial restore {}",
+                                diff.run_id, done.path
+                            ),
+                            Some(&done.before_content),
                         )
                         .await
                     {
@@ -1407,6 +1445,28 @@ mod tests {
             DreamError::Conflict { .. }
         ));
         assert_eq!(fx.get("MEMORY.md").await.unwrap(), "# 索引\n我手改过\n");
+    }
+
+    #[tokio::test]
+    async fn failed_batch_compensation_preserves_intervening_edits_and_deletions() {
+        let fx = fixture();
+        for path in ["MEMORY.md", "USER.md", "topics/demo.md"] {
+            fx.put(path, "原文\n").await;
+        }
+        let diff = fx
+            .apply(&[
+                add("MEMORY.md", "补充", DreamSource::OwnerMain),
+                add("USER.md", "补充", DreamSource::OwnerMain),
+                add("topics/demo.md", "补充", DreamSource::OwnerMain),
+            ])
+            .await
+            .unwrap();
+        std::fs::write(fx.repo.root().join("USER.md"), "我手改过\n").unwrap();
+        std::fs::remove_file(fx.repo.root().join("MEMORY.md")).unwrap();
+        restore_written(&fx.repo, &diff.files, &diff.run_id).await;
+        assert_eq!(fx.get("USER.md").await.as_deref(), Some("我手改过\n"));
+        assert_eq!(fx.get("MEMORY.md").await, None);
+        assert_eq!(fx.get("topics/demo.md").await.as_deref(), Some("原文\n"));
     }
 
     #[tokio::test]

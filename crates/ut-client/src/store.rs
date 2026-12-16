@@ -549,6 +549,7 @@ impl ClientStore {
             | QueryResult::ProjectViewContent(_)
             | QueryResult::ProjectViewHealth(_)
             | QueryResult::SoulStatus(_)
+            | QueryResult::RuleCandidates(_)
             | QueryResult::LearnedList(_)
             | QueryResult::DreamHistory(_)
             | QueryResult::LifeWorkbench(_)

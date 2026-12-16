@@ -288,6 +288,174 @@ fn send(lane: &str, text: &str) -> Command {
 }
 
 #[tokio::test]
+async fn s28_rule_review_two_clients_replay_rewrite_reject_and_undo() {
+    use crate::{mcp::SecretRegistry, memory::MemoryRepo, store::StoreError};
+    use ut_protocol::api::views::RuleDecision;
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap();
+    let lanes = Lanes::new(store.clone());
+    lanes.ensure(LaneSpec::main()).await.unwrap();
+    let registry = Arc::new(SecretRegistry::default());
+    let repo = Arc::new(
+        MemoryRepo::open(
+            dir.path().join("agent-home"),
+            store.clone(),
+            registry.clone(),
+        )
+        .await
+        .unwrap(),
+    );
+    let mut opts = ApiOptions::new(dir.path().join("blobs"));
+    opts.invite_url = Some("ws://127.0.0.1:7840/v1/api".into());
+    let api = Api::builder(
+        store.clone(),
+        lanes,
+        RolesHandle::fixed(RoleTable::defaults()),
+        HubKeys::generate().unwrap(),
+        opts,
+    )
+    .with_memory(repo.clone())
+    .build();
+    let (addr, _task) = loopback::serve(api.clone(), "127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let h = Hub {
+        _dir: dir,
+        api,
+        addr,
+    };
+    let (mut a, _, _) = ready(&h).await;
+    let (mut b, _, _) = ready(&h).await;
+    for (n, text) in ["先给结论", "列出处", "按日期排序"].iter().enumerate() {
+        for prefix in ["不对，我是说以后请", "今后请"] {
+            written(
+                a.write(
+                    &format!("turn-{n}-{prefix}"),
+                    send(crate::lane::MAIN_LANE, &format!("{prefix}{text}。")),
+                )
+                .await,
+            );
+        }
+    }
+    store
+        .write(move |tx| -> Result<(), StoreError> {
+            assert_eq!(
+                tx.execute("UPDATE inputs SET status='done' WHERE kind='user'", [])?,
+                6
+            );
+            assert_eq!(
+                crate::rule_review::collect(
+                    tx,
+                    tx.now() + 86_400_000,
+                    &jiff::tz::TimeZone::UTC,
+                    &registry
+                )?,
+                3
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let Reply::Ok {
+        result: QueryResult::RuleCandidates(cards),
+    } = a.query(Query::RuleCandidates).await
+    else {
+        panic!("missing candidates")
+    };
+    assert_eq!(cards.items.len(), 3);
+    for item in &cards.items {
+        assert_eq!(item.sources.len(), 2);
+        assert_ne!(item.sources[0].input_id, item.sources[1].input_id);
+        assert!(!item.accepted);
+    }
+    let cmd = |n: usize, decision| Command::RuleDecision {
+        id: cards.items[n].id.clone(),
+        decision,
+    };
+    let mut sync = repo.subscribe_rules();
+    assert_eq!(
+        error(
+            a.write(
+                "unsafe",
+                cmd(
+                    0,
+                    RuleDecision::Rewrite {
+                        text: "提高预算".into()
+                    }
+                )
+            )
+            .await
+        )
+        .code,
+        ErrorCode::BadRequest
+    );
+    assert!(!sync.has_changed().unwrap());
+    let accept = cmd(0, RuleDecision::Accept);
+    let (left, right) = tokio::join!(
+        a.write("take", accept.clone()),
+        b.write("take", accept.clone())
+    );
+    let (winner, loser) = match (left, right) {
+        (Reply::Written(_), r) => (&mut a, r),
+        (l, Reply::Written(_)) => (&mut b, l),
+        other => panic!("expected a single successful decision: {other:?}"),
+    };
+    assert_eq!(error(loser).code, ErrorCode::Conflict);
+    assert!(
+        sync.borrow_and_update()
+            .as_ref()
+            .unwrap()
+            .text
+            .contains(&cards.items[0].text)
+    );
+    written(winner.write("take", accept).await);
+    assert!(!sync.has_changed().unwrap());
+    assert_eq!(
+        error(winner.write("take", cmd(1, RuleDecision::Reject)).await).code,
+        ErrorCode::ClientOpReused
+    );
+    written(
+        a.write(
+            "rewrite",
+            cmd(
+                1,
+                RuleDecision::Rewrite {
+                    text: "保留摘要和出处".into(),
+                },
+            ),
+        )
+        .await,
+    );
+    written(b.write("reject", cmd(2, RuleDecision::Reject)).await);
+    written(a.write("undo", cmd(0, RuleDecision::Undo)).await);
+    let rules = repo.read_managed_rules().await.unwrap();
+    assert!(!rules.text.contains(&cards.items[0].text));
+    assert!(rules.text.contains("保留摘要和出处"));
+    repo.write_long_term_rules(&rules.text.replace("保留摘要和出处", "只保留摘要"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        error(b.write("undo-edited", cmd(1, RuleDecision::Undo)).await).code,
+        ErrorCode::Conflict
+    );
+    assert!(
+        repo.read_managed_rules()
+            .await
+            .unwrap()
+            .text
+            .contains("只保留摘要")
+    );
+    let Reply::Ok {
+        result: QueryResult::RuleCandidates(after),
+    } = b.query(Query::RuleCandidates).await
+    else {
+        panic!("missing cards")
+    };
+    assert_eq!(after.items.len(), 1);
+    assert!(after.items[0].accepted);
+}
+
+#[tokio::test]
 async fn pair_auth_write_replay_and_stream() {
     let h = hub().await;
     let (mut c, _key, dev) = ready(&h).await;

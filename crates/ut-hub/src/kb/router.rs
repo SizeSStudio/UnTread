@@ -27,6 +27,16 @@ pub struct KbRouter {
     home: Option<PathBuf>,
 }
 
+impl From<KbScope> for AccessScope {
+    fn from(scope: KbScope) -> Self {
+        match scope {
+            KbScope::Owner => Self::Owner,
+            KbScope::NonSensitive => Self::NonSensitive,
+            KbScope::WorkOnly => Self::WorkOnly,
+        }
+    }
+}
+
 impl NativeKbBridge {
     pub fn from_env_or(home: &Path, capture_queue_pending: u64) -> Self {
         Self {
@@ -73,64 +83,28 @@ impl NativeKbBridge {
         ReadPool::open(&self.path).map_err(|e| format!("native KB offline: {e}"))
     }
 
-    fn last_updated(&self, conn: &Connection) -> Option<String> {
-        let mut values = Vec::new();
-        for (table, column) in [
-            ("entities", "updated_at"),
-            ("artifacts", "mtime"),
-            ("events", "ts"),
-            ("claims", "doc_date"),
-        ] {
-            let sql = format!(
-                "SELECT {column} FROM {table} WHERE {column} IS NOT NULL AND {column} != '' ORDER BY {column} DESC LIMIT 1"
-            );
-            if let Ok(v) = conn.query_row(&sql, [], |r| r.get::<_, rusqlite::types::Value>(0)) {
-                let value = match v {
-                    rusqlite::types::Value::Integer(value) => value.to_string(),
-                    rusqlite::types::Value::Real(value) => value.to_string(),
-                    rusqlite::types::Value::Text(value) => value,
-                    _ => String::new(),
-                };
-                if !value.is_empty() {
-                    values.push(value);
-                }
-            }
-        }
-        values.into_iter().max()
-    }
-
-    fn counts(&self, conn: &Connection, scope: KbScope) -> KbCounts {
-        let (artifact_filter, entity_filter, claim_filter) = match scope {
-            KbScope::Owner => ("1=1", "1=1", "1=1"),
-            KbScope::NonSensitive => (
-                "a.sensitivity != 'private_self' AND a.domain != 'study:personal'",
-                "e.domain != 'study:personal'",
-                "c.sensitivity != 'private_self' AND c.domain != 'study:personal'",
-            ),
-            KbScope::WorkOnly => (
-                "a.domain LIKE 'work:%' AND a.sensitivity != 'private_self'",
-                "e.domain LIKE 'work:%'",
-                "c.domain LIKE 'work:%' AND c.sensitivity != 'private_self'",
-            ),
+    fn source_state(&self, conn: &Connection, scope: KbScope) -> Result<Provenance, String> {
+        let visible = match scope {
+            KbScope::Owner => "1",
+            KbScope::NonSensitive => "a.sensitivity!='private_self' AND a.domain!='study:personal'",
+            KbScope::WorkOnly => "a.sensitivity!='private_self' AND a.domain LIKE 'work:%'",
         };
-        let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0) as u64;
-        KbCounts {
-            entities: count(&format!(
-                "SELECT count(*) FROM entities e WHERE {entity_filter}"
-            )),
-            documents: count(&format!(
-                "SELECT count(*) FROM artifacts a WHERE {artifact_filter} AND a.lifecycle='canonical'"
-            )),
-            chunks: count(&format!(
-                "SELECT count(*) FROM chunks c JOIN artifacts a ON a.id=c.artifact_id WHERE {artifact_filter} AND a.lifecycle='canonical'"
-            )),
-            events: count(&format!(
-                "SELECT count(*) FROM events e WHERE {entity_filter}"
-            )),
-            claims: count(&format!(
-                "SELECT count(*) FROM claims c WHERE {claim_filter}"
-            )),
+        let sql=format!("SELECT MAX(CAST(last_indexed_at AS INTEGER)),MAX(CASE WHEN NULLIF(stale_reason,'') IS NOT NULL THEN 'source_unhealthy' WHEN last_indexed_at IS NULL OR last_successful_sync_at IS NULL THEN 'sync_unknown' END),COUNT(*)
+            FROM freshness f WHERE EXISTS(SELECT 1 FROM artifacts a WHERE a.mount_id=f.id AND {visible})
+            OR NOT EXISTS(SELECT 1 FROM artifacts a WHERE a.mount_id=f.id)");
+        let (last, stale, count): (Option<i64>, Option<String>, i64) = conn
+            .query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| e.to_string())?;
+        let unknown:bool=conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM artifacts a WHERE {visible} AND NOT EXISTS(SELECT 1 FROM freshness f WHERE f.id=a.mount_id))"),[],|r|r.get(0)).map_err(|e|e.to_string())?;
+        let mut provenance =
+            self.provenance(scope, BridgeFreshness::Live, last.map(|v| v.to_string()));
+        provenance.stale_reason = stale
+            .or_else(|| (count == 0 || unknown).then(|| "sync_unknown".into()))
+            .or_else(|| (provenance.capture_queue_pending > 0).then(|| "capture_pending".into()));
+        if provenance.stale_reason.is_some() {
+            provenance.freshness = BridgeFreshness::Stale;
         }
+        Ok(provenance)
     }
 
     fn provenance(
@@ -147,15 +121,12 @@ impl NativeKbBridge {
         Provenance {
             source: "ut_kb",
             freshness,
+            stale_reason: None,
             last_updated_at: last,
             migration_epoch: self.migration_epoch.clone(),
             scope: scope.as_str().into(),
             capture_queue_pending,
         }
-    }
-
-    fn envelope(&self, scope: KbScope, data: Value, last: Option<String>) -> Value {
-        json!({ "provenance": self.provenance(scope, BridgeFreshness::Live, last), "data": data })
     }
 
     fn with_query<T>(
@@ -176,16 +147,23 @@ impl NativeKbBridge {
                 |_| Ok(()),
             )
             .map_err(|e| format!("native KB offline: {e}"))?;
-            let last = self.last_updated(&conn);
-            Ok((conn, last))
+            let provenance = self.source_state(&conn, scope)?;
+            let overview = search::overview(&pool, scope.into()).map_err(|e| e.to_string())?;
+            Ok((overview, provenance))
         });
         match result {
-            Ok((conn, last)) => super::BridgeStatus {
+            Ok((o, provenance)) => super::BridgeStatus {
                 available: true,
                 path: self.path.display().to_string(),
-                reason: None,
-                provenance: self.provenance(scope, BridgeFreshness::Live, last),
-                counts: self.counts(&conn, scope),
+                reason: provenance.stale_reason.clone(),
+                provenance,
+                counts: KbCounts {
+                    entities: o.entities,
+                    documents: o.artifacts,
+                    chunks: o.chunks,
+                    events: o.events,
+                    claims: o.claims,
+                },
             },
             Err(reason) => super::BridgeStatus {
                 available: false,
@@ -198,14 +176,15 @@ impl NativeKbBridge {
     }
 
     pub fn call(&self, scope: KbScope, name: &str, args: &Value) -> Result<Value, String> {
-        let native_scope = match scope {
-            KbScope::Owner => AccessScope::Owner,
-            KbScope::NonSensitive => AccessScope::NonSensitive,
-            KbScope::WorkOnly => AccessScope::WorkOnly,
-        };
+        let native_scope = scope.into();
+        let expected = args
+            .get("expected_version")
+            .map(|v| v.as_str().ok_or("invalid expected_version"))
+            .transpose()?;
         self.with_query(|pool, conn| {
-            let last = self.last_updated(conn);
-            let data = match name {
+            let provenance = self.source_state(conn, scope)?;
+            let mut revision = None;
+            let mut data = match name {
                 "kb_overview" => serde_json::to_value(
                     search::overview(pool, native_scope).map_err(|e| e.to_string())?,
                 )
@@ -242,28 +221,35 @@ impl NativeKbBridge {
                 )
                 .map_err(|e| e.to_string())?,
                 "kb_outline" => serde_json::to_value(
-                    search::outline(
+                    search::outline_version(
                         pool,
                         native_scope,
                         args.get("artifact_id")
                             .and_then(Value::as_str)
                             .ok_or("kb_outline requires artifact_id")?,
+                        expected,
                     )
                     .map_err(|e| e.to_string())?,
                 )
                 .map_err(|e| e.to_string())?,
-                "kb_read_chunk" => serde_json::to_value(
-                    search::read_chunk(
+                "kb_read_chunk" => {
+                    let result = search::read_chunk_version(
                         pool,
                         native_scope,
                         args.get("artifact_id")
                             .and_then(Value::as_str)
                             .ok_or("kb_read_chunk requires artifact_id")?,
                         args.get("chunk_id").and_then(Value::as_i64),
+                        expected,
                     )
-                    .map_err(|e| e.to_string())?,
-                )
-                .map_err(|e| e.to_string())?,
+                    .map_err(|e| e.to_string())?;
+                    if let Some((rev, chunks)) = result {
+                        revision = Some(rev);
+                        json!(chunks)
+                    } else {
+                        json!([])
+                    }
+                }
                 "kb_claims" => serde_json::to_value(
                     search::claims(
                         pool,
@@ -286,7 +272,20 @@ impl NativeKbBridge {
                 .map_err(|e| e.to_string())?,
                 _ => return Err(format!("unknown KB tool: {name}")),
             };
-            Ok(self.envelope(scope, data, last))
+            if name == "kb_search"
+                && let Some(reason) = &provenance.stale_reason
+            {
+                data["completeness"]["status"] = json!("partial");
+                if let Some(reasons) = data["completeness"]["reasons"].as_array_mut() {
+                    reasons.retain(|reason| reason != "no_match");
+                    reasons.push(json!(reason));
+                }
+            }
+            let mut envelope = json!({"provenance":provenance,"data":data});
+            if let Some(rev) = revision {
+                envelope["artifact"] = json!(rev);
+            }
+            Ok(envelope)
         })
     }
 }
@@ -352,6 +351,7 @@ impl KbRouter {
             provenance: Provenance {
                 source: "offline",
                 freshness: BridgeFreshness::Offline,
+                stale_reason: None,
                 last_updated_at: None,
                 migration_epoch: "rust-v030".into(),
                 scope: scope.as_str().into(),
@@ -374,6 +374,10 @@ impl KbRouter {
             }
         }
         if let Some(legacy) = &self.legacy {
+            let expected = args
+                .get("expected_version")
+                .map(|v| v.as_str().ok_or("invalid expected_version"))
+                .transpose()?;
             let result = match name {
                 "kb_overview" => legacy.overview(scope),
                 "kb_browse" => legacy.browse(
@@ -423,6 +427,12 @@ impl KbRouter {
                 ),
                 _ => Err(format!("unknown KB tool: {name}")),
             };
+            if let (Some(version), Ok(value)) = (expected, &result)
+                && matches!(name, "kb_read_chunk" | "kb_outline")
+                && value["data"]["artifact"]["version"] != version
+            {
+                return Err("KB source version changed, repeat search".into());
+            }
             return result.or_else(|reason| {
                 if reason.starts_with("legacy KB offline:") || reason.contains("unable to open") {
                     let status = legacy.status(scope);

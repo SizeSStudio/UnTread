@@ -430,6 +430,10 @@ impl DesktopAppState {
                 self.soul_loading = false;
                 self.soul_status = Some(*status);
             }
+            (Query::RuleCandidates, QueryResult::RuleCandidates(reply)) => {
+                self.rule_candidates_loading = false;
+                self.rule_candidates = reply.items;
+            }
             (Query::LearnedList { .. }, QueryResult::LearnedList(items)) => {
                 self.learned_loading = false;
                 self.learned_items = items;
@@ -538,6 +542,11 @@ impl DesktopAppState {
             }
             Query::SoulStatus => {
                 self.soul_loading = false;
+            }
+            Query::RuleCandidates => {
+                self.rule_candidates_loading = false;
+                self.rule_candidates.clear();
+                self.push_toast(format!("读取规则候选失败：{message}"), ToastTone::Danger);
             }
             Query::LearnedList { .. } => {
                 self.learned_loading = false;

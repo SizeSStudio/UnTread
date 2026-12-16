@@ -13,8 +13,8 @@ use ut_protocol::api::views::{
 
 use crate::learn::{
     LearnedItem, LearnedKind, LearnedStatus, LearningDomain, OutboxLearningSignal,
-    dismissal_probe_text, extract_learning_candidates, format_draft_style_context,
-    veto_learned_item,
+    dismissal_probe_text, draft_style_filter, extract_learning_candidates,
+    render_draft_style_context, veto_learned_item,
 };
 use crate::memory::MemoryRepo;
 use crate::memory::dream::{
@@ -951,46 +951,69 @@ pub fn record_outbox_learning_in_tx(
         ) {
             continue;
         }
-        let changed = tx.prepare_cached(
-            "INSERT INTO learned_items
-               (id, kind, domain, recipient_key, summary, content, provenance, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8)
-             ON CONFLICT(id) DO UPDATE SET
-               created_at = excluded.created_at,
-               provenance = excluded.provenance
-             WHERE learned_items.status = 'active'",
-        )?
-        .execute(params![
-            item.id,
-            learned_kind_str(item.kind),
-            domain_str(item.domain),
-            item.recipient_key,
-            item.summary,
-            item.content,
-            item.provenance,
-            item.created_at_ms,
-        ])?;
-        if changed > 0 {
+        // Keep the stable content identity, but accumulate distinct outbox/version evidence.
+        // Replaying the same approval is a no-op; a later approval adds one provenance token.
+        let existing: Option<(String, String)> = tx
+            .prepare_cached("SELECT status, provenance FROM learned_items WHERE id = ?1")?
+            .query_row([&item.id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((status, old_provenance)) = existing else {
+            tx.prepare_cached(
+                "INSERT INTO learned_items
+                   (id, kind, domain, recipient_key, summary, content, provenance, status, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8)",
+            )?
+            .execute(params![
+                item.id,
+                learned_kind_str(item.kind),
+                domain_str(item.domain),
+                item.recipient_key,
+                item.summary,
+                item.content,
+                item.provenance,
+                item.created_at_ms,
+            ])?;
             stored += 1;
-            // Cap active few-shot examples per (domain, recipient_key) so the table stays bounded.
             if item.kind == LearnedKind::FewShotExample {
-                tx.prepare_cached(
-                    "DELETE FROM learned_items
-                     WHERE id IN (
-                       SELECT id FROM learned_items
-                       WHERE kind = 'few_shot_example'
-                         AND status = 'active'
-                         AND domain = ?1
-                         AND COALESCE(recipient_key, '') = COALESCE(?2, '')
-                       ORDER BY created_at DESC
-                       LIMIT -1 OFFSET 50
-                     )",
-                )?
-                .execute(params![domain_str(item.domain), item.recipient_key])?;
+                cap_few_shots(tx, item.domain, item.recipient_key.as_deref())?;
             }
+            continue;
+        };
+        if status != "active" {
+            continue;
         }
+        let provenance = crate::learn::append_provenance(&old_provenance, &item.provenance);
+        if provenance == old_provenance {
+            continue;
+        }
+        tx.prepare_cached(
+            "UPDATE learned_items SET provenance = ?2 WHERE id = ?1 AND status = 'active'",
+        )?
+        .execute(params![item.id, provenance])?;
+        stored += 1;
     }
     Ok(stored)
+}
+
+fn cap_few_shots(
+    tx: &WriteTx<'_>,
+    domain: LearningDomain,
+    recipient_key: Option<&str>,
+) -> Result<(), StoreError> {
+    tx.prepare_cached(
+        "DELETE FROM learned_items
+         WHERE id IN (
+           SELECT id FROM learned_items
+           WHERE kind = 'few_shot_example'
+             AND status = 'active'
+             AND domain = ?1
+             AND COALESCE(recipient_key, '') = COALESCE(?2, '')
+           ORDER BY created_at DESC, id DESC
+           LIMIT -1 OFFSET 50
+         )",
+    )?
+    .execute(params![domain_str(domain), recipient_key])?;
+    Ok(())
 }
 
 /// Loads `learned_items` for UI display (`Query::LearnedList`) or briefing preview.
@@ -1111,34 +1134,37 @@ pub fn draft_style_context_for(
     recipient_key: &str,
     target_domain: LearningDomain,
 ) -> rusqlite::Result<Option<String>> {
+    // Stream each kind in priority order until its usable slots fill. A global cutoff can hide
+    // older applicable rows whenever earlier candidates are unrelated, dismissed or duplicates.
     let mut stmt = conn.prepare_cached(
-        "SELECT id, kind, domain, recipient_key, summary, content, provenance, created_at
-         FROM learned_items WHERE status = 'active' ORDER BY created_at DESC LIMIT 200",
+        "SELECT content FROM learned_items
+         WHERE status = 'active' AND kind = ?1
+           AND (recipient_key IS NULL OR recipient_key = ?2)
+           AND (domain = 'work' OR domain = ?3)
+         ORDER BY (recipient_key IS NULL), created_at DESC, id DESC",
     )?;
-    let items: Vec<LearnedItem> = stmt
-        .query_map([], |r| {
-            Ok(LearnedItem {
-                id: r.get(0)?,
-                kind: parse_learned_kind(&r.get::<_, String>(1)?),
-                domain: parse_domain(&r.get::<_, String>(2)?),
-                recipient_key: r.get(3)?,
-                summary: r.get(4)?,
-                content: r.get(5)?,
-                provenance: r.get(6)?,
-                created_at_ms: r.get(7)?,
-                status: LearnedStatus::Active,
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?;
     let dismissals = load_dismissals(conn, DismissalKind::LearnedItem)?;
-    Ok(format_draft_style_context(
-        &items,
-        &dismissals,
-        recipient_key,
-        target_domain,
-        5,
-        3,
-    ))
+    let mut accept = draft_style_filter(&dismissals);
+    let mut pick = |kind, limit| -> rusqlite::Result<Vec<String>> {
+        let mut rows = stmt.query(params![
+            learned_kind_str(kind),
+            recipient_key,
+            domain_str(target_domain)
+        ])?;
+        let mut picked = Vec::new();
+        while picked.len() < limit
+            && let Some(row) = rows.next()?
+        {
+            let content: String = row.get(0)?;
+            if accept(&content) {
+                picked.push(content);
+            }
+        }
+        Ok(picked)
+    };
+    let notes = pick(LearnedKind::StyleNote, 5)?;
+    let examples = pick(LearnedKind::FewShotExample, 3)?;
+    Ok(render_draft_style_context(&notes, &examples))
 }
 
 // ---- Nightly `dream` Persistence & Rollback + Owner Forget ----

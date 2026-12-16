@@ -369,9 +369,10 @@ async fn boot(t: &Timing) -> Stack {
     let ut_home = dir.path().join("ut-home");
     std::fs::create_dir_all(&ut_home).expect("ut home");
     let home = dir.path().to_path_buf();
-    let hub_env = |cmd: &mut Command, loopback: u16| {
+    let hub_env = |cmd: &mut Command| {
+        // Clients use the relay. Let the hub bind atomically so parallel tests can't take its port.
         cmd.env("UT_HOME", &ut_home)
-            .env("UT_LOOPBACK", format!("127.0.0.1:{loopback}"))
+            .env("UT_LOOPBACK", "127.0.0.1:0")
             .env("UT_TAILSCALE_DIRECT", "off")
             .env("UT_TZ", "UTC")
             .env("UT_HEARTBEAT_MS", t.heartbeat_ms.to_string())
@@ -386,7 +387,7 @@ async fn boot(t: &Timing) -> Stack {
 
     // 1. First start, no relay: everything is created from nothing.
     let mut cmd = Command::new(bin("ut-hub"));
-    hub_env(&mut cmd, free_port());
+    hub_env(&mut cmd);
     let first = Proc::spawn("hub-first", cmd, &log_dir(dir.path()));
     let up = first.wait_line("hub up", Duration::from_secs(20)).await;
     let hub_id = up
@@ -419,7 +420,7 @@ async fn boot(t: &Timing) -> Stack {
     )
     .expect("relay.yaml");
     let hub_env_relay = |cmd: &mut Command| {
-        hub_env(cmd, free_port());
+        hub_env(cmd);
         cmd.env("UT_RELAY_URL", format!("ws://127.0.0.1:{relay_port}"));
     };
     let mut cmd = Command::new(bin("ut-hub"));

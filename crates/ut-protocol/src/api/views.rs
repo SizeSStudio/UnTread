@@ -2296,3 +2296,32 @@ pub struct LifeWorkbenchView {
     pub timeline: Vec<PersonalTimelineItemView>,
     pub weekly_checkup: WeeklyWorkCheckupView,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuleSourceView {
+    pub input_id: i64,
+    pub lane: String,
+    pub ts_ms: TsMs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuleCandidateView {
+    pub id: String,
+    pub text: String,
+    pub sources: Vec<RuleSourceView>,
+    pub accepted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuleCandidatesReply {
+    pub items: Vec<RuleCandidateView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum RuleDecision {
+    Accept,
+    Rewrite { text: String },
+    Reject,
+    Undo,
+}

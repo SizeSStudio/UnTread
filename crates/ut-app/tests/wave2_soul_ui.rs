@@ -204,6 +204,50 @@ fn settings_learned_and_dream_sections_veto_rollback_and_forget() -> Result<(), 
 }
 
 #[test]
+fn rule_candidates_from_waiting_show_both_sources_and_support_undo() -> Result<(), String> {
+    let mut app = start_desktop();
+    app.press("id:nav-waiting")?;
+    app.wait_for("id:waiting-rule-candidates")?;
+    app.press("id:waiting-rule-candidates")?;
+    app.wait_for("id:settings-rule-candidates-question")?;
+    app.wait_for("id:settings-rule-candidate-rule_demo >> text:/主对话 · .*\\d{2}:\\d{2}/")?;
+    app.wait_for(
+        "id:settings-rule-candidate-rule_demo >> text:/修复夜班跨日排班冲突 · .*\\d{2}:\\d{2}/",
+    )?;
+    app.press("id:settings-rule-accept-rule_demo")?;
+    app.wait_for("id:settings-rule-undo-rule_demo")?;
+    app.wait_for_gone("id:settings-rule-candidates-question", GONE)?;
+    app.press("id:settings-rule-undo-rule_demo")?;
+    app.wait_for("id:settings-rule-candidates-empty")?;
+    Ok(())
+}
+
+#[test]
+fn rule_candidates_edit_cancel_reject_and_rewrite() -> Result<(), String> {
+    let mut app = start_desktop();
+    open_general_settings(&mut app)?;
+    app.press("id:settings-rule-edit-rule_demo")?;
+    app.press("id:settings-rule-rewrite-rule_demo-cancel")?;
+    app.press("id:settings-rule-reject-rule_demo")?;
+    app.wait_for("id:settings-rule-candidates-empty")?;
+    app.press("id:settings-rule-candidates-refresh")?;
+    assert!(
+        !app.screen()
+            .matches("id:settings-rule-candidates-question")?
+    );
+    drop(app);
+
+    let mut app = start_desktop();
+    open_general_settings(&mut app)?;
+    app.press("id:settings-rule-edit-rule_demo")?;
+    app.type_text("id:settings-rule-rewrite-rule_demo", "附上日期")?;
+    app.press("id:settings-rule-rewrite-submit-rule_demo")?;
+    app.wait_for("id:settings-rule-candidate-rule_demo >> text:/附上日期/")?;
+    app.wait_for("id:settings-rule-undo-rule_demo")?;
+    Ok(())
+}
+
+#[test]
 fn settings_search_finds_the_soul_groups_in_general() -> Result<(), String> {
     let mut app = start_desktop();
     app.press("id:nav-settings")?;

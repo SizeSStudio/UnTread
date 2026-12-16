@@ -237,3 +237,26 @@ fn search_and_browse_apply_lifecycle_and_scope_gates() {
     assert_eq!(canonical.len(), 1);
     assert_eq!(canonical[0].lifecycle, Lifecycle::Canonical.as_str());
 }
+
+#[test]
+fn parity_detects_swapped_winners_and_missing_real_index_hits() {
+    let dir = TempDir::new().unwrap();
+    let src = legacy_db(&dir);
+    Connection::open(&src)
+        .unwrap()
+        .execute(
+            "UPDATE artifacts SET lifecycle_status='legacy' WHERE id='a-private'",
+            [],
+        )
+        .unwrap();
+    let db = Store::create(dir.path().join("index")).unwrap();
+    Importer::default().import_legacy(&src, &db).unwrap();
+    let pool = db.read_pool().unwrap();
+    let healthy = compare(&src, &pool).unwrap();
+    assert!(healthy.positive_probes > 0 && healthy.positive_misses == 0);
+    db.transaction(|c|{c.execute_batch("UPDATE artifacts SET lifecycle=CASE WHEN id='a-work' THEN 'legacy' ELSE 'canonical' END;
+        INSERT INTO chunks_fts(chunks_fts) VALUES('delete-all');")?;Ok(())}).unwrap();
+    let bad = compare(&src, &pool).unwrap();
+    assert!(bad.counts_match && !bad.lifecycle_match);
+    assert!(bad.positive_misses > 0 && !bad.zero_hit_differences.is_empty());
+}

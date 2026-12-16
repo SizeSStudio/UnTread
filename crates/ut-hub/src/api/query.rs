@@ -952,6 +952,7 @@ fn run(
         Query::ProjectList { archived } => QueryResult::ProjectList(ProjectsPage {
             projects: views::projects_by_archived(c, archived)?,
         }),
+        Query::RuleCandidates => QueryResult::RuleCandidates(crate::rule_review::list(c)?),
         Query::SoulStatus => {
             let tz = api.timezone();
             QueryResult::SoulStatus(Box::new(crate::soul::soul_status_view(

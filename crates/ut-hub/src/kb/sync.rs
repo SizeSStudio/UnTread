@@ -247,10 +247,7 @@ pub fn ingest_configured_projects(
         let dirs = resolve_project_dirs(&root_path, config_json.as_deref());
         let domain = format!("work:project:{slug}");
         for (idx, dir) in dirs.into_iter().enumerate() {
-            if !dir.is_dir() {
-                summary.dirs_skipped_missing += 1;
-                continue;
-            }
+            let missing = !dir.is_dir();
             let kb = match store.as_ref() {
                 Some(kb) => kb,
                 None => {
@@ -262,6 +259,11 @@ pub fn ingest_configured_projects(
             let source_id = format!("project:{slug}:{idx}");
             let mount = IngestMount::new(source_id.clone(), &canonical).with_domain(domain.clone());
             let report = ut_kb::ingest::ingest_mount(kb, &mount)?;
+            // An absent mount is still a failed observation. Keep its last good index and mark it stale.
+            if missing {
+                summary.dirs_skipped_missing += 1;
+                continue;
+            }
             add_report(&mut summary.totals, &report);
             summary.dirs_ingested += 1;
             summary.mounts.push(ProjectDirIngest {
@@ -435,7 +437,7 @@ pub fn format_parity_text(report: &ParityReport) -> String {
          lifecycle_match    {}\n\
          vault_hashes_match {} (vault_blobs_verified_local={} vault_blobs_missing_local={})\n\
          private_self_zero  {}\n\
-         zero_hit_diffs     {}",
+         zero_hit_diffs     {}\npositive_probes {} misses {}",
         report.counts_match,
         report.legacy.entities,
         report.legacy.artifacts,
@@ -453,6 +455,8 @@ pub fn format_parity_text(report: &ParityReport) -> String {
         report.vault_blobs_missing_local,
         report.private_self_work_only_zero,
         diffs,
+        report.positive_probes,
+        report.positive_misses,
     )
 }
 
@@ -512,12 +516,13 @@ fn query_project_events(
     cursor_before: i64,
     has_projects: bool,
 ) -> Result<Vec<ProjectEventRow>, rusqlite::Error> {
+    // External source projections already have a governed KB event. Copying them back detaches overrides.
     if has_projects {
         let mut stmt = conn.prepare(
             "SELECT pe.rowid, pe.id, pe.project_id, p.slug, pe.category, pe.title, pe.summary, pe.source, pe.quote, pe.occurred_at
              FROM project_events pe
              LEFT JOIN projects p ON p.id = pe.project_id
-             WHERE pe.rowid > ?1
+             WHERE pe.rowid > ?1 AND pe.id NOT GLOB 'pe_src_*'
              ORDER BY pe.rowid ASC",
         )?;
         stmt.query_map([cursor_before], |row| {
@@ -539,7 +544,7 @@ fn query_project_events(
         let mut stmt = conn.prepare(
             "SELECT rowid, id, project_id, category, title, summary, source, quote, occurred_at
              FROM project_events
-             WHERE rowid > ?1
+             WHERE rowid > ?1 AND id NOT GLOB 'pe_src_*'
              ORDER BY rowid ASC",
         )?;
         stmt.query_map([cursor_before], |row| {
@@ -1281,6 +1286,12 @@ mod tests {
         assert_eq!(proj_summary.projects_scanned, 1);
         assert_eq!(proj_summary.dirs_ingested, 2);
         assert_eq!(proj_summary.dirs_skipped_missing, 1);
+        let status = crate::kb::NativeKbBridge::new(&kb_db).status(crate::kb::KbScope::WorkOnly);
+        assert_eq!(
+            status.provenance.stale_reason.as_deref(),
+            Some("source_unhealthy")
+        );
+        assert_eq!(status.counts.documents, 2);
         assert_eq!(proj_summary.totals.errors, 0);
         assert_eq!(proj_summary.totals.added, 2);
         assert_eq!(proj_summary.mounts[0].source_id, "project:harbor-roster:0");
@@ -1368,6 +1379,8 @@ mod tests {
             vault_blobs_missing_local: 3,
             private_self_work_only_zero: true,
             zero_hit_differences: vec![],
+            positive_probes: 0,
+            positive_misses: 0,
         };
         let rendered = format_parity_text(&report);
         assert!(

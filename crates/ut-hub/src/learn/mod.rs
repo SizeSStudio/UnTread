@@ -42,6 +42,13 @@ pub enum OutboxLearningSignal {
         final_body: String,
         owner_note: Option<String>,
     },
+    /// Actual owner revisions, kept separate from the approved final text because an agent may
+    /// edit the draft again after the owner has done so.
+    OwnerEditsThenApproved {
+        /// Each tuple identifies the edited draft version, its predecessor and its new body.
+        owner_edits: Vec<(u32, String, String)>,
+        final_body: String,
+    },
     Rejected {
         draft_body: String,
         reason: Option<String>,
@@ -86,6 +93,19 @@ pub struct LearnedItem {
     pub provenance: String,
     pub created_at_ms: i64,
     pub status: LearnedStatus,
+}
+
+/// Adds one distinct outbox/version token while retaining prior evidence.
+pub(crate) fn append_provenance(existing: &str, evidence: &str) -> String {
+    let evidence = evidence.trim();
+    if evidence.is_empty() || existing.split('·').any(|token| token.trim() == evidence) {
+        return existing.to_owned();
+    }
+    if existing.trim().is_empty() {
+        evidence.to_owned()
+    } else {
+        format!("{existing} · {evidence}")
+    }
 }
 
 /// Char-level Levenshtein distance over `max(len)`, in `[0, 1]`. Common prefix and suffix are
@@ -257,6 +277,24 @@ pub fn extract_learning_candidates(
             }
             out.extend(cx.few_shot(final_body, "改后定稿"));
         }
+        OutboxLearningSignal::OwnerEditsThenApproved {
+            owner_edits,
+            final_body,
+        } => {
+            // Only owner-authored transitions reach this variant. Do not infer a style note from
+            // an agent-to-agent or agent-after-owner transition.
+            for (version, before, after) in owner_edits {
+                if before.trim() != after.trim()
+                    && compute_edit_ratio(before, after) >= STYLE_EDIT_THRESHOLD
+                {
+                    let content = edit_delta_summary(before, after);
+                    let mut note = cx.item(LearnedKind::StyleNote, content.clone(), content);
+                    note.provenance.push_str(&format!(":edit:v{version}"));
+                    out.push(note);
+                }
+            }
+            out.extend(cx.few_shot(final_body, "改后定稿"));
+        }
         OutboxLearningSignal::Rejected { reason, .. } => {
             if let Some(reason) = reason.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
                 let content = format!("{REJECTION_NOTE_PREFIX}{reason}");
@@ -307,13 +345,7 @@ pub fn veto_learned_item(
 }
 
 /// `true` if `item` may be used for a draft in `target_domain` to `recipient_key`.
-fn usable(
-    item: &LearnedItem,
-    dismissals: &[DismissalRecord],
-    matcher: &DismissalMatcher,
-    recipient_key: &str,
-    target_domain: LearningDomain,
-) -> bool {
+fn usable(item: &LearnedItem, recipient_key: &str, target_domain: LearningDomain) -> bool {
     if item.status != LearnedStatus::Active {
         return false;
     }
@@ -321,22 +353,29 @@ fn usable(
     if target_domain == LearningDomain::Work && item.domain != LearningDomain::Work {
         return false;
     }
-    if item
-        .recipient_key
+    item.recipient_key
         .as_deref()
-        .is_some_and(|r| r != recipient_key)
-    {
-        return false;
+        .is_none_or(|r| r == recipient_key)
+}
+
+/// Feed notes first, then examples. Dropped rows never consume a prompt slot.
+pub(crate) fn draft_style_filter(dismissals: &[DismissalRecord]) -> impl FnMut(&str) -> bool {
+    let matcher = DismissalMatcher {
+        window: usize::MAX,
+        ..DismissalMatcher::default()
+    };
+    let mut seen = std::collections::HashSet::new();
+    move |content| {
+        matches!(
+            matcher.check(
+                DismissalKind::LearnedItem,
+                dismissal_probe_text(content),
+                false,
+                dismissals,
+            ),
+            DismissalVerdict::Allow
+        ) && seen.insert(normalize_fingerprint(content))
     }
-    matches!(
-        matcher.check(
-            DismissalKind::LearnedItem,
-            dismissal_probe_text(&item.content),
-            false,
-            dismissals,
-        ),
-        DismissalVerdict::Allow
-    )
 }
 
 /// Reference block for a `draft` prompt: recipient-specific items first, then global ones, newest
@@ -349,46 +388,50 @@ pub fn format_draft_style_context(
     max_notes: usize,
     max_examples: usize,
 ) -> Option<String> {
-    let matcher = DismissalMatcher {
-        window: usize::MAX,
-        ..DismissalMatcher::default()
-    };
     let mut usable_items: Vec<&LearnedItem> = items
         .iter()
-        .filter(|i| usable(i, dismissals, &matcher, recipient_key, target_domain))
+        .filter(|i| usable(i, recipient_key, target_domain))
         .collect();
     usable_items.sort_by_key(|i| {
         (
             i.recipient_key.is_none(),
             std::cmp::Reverse(i.created_at_ms),
+            std::cmp::Reverse(&i.id),
         )
     });
-    let mut seen = std::collections::HashSet::new();
-    let mut pick = |kind: LearnedKind, max: usize| -> Vec<&LearnedItem> {
+    let mut accept = draft_style_filter(dismissals);
+    let mut pick = |kind: LearnedKind, max: usize| -> Vec<&str> {
         usable_items
             .iter()
             .filter(|i| i.kind == kind)
-            .filter(|i| seen.insert(normalize_fingerprint(&i.content)))
+            .filter(|i| accept(&i.content))
             .take(max)
-            .copied()
+            .map(|i| i.content.as_str())
             .collect()
     };
     let notes = pick(LearnedKind::StyleNote, max_notes);
     let examples = pick(LearnedKind::FewShotExample, max_examples);
+    render_draft_style_context(&notes, &examples)
+}
+
+pub(crate) fn render_draft_style_context(
+    notes: &[impl AsRef<str>],
+    examples: &[impl AsRef<str>],
+) -> Option<String> {
     if notes.is_empty() && examples.is_empty() {
         return None;
     }
     let mut out = String::from("起草参考（来自过往改稿和回复，仅供参考，以这次的要求为准）：");
     if !notes.is_empty() {
         out.push_str("\n口吻要点：");
-        for n in &notes {
-            out.push_str(&format!("\n- {}", n.content.trim()));
+        for n in notes {
+            out.push_str(&format!("\n- {}", n.as_ref().trim()));
         }
     }
     if !examples.is_empty() {
         out.push_str("\n过往定稿示例：");
         for (i, e) in examples.iter().enumerate() {
-            out.push_str(&format!("\n示例 {}：\n{}", i + 1, e.content.trim()));
+            out.push_str(&format!("\n示例 {}：\n{}", i + 1, e.as_ref().trim()));
         }
     }
     Some(out)

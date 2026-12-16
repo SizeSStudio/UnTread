@@ -1218,6 +1218,7 @@ fn revision_editor_label(by_kind: &str) -> &'static str {
         "owner" => "我",
         "agent" => "AI",
         "patrol" => "AI 巡检",
+        "restore" => "恢复历史稿",
         _ => "系统",
     }
 }

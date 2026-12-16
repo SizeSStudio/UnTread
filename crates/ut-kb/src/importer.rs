@@ -254,7 +254,9 @@ impl Importer {
         }
         // 2 artifacts
         if table_exists(src, "artifacts")? {
-            let mut s=src.prepare("SELECT id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,doc_class,doc_class_confidence,entity_confidence,classification_source,doc_family_id,version_rank,version_label,lifecycle_status,superseded_by,blob_key,blob_sha256,vault_status FROM artifacts")?;
+            let has_hash:bool=src.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('artifacts') WHERE name='content_sha256')",[],|r|r.get(0))?;
+            let hash = if has_hash { "content_sha256" } else { "''" };
+            let mut s=src.prepare(&format!("SELECT id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,doc_class,doc_class_confidence,entity_confidence,classification_source,doc_family_id,version_rank,version_label,lifecycle_status,superseded_by,blob_key,blob_sha256,vault_status,{hash} FROM artifacts"))?;
             for row in s.query_map([], |x| {
                 Ok((
                     x.get::<_, String>(0)?,
@@ -280,16 +282,26 @@ impl Importer {
                     x.get::<_, String>(20)?,
                     x.get::<_, String>(21)?,
                     x.get::<_, String>(22)?,
+                    x.get::<_, String>(23)?,
                 ))
             })? {
                 let v = row?;
-                tx.execute("INSERT OR REPLACE INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,doc_class,doc_class_confidence,entity_confidence,classification_source,doc_family_id,version_rank,version_label,lifecycle,lifecycle_source,superseded_by,blob_key,blob_sha256,vault_status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'legacy_import',?,?,?,?)",params![v.0,v.1,v.2,v.3,v.4,v.5,v.6,v.7,v.8,v.9,v.10,v.11,v.12,v.13,v.14,v.15,v.16,v.17,v.18,v.19,v.20,v.21,v.22])?;
+                tx.execute("INSERT OR REPLACE INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,doc_class,doc_class_confidence,entity_confidence,classification_source,doc_family_id,version_rank,version_label,lifecycle,lifecycle_source,superseded_by,blob_key,blob_sha256,vault_status,content_sha256) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'legacy_import',?,?,?,?,?)",params![v.0,v.1,v.2,v.3,v.4,v.5,v.6,v.7,v.8,v.9,v.10,v.11,v.12,v.13,v.14,v.15,v.16,v.17,v.18,v.19,v.20,v.21,v.22,v.23])?;
                 r.artifacts += 1;
             }
         }
-        // 3 families and versions are represented by artifact family/version metadata.
+        // Preserve in-place revision metadata without remapping native row IDs.
+        if table_exists(src, "artifact_versions")? {
+            let mut stmt=src.prepare("SELECT artifact_id,version_no,blob_key,blob_sha256,mtime,title,pinned,created_at FROM artifact_versions")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                tx.execute("INSERT INTO artifact_versions(artifact_id,version_no,blob_key,blob_sha256,mtime,title,pinned,created_at) VALUES(?,?,?,?,?,?,?,?)
+                    ON CONFLICT(artifact_id,blob_sha256) DO UPDATE SET version_no=excluded.version_no,blob_key=excluded.blob_key,mtime=excluded.mtime,title=excluded.title,pinned=excluded.pinned,created_at=excluded.created_at",
+                    params![row.get::<_,String>(0)?,row.get::<_,i64>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,i64>(4)?,row.get::<_,String>(5)?,row.get::<_,i64>(6)?,row.get::<_,String>(7)?])?;
+            }
+        }
         r.families = tx.query_row(
-            "SELECT count(*) FROM artifacts WHERE doc_family_id != ''",
+            "SELECT count(DISTINCT doc_family_id) FROM artifacts WHERE doc_family_id != ''",
             [],
             |x| x.get::<_, i64>(0),
         )? as u64;
@@ -422,7 +434,7 @@ impl Importer {
                 ))
             })? {
                 let v = row?;
-                tx.execute("INSERT OR REPLACE INTO human_overrides(target_key,target_kind,verdict,override_lifecycle,pin_canonical,note,updated_at) VALUES(?,?,?,?,?,?,?)",params![v.0,v.1,v.2,v.3,v.4,v.5,v.6])?;
+                tx.execute("INSERT INTO human_overrides(target_key,target_kind,verdict,override_lifecycle,pin_canonical,note,updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(target_key) DO UPDATE SET target_kind=excluded.target_kind,verdict=excluded.verdict,override_lifecycle=excluded.override_lifecycle,pin_canonical=excluded.pin_canonical,note=excluded.note,updated_at=excluded.updated_at WHERE excluded.updated_at>human_overrides.updated_at",params![v.0,v.1,v.2,v.3,v.4,v.5,v.6])?;
                 r.overrides += 1;
             }
         }
@@ -430,6 +442,7 @@ impl Importer {
             "INSERT OR REPLACE INTO meta(key,value) VALUES('migration_epoch',?)",
             [&self.migration_epoch],
         )?;
+        crate::curation::apply_overrides(tx, None)?;
         rebuild_fts(tx)?;
         Ok(())
     }

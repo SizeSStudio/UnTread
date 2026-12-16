@@ -20,9 +20,9 @@ use ut_protocol::api::views::{
     ComponentState, EntityView, FiveRingsView, HubDiagnosticsView, HubSettingsView, Identity,
     KbHitView, KbOverviewView, KbSearchReply, OutboxStatus, OutboxView, OwnerChartView,
     PatrolStatus, ProjectEventCategory, ProjectEventView, ProjectStatusSnapshot, ProjectView,
-    ReviewStatus, ReviewVerdict, SeatPhase, SeatView, SeatWait, SelfPageContentView, SkillEntry,
-    SourceRead, SourceView, SourcesStatusReply, ThreadKind, ThreadStatus, ThreadView, WaitingKind,
-    WaitingView,
+    ReviewStatus, ReviewVerdict, RuleCandidateView, SeatPhase, SeatView, SeatWait,
+    SelfPageContentView, SkillEntry, SourceRead, SourceView, SourcesStatusReply, ThreadKind,
+    ThreadStatus, ThreadView, WaitingKind, WaitingView,
 };
 use ut_protocol::api::{Command, Decision, ErrorCode, HubFrame, WriteResult};
 use zeroize::{Zeroize, Zeroizing};
@@ -721,6 +721,9 @@ enum PendingWriteAction {
     LifeNoticingRecord,
     LifeNoteAdd,
     LifeBodyEntryAdd,
+    RuleDecision {
+        id: String,
+    },
     SetProjectGroup {
         group: Option<String>,
     },
@@ -1071,6 +1074,9 @@ pub struct DesktopAppState {
     /// Wave 2: soul status (water level, latest dream diff, active learned count, push cap).
     pub soul_status: Option<ut_protocol::api::views::SoulStatusView>,
     pub soul_loading: bool,
+    /// S28 daily owner-only rule candidates. Kept in memory; never persisted or sent externally.
+    pub rule_candidates: Vec<RuleCandidateView>,
+    pub rule_candidates_loading: bool,
     pub learned_items: Vec<ut_protocol::api::views::LearnedItemView>,
     pub learned_loading: bool,
     pub dream_history: Vec<ut_protocol::api::views::DreamRunView>,

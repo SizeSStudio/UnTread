@@ -317,12 +317,24 @@ fn read(kb_db: &Path, keys: &ProjectKeys, limit: u32) -> rusqlite::Result<Vec<Kb
         .map(|_| " OR instr(lower(e.summary), ?) > 0")
         .collect();
     let sql = if has_artifacts {
+        let current = if column_exists(&c, "events", "source_version")? {
+            ut_kb::search::event_filter(ut_kb::AccessScope::WorkOnly, "e", false)
+        } else {
+            let lifecycle = if column_exists(&c, "artifacts", "lifecycle")? {
+                " AND a.lifecycle='canonical'"
+            } else {
+                ""
+            };
+            format!(
+                "e.artifact_id IS NULL OR (a.domain LIKE 'work:%' AND a.sensitivity!='private_self'{lifecycle})"
+            )
+        };
         format!(
             "SELECT e.id, e.event_key, e.kind, e.ts, e.summary, e.entity_id, lower(e.domain),
                     a.id, a.kind, a.domain, a.title, a.summary, a.uri, a.mtime
              FROM events e
              LEFT JOIN artifacts a ON a.id = e.artifact_id
-             WHERE e.domain LIKE 'work:%' AND e.sensitivity <> 'private_self'
+             WHERE ({current}) AND e.domain LIKE 'work:%' AND e.sensitivity <> 'private_self'
                AND COALESCE(e.event_key, '') NOT LIKE '{HUB_SYNCED_PREFIX}%'
                AND COALESCE(e.artifact_id, '') NOT LIKE '{HUB_INGESTED_ARTIFACT_PREFIX}%'
                AND lower(e.kind) <> 'sdlc_item'
@@ -488,10 +500,15 @@ fn read_status_snapshots(
         .iter()
         .map(|_| " OR instr(lower(title), ?) > 0")
         .collect();
+    let current = if table_exists(&c, "human_overrides")? {
+        ut_kb::search::artifact_filter(ut_kb::AccessScope::WorkOnly, "a")
+    } else {
+        "1".into()
+    };
     let sql = format!(
         "SELECT id, kind, domain, entity_id, title, summary, uri, mtime
-         FROM artifacts
-         WHERE domain LIKE 'work:%' AND sensitivity <> 'private_self'
+         FROM artifacts a
+         WHERE ({current}) AND domain LIKE 'work:%' AND sensitivity <> 'private_self'
            AND lower(kind) = 'sdlc_item'
            AND (entity_id IN ({ent_marks}) OR lower(domain) IN ({dom_marks}){alias_clause})
          ORDER BY mtime DESC, id DESC LIMIT {}",

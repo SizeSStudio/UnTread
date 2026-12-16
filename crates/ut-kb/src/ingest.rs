@@ -1,6 +1,6 @@
 //! Native, dependency-free incremental ingestion for local documents and records.
 
-use crate::curation::{VersionCandidate, elect_family};
+use crate::curation::apply_overrides;
 use crate::model::{Lifecycle, Sensitivity};
 use crate::search::estimate_tokens;
 use crate::store::{Store, StoreError, rebuild_fts};
@@ -187,39 +187,25 @@ fn ingest_mount_with_epoch(
         let now = now_string();
         if !healthy {
             tx.execute(
-                "INSERT INTO freshness(id,last_source_seen_at,stale_reason,migration_epoch) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET last_source_seen_at=excluded.last_source_seen_at, stale_reason=excluded.stale_reason, migration_epoch=excluded.migration_epoch",
-                params![mount.source_id, now, "source_unhealthy", epoch],
+                "INSERT INTO freshness(id,stale_reason,migration_epoch) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET stale_reason=excluded.stale_reason, migration_epoch=excluded.migration_epoch",
+                params![mount.source_id, "source_unhealthy", epoch],
             )?;
             return Ok(());
         }
         for file in files {
             let id = artifact_id(&mount.source_id, &file.relative);
-            let existing: Option<(i64, i64, String, String)> = tx
-                .query_row(
-                    "SELECT mtime,source_size,content_sha256,lifecycle FROM artifacts WHERE id=?",
-                    [&id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )
-                .optional()?;
-            if existing.as_ref().is_some_and(|(mtime, size, hash, lifecycle)| {
-                *mtime == file.mtime
-                    && *size == file.size as i64
-                    && hash == &file.sha256
-                    && matches!(lifecycle.as_str(), "canonical" | "superseded")
-            }) {
-                if existing.as_ref().is_some_and(|(_, _, _, lifecycle)| {
-                    lifecycle == "superseded"
-                }) {
-                    tx.execute(
-                        "UPDATE artifacts SET lifecycle='canonical', lifecycle_source='ingest', superseded_by=NULL WHERE id=?",
-                        [&id],
-                    )?;
-                }
+            let existing: Option<bool> = tx.query_row(
+                "SELECT mtime=? AND source_size=? AND content_sha256=? AND domain=? AND sensitivity=? AND uri=? FROM artifacts WHERE id=?",
+                params![file.mtime,file.size as i64,file.sha256,mount.domain,mount.sensitivity.as_str(),file.uri,id],|r| r.get(0)).optional()?;
+            let title = title_for(&file.relative, &file.text);
+            let (family, version_label, version_rank) = family_metadata(&mount.source_id, &file.relative, &file.text);
+            if existing == Some(true) {
+                // Family keys and human decisions can change independently of the file bytes.
+                tx.execute("UPDATE artifacts SET doc_family_id=?,version_label=?,version_rank=?,lifecycle='canonical', lifecycle_source='ingest',superseded_by=NULL WHERE id=?",
+                    params![family,version_label,version_rank,id])?;
                 report.unchanged += 1;
                 continue;
             }
-            let title = title_for(&file.relative, &file.text);
-            let (family, version_label, version_rank) = family_metadata(&mount.source_id, &file.relative, &file.text);
             let was_present = existing.is_some();
             tx.execute(
                 "INSERT INTO artifacts(id,kind,category,domain,mount_id,uri,title,summary,mtime,source_size,content_sha256,sensitivity,doc_class,doc_family_id,version_rank,version_label,lifecycle,lifecycle_source) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET domain=excluded.domain,mount_id=excluded.mount_id,uri=excluded.uri,title=excluded.title,summary=excluded.summary,mtime=excluded.mtime,source_size=excluded.source_size,content_sha256=excluded.content_sha256,sensitivity=excluded.sensitivity,doc_family_id=excluded.doc_family_id,version_rank=excluded.version_rank,version_label=excluded.version_label,lifecycle='canonical',lifecycle_source='ingest',superseded_by=NULL",
@@ -234,7 +220,7 @@ fn ingest_mount_with_epoch(
         }
         if healthy {
             let mut old = tx.prepare(
-                "SELECT id FROM artifacts WHERE mount_id=? AND lifecycle='canonical'",
+                "SELECT id FROM artifacts WHERE mount_id=? AND lifecycle_source!='ingest_missing'",
             )?;
             let ids = old
                 .query_map([mount.source_id.as_str()], |row| row.get::<_, String>(0))?
@@ -248,7 +234,7 @@ fn ingest_mount_with_epoch(
                     report.retired += 1;
                 }
             }
-            elect_mount_families(tx, &mount.source_id)?;
+            apply_overrides(tx, Some(&mount.source_id))?;
         }
         rebuild_fts(tx)?;
         tx.execute(
@@ -284,10 +270,10 @@ fn ingest_record_with_epoch(
     let id = artifact_id(&record.source_id, &record.record_id);
     let hash = sha256(&record.body);
     store.transaction(|tx| {
-        let old: Option<String> = tx
-            .query_row("SELECT content_sha256 FROM artifacts WHERE id=?", [&id], |row| row.get(0))
+        let old: Option<bool> = tx
+            .query_row("SELECT content_sha256=? AND title=? AND kind=? AND sensitivity=? AND domain=? FROM artifacts WHERE id=?", params![hash,record.title,record.kind,record.sensitivity.as_str(),record.domain,id], |row| row.get(0))
             .optional()?;
-        if old.as_deref() == Some(hash.as_str()) {
+        if old == Some(true) {
             report.unchanged = 1;
         } else {
             let changed = old.is_some();
@@ -297,12 +283,18 @@ fn ingest_record_with_epoch(
             )?;
             write_chunks(tx, &id, &record.domain, &record.body, &mut report)?;
             if changed { report.updated = 1; } else { report.added = 1; }
-            if let Some(event_kind) = &record.event_kind {
-                tx.execute(
-                    "INSERT OR IGNORE INTO events(event_key,kind,domain,ts,summary,artifact_id,sensitivity) VALUES(?,?,?,?,?,?,?)",
-                    params![format!("{}:{}", record.source_id, record.record_id), event_kind, record.domain, record.observed_at.as_deref().unwrap_or(""), record.title, id, record.sensitivity.as_str()],
-                )?;
-            }
+        }
+        crate::curation::apply_record_override(tx, &id)?;
+        let event_key = format!("{}:{}", record.source_id, record.record_id);
+        if let Some(event_kind) = &record.event_kind {
+            tx.execute(
+                "INSERT INTO events(event_key,kind,domain,ts,summary,artifact_id,sensitivity,source_version) VALUES(?,?,?,?,?,?,?,?)
+                 ON CONFLICT(event_key) DO UPDATE SET kind=excluded.kind,domain=excluded.domain,ts=excluded.ts,summary=excluded.summary,
+                 artifact_id=excluded.artifact_id,sensitivity=excluded.sensitivity,source_version=excluded.source_version",
+                params![event_key, event_kind,record.domain,record.observed_at.as_deref().unwrap_or(""),record.title,id,record.sensitivity.as_str(),hash],
+            )?;
+        } else {
+            tx.execute("DELETE FROM events WHERE event_key=? AND artifact_id=?",params![event_key,id])?;
         }
         let now = now_string();
         tx.execute(
@@ -391,43 +383,6 @@ fn supported(path: &Path) -> bool {
                 | "js"
         )
     )
-}
-
-fn elect_mount_families(
-    tx: &rusqlite::Transaction<'_>,
-    source_id: &str,
-) -> Result<(), rusqlite::Error> {
-    let mut family_stmt = tx.prepare(
-        "SELECT DISTINCT doc_family_id FROM artifacts WHERE mount_id=? AND lifecycle IN ('canonical','draft') AND doc_family_id != ''",
-    )?;
-    let families = family_stmt
-        .query_map([source_id], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    for family in families {
-        let mut stmt = tx.prepare(
-            "SELECT id,mtime,version_rank,lifecycle FROM artifacts WHERE mount_id=? AND doc_family_id=? AND lifecycle IN ('canonical','draft')",
-        )?;
-        let candidates = stmt
-            .query_map(params![source_id, family], |row| {
-                Ok(VersionCandidate {
-                    id: row.get(0)?,
-                    mtime: row.get(1)?,
-                    version_rank: row.get(2)?,
-                    is_copy: false,
-                    lifecycle: Lifecycle::parse(&row.get::<_, String>(3)?),
-                    pinned: false,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        let election = elect_family(&candidates);
-        for (id, lifecycle, superseded_by) in election.outcomes {
-            tx.execute(
-                "UPDATE artifacts SET lifecycle=?, lifecycle_source='family_election', superseded_by=? WHERE id=?",
-                params![lifecycle.as_str(), superseded_by, id],
-            )?;
-        }
-    }
-    Ok(())
 }
 
 fn write_chunks(
@@ -564,7 +519,16 @@ fn family_metadata(source: &str, path: &str, text: &str) -> (String, String, Str
         || path.to_owned(),
         |value| value.to_string_lossy().into_owned(),
     );
-    let family = format!("family:{}:{}", source, normalize_stem(&stem));
+    let file = Path::new(path);
+    let directory = file.parent().and_then(Path::to_str).unwrap_or("");
+    let extension = file.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    let family = format!(
+        "family:{}",
+        sha256(&format!(
+            "{source}\0{directory}\0{}\0{extension}",
+            normalize_stem(&stem)
+        ))
+    );
     let label = version_label(text);
     let rank = label
         .split(|ch: char| !ch.is_ascii_digit())
@@ -582,18 +546,19 @@ fn family_metadata(source: &str, path: &str, text: &str) -> (String, String, Str
 }
 
 fn family_id(source: &str, path: &str) -> String {
-    family_metadata(source, path, "").0
+    artifact_id(source, path)
 }
 
 fn normalize_stem(stem: &str) -> String {
-    let mut normalized = stem.to_ascii_lowercase();
+    let mut normalized = stem.to_owned();
     for suffix in ["-draft", "-final", "-最新", "_draft", "_final"] {
         normalized = normalized.trim_end_matches(suffix).to_owned();
     }
-    normalized
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
-        .collect()
+    if normalized.is_empty() {
+        stem.to_owned()
+    } else {
+        normalized
+    }
 }
 
 fn artifact_id(source: &str, key: &str) -> String {

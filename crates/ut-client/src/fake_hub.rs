@@ -37,11 +37,12 @@ use ut_protocol::api::views::{
     ProjectAutomationStatus, ProjectAutomationView, ProjectConfigState, ProjectDirView,
     ProjectEventCategory, ProjectEventView, ProjectEventsReply, ProjectStatusPage,
     ProjectStatusSnapshot, ProjectView, ProjectsPage, ReviewStatus, ReviewVerdict, ReviewView,
-    ReviewsPage, RingHighlightView, RolesView, RunView, ScheduledJobView, SeatPhase, SeatTarget,
-    SeatView, SeatWait, SelfPageContentView, SelfPageSummaryView, SkillEntry, SkillsListReply,
-    SourceRead, SourceView, SourcesSettingsView, SourcesStatusReply, TargetView, TaskStatus,
-    TaskView, TasksPage, ThreadKind, ThreadStatus, ThreadView, ThreadsPage, TimelineItem,
-    TodayBriefingReply, ToolCallView, TriageSettingsView, WaitingKind, WaitingView, WorkdirView,
+    ReviewsPage, RingHighlightView, RolesView, RuleCandidateView, RuleCandidatesReply,
+    RuleDecision, RuleSourceView, RunView, ScheduledJobView, SeatPhase, SeatTarget, SeatView,
+    SeatWait, SelfPageContentView, SelfPageSummaryView, SkillEntry, SkillsListReply, SourceRead,
+    SourceView, SourcesSettingsView, SourcesStatusReply, TargetView, TaskStatus, TaskView,
+    TasksPage, ThreadKind, ThreadStatus, ThreadView, ThreadsPage, TimelineItem, TodayBriefingReply,
+    ToolCallView, TriageSettingsView, WaitingKind, WaitingView, WorkdirView,
 };
 use ut_protocol::api::{
     ApiError, Bootstrap, ClientFrame, Command, Decision, ErrorCode, HubFrame, ItemsPage, Query,
@@ -145,6 +146,7 @@ pub struct FakeHub {
     pub water_level: ut_protocol::api::views::WaterLevelView,
     pub dream_runs: Vec<ut_protocol::api::views::DreamRunView>,
     pub learned_items: Vec<ut_protocol::api::views::LearnedItemView>,
+    pub rule_candidates: Vec<RuleCandidateView>,
     pub snoozed_approvals: HashMap<ApprovalId, TsMs>,
     /// Wave 3 five-rings life demo state (fictional data only).
     pub life_workbench: ut_protocol::api::views::LifeWorkbenchView,
@@ -1618,6 +1620,23 @@ impl FakeHub {
                 created_at: base_ts - 2 * 3_600_000,
                 status: ut_protocol::api::views::LearnedStatusView::Active,
             }],
+            rule_candidates: vec![RuleCandidateView {
+                id: "rule_demo".to_owned(),
+                text: "排班变动先列出受影响的班次。".to_owned(),
+                accepted: false,
+                sources: vec![
+                    RuleSourceView {
+                        input_id: 71,
+                        lane: "console:main".to_owned(),
+                        ts_ms: base_ts - 29 * 3_600_000,
+                    },
+                    RuleSourceView {
+                        input_id: 72,
+                        lane: "th_harbor_sched".to_owned(),
+                        ts_ms: base_ts - 26 * 3_600_000,
+                    },
+                ],
+            }],
             snoozed_approvals: HashMap::new(),
             life_workbench: demo_life_workbench(base_ts),
             noticing_history: HashMap::new(),
@@ -2512,6 +2531,11 @@ impl FakeHub {
                     )),
                 }
             }
+            Query::RuleCandidates => Reply::Ok {
+                result: QueryResult::RuleCandidates(RuleCandidatesReply {
+                    items: self.rule_candidates.clone(),
+                }),
+            },
             Query::LearnedList {
                 domain,
                 include_vetoed,
@@ -3605,7 +3629,7 @@ impl FakeHub {
                         draft_version: updated.draft_version,
                         text: updated.text.clone(),
                         content_hash: updated.content_hash.clone(),
-                        by_kind: "owner".to_owned(),
+                        by_kind: "restore".to_owned(),
                         ts,
                     },
                 );
@@ -4681,6 +4705,29 @@ impl FakeHub {
                     ))
                 }
             },
+            Command::RuleDecision { id, decision } => {
+                let Some(index) = self.rule_candidates.iter().position(|item| item.id == id) else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该条规则候选"));
+                };
+                if self.rule_candidates[index].accepted != matches!(decision, RuleDecision::Undo) {
+                    return Err(api_err(ErrorCode::Conflict, "规则候选状态已改变"));
+                }
+                match decision {
+                    RuleDecision::Accept => self.rule_candidates[index].accepted = true,
+                    RuleDecision::Rewrite { text } => {
+                        let text = text.trim().to_owned();
+                        if text.is_empty() {
+                            return Err(api_err(ErrorCode::BadRequest, "改写后的规则不能为空"));
+                        }
+                        self.rule_candidates[index].text = text;
+                        self.rule_candidates[index].accepted = true;
+                    }
+                    RuleDecision::Reject | RuleDecision::Undo => {
+                        self.rule_candidates.remove(index);
+                    }
+                }
+                Ok((WriteResult::Done, None))
+            }
             Command::DreamRollback { run_id } => {
                 let ts = self.tick();
                 let Some(run) = self.dream_runs.iter_mut().find(|r| r.run_id == run_id) else {

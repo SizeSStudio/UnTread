@@ -116,10 +116,9 @@ impl Store {
 }
 
 pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
-    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    conn.execute_batch("PRAGMA foreign_keys = ON; BEGIN IMMEDIATE;")?;
     let result = (|| {
-        conn.execute_batch("PRAGMA foreign_keys = ON;
-        CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS entities(id TEXT PRIMARY KEY, kind TEXT NOT NULL, domain TEXT NOT NULL, name TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', aliases_json TEXT NOT NULL DEFAULT '[]', updated_at TEXT NOT NULL DEFAULT '');
         CREATE TABLE IF NOT EXISTS artifacts(id TEXT PRIMARY KEY, kind TEXT NOT NULL, category TEXT NOT NULL DEFAULT 'repo_doc', domain TEXT NOT NULL, entity_id TEXT, mount_id TEXT NOT NULL DEFAULT '', uri TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', mtime INTEGER NOT NULL DEFAULT 0, source_size INTEGER NOT NULL DEFAULT 0, content_sha256 TEXT NOT NULL DEFAULT '', sensitivity TEXT NOT NULL DEFAULT 'standard', doc_class TEXT NOT NULL DEFAULT 'research_ref', doc_class_confidence REAL NOT NULL DEFAULT 1.0, entity_confidence REAL NOT NULL DEFAULT 1.0, classification_source TEXT NOT NULL DEFAULT 'l2_rule', doc_family_id TEXT NOT NULL DEFAULT '', version_rank TEXT NOT NULL DEFAULT '{}', version_label TEXT NOT NULL DEFAULT '', lifecycle TEXT NOT NULL DEFAULT 'canonical', lifecycle_source TEXT NOT NULL DEFAULT 'auto', superseded_by TEXT, blob_key TEXT NOT NULL DEFAULT '', blob_sha256 TEXT NOT NULL DEFAULT '', vault_status TEXT NOT NULL DEFAULT 'none');
         CREATE INDEX IF NOT EXISTS idx_artifacts_domain ON artifacts(domain); CREATE INDEX IF NOT EXISTS idx_artifacts_family ON artifacts(doc_family_id);
@@ -134,7 +133,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
         CREATE TABLE IF NOT EXISTS human_overrides(target_key TEXT PRIMARY KEY, target_kind TEXT NOT NULL, verdict TEXT NOT NULL, override_lifecycle TEXT, pin_canonical INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '');
         CREATE TABLE IF NOT EXISTS freshness(id TEXT PRIMARY KEY, last_source_seen_at TEXT, last_ingested_at TEXT, last_successful_sync_at TEXT, last_indexed_at TEXT, stale_reason TEXT, migration_epoch TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS source_cursors(source_ref TEXT PRIMARY KEY, cursor TEXT NOT NULL, observed_at TEXT NOT NULL DEFAULT '');
-        INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version', '1');
+        CREATE INDEX IF NOT EXISTS idx_artifacts_mount ON artifacts(mount_id);
         " )?;
         for (column, definition) in [
             ("source_size", "INTEGER NOT NULL DEFAULT 0"),
@@ -151,6 +150,37 @@ pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
                     [],
                 )?;
             }
+        }
+        for (table, source) in [("claims", "source_artifact"), ("events", "artifact_id")] {
+            let bound: bool = conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name='source_version')"),[],|r|r.get(0))?;
+            let version = "COALESCE(NULLIF(content_sha256,''),NULLIF(blob_sha256,''),'mtime:'||mtime||':'||version_label)";
+            if !bound {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN source_version TEXT;
+                    UPDATE {table} SET source_version=(SELECT {version} FROM artifacts WHERE id={table}.{source}) WHERE {source} IS NOT NULL;"))?;
+            }
+            // Bind once, including for SQL writers. Editing the document must never rebind old claims.
+            conn.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS bind_{table}_version AFTER INSERT ON {table}
+                WHEN NEW.{source} IS NOT NULL AND NEW.source_version IS NULL BEGIN
+                    UPDATE {table} SET source_version=(SELECT {version} FROM artifacts WHERE id=NEW.{source}) WHERE id=NEW.id;
+                END;"))?;
+        }
+        // Contentless FTS deletes must use exactly the tokens inserted by this tokenizer version.
+        let schema: String = conn.query_row(
+            "SELECT COALESCE((SELECT value FROM meta WHERE key='schema_version'),'1')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !matches!(schema.as_str(), "1" | "2") {
+            return Err(StoreError::Invalid(format!(
+                "unsupported KB schema {schema}"
+            )));
+        }
+        if schema == "1" {
+            rebuild_fts(conn)?;
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version','2')",
+                [],
+            )?;
         }
         Ok(())
     })();

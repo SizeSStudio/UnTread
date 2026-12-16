@@ -256,6 +256,8 @@ pub enum EditBy {
     Agent,
     Patrol,
     Owner,
+    /// Selecting a prior draft does not establish authorship of its words.
+    Restore,
 }
 
 impl EditBy {
@@ -264,6 +266,7 @@ impl EditBy {
             Self::Agent => "agent",
             Self::Patrol => "patrol",
             Self::Owner => "owner",
+            Self::Restore => "restore",
         }
     }
 }
@@ -1812,46 +1815,41 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<(DecideOutcome, bool)
             }),
             wakes_agent(ob_status, reason.as_deref()),
         )?;
-        // Wave 2 style learning hook (§进2.2): capture approved/edited/rejected outbox outcomes
-        // into `learned_items`, fail-closed to `Personal` unless bound to a work project/workbench
-        // lane, keyed on canonical `target_ref` (never display name), and attributing edits to the
-        // owner only when an explicit `by_kind = 'owner'` revision exists.
+        // Only compare adjacent, owner-authored transitions. The approved body is independently
+        // usable as an example even when the last revision came from an agent.
         let learn_domain = crate::soul::learning_domain_for_outbox(tx, &row.id, &row.origin_lane);
         let signal = match ob_status {
             OutboxStatus::Approved => {
-                let mut rev_stmt = tx.prepare_cached(
-                    "SELECT body, by_kind FROM outbox_revisions
-                     WHERE outbox_id = ?1 ORDER BY draft_version ASC",
-                )?;
-                let revs: Vec<(String, String)> = rev_stmt
-                    .query_map([&row.id], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<rusqlite::Result<_>>()?;
-                let first_owner_idx = revs.iter().position(|(_, by)| by == "owner");
-                match first_owner_idx {
-                    Some(idx) => {
-                        let baseline = revs[..idx]
-                            .iter()
-                            .rev()
-                            .find(|(_, by)| by != "owner")
-                            .or_else(|| revs.first())
-                            .map(|(b, _)| b.clone());
-                        match baseline {
-                            Some(orig) if orig.trim() != row.body.trim() => {
-                                Some(crate::learn::OutboxLearningSignal::EditedThenApproved {
-                                    original_body: orig,
-                                    final_body: row.body.clone(),
-                                    owner_note: None,
-                                })
-                            }
-                            _ => Some(crate::learn::OutboxLearningSignal::OriginalApproved {
-                                body: row.body.clone(),
-                            }),
-                        }
-                    }
-                    None => Some(crate::learn::OutboxLearningSignal::OriginalApproved {
+                // v1 records who initiated the run. A prior applied approval already accounted
+                // for its edits, even if its card was later superseded.
+                let owner_edits = tx.prepare_cached(
+                    "SELECT cur.draft_version, prev.body, cur.body
+                     FROM outbox_revisions cur JOIN outbox_revisions prev
+                       ON prev.outbox_id = cur.outbox_id AND prev.draft_version = cur.draft_version - 1
+                     WHERE cur.outbox_id = ?1 AND cur.draft_version <= ?2
+                       AND cur.by_kind = 'owner' AND cur.body <> prev.body
+                       AND cur.draft_version > COALESCE((
+                         SELECT MAX(x.draft_version) FROM approvals a
+                         JOIN approval_actions x ON x.approval_id = a.id
+                         WHERE a.outbox_id = ?1 AND x.applied = 1 AND x.action = 'approve'
+                           AND x.draft_version < ?2
+                       ), 1)
+                     ORDER BY cur.draft_version",
+                )?
+                .query_map(params![row.id, version], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+                Some(if owner_edits.is_empty() {
+                    crate::learn::OutboxLearningSignal::OriginalApproved {
                         body: row.body.clone(),
-                    }),
-                }
+                    }
+                } else {
+                    crate::learn::OutboxLearningSignal::OwnerEditsThenApproved {
+                        owner_edits,
+                        final_body: row.body.clone(),
+                    }
+                })
             }
             OutboxStatus::Rejected => Some(crate::learn::OutboxLearningSignal::Rejected {
                 draft_body: row.body.clone(),
@@ -1859,13 +1857,14 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<(DecideOutcome, bool)
             }),
             _ => None,
         };
+        let provenance = format!("{}:v{version}", row.id);
         if let Some(sig) = signal
             && let Err(e) = crate::soul::record_outbox_learning_in_tx(
                 tx,
                 &sig,
                 Some(row.target_ref.as_str()),
                 learn_domain,
-                &row.id,
+                &provenance,
             )
         {
             tracing::warn!(outbox = %row.id, error = %e, "outbox style learning failed");
@@ -2199,7 +2198,7 @@ pub(crate) fn restore_revision_in_tx(
             "找不到发件箱 {id} 的历史版本 v{restore_version}"
         )));
     };
-    edit_in_tx(tx, &row, &body, EditBy::Owner, by_ref)
+    edit_in_tx(tx, &row, &body, EditBy::Restore, by_ref)
 }
 
 /// One draft entry emitted by a deterministic project `automation` or `action` script via

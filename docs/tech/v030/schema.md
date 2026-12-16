@@ -44,7 +44,7 @@ DDL 在同目录 `schema.sql`，以它为准；这里写每张表为什么存在
 | | `project_events` | Direction A v8 项目时间线。记录用户笔记、归项后的事件及可关联的线程/外发，`project_id` 为空表示未归项 | 持久 | 通过 `project` emit 刷新 |
 | | `briefings` | Hub 根据审批、待安装交付、需你处理的任务和项目数量生成结构化早报，最新一条供 `TodayBriefing` 读取 | 持久 | 查询读取 |
 | 外发 | `outbox` | 所有外发先成草稿（§3.3、§5.1）。`content_hash` = `sha256(policy::outbox_preimage_v2(身份, 渠道, 目标, 目标显示名, meta, 正文))`（显示名由发件箱按目标自己查，不收调用方给的；迁移 3 起），`approved_hash` 锁住它；**CHECK：以我名义的必须要确认；要确认的进了批准及之后的状态必须有审批且两个哈希相等**；CHECK 在哈希或审批为 NULL 时拦不住，迁移 3 的触发器补上并加严：`outbox_status_*` 只许十个状态值；`outbox_lock_i` / `outbox_lock_u` 按白名单（除 `queued_unsent`/`rejected`/`expired`/`invalidated` 外都要锁），要求审批是本行的、`kind = send`、`approved`、版本与本行一致，且这一版上有生效的 approve 点击；`outbox_fixed_u` 让身份、渠道、目标、显示名、meta 落库后不变，`confirm_required` 只升不降；`outbox_body_u` 让正文和哈希只能经改稿变（清锁、回 `queued_unsent`、版本 +1）；渠道幂等键第 1 版用 `idem_key`，之后每版加 `:v<n>`（改稿再批不被渠道按旧键去重）；手动重试的状态由 `policy::outbox_retryable` 定，要确认的行只有当前版已获批才能重试；`retries` 记手动重试次数（进 lane 事件去重键）；`OutboxEdit` 原地升版（旧版进 `outbox_revisions`）；`approval_id UNIQUE` 一个审批最多发一次；`idem_key` 补发沿用；`attempts` 与 `auth_waits` 分开计 | 持久 | 触发器 `outbox` |
-| | `outbox_revisions` | 每一版草稿谁改的、改成什么；发出内容的审计 | 持久 | — |
+| | `outbox_revisions` | 每一版草稿谁改的、改成什么。新恢复的历史稿用 `by_kind=restore`，保留操作人引用，避免把旧稿当成本人亲改 | 持久 | — |
 | | `approvals` | 等我答的卡（外发确认、看一眼、问我、计划、复核结论）；`attempt` 记发起时的 session，session 换了卡作废，`forwarded` 的除外（席位轮边界切走后答案进新 session）；绑定外发改稿时换新卡（新 approval id，旧卡 `superseded` 指向新卡，新卡不照抄 `expires_at`）：一个 approval id 只对应一版文本；`card_msg_ref` 是飞书上的卡，点击要来自这张卡才认；断线恢复后只更新有变化的卡 | 持久 | 触发器 `approval` |
 | | `approval_actions` | 每次点击一行：`event_key` 去重（飞书同一次点击会来多个事件）；**部分唯一索引 `approval_actions_once` 保证一张卡只生效一次**（`ApprovalOutbox`）；非 owner 的点击也记下但不生效 | 持久 | — |
 | 任务 | `tasks` | 任务 = lane + 节点 session；只存任务自己的（目标、状态、结果）；角色、agent、工作目录在 `lanes`，`attempt`、节点在 `lane_sessions`，不重复存 | 持久 | 触发器 `task` |
@@ -63,6 +63,8 @@ DDL 在同目录 `schema.sql`，以它为准；这里写每张表为什么存在
 | 进度 | `progress` | 目标、已完成、下一步、约束（§4.7）；每次更新加一版，旧版防 agent 改丢目标 | 持久 | 触发器 `progress` |
 | 令牌 | `bridge_tokens` | 桥令牌只存 sha256；一个 run 一张（新 run 换发、插话沿用）；绑定 lane、run、来源、场所、`self_scope`（签发时按 `policy::self_scope` 算死）、epoch / attempt；run 结束或 epoch 变了一并吊销（§3.2）。预热的主 lane 会话（`NodeCmd::WarmSession`）另有一张：`run_id = warm:<attempt>`、来源 owner，只能列工具、不能调用，第一个 run 绑上时吊销（`bound`），预热失败吊销（`warm_failed`） | 日志 7 天 | — |
 | 记忆 | `memory_docs` + `memory_fts` | `agent-home` git 的检索索引；`visibility` 决定谁搜得到；少于 3 字的中文查询回退 `LIKE`（G2） | 可重建 | — |
+| | `rule_inbox` + `rule_sources` | v14，已完成的本人输入入队，次日按本地日期消化。出处只存输入 ID 和正文指纹，按输入去重 | 可重建 | — |
+| | `rule_reviews` + `rule_candidates` | v14，按日记过滤数，每个指纹只出卡一次。保留两处出处、决定及写入后的规则哈希，收下和撤销与 `memory.head`、`client_ops` 同事务 | 持久 | 本人客户端查询 |
 | | `self_access` | `self/` 每次访问一行：哪个 run、什么来源、整份 / 条目 / 被拒；只追加 | 持久 | — |
 | 定时 | `timers` | 主是唯一调度器：定时任务、follow-up、巡检、恢复探针、重试、空闲释放都在这；定义在 `jobs.yaml` / `ut-project.yaml`，这里只存运行状态。一次性定时投递失败不结束：`failures` 计数、`retry_at` 退避重试，满 5 次 `gave_up` 并告警；周期的直接排下一期，连续失败满 5 次告警（v2） | 持久 | — |
 

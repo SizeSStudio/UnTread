@@ -3168,6 +3168,27 @@
           "type": "object"
         },
         {
+          "description": "只由本人客户端决定是否修改同步给各节点的长期规则。",
+          "properties": {
+            "cmd": {
+              "const": "rule_decision",
+              "type": "string"
+            },
+            "decision": {
+              "$ref": "#/$defs/RuleDecision"
+            },
+            "id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "id",
+            "decision"
+          ],
+          "type": "object"
+        },
+        {
           "description": "按编号回滚一次夜间 `dream` 记忆改动（若本人之后手改过文件则拒绝覆盖，DESIGN §读1.3）。",
           "properties": {
             "cmd": {
@@ -10513,6 +10534,18 @@
           "type": "object"
         },
         {
+          "properties": {
+            "q": {
+              "const": "rule_candidates",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
           "description": "读取「学到的」清单（可按域过滤与决定是否包含已否决条目，DESIGN §进3.2）。",
           "properties": {
             "domain": {
@@ -11019,6 +11052,19 @@
           "properties": {
             "q": {
               "const": "soul_status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/RuleCandidatesReply",
+          "properties": {
+            "q": {
+              "const": "rule_candidates",
               "type": "string"
             }
           },
@@ -11665,6 +11711,102 @@
       ],
       "type": "object"
     },
+    "RuleCandidateView": {
+      "properties": {
+        "accepted": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "sources": {
+          "items": {
+            "$ref": "#/$defs/RuleSourceView"
+          },
+          "type": "array"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "text",
+        "sources",
+        "accepted"
+      ],
+      "type": "object"
+    },
+    "RuleCandidatesReply": {
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/RuleCandidateView"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "type": "object"
+    },
+    "RuleDecision": {
+      "oneOf": [
+        {
+          "properties": {
+            "action": {
+              "const": "accept",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "action": {
+              "const": "rewrite",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "action": {
+              "const": "reject",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "action": {
+              "const": "undo",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "RuleFileState": {
       "description": "一个规则文件的同步结果。",
       "properties": {
@@ -11685,6 +11827,27 @@
       "required": [
         "path",
         "ok"
+      ],
+      "type": "object"
+    },
+    "RuleSourceView": {
+      "properties": {
+        "input_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "lane": {
+          "type": "string"
+        },
+        "ts_ms": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "input_id",
+        "lane",
+        "ts_ms"
       ],
       "type": "object"
     },
