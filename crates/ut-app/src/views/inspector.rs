@@ -2784,8 +2784,7 @@ fn inspector_panel_inner(store: AppStore, mobile: bool) -> impl IntoElement {
             .test_id("right-inspector")
             .flex_1()
             .w_full()
-            .pt(move || safe_area().top)
-            .pb(move || safe_area().bottom)
+            .min_h(px(0.0))
             .bg(ui::surface_bg)
     } else {
         view()

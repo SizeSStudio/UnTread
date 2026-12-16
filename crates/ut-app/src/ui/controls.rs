@@ -3,14 +3,19 @@
 //! Visual baseline (Direction A v8, 12 §5.1): quiet monochrome graphite surfaces, hairline borders,
 //! strict semantic color restraint, readable typography, low word count.
 
-use nsh_base::{ButtonElement, SelectEntry, SelectItem, button, input, select, theme, tooltip};
+use nsh_base::{
+    ButtonElement, SelectEntry, SelectItem, SheetEvent, button, input, select, sheet, tab, tabs,
+    theme, tooltip,
+};
 use nsh_core::{
     element::{Composition, IntoTooltip, SubmitBehavior},
+    geometry::Axis,
     platform::Os,
     prelude::*,
 };
 
 use super::icons::{Icon, icon};
+use super::tokens;
 use super::{status_danger_color, status_danger_soft};
 
 /// Quiet hover hint (`nsh_base::tooltip`) shared by icon buttons and the activity strip.
@@ -46,11 +51,12 @@ where
         .selected(active)
         .disabled(disabled)
         .on_press(on_press)
-        .size(px(28.0))
+        .size(px(if tokens::is_touch() { 34.0 } else { 28.0 }))
         .flex_shrink_0()
         .items_center()
         .justify_center()
-        .rounded(px(6.0))
+        .rounded(px(tokens::CORNER_ICON))
+        .border_curve(BorderCurve::Continuous)
         .hover(|s| s.bg(move || theme().accent))
         .style_when(active, |s| s.bg(move || theme().accent))
         .active(|s| s.opacity(0.78))
@@ -104,14 +110,15 @@ where
         .selected(active)
         .disabled(disabled)
         .on_press(on_press)
-        .h(px(28.0))
+        .h(tokens::control_height())
         .px_2()
         .gap_1()
         .flex_row()
         .flex_shrink_0()
         .items_center()
         .justify_center()
-        .rounded(px(6.0))
+        .rounded(px(tokens::CORNER_CONTROL))
+        .border_curve(BorderCurve::Continuous)
         .when(tone == ButtonTone::Primary, |v| {
             v.px_3().bg(move || theme().primary)
         })
@@ -381,11 +388,12 @@ where
         .test_id(test_id)
         .disabled(disabled)
         .on_press(on_press)
-        .h_8()
+        .h(tokens::control_height())
         .px_3()
         .items_center()
         .justify_center()
-        .rounded(move || theme().radius)
+        .rounded(px(tokens::CORNER_CONTROL))
+        .border_curve(BorderCurve::Continuous)
         .hover(|s| s.bg(status_danger_soft))
         .active(|s| s.opacity(0.78))
         .disabled_style(|s| s.opacity(0.42))
@@ -726,7 +734,8 @@ where
         .selected(selected)
         .on_press(on_press)
         .w(relative(1.0))
-        .rounded(move || theme().radius)
+        .rounded(px(tokens::CORNER_ITEM))
+        .border_curve(BorderCurve::Continuous)
         .hover(|s| s.bg(move || theme().accent))
         .style_when(selected, |s| s.bg(move || theme().accent))
         .active(|s| s.opacity(0.85))
@@ -777,11 +786,12 @@ where
         .test_id(test_id)
         .selected(selected)
         .on_press(on_press)
-        .h_7()
+        .h(px(if tokens::is_touch() { 32.0 } else { 28.0 }))
         .px_2p5()
         .items_center()
         .justify_center()
-        .rounded(px(6.0))
+        .rounded(px(tokens::CORNER_CONTROL))
+        .border_curve(BorderCurve::Continuous)
         .border_1()
         .border_color(move || {
             if selected.get() {
@@ -949,8 +959,8 @@ pub fn empty_state(label: &'static str) -> impl IntoElement {
 
 // ---------------------------------------------------------------- Settings primitives
 
-/// Settings card (T3 Code `SettingsSection`): an optional quiet group title over a rounded hairline
-/// card whose rows are separated by hairlines.
+/// Settings card (`huacnlee/noop` `SettingsGroup`): a quiet title over a hairline-free tinted
+/// continuous-corner surface (`alpha(fg, 0.035)`) whose rows part with soft `0.5pt` hairlines.
 pub fn settings_group(
     test_id: &str,
     title: &'static str,
@@ -959,14 +969,13 @@ pub fn settings_group(
     let mut card = view()
         .test_id(test_id)
         .w_full()
-        .rounded(px(12.0))
-        .border_1()
-        .border_color(move || theme().border)
-        .bg(move || theme().card)
+        .rounded(px(tokens::CORNER_GROUP))
+        .border_curve(BorderCurve::Continuous)
+        .bg(tokens::settings_card_fill)
         .overflow_hidden();
     for (idx, row) in rows.into_iter().enumerate() {
         if idx > 0 {
-            card = card.child(view().h(px(1.0)).bg(move || theme().border));
+            card = card.child(view().h(px(0.5)).bg(tokens::settings_divider_color));
         }
         card = card.child(row);
     }
@@ -996,16 +1005,15 @@ where
     T: IntoReactive<SharedString>,
     D: IntoReactive<SharedString>,
 {
-    let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
+    let is_mobile = tokens::is_touch();
     view()
         .test_id(test_id)
         .flex_row()
         .items_center()
         .justify_between()
-        .style_when(is_mobile, |s| s.gap_3().px_3())
-        .style_when(!is_mobile, |s| s.gap_4().px_4())
+        .style_when(is_mobile, |s| s.gap_3().px_3().min_h(px(60.0)))
+        .style_when(!is_mobile, |s| s.gap_4().px_4().min_h(px(56.0)))
         .py_3()
-        .min_h(px(56.0))
         .child(
             view()
                 .flex_1()
@@ -1103,20 +1111,77 @@ where
         )
 }
 
-/// Segmented control (T3 Code settings selects with few choices): a muted hairline tray whose
-/// chosen segment lifts onto the page background. Each segment's id is `{test_id}-{value}`.
+/// Segmented control (`nsh_base::tabs` spring-animated thumb for single-row trays; wrapped
+/// continuous-corner tray for 4+ options on narrow phones so multi-line options never clip).
+/// Each segment's id is `{test_id}-{value}` and preserves `AccessibilityState.selected`.
 pub fn segmented_control<S, C>(
     test_id: &str,
     options: Vec<(&'static str, &'static str)>,
     selected: S,
     on_select: C,
-) -> impl IntoElement + use<S, C>
+) -> AnyElement
 where
     S: Fn() -> &'static str + 'static,
     C: Fn(&'static str) + Copy + 'static,
 {
     let selected = computed(selected);
     let base = test_id.to_owned();
+    let seg_h = tokens::segment_height();
+    let use_spring_tabs = !tokens::is_touch() || options.len() <= 3;
+
+    if use_spring_tabs {
+        return tabs()
+            .test_id(test_id)
+            .orientation(Some(Axis::Horizontal))
+            .indicator_style(|s| {
+                s.top(px(2.0))
+                    .bottom(px(2.0))
+                    .rounded(px(tokens::CORNER_CONTROL))
+                    .border_curve(BorderCurve::Continuous)
+                    .bg(move || theme().background)
+                    .shadow_sm()
+            })
+            .flex_row()
+            .items_center()
+            .max_w(relative(1.0))
+            .gap_0p5()
+            .p(px(2.0))
+            .rounded(px(tokens::CORNER_ITEM))
+            .border_curve(BorderCurve::Continuous)
+            .border_1()
+            .border_color(tokens::subtle_edge)
+            .bg(move || theme().muted)
+            .children(options.into_iter().map(move |(value, label)| {
+                let is_on = computed(move || selected.get() == value);
+                tab()
+                    .test_id(&format!("{base}-{value}"))
+                    .selected(is_on)
+                    .on_press(move || on_select(value))
+                    .h(seg_h)
+                    .px_2p5()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(tokens::CORNER_CONTROL))
+                    .border_curve(BorderCurve::Continuous)
+                    .hover(|s| s.opacity(0.9))
+                    .active(|s| s.opacity(0.78))
+                    .child(
+                        text(label)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .number_of_lines(1)
+                            .text_color(move || {
+                                if is_on.get() {
+                                    theme().foreground
+                                } else {
+                                    theme().muted_foreground
+                                }
+                            }),
+                    )
+            }))
+            .into_element();
+    }
+
     view()
         .test_id(test_id)
         .flex_row()
@@ -1125,9 +1190,10 @@ where
         .max_w(relative(1.0))
         .gap_0p5()
         .p(px(2.0))
-        .rounded(px(8.0))
+        .rounded(px(tokens::CORNER_ITEM))
+        .border_curve(BorderCurve::Continuous)
         .border_1()
-        .border_color(move || theme().border)
+        .border_color(tokens::subtle_edge)
         .bg(move || theme().muted)
         .children(options.into_iter().map(move |(value, label)| {
             let is_on = computed(move || selected.get() == value);
@@ -1135,11 +1201,12 @@ where
                 .test_id(&format!("{base}-{value}"))
                 .selected(is_on)
                 .on_press(move || on_select(value))
-                .h(px(26.0))
+                .h(seg_h)
                 .px_2p5()
                 .items_center()
                 .justify_center()
-                .rounded(px(6.0))
+                .rounded(px(tokens::CORNER_CONTROL))
+                .border_curve(BorderCurve::Continuous)
                 .hover(|s| s.opacity(0.9))
                 .style_when(is_on, |s| s.bg(move || theme().background).shadow_sm())
                 .active(|s| s.opacity(0.78))
@@ -1157,6 +1224,66 @@ where
                         }),
                 )
         }))
+        .into_element()
+}
+
+/// Native swipe-to-dismiss bottom sheet (`nsh_base::sheet`) with continuous top corners, drag
+/// grabber, backdrop scrim, and safe-area insets for mobile `活页` & `3 秒随手记`.
+pub fn bottom_sheet<O, C, E>(
+    test_id: &'static str,
+    a11y_label: &'static str,
+    open: O,
+    on_close: C,
+    content: E,
+) -> impl IntoElement + use<O, C, E>
+where
+    O: Fn() -> bool + 'static,
+    C: Fn() + 'static,
+    E: IntoElement,
+{
+    let on_close = std::rc::Rc::new(on_close);
+    sheet()
+        .open(move || Some(open()))
+        .side(Placement::Bottom)
+        .close_on_swipe(true)
+        .close_on_escape(true)
+        .close_on_backdrop_press(true)
+        .grabber(true)
+        .grabber_accessibility_label(Some(SharedString::from("下滑关闭")))
+        .grabber_style(|s| {
+            s.w(px(36.0))
+                .h(px(4.0))
+                .mt_2()
+                .mb_1()
+                .rounded_full()
+                .self_center()
+                .bg(move || theme().foreground.opacity(0.22))
+        })
+        .accessibility_label(Some(SharedString::from(a11y_label)))
+        .backdrop_style(|s| s.bg(crate::ui::backdrop_color))
+        .popup_style(|s| {
+            s.w_full()
+                .h(move || window().height - safe_area().top - px(8.0))
+                .pb(move || safe_area().bottom)
+                .rounded_tl(px(tokens::CORNER_SHEET))
+                .rounded_tr(px(tokens::CORNER_SHEET))
+                .border_curve(BorderCurve::Continuous)
+                .bg(move || theme().background)
+                .overflow_hidden()
+        })
+        .on_open_change(move |e: &SheetEvent| {
+            if let SheetEvent::OpenChange(false, _) = e {
+                on_close();
+            }
+        })
+        .child(
+            view()
+                .test_id(test_id)
+                .flex_1()
+                .w_full()
+                .min_h(px(0.0))
+                .child(content),
+        )
 }
 
 /// One crisp keycap (`⌘`, `K`, `Esc`).
@@ -1167,7 +1294,8 @@ fn keycap(key: String) -> impl IntoElement {
         .px_1p5()
         .items_center()
         .justify_center()
-        .rounded(px(5.0))
+        .rounded(px(tokens::CORNER_KEY))
+        .border_curve(BorderCurve::Continuous)
         .border_1()
         .border_color(move || theme().border)
         .bg(move || theme().muted)

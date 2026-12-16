@@ -1046,11 +1046,20 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                             move || store.toggle_sidebar_active_only(),
                         )),
                 )
-                // 6. Collapsible grouped project tree
+                // 6. Collapsible grouped project tree (12 pt top & bottom edge fades; no hard cut)
                 .child(
-                    scroll().flex_1().child(
-                        view()
-                            .gap_2()
+                    view()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .mask_linear(deg(180.0), ui::tokens::fade_edge_stops())
+                        .child(
+                            scroll()
+                                .flex_1()
+                                .mask_linear(deg(0.0), ui::tokens::fade_edge_stops())
+                                .child(
+                                    view()
+                                        .py_3()
+                                        .gap_2()
                             .child(when(
                                 move || grouped.with(Vec::is_empty),
                                 || {
@@ -1233,6 +1242,7 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                             )),
                     ),
                 ),
+            ),
         )
         // 7. Bottom persistent Seat & Connection capsule
         .child(

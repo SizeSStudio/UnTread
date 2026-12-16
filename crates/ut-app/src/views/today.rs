@@ -1630,7 +1630,7 @@ fn project_board_row(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
             ))
             .child(
                 view()
-                    .w(px(BOARD_SPARK_W))
+                    .min_w(px(BOARD_SPARK_W))
                     .flex_shrink_0()
                     .flex_row()
                     .items_center()
