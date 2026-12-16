@@ -16,9 +16,9 @@ use ut_protocol::api::types::{
 use ut_protocol::api::views::{EntityKind, ProjectEventCategory, ThreadKind, WorkdirView};
 use ut_protocol::api::{ApiError, Command, ErrorCode, WriteResult};
 
-use super::project::{parse_project, slug_from_name};
+use super::project::{parse_project, project_aliases, slug_from_name};
 use super::roles::{RoleMode, hub_only, role_mode};
-use super::sha256_hex;
+use super::{looks_like_internal_id, sha256_hex};
 use crate::api::{CommandHooks, WriteCtx, api_error};
 use crate::lane::{
     InputKind, InputPayload, LaneError, LaneEvent, LaneSpec, Lanes, ensure_lane, post_in_tx,
@@ -26,8 +26,54 @@ use crate::lane::{
 };
 use crate::store::{ChangeOp, WriteTx, ids};
 
+/// Maximum characters stored in `projects.name` and each alias entry.
+const MAX_NAME_CHARS: usize = 120;
 /// Maximum characters stored in `projects.group_name`.
 const MAX_GROUP_CHARS: usize = 48;
+/// Maximum characters stored in `projects.summary`.
+const MAX_SUMMARY_CHARS: usize = 20_000;
+
+/// Inputs for creating an active work project inside a hub write transaction.
+/// Shared by `/api/v1` (`Command::ProjectAdd`) and `untread` MCP (`project_create`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProjectCreateInput<'a> {
+    pub root_path: Option<&'a str>,
+    pub node: Option<&'a DeviceId>,
+    pub name: Option<&'a str>,
+    pub group: Option<&'a str>,
+    pub summary: Option<&'a str>,
+    pub aliases: Option<&'a [String]>,
+    /// `/api/v1` `Command::ProjectAdd` requires a non-empty `path`; MCP `project_create` allows
+    /// virtual projects with no `root_path` when `name` is provided.
+    pub require_path: bool,
+}
+
+/// Partial-update payload for an existing active work project inside a hub write transaction.
+/// Shared by `/api/v1` (`Command::ProjectGroupSet`) and `untread` MCP (`project_update`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProjectUpdateInput<'a> {
+    pub name: Option<&'a str>,
+    pub group: Option<&'a str>,
+    pub summary: Option<&'a str>,
+    pub root_path: Option<&'a str>,
+    pub aliases: Option<&'a [String]>,
+}
+
+/// Snapshot of a created or updated project row returned to hub callers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProjectRecord {
+    pub id: ProjectId,
+    pub slug: String,
+    pub name: String,
+    pub group: Option<String>,
+    pub summary: Option<String>,
+    pub root_path: String,
+    pub node_id: Option<String>,
+    pub default_role: String,
+    pub aliases: Vec<String>,
+    pub config_path: Option<String>,
+    pub config_error: Option<String>,
+}
 
 /// Registered with the `/api/v1` server alongside [`crate::outbox::OutboxHooks`] via
 /// [`crate::api::CompositeHooks`].
@@ -175,6 +221,136 @@ fn normalize_group(group: Option<&str>) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(MAX_GROUP_CHARS).collect())
+}
+
+fn normalize_summary(summary: Option<&str>) -> Option<String> {
+    summary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(MAX_SUMMARY_CHARS).collect())
+}
+
+fn validate_project_name(raw: &str) -> Result<String, Box<ApiError>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(bad_request("project name cannot be empty"));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(bad_request("project name contains control characters"));
+    }
+    if looks_like_internal_id(trimmed) {
+        return Err(bad_request(
+            "project name must be a display name, not an internal id",
+        ));
+    }
+    Ok(trimmed.chars().take(MAX_NAME_CHARS).collect())
+}
+
+fn normalize_aliases(raw: &[String]) -> Result<Vec<String>, Box<ApiError>> {
+    let mut out = Vec::new();
+    for entry in raw {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(bad_request("project aliases cannot contain control characters"));
+        }
+        if looks_like_internal_id(trimmed) {
+            return Err(bad_request(
+                "project aliases must be display names, not internal ids",
+            ));
+        }
+        let capped: String = trimmed.chars().take(MAX_NAME_CHARS).collect();
+        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&capped)) {
+            out.push(capped);
+        }
+    }
+    Ok(out)
+}
+
+fn minimal_project_file(
+    name: &str,
+    slug: &str,
+    group: Option<&str>,
+    aliases: Vec<String>,
+) -> ProjectFile {
+    ProjectFile {
+        version: 1,
+        name: name.to_owned(),
+        slug: Some(slug.to_owned()),
+        group: group.map(str::to_owned),
+        dirs: Vec::new(),
+        aliases,
+        sources: Vec::new(),
+        patrol: None,
+        actions: Vec::new(),
+        automations: Vec::new(),
+        views: Vec::new(),
+        roles: None,
+        outbound: Vec::new(),
+    }
+}
+
+struct LoadedYaml {
+    name: String,
+    base_slug: String,
+    group_name: Option<String>,
+    config_path: Option<String>,
+    config_hash: Option<String>,
+    config_json: Option<String>,
+    config_error: Option<String>,
+    default_role: String,
+}
+
+fn load_yaml_at_root(root_path: &str, fallback_name: &str) -> Result<LoadedYaml, Box<ApiError>> {
+    let yaml_path = Path::new(root_path).join("ut-project.yaml");
+    match std::fs::read_to_string(&yaml_path) {
+        Ok(yaml) => match parse_project(&yaml) {
+            Ok(parsed) => {
+                let name = parsed.file.name.trim().to_owned();
+                let group_name = normalize_group(parsed.file.group.as_deref());
+                let default_role = parsed
+                    .file
+                    .roles
+                    .as_ref()
+                    .and_then(|r| r.default)
+                    .map(|r| wire_str(&r))
+                    .unwrap_or_else(|| "main".to_owned());
+                let json = serde_json::to_string(&parsed.file).map_err(internal_err)?;
+                Ok(LoadedYaml {
+                    name,
+                    base_slug: parsed.slug,
+                    group_name,
+                    config_path: Some(yaml_path.to_string_lossy().into_owned()),
+                    config_hash: Some(parsed.hash),
+                    config_json: Some(json),
+                    config_error: None,
+                    default_role,
+                })
+            }
+            Err(err) => Ok(LoadedYaml {
+                name: fallback_name.to_owned(),
+                base_slug: slug_from_name(fallback_name),
+                group_name: None,
+                config_path: Some(yaml_path.to_string_lossy().into_owned()),
+                config_hash: Some(sha256_hex(yaml.as_bytes())),
+                config_json: None,
+                config_error: Some(err.issues().join("; ")),
+                default_role: "main".to_owned(),
+            }),
+        },
+        Err(_) => Ok(LoadedYaml {
+            name: fallback_name.to_owned(),
+            base_slug: slug_from_name(fallback_name),
+            group_name: None,
+            config_path: None,
+            config_hash: None,
+            config_json: None,
+            config_error: None,
+            default_role: "main".to_owned(),
+        }),
+    }
 }
 
 fn project_archive_in_tx(
@@ -612,28 +788,35 @@ fn unique_slug(tx: &WriteTx<'_>, base: &str) -> rusqlite::Result<String> {
     }
 }
 
-fn project_add_in_tx(
+pub(crate) fn create_project_in_tx(
     tx: &WriteTx<'_>,
-    path: &str,
-    node: Option<&DeviceId>,
-    explicit_name: Option<&str>,
-    explicit_group: Option<&str>,
-    explicit_summary: Option<&str>,
-) -> Result<WriteResult, Box<ApiError>> {
-    let root_path = path.trim();
-    if root_path.is_empty() {
+    input: &ProjectCreateInput<'_>,
+) -> Result<ProjectRecord, Box<ApiError>> {
+    let root_path = input.root_path.map(str::trim).unwrap_or("");
+    if input.require_path && root_path.is_empty() {
         return Err(bad_request("project path cannot be empty"));
     }
     if root_path.chars().any(char::is_control) {
         return Err(bad_request("project path contains control characters"));
     }
-    let node_id = node
+    let explicit_name = match input.name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(validate_project_name(raw)?),
+        None => None,
+    };
+    if root_path.is_empty() && explicit_name.is_none() {
+        return Err(bad_request(
+            "project_create requires a non-empty name or root_path",
+        ));
+    }
+    let explicit_aliases = match input.aliases {
+        Some(raw) => Some(normalize_aliases(raw)?),
+        None => None,
+    };
+    let node_id = input
+        .node
         .map(|d| d.0.trim())
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-
-    let fallback_name = basename_from_path(root_path);
-    let yaml_path = Path::new(root_path).join("ut-project.yaml");
 
     let (
         mut name,
@@ -641,72 +824,63 @@ fn project_add_in_tx(
         mut group_name,
         config_path,
         config_hash,
-        config_json,
+        mut config_json,
         config_error,
         role,
-    ) =
-        match std::fs::read_to_string(&yaml_path) {
-            Ok(yaml) => match parse_project(&yaml) {
-                Ok(parsed) => {
-                    let name = parsed.file.name.trim().to_owned();
-                    let group = normalize_group(parsed.file.group.as_deref());
-                    let default_role = parsed
-                        .file
-                        .roles
-                        .as_ref()
-                        .and_then(|r| r.default)
-                        .map(|r| wire_str(&r))
-                        .unwrap_or_else(|| "main".to_owned());
-                    let json = serde_json::to_string(&parsed.file).map_err(internal_err)?;
-                    (
-                        name,
-                        parsed.slug,
-                        group,
-                        Some(yaml_path.to_string_lossy().into_owned()),
-                        Some(parsed.hash),
-                        Some(json),
-                        None,
-                        default_role,
-                    )
-                }
-                Err(err) => (
-                    fallback_name.clone(),
-                    slug_from_name(&fallback_name),
-                    None,
-                    Some(yaml_path.to_string_lossy().into_owned()),
-                    Some(sha256_hex(yaml.as_bytes())),
-                    None,
-                    Some(err.issues().join("; ")),
-                    "main".to_owned(),
-                ),
-            },
-            Err(_) => (
-                fallback_name.clone(),
-                slug_from_name(&fallback_name),
-                None,
-                None,
-                None,
-                None,
-                None,
-                "main".to_owned(),
-            ),
-        };
+    ) = if !root_path.is_empty() {
+        let fallback_name = basename_from_path(root_path);
+        let loaded = load_yaml_at_root(root_path, &fallback_name)?;
+        (
+            loaded.name,
+            loaded.base_slug,
+            loaded.group_name,
+            loaded.config_path,
+            loaded.config_hash,
+            loaded.config_json,
+            loaded.config_error,
+            loaded.default_role,
+        )
+    } else {
+        let nm = explicit_name.clone().unwrap_or_default();
+        let slug = slug_from_name(&nm);
+        (nm, slug, None, None, None, None, None, "main".to_owned())
+    };
 
-    if let Some(custom_name) = explicit_name.map(str::trim).filter(|s| !s.is_empty()) {
-        name = custom_name.chars().take(120).collect();
+    if let Some(custom_name) = explicit_name {
+        name = custom_name;
         if config_path.is_none() {
             base_slug = slug_from_name(&name);
         }
     }
-    if let Some(custom_group) = normalize_group(explicit_group) {
+    if let Some(custom_group) = normalize_group(input.group) {
         group_name = Some(custom_group);
     }
-    let summary_text = explicit_summary
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(20_000).collect::<String>());
+    let summary_text = normalize_summary(input.summary);
 
     let slug = unique_slug(tx, &base_slug).map_err(internal_err)?;
+
+    if let Some(aliases_vec) = explicit_aliases {
+        if let Some(err_msg) = &config_error
+            && !aliases_vec.is_empty()
+        {
+            return Err(bad_request(format!(
+                "cannot set aliases while ut-project.yaml has errors: {err_msg}"
+            )));
+        }
+        if let Some(raw_json) = &config_json
+            && let Ok(mut file) = serde_json::from_str::<ProjectFile>(raw_json)
+        {
+            file.name = name.clone();
+            file.slug = Some(slug.clone());
+            file.group = group_name.clone();
+            file.aliases = aliases_vec;
+            config_json = Some(serde_json::to_string(&file).map_err(internal_err)?);
+        } else if !aliases_vec.is_empty() {
+            let file = minimal_project_file(&name, &slug, group_name.as_deref(), aliases_vec);
+            config_json = Some(serde_json::to_string(&file).map_err(internal_err)?);
+        }
+    }
+
     let id = ids::new_id("pj");
     let now = tx.now();
     tx.prepare_cached(
@@ -733,9 +907,260 @@ fn project_add_in_tx(
     .map_err(internal_err)?;
     tx.emit(EntityKind::Project, &id, ChangeOp::Upsert)
         .map_err(internal_err)?;
-    Ok(WriteResult::ProjectAdded {
-        project: ProjectId(id),
+
+    let aliases = config_json
+        .as_deref()
+        .map(project_aliases)
+        .unwrap_or_default();
+    Ok(ProjectRecord {
+        id: ProjectId(id),
+        slug,
+        name,
+        group: group_name,
+        summary: summary_text,
+        root_path: root_path.to_owned(),
+        node_id,
+        default_role: role,
+        aliases,
+        config_path,
+        config_error,
     })
+}
+
+pub(crate) fn update_project_in_tx(
+    tx: &WriteTx<'_>,
+    project: &ProjectId,
+    input: &ProjectUpdateInput<'_>,
+) -> Result<ProjectRecord, Box<ApiError>> {
+    if input.name.is_none()
+        && input.group.is_none()
+        && input.summary.is_none()
+        && input.root_path.is_none()
+        && input.aliases.is_none()
+    {
+        return Err(bad_request(
+            "project_update requires at least one field to update (name, group, summary, root_path, or aliases)",
+        ));
+    }
+
+    type ExistingRow = (
+        String,
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        Option<String>,
+        Option<String>,
+    );
+    let existing: Option<ExistingRow> = tx
+        .prepare_cached(
+            "SELECT slug, name, node_id, root_path, config_path, config_hash, config_json,
+                    config_error, default_role, group_name, summary
+             FROM projects WHERE id = ?1 AND archived_at IS NULL",
+        )
+        .map_err(internal_err)?
+        .query_row([&project.0], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
+            ))
+        })
+        .optional()
+        .map_err(internal_err)?;
+    let Some((
+        slug,
+        mut name,
+        node_id,
+        mut root_path,
+        mut config_path,
+        mut config_hash,
+        mut config_json,
+        mut config_error,
+        mut default_role,
+        mut group_name,
+        mut summary,
+    )) = existing
+    else {
+        return Err(not_found("no such project"));
+    };
+
+    let validated_name = match input.name {
+        Some(raw) => Some(validate_project_name(raw)?),
+        None => None,
+    };
+    let validated_aliases = match input.aliases {
+        Some(raw) => Some(normalize_aliases(raw)?),
+        None => None,
+    };
+
+    if let Some(raw_path) = input.root_path {
+        let trimmed = raw_path.trim();
+        if trimmed.chars().any(char::is_control) {
+            return Err(bad_request("project path contains control characters"));
+        }
+        root_path = trimmed.to_owned();
+        if trimmed.is_empty() {
+            config_path = None;
+            config_hash = None;
+            config_error = None;
+        } else {
+            let prev_aliases = config_json
+                .as_deref()
+                .map(project_aliases)
+                .unwrap_or_default();
+            let loaded = load_yaml_at_root(trimmed, &name)?;
+            if loaded.config_path.is_some() {
+                config_path = loaded.config_path;
+                config_hash = loaded.config_hash;
+                config_error = loaded.config_error;
+                default_role = loaded.default_role;
+                if group_name.is_none() && input.group.is_none() {
+                    group_name = loaded.group_name;
+                }
+                config_json = match loaded.config_json {
+                    Some(raw_json) => {
+                        if let Ok(mut file) = serde_json::from_str::<ProjectFile>(&raw_json) {
+                            if file.aliases.is_empty() && !prev_aliases.is_empty() {
+                                file.aliases = prev_aliases;
+                            }
+                            Some(serde_json::to_string(&file).map_err(internal_err)?)
+                        } else {
+                            Some(raw_json)
+                        }
+                    }
+                    None => None,
+                };
+            } else {
+                config_path = None;
+                config_hash = None;
+                config_error = None;
+            }
+        }
+    }
+
+    if let Some(new_name) = validated_name {
+        name = new_name;
+    }
+    if let Some(raw_group) = input.group {
+        group_name = normalize_group(Some(raw_group));
+    }
+    if let Some(raw_summary) = input.summary {
+        summary = normalize_summary(Some(raw_summary));
+    }
+
+    if let Some(aliases_vec) = validated_aliases {
+        if let Some(err_msg) = &config_error
+            && !aliases_vec.is_empty()
+        {
+            return Err(bad_request(format!(
+                "cannot set aliases while ut-project.yaml has errors: {err_msg}"
+            )));
+        }
+        if let Some(raw_json) = &config_json
+            && let Ok(mut file) = serde_json::from_str::<ProjectFile>(raw_json)
+        {
+            file.name = name.clone();
+            file.slug = Some(slug.clone());
+            file.group = group_name.clone();
+            file.aliases = aliases_vec;
+            config_json = Some(serde_json::to_string(&file).map_err(internal_err)?);
+        } else if !aliases_vec.is_empty() {
+            let file = minimal_project_file(&name, &slug, group_name.as_deref(), aliases_vec);
+            config_json = Some(serde_json::to_string(&file).map_err(internal_err)?);
+        }
+    } else if (input.name.is_some() || input.group.is_some())
+        && let Some(raw_json) = &config_json
+        && let Ok(mut file) = serde_json::from_str::<ProjectFile>(raw_json)
+    {
+        // Keep `config_json` in sync so `views::project` does not fall back to a stale `file.group`.
+        if input.name.is_some() {
+            file.name = name.clone();
+        }
+        if input.group.is_some() {
+            file.group = group_name.clone();
+        }
+        config_json = Some(serde_json::to_string(&file).map_err(internal_err)?);
+    }
+
+    let now = tx.now();
+    tx.prepare_cached(
+        "UPDATE projects
+         SET name = ?2, root_path = ?3, config_path = ?4, config_hash = ?5,
+             config_json = ?6, config_error = ?7, default_role = ?8,
+             group_name = ?9, summary = ?10, updated_at = ?11
+         WHERE id = ?1 AND archived_at IS NULL",
+    )
+    .map_err(internal_err)?
+    .execute(params![
+        project.0,
+        name,
+        root_path,
+        config_path,
+        config_hash,
+        config_json,
+        config_error,
+        default_role,
+        group_name,
+        summary,
+        now,
+    ])
+    .map_err(internal_err)?;
+    tx.emit(EntityKind::Project, &project.0, ChangeOp::Upsert)
+        .map_err(internal_err)?;
+
+    let aliases = config_json
+        .as_deref()
+        .map(project_aliases)
+        .unwrap_or_default();
+    Ok(ProjectRecord {
+        id: project.clone(),
+        slug,
+        name,
+        group: group_name,
+        summary,
+        root_path,
+        node_id,
+        default_role,
+        aliases,
+        config_path,
+        config_error,
+    })
+}
+
+fn project_add_in_tx(
+    tx: &WriteTx<'_>,
+    path: &str,
+    node: Option<&DeviceId>,
+    explicit_name: Option<&str>,
+    explicit_group: Option<&str>,
+    explicit_summary: Option<&str>,
+) -> Result<WriteResult, Box<ApiError>> {
+    let rec = create_project_in_tx(
+        tx,
+        &ProjectCreateInput {
+            root_path: Some(path),
+            node,
+            name: explicit_name,
+            group: explicit_group,
+            summary: explicit_summary,
+            aliases: None,
+            require_path: true,
+        },
+    )?;
+    Ok(WriteResult::ProjectAdded { project: rec.id })
 }
 
 fn project_group_set_in_tx(
@@ -743,25 +1168,14 @@ fn project_group_set_in_tx(
     project: &ProjectId,
     group: Option<&str>,
 ) -> Result<WriteResult, Box<ApiError>> {
-    let exists: bool = tx
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND archived_at IS NULL)",
-        )
-        .map_err(internal_err)?
-        .query_row([&project.0], |r| r.get(0))
-        .map_err(internal_err)?;
-    if !exists {
-        return Err(not_found("no such project"));
-    }
-    let normalized = normalize_group(group);
-    tx.prepare_cached(
-        "UPDATE projects SET group_name = ?2, updated_at = ?3 WHERE id = ?1 AND archived_at IS NULL",
-    )
-    .map_err(internal_err)?
-    .execute(params![project.0, normalized, tx.now()])
-    .map_err(internal_err)?;
-    tx.emit(EntityKind::Project, &project.0, ChangeOp::Upsert)
-        .map_err(internal_err)?;
+    update_project_in_tx(
+        tx,
+        project,
+        &ProjectUpdateInput {
+            group: Some(group.unwrap_or("")),
+            ..ProjectUpdateInput::default()
+        },
+    )?;
     Ok(WriteResult::Done)
 }
 
