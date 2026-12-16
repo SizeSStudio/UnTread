@@ -1,0 +1,1570 @@
+//! Quiet editorial thread workspace (Direction A v8 `renderThreadWorkbench`): the stream opens at
+//! the latest message, live Markdown, collapsible tool traces opening Diff in the right-hand
+//! `活页`, D26 native `<WebView>` HTML preview with OS-browser fallback, and the floating composer
+//! whose bar carries attach, the agent / model picker, `进度` / `Diff`, and stop / send.
+
+use nsh_core::{element::ScrollEvent, platform::Os, prelude::*};
+use ut_client::app_state::format_clock;
+use ut_client::app_state::{
+    AGENT_PRESET_DEFAULT, AgentModelGroup, DesktopAppState, FailedUnsentMessage, FileKind,
+    InspectorState, THINKING_DEFAULT, ThreadArtifactTab, agent_spec_label, agent_spec_value,
+    thinking_label,
+};
+use ut_client::diff_parser::extract_html_paths;
+use ut_client::store::OPTIMISTIC_ITEM_PREFIX;
+use ut_protocol::api::types::{AgentSpec, LaneId, OriginKind};
+use ut_protocol::api::views::{ItemKind, ItemStatus, ThreadStatus, TimelineItem};
+
+use crate::store::AppStore;
+use crate::ui::{
+    self,
+    composer::{ComposerCallbacks, chat_composer},
+    controls::{
+        ButtonTone, MenuOption, action_button, chip_button, empty_state, icon_button,
+        icon_label_button, menu_select, pill_badge, quiet_button, status_dot,
+    },
+    icons::{Icon, icon},
+    markdown::markdown_with_code_copy,
+};
+use crate::views::assist::{assist_buttons, assist_popovers, context_button, mention_chips};
+use crate::views::waiting::thread_inline_waiting_strip;
+
+/// Tool titles and summaries carry raw agent paths (`../../../../src/x.rs`, `/Users/<me>/…`): show
+/// them relative, with the home directory as `~`.
+fn tidy_paths(raw: &str) -> String {
+    raw.split(' ')
+        .map(|tok| {
+            if !tok.contains('/') {
+                return tok.to_owned();
+            }
+            let mut t = tok;
+            while let Some(rest) = t.strip_prefix("../").or_else(|| t.strip_prefix("./")) {
+                t = rest;
+            }
+            for home in ["/Users/", "/home/"] {
+                if let Some(rest) = t.strip_prefix(home)
+                    && let Some((_, tail)) = rest.split_once('/')
+                {
+                    return format!("~/{tail}");
+                }
+            }
+            t.to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One quiet line per tool call (`› 编辑 src/x.rs · 摘要 · 1 个文件 +3 -1  详情`); the raw payload
+/// unfolds under `详情`.
+fn tool_call_section(store: AppStore, item: ReadSignal<TimelineItem>) -> impl IntoElement {
+    let item_id = item.get_untracked().id;
+    let id_for_check = item_id.clone();
+    let id_for_toggle = item_id.clone();
+    let toggle_test_id = format!("tool-toggle-{}", item_id.0);
+    let diff_test_id = format!("tool-open-diff-{}", item_id.0);
+    let row_test_id = format!("tool-row-{}", item_id.0);
+    let is_expanded =
+        computed(move || store.read(|app| app.expanded_tools.contains(&id_for_check)));
+    let open_file_test_id = format!("tool-open-file-{}", item_id.0);
+    let file_chip_prefix = format!("tool-file-{}", item_id.0);
+    // Paths the tool touched that exist here, each opening in `活页 · 产物与文件`.
+    let local_files = computed(move || {
+        let raws: Vec<String> = item.with(|i| {
+            i.tool
+                .as_ref()
+                .map(|t| {
+                    let mut v: Vec<String> = t.locations.iter().map(|l| l.path.clone()).collect();
+                    if let Some(d) = &t.diff {
+                        v.extend(d.files.iter().map(|f| f.path.clone()));
+                    }
+                    v
+                })
+                .unwrap_or_default()
+        });
+        store.read(|app| {
+            let joined = raws.join(" ");
+            let mut found = app.local_file_mentions(&joined, 8);
+            // Bare names without an artifact extension still count when they resolve.
+            for raw in &raws {
+                if found.iter().all(|(r, _)| r != raw)
+                    && let Some(abs) = app.resolve_local_file(raw)
+                {
+                    found.push((raw.clone(), abs));
+                }
+            }
+            found.truncate(8);
+            found
+        })
+    });
+    let first_local = computed(move || local_files.with(|f| f.first().map(|(_, abs)| abs.clone())));
+
+    let stat_text = move || {
+        item.with(|i| {
+            let Some(diff) = i.tool.as_ref().and_then(|t| t.diff.as_ref()) else {
+                return SharedString::default();
+            };
+            let add: u32 = diff.files.iter().map(|f| f.added).sum();
+            let rem: u32 = diff.files.iter().map(|f| f.removed).sum();
+            SharedString::from(format!("{} 个文件 +{add} -{rem}", diff.files.len()))
+        })
+    };
+
+    view()
+        .gap_1()
+        .child(
+            view()
+                .test_id(&row_test_id)
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .min_h(px(32.0))
+                .child(text("›").text_xs().text_color(ui::muted_fg))
+                .child(
+                    text(move || {
+                        item.with(|i| {
+                            let tool = i.tool.as_ref();
+                            let title = tool.map(|t| t.title.as_str()).unwrap_or("工具调用");
+                            let summary = tool
+                                .and_then(|t| {
+                                    t.output_summary.as_deref().or(t.input_summary.as_deref())
+                                })
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty() && *s != title.trim());
+                            SharedString::from(match summary {
+                                Some(sum) => format!("{} · {}", tidy_paths(title), tidy_paths(sum)),
+                                None => tidy_paths(title),
+                            })
+                        })
+                    })
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_xs()
+                    .number_of_lines(1)
+                    .text_color(ui::muted_fg),
+                )
+                .child(text(stat_text).text_xs().text_color(ui::muted_fg))
+                .child(when(
+                    move || first_local.with(Option::is_some),
+                    move || {
+                        action_button(
+                            &open_file_test_id,
+                            "打开文件",
+                            false,
+                            || false,
+                            move || {
+                                if let Some(p) = first_local.get_untracked() {
+                                    store.open_file_in_inspector(p);
+                                }
+                            },
+                        )
+                    },
+                ))
+                .child(action_button(
+                    &toggle_test_id,
+                    move || {
+                        if is_expanded.get() {
+                            SharedString::from("收起")
+                        } else {
+                            SharedString::from("详情")
+                        }
+                    },
+                    false,
+                    || false,
+                    move || store.toggle_tool_expanded(id_for_toggle.clone()),
+                )),
+        )
+        .child(when(
+            move || is_expanded.get(),
+            move || {
+                let first_file = item.with_untracked(|i| {
+                    i.tool
+                        .as_ref()
+                        .and_then(|t| t.locations.first())
+                        .map(|loc| loc.path.clone())
+                });
+                let has_diff =
+                    item.with_untracked(|i| i.tool.as_ref().is_some_and(|t| t.diff.is_some()));
+                let diff_btn_id = diff_test_id.clone();
+                let chip_prefix = file_chip_prefix.clone();
+
+                view()
+                    .p_4()
+                    .gap_3()
+                    .rounded(ui::radius)
+                    .bg(ui::card_bg)
+                    .border_1()
+                    .border_color(ui::border_color)
+                    .child(
+                        text(move || {
+                            item.with(|i| {
+                                let input = i
+                                    .tool
+                                    .as_ref()
+                                    .and_then(|t| t.input_summary.as_deref())
+                                    .unwrap_or("工具未提供输入摘要");
+                                SharedString::from(format!("输入：{}", tidy_paths(input)))
+                            })
+                        })
+                        .text_sm()
+                        .line_height(px(22.0))
+                        .text_color(ui::fg),
+                    )
+                    .child(
+                        text(move || {
+                            item.with(|i| {
+                                let locs: Vec<String> = i
+                                    .tool
+                                    .as_ref()
+                                    .map(|t| {
+                                        t.locations
+                                            .iter()
+                                            .map(|l| match l.line {
+                                                Some(ln) => format!("{}:{ln}", tidy_paths(&l.path)),
+                                                None => tidy_paths(&l.path),
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                if locs.is_empty() {
+                                    SharedString::default()
+                                } else {
+                                    SharedString::from(format!("位置：{}", locs.join(" · ")))
+                                }
+                            })
+                        })
+                        .text_xs()
+                        .text_color(ui::fg),
+                    )
+                    .child(when(
+                        move || local_files.with(|f| !f.is_empty()),
+                        move || {
+                            let prefix = chip_prefix.clone();
+                            view().flex_row().flex_wrap().gap_1p5().child(each(
+                                local_files,
+                                |(raw, _): &(String, String)| raw.clone(),
+                                move |pair, idx| {
+                                    let (raw, abs) = pair.get_untracked();
+                                    chip_button(
+                                        &format!("{prefix}-{}", idx.get_untracked()),
+                                        tidy_paths(&raw),
+                                        || false,
+                                        move || store.open_file_in_inspector(abs.clone()),
+                                    )
+                                },
+                            ))
+                        },
+                    ))
+                    .child(when(
+                        move || has_diff,
+                        move || {
+                            let target = first_file.clone();
+                            action_button(
+                                &diff_btn_id,
+                                "查看代码变更",
+                                true,
+                                || false,
+                                move || store.open_diff_inspector(target.clone()),
+                            )
+                        },
+                    ))
+            },
+        ))
+}
+
+/// D26 HTML artifact action bar: clicking the primary artifact button previews the standalone
+/// HTML inside the right-hand `活页` sandboxed `<WebView>`, with a companion "外部浏览器" button.
+fn html_artifacts_bar(store: AppStore, item: ReadSignal<TimelineItem>) -> impl IntoElement {
+    let html_paths = computed(move || {
+        item.with(|i| {
+            i.text
+                .as_deref()
+                .map(extract_html_paths)
+                .unwrap_or_default()
+        })
+    });
+
+    when(
+        move || html_paths.with(|list| !list.is_empty()),
+        move || {
+            view().flex_row().flex_wrap().gap_2().child(each(
+                html_paths,
+                |p: &String| p.clone(),
+                move |path_sig, idx| {
+                    let path_val = path_sig.get_untracked();
+                    let path_preview = path_val.clone();
+                    let path_browser = path_val.clone();
+                    let idx_num = idx.get_untracked();
+                    let preview_btn_id = format!("open-html-btn-{idx_num}");
+                    let browser_btn_id = format!("open-html-browser-btn-{idx_num}");
+
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(action_button(
+                            &preview_btn_id,
+                            format!("在活页预览 {path_val}"),
+                            false,
+                            || false,
+                            move || {
+                                let target = store
+                                    .read_untracked(|app| app.resolve_local_file(&path_preview))
+                                    .unwrap_or_else(|| path_preview.clone());
+                                store.open_html_artifact_inspector(target);
+                            },
+                        ))
+                        .child(quiet_button(
+                            &browser_btn_id,
+                            "外部浏览器",
+                            || false,
+                            || false,
+                            move || {
+                                let target = store
+                                    .read_untracked(|app| app.resolve_local_file(&path_browser))
+                                    .unwrap_or_else(|| path_browser.clone());
+                                store.open_html_in_browser(target);
+                            },
+                        ))
+                },
+            ))
+        },
+    )
+}
+
+/// Compact chip label for a local artifact mentioned in a message: basename by default, adding the
+/// parent folder name only when two chips in the same message share a basename.
+fn compact_artifact_label(abs: &str, all_abs: &[String]) -> String {
+    let p = std::path::Path::new(abs);
+    let name = p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(abs);
+    let duplicate = all_abs
+        .iter()
+        .filter(|other| {
+            std::path::Path::new(other.as_str())
+                .file_name()
+                .and_then(|s| s.to_str())
+                == Some(name)
+        })
+        .count()
+        > 1;
+    if duplicate
+        && let Some(parent) = p
+            .parent()
+            .and_then(|d| d.file_name())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+    {
+        return format!("{parent}/{name}");
+    }
+    name.to_owned()
+}
+
+/// Keeps only non-code deliverable artifacts (HTML, Markdown, images, PDF, etc.) as message chips,
+/// consistent with `产物与文件`'s default code filter. Code links inside Markdown remain clickable.
+fn message_artifact_chips(app: &DesktopAppState, body: &str) -> Vec<(String, String)> {
+    let items: Vec<(String, String)> = app
+        .local_file_mentions(body, 6)
+        .into_iter()
+        .filter(|(_, abs)| !FileKind::of(std::path::Path::new(abs)).is_code())
+        .collect();
+    let all_abs: Vec<String> = items.iter().map(|(_, abs)| abs.clone()).collect();
+    items
+        .into_iter()
+        .map(|(_, abs)| {
+            let badge = FileKind::of(std::path::Path::new(&abs)).badge();
+            let short = compact_artifact_label(&abs, &all_abs);
+            (format!("{badge} · {short}"), abs)
+        })
+        .collect()
+}
+
+/// Renders one timeline item in Direction A v8 quiet editorial styling.
+pub(crate) fn timeline_item_card(
+    store: AppStore,
+    item: ReadSignal<TimelineItem>,
+) -> impl IntoElement {
+    let kind = item.get_untracked().kind;
+    let is_streaming = move || item.with(|i| i.status == ItemStatus::Streaming);
+    let has_tool = move || item.with(|i| i.tool.is_some());
+
+    let header_label = move || {
+        item.with(|i| match i.kind {
+            ItemKind::User => SharedString::from("我"),
+            ItemKind::Assistant => {
+                if let Some(author) = &i.author {
+                    SharedString::from(format!("助手 · {}", author.agent))
+                } else {
+                    SharedString::from("助手")
+                }
+            }
+            ItemKind::Tool => {
+                let title = i
+                    .tool
+                    .as_ref()
+                    .map(|t| t.title.as_str())
+                    .unwrap_or("工具调用");
+                SharedString::from(format!("工具 · {title}"))
+            }
+            ItemKind::Thought => SharedString::from("思考"),
+            ItemKind::Plan => SharedString::from("计划"),
+            ItemKind::Notice => SharedString::from("通知"),
+        })
+    };
+
+    if kind == ItemKind::User {
+        // The owner's own message: right-aligned, warm tint, hairline border, clock under it.
+        // Never dropped; an optimistic one (not yet on the hub) says `发送中`.
+        let msg_id = format!("user-msg-{}", item.get_untracked().id.0);
+        let user_file_prefix = format!("user-file-{}", item.get_untracked().id.0);
+        let user_files = computed(move || {
+            let body = item.with(|i| i.text.clone().unwrap_or_default());
+            store.read(|app| message_artifact_chips(app, &body))
+        });
+        let sending = move || item.with(|i| i.id.0.starts_with(OPTIMISTIC_ITEM_PREFIX));
+        let failed = move || item.with(|i| i.status == ItemStatus::Failed);
+        let clock = move || {
+            let offset = store.read(|app| app.timeline_utc_offset_minutes);
+            item.with(|i| {
+                let t = format_clock(i.ts, offset);
+                SharedString::from(match i.origin.as_ref() {
+                    Some(o) if o.kind != OriginKind::Owner => format!("{t} · {}", o.label),
+                    _ => t,
+                })
+            })
+        };
+        return view()
+            .w_full()
+            .items_end()
+            .gap_1()
+            .child(
+                view()
+                    .test_id(&msg_id)
+                    .max_w(px(620.0))
+                    .px_4()
+                    .py_2p5()
+                    .gap_1p5()
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(ui::border_color)
+                    .bg(ui::status_pending_soft)
+                    .child(when(
+                        move || item.with(|i| i.text.as_ref().is_some_and(|t| !t.is_empty())),
+                        move || {
+                            text(move || {
+                                item.with(|i| {
+                                    SharedString::from(i.text.clone().unwrap_or_default())
+                                })
+                            })
+                            .text_sm()
+                            .line_height(px(22.0))
+                            .text_color(ui::fg)
+                        },
+                    ))
+                    .child(when(
+                        move || user_files.with(|f| !f.is_empty()),
+                        move || {
+                            let prefix = user_file_prefix.clone();
+                            view().flex_row().flex_wrap().gap_1p5().child(each(
+                                user_files,
+                                |(_, abs): &(String, String)| abs.clone(),
+                                move |pair, idx| {
+                                    let (label, abs) = pair.get_untracked();
+                                    chip_button(
+                                        &format!("{prefix}-{}", idx.get_untracked()),
+                                        label,
+                                        || false,
+                                        move || store.open_file_in_inspector(abs.clone()),
+                                    )
+                                },
+                            ))
+                        },
+                    ))
+                    .child(when(
+                        move || item.with(|i| !i.attachments.is_empty()),
+                        move || {
+                            pill_badge(
+                                move || {
+                                    item.with(|i| {
+                                        SharedString::from(format!(
+                                            "附件 {} 个",
+                                            i.attachments.len()
+                                        ))
+                                    })
+                                },
+                                false,
+                            )
+                        },
+                    )),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .pr_1()
+                    .child(when(sending, || {
+                        text("发送中…").text_xs().text_color(ui::muted_fg)
+                    }))
+                    .child(when(failed, || {
+                        text("未送达").text_xs().text_color(ui::status_danger_color)
+                    }))
+                    .child(text(clock).text_xs().text_color(ui::muted_fg)),
+            )
+            .into_element();
+    }
+
+    if kind == ItemKind::Tool {
+        return view()
+            .child(when(has_tool, move || tool_call_section(store, item)))
+            .into_element();
+    }
+
+    // Reasoning stays folded behind one muted line; unfolded it reads as a footnote, not as the
+    // answer (`text_xs`, muted ink).
+    if kind == ItemKind::Thought {
+        let open = signal(false);
+        let toggle_id = format!("thought-toggle-{}", item.get_untracked().id.0);
+        let body_id = format!("thought-body-{}", item.get_untracked().id.0);
+        return view()
+            .gap_1()
+            .child(
+                view()
+                    .test_id(&toggle_id)
+                    .role(AccessibilityRole::Button)
+                    .label("展开或收起思考过程")
+                    .min_h(px(32.0))
+                    .on_press(move || open.update(|o| *o = !*o))
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(when(
+                        move || open.get(),
+                        || icon(Icon::ChevronDown, 11.0, ui::muted_fg),
+                    ))
+                    .child(when(
+                        move || !open.get(),
+                        || icon(Icon::ChevronRight, 11.0, ui::muted_fg),
+                    ))
+                    .child(text("思考过程").text_xs().text_color(ui::muted_fg)),
+            )
+            .child(when(
+                move || open.get(),
+                move || {
+                    text(move || {
+                        item.with(|i| SharedString::from(i.text.clone().unwrap_or_default()))
+                    })
+                    .test_id(&body_id)
+                    .pl_3()
+                    .text_xs()
+                    .line_height(px(18.0))
+                    .text_color(ui::muted_fg)
+                },
+            ))
+            .into_element();
+    }
+
+    let item_key = item.get_untracked().id.0.clone();
+    let copy_id = format!("msg-copy-{item_key}");
+    let file_prefix = format!("msg-file-{item_key}");
+    let has_text = move || item.with(|i| i.text.as_ref().is_some_and(|t| !t.is_empty()));
+    // Non-code deliverable artifacts named in the reply: compact chips open them in the `活页`.
+    let named_files = computed(move || {
+        let body = item.with(|i| i.text.clone().unwrap_or_default());
+        store.read(|app| message_artifact_chips(app, &body))
+    });
+    view()
+        .py_2()
+        .gap_2()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    text(header_label)
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ui::muted_fg),
+                )
+                .child(when(is_streaming, || {
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(status_dot(ui::status_online_color))
+                        .child(text("输出中").text_xs().text_color(ui::status_online_color))
+                }))
+                .child(view().flex_1())
+                .child(when(
+                    move || has_text() && kind == ItemKind::Assistant,
+                    move || {
+                        quiet_button(
+                            &copy_id,
+                            "复制",
+                            || false,
+                            || false,
+                            move || {
+                                let body =
+                                    item.with_untracked(|i| i.text.clone().unwrap_or_default());
+                                store.copy_text(body, "消息");
+                            },
+                        )
+                    },
+                )),
+        )
+        .child(when(has_tool, move || tool_call_section(store, item)))
+        .child(when(has_text, move || {
+            markdown_with_code_copy(
+                item_key.clone(),
+                move || item.with(|i| i.text.clone().unwrap_or_default()),
+                is_streaming,
+                move |code: String| store.copy_text(code, "代码"),
+            )
+        }))
+        .child(when(
+            move || named_files.with(|f| !f.is_empty()),
+            move || {
+                let prefix = file_prefix.clone();
+                view().flex_row().flex_wrap().gap_1p5().child(each(
+                    named_files,
+                    |(_, abs): &(String, String)| abs.clone(),
+                    move |pair, idx| {
+                        let (label, abs) = pair.get_untracked();
+                        chip_button(
+                            &format!("{prefix}-{}", idx.get_untracked()),
+                            label,
+                            || false,
+                            move || store.open_file_in_inspector(abs.clone()),
+                        )
+                    },
+                ))
+            },
+        ))
+        .child(when(
+            move || item.with(|i| !i.attachments.is_empty()),
+            move || {
+                pill_badge(
+                    move || {
+                        item.with(|i| {
+                            SharedString::from(format!("附件 {} 个", i.attachments.len()))
+                        })
+                    },
+                    false,
+                )
+            },
+        ))
+        .child(html_artifacts_bar(store, item))
+        .into_element()
+}
+
+fn failed_unsent_card(store: AppStore, entry: ReadSignal<FailedUnsentMessage>) -> impl IntoElement {
+    let entry_val = entry.get_untracked();
+    let entry_id = entry_val.id;
+    let lane_retry = entry_val.lane.clone();
+    let lane_discard = entry_val.lane;
+    let retry_id = format!("unsent-retry-{entry_id}");
+    let discard_id = format!("unsent-discard-{entry_id}");
+
+    view()
+        .p_3()
+        .gap_2()
+        .rounded(ui::radius)
+        .border_1()
+        .border_color(ui::status_danger_color)
+        .bg(ui::status_danger_soft)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(pill_badge("未发出", true))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(action_button(
+                            &retry_id,
+                            "重发",
+                            true,
+                            || false,
+                            move || store.retry_failed_unsent(lane_retry.clone(), entry_id),
+                        ))
+                        .child(action_button(
+                            &discard_id,
+                            "放弃",
+                            false,
+                            || false,
+                            move || store.discard_failed_unsent(lane_discard.clone(), entry_id),
+                        )),
+                ),
+        )
+        .child(
+            text(move || entry.with(|e| SharedString::from(format!("失败原因：{}", e.error))))
+                .text_xs()
+                .text_color(ui::status_danger_color),
+        )
+        .child(when(
+            move || entry.with(|e| !e.text.is_empty()),
+            move || {
+                text(move || entry.with(|e| SharedString::from(e.text.clone())))
+                    .text_sm()
+                    .text_color(ui::fg)
+            },
+        ))
+        .child(when(
+            move || entry.with(|e| !e.attachments.is_empty()),
+            move || {
+                pill_badge(
+                    move || {
+                        entry.with(|e| {
+                            let names: Vec<&str> =
+                                e.attachments.iter().map(|a| a.name.as_str()).collect();
+                            SharedString::from(format!(
+                                "附件 {} 个：{}",
+                                e.attachments.len(),
+                                names.join("、")
+                            ))
+                        })
+                    },
+                    false,
+                )
+            },
+        ))
+}
+
+/// Distance from the bottom (pt) within which the stream counts as "at the latest message".
+const NEAR_BOTTOM_PT: f32 = 96.0;
+
+/// Model picker rows: the role default, then each agent's models (live from the node's probe, or
+/// the built-in list until it reports), plus the thread's current choice when the list lacks it.
+fn agent_menu_options(catalog: &[AgentModelGroup], current: Option<&AgentSpec>) -> Vec<MenuOption> {
+    let mut options = vec![MenuOption::new(AGENT_PRESET_DEFAULT, "默认（跟随角色）").group("角色")];
+    for g in catalog {
+        options.push(
+            MenuOption::new(g.agent.0.clone(), format!("{} · 默认模型", g.agent.0))
+                .group(g.label.clone()),
+        );
+        for m in &g.models {
+            options.push(MenuOption::new(m.value(), m.label.clone()).group(g.label.clone()));
+        }
+    }
+    let value = agent_spec_value(current);
+    if !options.iter().any(|o| o.value == value) {
+        options.push(MenuOption::new(value, agent_spec_label(current)).group("当前"));
+    }
+    options
+}
+
+/// The model pill: the chosen model's name (`默认（跟随角色）` when the role decides).
+fn model_pill_label(catalog: &[AgentModelGroup], current: Option<&AgentSpec>) -> String {
+    let Some(spec) = current else {
+        return "默认（跟随角色）".to_owned();
+    };
+    match spec.model.as_deref().filter(|m| !m.trim().is_empty()) {
+        Some(model) => catalog
+            .iter()
+            .find(|g| g.agent == spec.agent)
+            .and_then(|g| g.models.iter().find(|m| m.model == model))
+            .map_or_else(
+                || format!("{} · {model}", spec.agent.0),
+                |m| m.label.clone(),
+            ),
+        None => format!("{} · 默认模型", spec.agent.0),
+    }
+}
+
+/// Thinking picker rows: the agent's default, then the levels the chosen model takes.
+fn thinking_menu_options(levels: &[String], current: Option<&str>) -> Vec<MenuOption> {
+    let mut options = vec![MenuOption::new(THINKING_DEFAULT, "思考 · 默认")];
+    for l in levels {
+        if l.eq_ignore_ascii_case(THINKING_DEFAULT) {
+            continue;
+        }
+        options.push(MenuOption::new(
+            l.clone(),
+            format!("思考 · {}", thinking_label(l)),
+        ));
+    }
+    if let Some(c) = current
+        && !c.eq_ignore_ascii_case(THINKING_DEFAULT)
+        && !levels.iter().any(|l| l == c)
+    {
+        options.push(MenuOption::new(c, format!("思考 · {}", thinking_label(c))));
+    }
+    options
+}
+
+/// Collapsible model / thinking / context strip shown above the capsule on narrow/mobile screens.
+fn composer_compact_options_tray(store: AppStore, options_open: Signal<bool>) -> impl IntoElement {
+    when(
+        move || options_open.get(),
+        move || {
+            view()
+                .test_id("composer-options-tray")
+                .w_full()
+                .max_w(px(800.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5()
+                .px_2p5()
+                .py_1p5()
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(ui::border_color)
+                .bg(ui::card_bg)
+                .child(context_button(store))
+                .child(menu_select(
+                    "composer-agent-select",
+                    "本线程的模型",
+                    move || {
+                        store.read(|app| {
+                            SharedString::from(model_pill_label(
+                                &app.model_catalog(),
+                                app.active_thread_agent_override().as_ref(),
+                            ))
+                        })
+                    },
+                    132.0,
+                    move || {
+                        store.read(|app| {
+                            agent_menu_options(
+                                &app.model_catalog(),
+                                app.active_thread_agent_override().as_ref(),
+                            )
+                        })
+                    },
+                    move || {
+                        store.read(|app| {
+                            Some(agent_spec_value(
+                                app.active_thread_agent_override().as_ref(),
+                            ))
+                        })
+                    },
+                    move || store.read(|app| app.is_unpaired() || app.active_thread().is_none()),
+                    move |v: &str| store.set_active_thread_model_value(v),
+                ))
+                .child(menu_select(
+                    "composer-thinking-select",
+                    "本线程的思考强度",
+                    move || {
+                        store.read(|app| {
+                            SharedString::from(
+                                match app.active_thread_agent_override().and_then(|s| s.thinking) {
+                                    Some(t) => format!("思考 · {}", thinking_label(&t)),
+                                    None => "思考 · 默认".to_owned(),
+                                },
+                            )
+                        })
+                    },
+                    84.0,
+                    move || {
+                        store.read(|app| {
+                            thinking_menu_options(
+                                &app.active_thread_thinking_levels(),
+                                app.active_thread_agent_override()
+                                    .and_then(|s| s.thinking)
+                                    .as_deref(),
+                            )
+                        })
+                    },
+                    move || {
+                        store.read(|app| {
+                            Some(
+                                app.active_thread_agent_override()
+                                    .and_then(|s| s.thinking)
+                                    .unwrap_or_else(|| THINKING_DEFAULT.to_owned()),
+                            )
+                        })
+                    },
+                    move || store.read(|app| app.is_unpaired() || app.active_thread().is_none()),
+                    move |v: &str| store.set_active_thread_thinking(v),
+                ))
+                .child(when(
+                    move || store.read(|app| app.can_resume_active_thread()),
+                    move || {
+                        icon_label_button(
+                            "resume-run-btn",
+                            Icon::Play,
+                            "继续本轮",
+                            "",
+                            ButtonTone::Quiet,
+                            || false,
+                            move || store.read(|app| app.is_unpaired()),
+                            move || store.resume_active_run(),
+                        )
+                    },
+                ))
+        },
+    )
+}
+
+/// Bottom bar, left: adapts cleanly from wide desktop (full single row), narrow/split desktop
+/// (compact icons on one row, never wrapping into a tall tower), to mobile (attach, `/`, `@`, and
+/// a collapsible `模型` toggle).
+fn composer_left_bar(
+    store: AppStore,
+    composer_width: Signal<f32>,
+    options_open: Signal<bool>,
+) -> impl IntoElement {
+    let files_open = computed(move || {
+        store.read(|app| {
+            matches!(
+                app.inspector,
+                Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Files))
+            )
+        })
+    });
+    let progress_open = computed(move || {
+        store.read(|app| {
+            matches!(
+                app.inspector,
+                Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Progress))
+            )
+        })
+    });
+    let diff_open = computed(move || {
+        store.read(|app| {
+            matches!(
+                app.inspector,
+                Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Diff))
+            )
+        })
+    });
+    let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
+    let compact_mode = computed(move || is_mobile || composer_width.get() < 460.0);
+    let tight_desktop = computed(move || !compact_mode.get() && composer_width.get() < 680.0);
+    let unpaired = move || store.read(|app| app.is_unpaired());
+
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .flex_1()
+        .min_w(px(0.0))
+        .child(icon_button(
+            "composer-attach-btn",
+            Icon::Clip,
+            "添加文件，或 ⌘V 粘贴截图",
+            || false,
+            unpaired,
+            move || store.pick_attachments(),
+        ))
+        .child(assist_buttons(store))
+        .child(when(
+            move || compact_mode.get(),
+            move || {
+                quiet_button(
+                    "composer-options-toggle",
+                    move || {
+                        if options_open.get() {
+                            SharedString::from("收起")
+                        } else {
+                            SharedString::from("模型")
+                        }
+                    },
+                    move || options_open.get(),
+                    || false,
+                    move || options_open.update(|v| *v = !*v),
+                )
+            },
+        ))
+        .child(when(
+            move || !compact_mode.get(),
+            move || {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .min_w(px(0.0))
+                    .child(context_button(store))
+                    .child(menu_select(
+                        "composer-agent-select",
+                        "本线程的模型",
+                        move || {
+                            store.read(|app| {
+                                SharedString::from(model_pill_label(
+                                    &app.model_catalog(),
+                                    app.active_thread_agent_override().as_ref(),
+                                ))
+                            })
+                        },
+                        114.0,
+                        move || {
+                            store.read(|app| {
+                                agent_menu_options(
+                                    &app.model_catalog(),
+                                    app.active_thread_agent_override().as_ref(),
+                                )
+                            })
+                        },
+                        move || {
+                            store.read(|app| {
+                                Some(agent_spec_value(
+                                    app.active_thread_agent_override().as_ref(),
+                                ))
+                            })
+                        },
+                        move || {
+                            store.read(|app| app.is_unpaired() || app.active_thread().is_none())
+                        },
+                        move |v: &str| store.set_active_thread_model_value(v),
+                    ))
+                    .child(menu_select(
+                        "composer-thinking-select",
+                        "本线程的思考强度",
+                        move || {
+                            store.read(|app| {
+                                SharedString::from(
+                                    match app
+                                        .active_thread_agent_override()
+                                        .and_then(|s| s.thinking)
+                                    {
+                                        Some(t) => format!("思考 · {}", thinking_label(&t)),
+                                        None => "思考 · 默认".to_owned(),
+                                    },
+                                )
+                            })
+                        },
+                        74.0,
+                        move || {
+                            store.read(|app| {
+                                thinking_menu_options(
+                                    &app.active_thread_thinking_levels(),
+                                    app.active_thread_agent_override()
+                                        .and_then(|s| s.thinking)
+                                        .as_deref(),
+                                )
+                            })
+                        },
+                        move || {
+                            store.read(|app| {
+                                Some(
+                                    app.active_thread_agent_override()
+                                        .and_then(|s| s.thinking)
+                                        .unwrap_or_else(|| THINKING_DEFAULT.to_owned()),
+                                )
+                            })
+                        },
+                        move || {
+                            store.read(|app| app.is_unpaired() || app.active_thread().is_none())
+                        },
+                        move |v: &str| store.set_active_thread_thinking(v),
+                    ))
+                    .child(view().w(px(1.0)).h(px(14.0)).mx_0p5().bg(ui::border_color))
+                    .child(when(
+                        move || tight_desktop.get(),
+                        move || {
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_0p5()
+                                .child(icon_button(
+                                    "toggle-files-panel-btn",
+                                    Icon::Folder,
+                                    "产物与文件（⌘\\）",
+                                    move || files_open.get(),
+                                    || false,
+                                    move || store.toggle_files_panel(),
+                                ))
+                                .child(icon_button(
+                                    "toggle-progress-btn",
+                                    Icon::Pulse,
+                                    "协作与进度",
+                                    move || progress_open.get(),
+                                    || false,
+                                    move || store.toggle_progress(),
+                                ))
+                                .child(icon_button(
+                                    "toggle-diff-panel-btn",
+                                    Icon::Panel,
+                                    "变更 Diff",
+                                    move || diff_open.get(),
+                                    || false,
+                                    move || store.toggle_diff_panel(),
+                                ))
+                        },
+                    ))
+                    .child(when(
+                        move || !tight_desktop.get(),
+                        move || {
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_0p5()
+                                .child(icon_label_button(
+                                    "toggle-files-panel-btn",
+                                    Icon::Folder,
+                                    "产物",
+                                    "在右侧活页查看本线程产物与文件（⌘\\）",
+                                    ButtonTone::Quiet,
+                                    move || files_open.get(),
+                                    || false,
+                                    move || store.toggle_files_panel(),
+                                ))
+                                .child(icon_label_button(
+                                    "toggle-progress-btn",
+                                    Icon::Pulse,
+                                    "协作",
+                                    "查看项目线程与当前进度",
+                                    ButtonTone::Quiet,
+                                    move || progress_open.get(),
+                                    || false,
+                                    move || store.toggle_progress(),
+                                ))
+                                .child(icon_label_button(
+                                    "toggle-diff-panel-btn",
+                                    Icon::Panel,
+                                    "Diff",
+                                    "",
+                                    ButtonTone::Quiet,
+                                    move || diff_open.get(),
+                                    || false,
+                                    move || store.toggle_diff_panel(),
+                                ))
+                        },
+                    ))
+                    .child(when(
+                        move || store.read(|app| app.can_resume_active_thread()),
+                        move || {
+                            icon_label_button(
+                                "resume-run-btn",
+                                Icon::Play,
+                                "继续本轮",
+                                "",
+                                ButtonTone::Quiet,
+                                || false,
+                                move || store.read(|app| app.is_unpaired()),
+                                move || store.resume_active_run(),
+                            )
+                        },
+                    ))
+                    .child(when(
+                        move || store.read(|app| app.show_demo_controls),
+                        move || {
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_0p5()
+                                .child(quiet_button(
+                                    "stream-sim-btn",
+                                    "演示逐字回复",
+                                    || false,
+                                    || false,
+                                    move || store.simulate_live_stream(),
+                                ))
+                                .child(quiet_button(
+                                    "interrupt-sim-btn",
+                                    "模拟中断",
+                                    || false,
+                                    || false,
+                                    move || store.simulate_interrupted_turn(),
+                                ))
+                        },
+                    ))
+            },
+        ))
+}
+
+/// Bottom bar, right: `停止` + `插话` while a turn runs, else `发送` (Enter; Shift+Enter newline).
+fn composer_right_bar(store: AppStore, is_running: Memo<bool>) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .child(when(
+            move || is_running.get(),
+            move || {
+                icon_label_button(
+                    "stop-run-btn",
+                    Icon::Stop,
+                    "停止",
+                    "停止本轮",
+                    ButtonTone::Danger,
+                    || false,
+                    move || store.read(|app| app.is_unpaired()),
+                    move || store.stop_active_run(),
+                )
+            },
+        ))
+        .child(icon_label_button(
+            "composer-send",
+            Icon::Send,
+            move || SharedString::from(if is_running.get() { "插话" } else { "发送" }),
+            "Enter 发送 · Shift+Enter 换行",
+            ButtonTone::Primary,
+            || false,
+            move || !store.read(|app| app.can_send_active_lane() && app.composer_can_submit()),
+            move || store.submit_composer(),
+        ))
+}
+
+/// Shared centered editorial timeline + composer area rendered for both `主对话` and project threads.
+///
+/// The stream opens at the latest message and follows new output while the reader is near the
+/// bottom; scrolled up, it stays put and a quiet `↓ 回到最新` pill brings it back.
+pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
+    let items = computed(move || {
+        store.read(|app| app.session.store.items_for_lane(&app.active_lane).to_vec())
+    });
+    let unsent_items =
+        computed(move || store.read(|app| app.failed_unsent_for_lane(&app.active_lane).to_vec()));
+    let is_running = computed(move || {
+        store.read(|app| {
+            app.active_thread()
+                .is_some_and(|t| t.current_run.is_some() || t.status == ThreadStatus::Running)
+        })
+    });
+
+    // ---- Auto-scroll: open at the bottom, follow while near it.
+    let scroll_ref = element_ref();
+    let input_ref = element_ref();
+    let near_bottom = signal(true);
+    let lane_key = computed(move || store.read(|app| app.active_lane.clone()));
+    let tail_key = computed(move || {
+        items.with(|list| {
+            (
+                list.len(),
+                list.last()
+                    .map(|i| i.text.as_ref().map_or(0, String::len))
+                    .unwrap_or(0),
+                unsent_items.with(Vec::len),
+            )
+        })
+    });
+    let seen_lane = stored(None::<LaneId>);
+    let seen_submit = stored(store.composer_focus_tick.get_untracked());
+    effect(move || {
+        let lane = lane_key.get();
+        let _ = tail_key.get();
+        let submit = store.composer_focus_tick.get();
+        let lane_changed = seen_lane.with(|seen| {
+            let changed = seen.as_ref() != Some(&lane);
+            *seen = Some(lane);
+            changed
+        });
+        let submitted = seen_submit.with(|seen| {
+            let changed = *seen != submit;
+            *seen = submit;
+            changed
+        });
+        if lane_changed || submitted {
+            near_bottom.set(true);
+        }
+        if lane_changed || submitted || near_bottom.get_untracked() {
+            // After this commit renders, so the ref names the mounted scroll view and the end
+            // includes the new rows.
+            nsh_core::element::after_render(move || {
+                scroll_ref.scroll_to_end(false);
+                let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
+                if (lane_changed || submitted) && !is_mobile {
+                    input_ref.focus();
+                }
+            });
+        }
+    });
+
+    let callbacks = ComposerCallbacks {
+        on_change: move |text: &str| store.set_composer_draft(text.to_owned()),
+        on_composition: move |composing: bool, text: &str| {
+            let owned = text.to_owned();
+            store.mutate(|app| {
+                if !app.is_unpaired() {
+                    app.composer.set_composition(composing, owned);
+                }
+            });
+        },
+        on_submit: move || store.submit_or_confirm(),
+        on_paste_file: move |name: String, mime: String, size_bytes: u64, bytes: Vec<u8>| {
+            store.mutate(|app| {
+                if !app.is_unpaired() {
+                    app.composer
+                        .add_attachment_with_bytes(name, mime, size_bytes, bytes);
+                }
+            });
+        },
+        on_remove_attachment: move |id: u64| {
+            store.mutate(|app| app.composer.remove_attachment(id));
+        },
+    };
+
+    let stream = scroll()
+        .test_id("conversation-scroll")
+        .element_ref(&scroll_ref)
+        .flex_1()
+        // 12 pt fade at the bottom where messages glide smoothly toward the frosted composer.
+        .mask_linear(deg(0.0), ui::tokens::fade_edge_stops())
+        .on_scroll(move |e: &ScrollEvent| {
+            let gap = e.content_size.height.0 - (e.offset.y.0 + e.size.height.0);
+            let near = gap <= NEAR_BOTTOM_PT;
+            if near != near_bottom.get_untracked() {
+                near_bottom.set(near);
+            }
+        })
+        .child(
+            view().w_full().items_center().px_5().py_5().child(
+                view()
+                    .w_full()
+                    .max_w(px(800.0))
+                    .gap_4()
+                    .child(when(
+                        move || {
+                            items.with(|list| list.is_empty())
+                                && unsent_items.with(|list| list.is_empty())
+                        },
+                        || empty_state("这里会显示本线程的对话。在下方发一条消息开始。"),
+                    ))
+                    .child(each(
+                        items,
+                        |it: &TimelineItem| it.id.0.clone(),
+                        move |it, _| timeline_item_card(store, it),
+                    ))
+                    .child(each(
+                        unsent_items,
+                        |e: &FailedUnsentMessage| e.id.to_string(),
+                        move |entry, _| failed_unsent_card(store, entry),
+                    )),
+            ),
+        );
+
+    let jump_pill = when(
+        move || !near_bottom.get() && items.with(|l| !l.is_empty()),
+        move || {
+            view()
+                .absolute()
+                .bottom(px(12.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .items_center()
+                .pointer_events(nsh_core::PointerEvents::BoxNone)
+                .child(
+                    ui::tokens::apply_glass_surface(
+                        view()
+                            .test_id("jump-to-latest-btn")
+                            .role(AccessibilityRole::Button)
+                            .label("回到最新")
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .px_3p5()
+                            .h(px(34.0)),
+                        ui::surface_bg,
+                        17.0,
+                    )
+                    .on_press(move || {
+                        near_bottom.set(true);
+                        scroll_ref.scroll_to_end(true);
+                    })
+                    .child(icon(Icon::ChevronDown, 13.0, ui::fg))
+                    .child(
+                        text("回到最新")
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ui::fg),
+                    ),
+                )
+        },
+    );
+
+    let composer_width = signal(800.0_f32);
+    let options_open = signal(false);
+    let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
+    let compact_mode = computed(move || is_mobile || composer_width.get() < 460.0);
+
+    view()
+        .flex_1()
+        .min_w(px(0.0))
+        .bg(ui::surface_bg)
+        .on_layout(move |b: &Bounds<Points>| {
+            let w = b.size.width.0;
+            if (composer_width.get_untracked() - w).abs() >= 2.0 {
+                composer_width.set(w);
+            }
+        })
+        .child(when(
+            move || store.read(|app| app.notice.is_some()),
+            move || {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py_1()
+                    .bg(ui::card_bg)
+                    .border_b_1()
+                    .border_color(ui::border_color)
+                    .child(
+                        text(move || {
+                            store.read(|app| {
+                                SharedString::from(app.notice.clone().unwrap_or_default())
+                            })
+                        })
+                        .test_id("workspace-notice")
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_xs()
+                        .text_color(ui::muted_fg),
+                    )
+                    .child(icon_button(
+                        "workspace-notice-dismiss",
+                        Icon::Close,
+                        "关闭提示",
+                        || false,
+                        || false,
+                        move || store.dismiss_notice(),
+                    ))
+            },
+        ))
+        .child(
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                .relative()
+                .child(stream)
+                .child(jump_pill),
+        )
+        .child(when(
+            move || store.read(|app| !app.can_send_active_lane()),
+            move || {
+                view()
+                    .px_4()
+                    .py_2()
+                    .bg(ui::status_danger_soft)
+                    .border_t_1()
+                    .border_color(ui::border_color)
+                    .child(
+                        text(move || {
+                            store.read(|app| {
+                                if app.is_unpaired() {
+                                    SharedString::from(
+                                        "本机已解除配对：输入与发送已禁用，请前往「配对」重新配对",
+                                    )
+                                } else {
+                                    SharedString::from(
+                                        "席位受阻：当前席位线程只读，等待首选节点或主助手恢复",
+                                    )
+                                }
+                            })
+                        })
+                        .test_id("seat-blocked-banner")
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ui::status_danger_color),
+                    )
+            },
+        ))
+        .child(chat_composer(
+            view()
+                .w_full()
+                .items_center()
+                .gap_1()
+                .child(assist_popovers(store))
+                .child(when(
+                    move || compact_mode.get(),
+                    move || composer_compact_options_tray(store, options_open),
+                )),
+            mention_chips(store),
+            move || store.read(|app| app.composer.draft.clone()),
+            move || store.read(|app| app.composer.composing),
+            move || store.read(|app| app.is_unpaired()),
+            move || store.read(|app| app.composer.attachments.clone()),
+            move || {
+                store.read(|app| {
+                    let running = app.active_thread().is_some_and(|t| {
+                        t.current_run.is_some() || t.status == ThreadStatus::Running
+                    });
+                    if running {
+                        return "正在执行本轮，输入可直接插话…".to_owned();
+                    }
+                    match app.active_thread().and_then(|t| t.agent_override.as_ref()) {
+                        Some(spec) => {
+                            if cfg!(target_os = "android") || os() == Os::Android {
+                                format!("给 {} 发消息…", agent_spec_label(Some(spec)))
+                            } else {
+                                format!("给 {} 发消息，⌘V 粘贴截图…", agent_spec_label(Some(spec)))
+                            }
+                        }
+                        None => {
+                            if cfg!(target_os = "android") || os() == Os::Android {
+                                "输入消息…".to_owned()
+                            } else {
+                                "输入消息，⌘V 粘贴截图…".to_owned()
+                            }
+                        }
+                    }
+                })
+            },
+            input_ref,
+            composer_left_bar(store, composer_width, options_open),
+            composer_right_bar(store, is_running),
+            callbacks,
+        ))
+}
+
+/// `活页` toggle for a conversation header (thread workbench and `主对话`): opens `产物与文件`
+/// (which points at the Diff when the lane changed files); a quiet count of changed files; `⌘\`.
+pub(crate) fn inspector_toggle_button(store: AppStore, test_id: &str) -> impl IntoElement {
+    let artifacts_open = computed(move || {
+        store.read(|app| matches!(app.inspector, Some(InspectorState::ThreadArtifact(_))))
+    });
+    let changed = computed(move || store.read(DesktopAppState::active_lane_changed_files));
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .child(icon_label_button(
+            test_id,
+            Icon::Panel,
+            move || {
+                let n = changed.get();
+                SharedString::from(if n > 0 {
+                    format!("活页 {n}")
+                } else {
+                    "活页".to_owned()
+                })
+            },
+            "⌘\\ 展开 / 收起活页",
+            ButtonTone::Quiet,
+            move || artifacts_open.get(),
+            || false,
+            move || {
+                if artifacts_open.get_untracked() {
+                    store.close_inspector();
+                } else {
+                    store.open_files_inspector();
+                }
+            },
+        ))
+}
+
+/// Project thread body under the single `<项目> / <线程>` header (`renderThreadWorkbench`): the
+/// inline pending strip and the conversation; thread controls live in the composer bar.
+pub(crate) fn thread_workspace_view(store: AppStore) -> impl IntoElement {
+    view()
+        .flex_1()
+        .min_w(px(0.0))
+        .child(thread_inline_waiting_strip(store))
+        .child(lane_conversation_view(store))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tidy_paths;
+
+    #[test]
+    fn tool_paths_drop_relative_climbs_and_home_prefixes() {
+        assert_eq!(
+            tidy_paths("编辑 ../../../../src/scheduler/overnight.rs"),
+            "编辑 src/scheduler/overnight.rs"
+        );
+        assert_eq!(
+            tidy_paths("读取 /Users/demo/work/app/main.rs"),
+            "读取 ~/work/app/main.rs"
+        );
+        assert_eq!(tidy_paths("运行 cargo test"), "运行 cargo test");
+    }
+}

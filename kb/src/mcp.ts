@@ -27,6 +27,45 @@ export function resolveMcpEnvScope(raw: string | undefined): AccessScope {
   return "work_only";
 }
 
+export interface McpCliOptions {
+  bridgeMode: boolean;
+  scope?: AccessScope;
+}
+
+export function parseMcpCliOptions(args: readonly string[]): McpCliOptions {
+  let bridgeMode = false;
+  let scope: AccessScope | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--bridge-mode") {
+      bridgeMode = true;
+    } else if (arg === "--scope" && args[i + 1] !== undefined) {
+      const raw = args[++i]!.trim();
+      if (!isAccessScope(raw)) throw new Error(`Invalid --scope ${JSON.stringify(raw)}`);
+      scope = raw;
+    } else if (arg?.startsWith("--scope=")) {
+      const raw = arg.slice("--scope=".length).trim();
+      if (!isAccessScope(raw)) throw new Error(`Invalid --scope ${JSON.stringify(raw)}`);
+      scope = raw;
+    } else if (arg?.startsWith("--")) {
+      throw new Error(`Unknown MCP option ${arg}`);
+    }
+  }
+  return { bridgeMode, scope };
+}
+
+export function resolveMcpServerScope(opts: { bridgeMode?: boolean; explicitScope?: AccessScope }): AccessScope {
+  const strict = opts.bridgeMode === true || process.env.UNTREAD_KB_BRIDGE_STRICT === "1";
+  if (strict) {
+    if (!opts.explicitScope) {
+      throw new Error("KB bridge mode requires an explicit --scope owner|non_sensitive|work_only");
+    }
+    return opts.explicitScope;
+  }
+  if (opts.explicitScope) return opts.explicitScope;
+  return resolveMcpEnvScope(process.env.UNTREAD_KB_SCOPE);
+}
+
 function send(msg: Record<string, unknown>): void {
   process.stdout.write(JSON.stringify(msg) + "\n");
 }
@@ -39,10 +78,16 @@ function send(msg: Record<string, unknown>): void {
 export function startMcpServer(
   dbOrPath: DatabaseSync | string,
   logPath?: string,
-  opts?: { domainLabels?: Record<string, string> },
+  opts?: { domainLabels?: Record<string, string>; bridgeMode?: boolean; scope?: AccessScope },
 ): void {
   let clientName = process.env.UNTREAD_KB_CLIENT || "mcp-client";
-  const envScope: AccessScope = resolveMcpEnvScope(process.env.UNTREAD_KB_SCOPE);
+  const argv = process.argv.slice(2);
+  const mcpIndex = argv.lastIndexOf("mcp");
+  const cliOpts = parseMcpCliOptions(mcpIndex >= 0 ? argv.slice(mcpIndex + 1) : []);
+  const envScope: AccessScope = resolveMcpServerScope({
+    bridgeMode: opts?.bridgeMode === true || cliOpts.bridgeMode,
+    explicitScope: opts?.scope ?? cliOpts.scope,
+  });
   process.stdout.on("error", (err: NodeJS.ErrnoException) => {
     if (err?.code === "EPIPE") process.exit(0);
   });

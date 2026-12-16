@@ -1,0 +1,40 @@
+# roles.yaml 样例（虚构）。真文件在实例配置目录，不进仓库。
+# 一条记录 = { agent, model?, node? }；没写的角色用代码默认（README「角色默认」）。
+# 原生工具和权限模式按角色写死在代码里，不在这里配。
+version: 1
+roles:
+  main:
+    agent: agy
+    node: seat
+  fallback:
+    agent: claude-agent-acp
+    node: seat
+  review:
+    # 取第一个和产出方不同的 agent：agy 写的给 Claude 复核，反之亦然。
+    agent:
+      other_than_producer: [agy, claude-agent-acp]
+    node: seat
+  patrol:
+    agent: agy
+    node: seat
+  triage:
+    agent: pi
+    model: qwen3.5-plus
+    note: 2026-12 init 比测胜出（虚构）
+  draft:
+    agent: claude
+    model: claude-haiku-5-5
+  commit_check:
+    agent: pi
+    model: qwen3.5-plus
+  title:
+    agent: pi
+    model: qwen3.5-flash
+  lens_read:
+    agent: claude
+    model: claude-haiku-5-5
+    node: hub
+  dream:
+    agent: claude
+    model: claude-haiku-5-5
+    node: hub

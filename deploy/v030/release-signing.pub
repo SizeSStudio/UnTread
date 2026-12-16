@@ -1,0 +1,6 @@
+# Ed25519 release-signing public keys, compiled into ut-deploy (12 §7.2 G1). Not a secret.
+# Format: blank and # lines are ignored; one or two lines remain, each a raw 32-byte key as 64 lowercase hex chars.
+# Two lines only during a rotation (current key, next key): a release signed by either verifies. RELEASE.md「换钥」.
+# Placeholder until the owner generates the key pair: ut-deploy refuses to deploy and the release workflow refuses
+# to publish while this line is not hex. How to generate and replace: deploy/v030/RELEASE.md「签名密钥」.
+PLACEHOLDER-owner-replaces-with-64-hex

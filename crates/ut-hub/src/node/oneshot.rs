@@ -1,0 +1,124 @@
+//! Light-role one-shot calls on a node (12 §2.3, §3.1, D22): `NodeCmd::OneShot`, answered by the
+//! command result. Not a run on a lane: the node starts the agent in an empty temporary directory with no
+//! MCP servers and (for `claude-agent-acp`) native tools off (`tools: []`, `strictMcpConfig`,
+//! `settingSources: []`); no bridge token is issued, so nothing in the call can reach `self/` or any
+//! other hub tool. An agent that can't switch its tools off (agy, pi) runs with them on and the result
+//! says so (`native_tools_open`), which the caller records.
+
+use std::time::Duration;
+
+use tokio::sync::oneshot;
+use ut_protocol::api::types::{AgentSpec, DeviceId, RoleName};
+use ut_protocol::node::{CommandOutcome, NodeCmd, OneShot};
+
+use super::{NodeHub, Pending, lock};
+use crate::store::now_ms;
+
+/// What the node answered.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OneShotReply {
+    pub output: String,
+    pub node: DeviceId,
+    /// D22: the agent ran with its native tools on (it can't switch them off).
+    pub native_tools_open: bool,
+    pub cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OneShotError {
+    #[error("no online node has a ready {0}")]
+    NoNode(String),
+    #[error("the node link dropped the call")]
+    Unreachable,
+    #[error("the node refused: {0}")]
+    Refused(String),
+    #[error("no answer in time")]
+    Timeout,
+}
+
+/// Removes the waiter when the call ends or its future is dropped (the caller's own timeout).
+struct Forget<'a> {
+    hub: &'a NodeHub,
+    call_id: String,
+}
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        lock(&self.hub.inner.one_shots).remove(&self.call_id);
+        lock(&self.hub.inner.pending).retain(
+            |_, c| !matches!(&c.what, Pending::OneShot { call_id, .. } if *call_id == self.call_id),
+        );
+    }
+}
+
+impl NodeHub {
+    /// One prompt to `agent` for `role` on the best online node that has it ready, answered within
+    /// `timeout`. `output_schema` asks the agent for JSON of that shape.
+    pub async fn one_shot(
+        &self,
+        role: RoleName,
+        agent: AgentSpec,
+        prompt: String,
+        output_schema: Option<serde_json::Value>,
+        timeout: Duration,
+    ) -> Result<OneShotReply, OneShotError> {
+        let node = super::launch::pick_node_for(self, &agent)
+            .await
+            .ok_or_else(|| OneShotError::NoNode(agent.agent.0.clone()))?;
+        let call_id = format!("os_{}_{:08x}", now_ms(), fastrand::u32(..));
+        let (tx, rx) = oneshot::channel();
+        lock(&self.inner.one_shots).insert(call_id.clone(), tx);
+        let _forget = Forget {
+            hub: self,
+            call_id: call_id.clone(),
+        };
+        let deadline = now_ms() + i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX / 2);
+        let cmd = NodeCmd::OneShot(OneShot {
+            call_id: call_id.clone(),
+            role,
+            agent,
+            prompt,
+            data: Vec::new(),
+            output_schema,
+        });
+        if !self.send_cmd(&node, cmd, Pending::OneShot { call_id, deadline }) {
+            return Err(OneShotError::Unreachable);
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Err(_) => Err(OneShotError::Timeout),
+            Ok(Err(_)) => Err(OneShotError::Unreachable),
+            Ok(Ok(outcome)) => match outcome {
+                CommandOutcome::OneShot {
+                    output,
+                    cost_usd,
+                    native_tools_unrestricted,
+                    ..
+                } => Ok(OneShotReply {
+                    output,
+                    node,
+                    native_tools_open: native_tools_unrestricted,
+                    cost_usd,
+                }),
+                CommandOutcome::Rejected { reason } => Err(OneShotError::Refused(reason)),
+                CommandOutcome::Failed { class, message } => {
+                    Err(OneShotError::Refused(format!("{class:?}: {message}")))
+                }
+                CommandOutcome::Unsupported { reason } => {
+                    Err(OneShotError::Refused(reason.unwrap_or_else(|| {
+                        "one-shot not supported by this node".into()
+                    })))
+                }
+                other => Err(OneShotError::Refused(format!(
+                    "unexpected answer {other:?}"
+                ))),
+            },
+        }
+    }
+
+    /// The command result for a one-shot: hand it to the waiting caller (if it is still waiting).
+    pub(super) fn one_shot_answered(&self, call_id: &str, outcome: CommandOutcome) {
+        if let Some(tx) = lock(&self.inner.one_shots).remove(call_id) {
+            let _ = tx.send(outcome);
+        }
+    }
+}

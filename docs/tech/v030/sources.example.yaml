@@ -1,0 +1,43 @@
+# $UT_HOME/sources.yaml — external sources the hub polls into the KB (fictional example).
+# Missing file = every source off. Must belong to the hub's user and not be group/other-writable.
+# Every item lands in ut-kb.sqlite as an artifact + event; nothing is ever written to KB `claims`.
+# `domain: personal` items go to `personal:*` KB domains as private_self: never a work project, never
+# visible to work-only scopes.
+
+mail:
+  enabled: true
+  interval_secs: 300
+  accounts:
+    - id: work
+      kind: lark_cli          # lark_cli (implemented) | imap | gmail (parse, report "not implemented")
+      domain: work
+      # mailbox: me
+      # max_fetch: 30
+      exclude_senders: [noreply@localhost, digest@localhost]
+      # lark_cli_bin: /usr/local/bin/lark-cli
+    - id: home
+      kind: gmail
+      domain: personal
+
+git:
+  enabled: true
+  interval_secs: 600
+  scan_local_projects: true   # `git log` of active projects' local repos
+  lookback_days: 7
+  timeout_secs: 15
+  github_repos: [example-org/harbor-roster]
+  gitlab_repos:
+    - host: git.example.test
+      project: harbor/dock-board
+  # gh_bin: gh
+  # glab_bin: glab
+
+plugins:
+  - id: tickets
+    command: [/opt/ut-plugins/tickets-ndjson, --since-cursor]
+    domain: work
+    interval_secs: 1800
+    timeout_secs: 45
+    env:
+      TICKETS_URL: https://tickets.example.test
+      TICKETS_TOKEN: example-token-value

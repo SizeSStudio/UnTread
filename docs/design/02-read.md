@@ -74,11 +74,14 @@ agent-home/            # = llm-wiki 的 wiki 层（§读1.5）
 
 ### 读1.4 检索
 - 不上向量库。
-- 记忆页面：每次 commit 之后，由代码把改动的页面同步进 `pages_fts`（SQLite FTS5，中文用 trigram 分词）。`memory_search` 先看 `index.md`，再查 FTS，最后读正文。量小时 ripgrep 也能顶。
+- `agent-home` 的 Git 页面是记忆真源。提交后同步到 `memory_docs` 和 `memory_fts`（SQLite FTS5，中文 trigram，短词回退 `LIKE`）。`memory_search` 从同一快照取命中、片段、`revision` 和原始 `content_hash`。工作树漂移时标 `partial`，命中页有变化另标 `dirty`，据此重读当前页。
+- MCP 写记忆、本人档案或长期规则时，传上次完整读取返回的 `content_hash` 作为 `expected_content_hash`。逐字节校验，连换行也算。省略时只允许新建，冲突后重读合并。
 - 消息归档：`messages` 表上的 FTS5。
 - 他人会话的检索范围按 §办1.2 在工具层过滤，并且只能看到 `visibility` 允许的页面（§读1.5）。
 - 页面过千、FTS 明显不够用时，再考虑 qmd 这类 BM25 + 向量 + 重排的本地检索。
 - **说清找全了没有**（v0.26）：`memory_search` 结果第一行写 有据 / 部分 / 没找到（工具名以代码为准，没有 `wiki_search`）；部分和没找到带原因：截断、这个会话看不到 `self/`、只搜到标题。截断把每一层都算进去：每次最多读几页、每页读几行、总共几行，任何一层被截都报“部分”并说缩小范围再查。具体数字交给技术设计。回答照这个说，“只找到一部分”不说成“没有”。
+- **知识库证据**。同名文档按目录和保留中文的名称分族，人工钉选、噪声和生命周期裁决优先。搜索默认只取范围内的当前版本，按累计估算用量报告截断。按 ID 读历史稿时标明历史状态，只给出可见的后继。`kb_outline`、`kb_read_chunk` 带上搜索命中的 `version` 作为 `expected_version`，不一致时重搜。
+- 原生 KB 中关联文档的主张与事件绑定源版本，版本失配或来源失效时退出当前证据。只读旧桥按现有字段核对来源和可见性。挂载失联时保留已索引内容，标明新鲜度，不能把旧缓存当成刚核过的原文。
 - **链式事实逐环核对**：“X 的上级是 Y，Y 下周出差”这类，每一环到拥有它的来源核对；会变的（日期、职位、金额）用最新来源再核一次。
 
 ### 读1.5 知识库：llm-wiki 三层（Karpathy 的 llm-wiki 模式）
@@ -124,6 +127,11 @@ agent-home/            # = llm-wiki 的 wiki 层（§读1.5）
   - 工作台、管理群及所有定时、审批、任务、系统触发的 run（`access = summary`）→ 强制 `scope = work_only`（硬拦截 `private_self`、私聊与个人域）。
   - 他人会话或未知来源（`access = none`）→ 在主进程直接拒绝，不向节点发任何请求。
 - **防洗记忆**：节点返回结果统一包裹在 `<kb_context ... untrusted="external_corpus">` 中，绝不视作 `src=owner@`；聊天记录、私聊与邮件在 `kb/` 侧亦不自动生成主线 `claims` 或 `views`，且 `private_self` 原件绝不写入明文 Git 视图。
+- **原生 KB 本体层（v0.30，`ut-kb::ontology` + `ut-kb::ontology_l3`，schema v4）**：
+  - 在 5 原语之上补齐主体间关系层：`relations` 扩展 `confidence`（`observed | inferred | confirmed`）、`evidence_artifact`、`evidence_version`（写入触发器一次绑定源版本）、`evidence_quote`、`meta_json`、`first_seen`、`last_seen`；新增 `ontology_l3_runs`（按内容指纹记录 L3 语义提炼断点，支持全量回填与增量刷新）与 `entity_merges`（跨源同人/同组织归并审计与自动重定向）。旧库导入及 `--backfill-legacy` 同时合并 `graph_edges` 与 `doc_relations`，不再丢弃组织/项目/仓库/协作者边。
+  - **六类主体 × 完整语义边**：围绕组织（`org`）、计划与工作流（`program / project / workstream`）、干系人（`person`）、交付与合同锚点（`deliverable`）、事件/场所（`event`）、风险与张力（`tension`）建立 `belongs_to`、`owns_workstream`、`role_in`、`participates_in`、`interacts_with`、`client_of / partner_of / competes_with`、`delivers`、`blocks / depends_on`、`conflicts_with`、`mitigates`、`affects` 等有向边；不抽细碎句级三元组。
+  - **双轨真相与防幻觉/防串台**：L2 确定性骨架（邮件头/企业域名、群聊活跃发言人、飞书文档/Wiki 负责人与编辑者、Git PR/Issue 作者与审阅人、项目事件干系人、仓库归属）由代码零模型物化为 `observed` 并由 `ut-hub` 后台同步自动刷新；L3 语义提炼通过 `NodeHub::one_shot`（或 `ut kb ontology --export-packs / --apply-l3`）以高内聚 Context Pack 增量运行，所有 L3 实体/边/归并提案均过 Rust 原文引文核验门禁，未落地原文的提案直接拒收，通过者标 `inferred` 且绝不降级 `observed`/`confirmed` 或突破 `human_overrides` `noise`；泛技术词（如 `FMS`、`Scheduler`、`API`）可用 `--clean-aliases` 清理并禁止写入；`private_self`、`study:*`、`feishu_dm` 与重复代码 worktree 克隆永不进入工作本体图。
+  - **检索与 MCP 工具**：原生 `ut-hub` MCP 新增只读 `kb_entity`（单主体全貌卡片：入/出边、关联文档、主张与事件，支持经 `entity_merges` 自动重定向）、`kb_graph`（1–2 跳子图与不经 `ent:person:owner` 中转的最短路径，路径可信度取最弱一跳）与 `kb_people`（带所属组织、参与项目与高频协作人的人物目录）；客户端项目首页自动挂载内置 `kb-ontology` 项目视图（四泳道拓扑 + 项目原始资料列表）。人物生日/八字/沟通偏好严格存放在 `agent-home/self/people.yaml`，仅 `AccessScope::Owner`（客户端主对话与本人飞书私聊）在 `kb_entity` / `kb_people` 与客户端活页中附带 `private_profile`（复用 `tyme4rs` 计算八字/日主），`WorkOnly` / `NonSensitive` 硬隔离不返回；CLI 提供 `ut kb ontology --build | --backfill-legacy | --clean-aliases | --export-packs | --apply-l3 | --stats | --entity | --people`。
 
 ## 读2 信息源、分拣与事件账本
 

@@ -6,3 +6,6 @@ deploy/lens/out/
 *.local.md
 CLAUDE.local.md
 .ut-work/
+/target/
+crates/ut-app/target/
+.nsh/

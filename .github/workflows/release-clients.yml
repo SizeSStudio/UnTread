@@ -219,5 +219,5 @@ jobs:
           REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          gh release view "$TAG" --repo "$REPOSITORY" >/dev/null 2>&1 || gh release create "$TAG" --repo "$REPOSITORY" --target "$GITHUB_SHA" --title "UnTread clients $TAG" --notes "Unsigned test-client artifacts with SHA256SUMS.txt for in-app verification. macOS is unsigned; Android is an arm64 release APK signed with the public debug key."
+          gh release view "$TAG" --repo "$REPOSITORY" >/dev/null 2>&1 || gh release create "$TAG" --repo "$REPOSITORY" --target "$GITHUB_SHA" --latest=false --title "UnTread clients $TAG" --notes "Unsigned test-client artifacts with SHA256SUMS.txt for in-app verification. macOS is unsigned; Android is an arm64 release APK signed with the public debug key."
           gh release upload "$TAG" --repo "$REPOSITORY" artifacts/*.dmg artifacts/*.apk artifacts/SHA256SUMS.txt --clobber

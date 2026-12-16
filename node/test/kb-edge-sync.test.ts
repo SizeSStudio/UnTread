@@ -607,6 +607,81 @@ describe("Wave 3 Mac Edge Sync Client & Persistent Offline Outbox", () => {
     assert.deepEqual(pushedOrder, ["upsert:art:mac:doc1", "upsert:art:mac:doc2", "delete:art:mac:doc1"]);
   });
 
+  it("keeps a dead-lettered capture dirty and resyncs after the missing blob is restored", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ut-edge-dead-letter-recovery-"));
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    const dbPath = join(root, "kb.sqlite");
+    const outboxPath = join(root, "edge-outbox.sqlite");
+    const sourcePath = join(root, "recovered.md");
+    const bytes = Buffer.from("recovered blob after dead letter", "utf8");
+    const sha = sha256Hex(bytes);
+    const blobKey = `work/${sha.slice(0, 2)}/${sha}`;
+    const db = openDb(dbPath);
+    db.prepare(`
+      INSERT INTO artifacts(
+        id, kind, category, domain, entity_id, mount_id, uri, title, summary, mtime, bytes,
+        headings_json, parse_status, parse_note, content_sha256, sensitivity,
+        blob_key, blob_sha256, blob_encoding, blob_bytes, original_bytes, blob_mime, vault_status, origin_node
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `).run(
+      "art:recoverable", "markdown", "repo_doc", "work:recovery", null, "mount:recovery", sourcePath,
+      "Recoverable note", "summary", 1000, bytes.length, "[]", "ok", "", "content", "public_work",
+      blobKey, sha, "identity", bytes.length, bytes.length, "text/markdown", "stored", "edge",
+    );
+    db.close();
+
+    const cfg = {
+      dbPath,
+      snapshotHtmlPath: join(root, "snap.html"),
+      mcpLogPath: join(root, "mcp.jsonl"),
+      sessionLookbackDays: 7,
+      maxFileBytes: 5_000_000,
+      excludePatterns: [],
+      repoRoots: [],
+      wikiMounts: [],
+      agentLogSources: [],
+      onlineSources: [],
+      vault: { driver: "file" as const, localDir: join(root, "vault") },
+      sync: { mode: "edge" as const, nodeId: "e".repeat(64), outboxDbPath: outboxPath },
+    };
+
+    let pushed = 0;
+    const req: EdgeHubRequest = async (_method, path, body) => {
+      if (path === "/node/v1/kb/missing-blobs") {
+        return { status: 200, body: { missing: [(body as { items: { blob_key: string }[] }).items[0]!.blob_key] } };
+      }
+      if (path === "/node/v1/blobs") {
+        const b = body as { sha: string; data_b64: string; total: number };
+        assert.equal(sha256Hex(Buffer.from(b.data_b64, "base64")), b.sha);
+        return { status: 200, body: { done: true, next_offset: b.total } };
+      }
+      if (path === "/node/v1/kb/push-delta") {
+        pushed++;
+        const payload = body as { upserts: unknown[] };
+        assert.equal(payload.upserts.length, 1);
+        return { status: 200, body: { ok: true, duplicate: false, applied: 1, deleted: 0, skipped_conflicts: [] } };
+      }
+      throw new Error(`Unexpected path: ${path}`);
+    };
+
+    const sync = createKbEdgeSync({ kbCfg: cfg, request: req, online: () => true, outboxDbPath: outboxPath });
+    cleanups.push(() => sync.close());
+    const first = await sync.captureLocalDiff();
+    assert.equal(first.enqueuedBatches, 1);
+    const failed = await sync.drainOnce();
+    assert.equal(failed.deadLettered, 1, "missing local blob must enter dead letter");
+    assert.equal(sync.pendingCount(), 0);
+
+    // The artifact metadata and hash are unchanged; only the source blob is restored.
+    writeFileSync(sourcePath, bytes);
+    const second = await sync.captureLocalDiff();
+    assert.equal(second.enqueuedBatches, 1, "dead-lettered state must remain dirty and requeue");
+    const recovered = await sync.drainOnce();
+    assert.equal(recovered.acked, 1);
+    assert.equal(pushed, 1);
+    assert.equal(sync.pendingCount(), 0);
+  });
+
   it("createNodeKb commitBlob & applyDelta enforce validation, 409 missing_blobs, and migration CLI --dry-run runs cleanly", async () => {
     const root = mkdtempSync(join(tmpdir(), "ut-node-kb-w3-"));
     cleanups.push(() => rmSync(root, { recursive: true, force: true }));

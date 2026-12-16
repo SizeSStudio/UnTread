@@ -1,0 +1,17 @@
+{
+  "name": "UnTread",
+  "id": "com.untread.app",
+  "version": "0.30.0",
+  "build": 1,
+  "icon": "assets/icon.png",
+  "appearance": "system",
+  "theme": "theme.json",
+  "rust": ".",
+  "root": "App",
+  "schemes": ["untread"],
+  "android": {
+    "targetSdk": 35,
+    "allowBackup": false,
+    "usesCleartextTraffic": true
+  }
+}
