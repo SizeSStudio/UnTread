@@ -402,3 +402,21 @@ fn quick_note_sheet_opens_from_the_sidebar_and_shortcut_and_leaves_nothing_behin
     assert!(!app.screen().matches("text:虚构：这一句不记")?);
     Ok(())
 }
+
+#[test]
+fn five_rings_dialogue_button_jumps_to_main_chat_with_prefilled_starter() -> Result<(), String> {
+    let mut app = start();
+    open_ring(&mut app, "aware")?;
+    app.wait_for("id:life-dialogue-bar-aware")?;
+    app.press("id:life-chat-aware")?;
+    app.wait_for("id:composer-input")?;
+    let draft = app
+        .screen()
+        .input_text("id:composer-input")?
+        .unwrap_or_default();
+    assert!(
+        draft.contains("复盘") && draft.contains("前瞻"),
+        "expected dialogue starter in main chat composer, got: {draft:?}"
+    );
+    Ok(())
+}

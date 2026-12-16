@@ -337,6 +337,38 @@ fn self_pages(store: AppStore, chart: Chart) -> impl IntoElement {
                 .w(px(226.0))
                 .gap_2()
                 .child(section_label("个人档案"))
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .child(action_button(
+                            "chart-chat-practice-btn",
+                            "聊当前功课",
+                            false,
+                            || false,
+                            move || {
+                                store.open_main_chat();
+                                store.set_composer_draft(
+                                    "帮我看看当前的功课（self/practice.md），聊聊这阶段该练什么。"
+                                        .to_owned(),
+                                );
+                            },
+                        ))
+                        .child(action_button(
+                            "chart-chat-voice-btn",
+                            "调说话口吻",
+                            false,
+                            || false,
+                            move || {
+                                store.open_main_chat();
+                                store.set_composer_draft(
+                                    "帮我读一下现在的 VOICE.md，我想微调一下你和我说话的口吻。"
+                                        .to_owned(),
+                                );
+                            },
+                        )),
+                )
                 .child(each(
                     pages,
                     |p: &SelfPageSummaryView| p.path.clone(),
@@ -377,6 +409,8 @@ fn self_pages(store: AppStore, chart: Chart) -> impl IntoElement {
                                             SharedString::from(p.summary.clone().unwrap_or_else(
                                                 || {
                                                     match p.category.as_str() {
+                                                        "voice" => "口吻",
+                                                        "practice" => "功课",
                                                         "review" => "复盘",
                                                         "outlook" => "前瞻",
                                                         "chart" => "命盘",
