@@ -20,6 +20,7 @@ use ut_client::workbench::AttachmentMeta;
 
 use super::controls::pill_badge;
 use super::icons::{Icon, icon};
+use super::tokens;
 
 /// Callbacks wired by the workbench into [`chat_composer`].
 #[derive(Clone, Copy)]
@@ -191,12 +192,12 @@ where
         .style_when(!is_mobile, |s| s.py_1())
         .text_sm()
         .line_height(px(MIN_INPUT_HEIGHT))
-        // Borderless inside the capsule: the capsule is the field.
-        .bg(move || theme().card)
+        // Borderless inside the frosted glass capsule: transparent so the capsule's blur shows cleanly.
+        .bg(rgba(0x0000_0000))
         .text_color(move || theme().foreground)
 }
 
-/// The glass capsule both composers share: optional chips row, the field, the bottom bar.
+/// The frosted glass capsule both composers share: optional chips row, the field, the bottom bar.
 pub fn glass_capsule(
     test_id: &str,
     chips: impl IntoElement,
@@ -204,47 +205,46 @@ pub fn glass_capsule(
     left_bar: impl IntoElement,
     right_bar: impl IntoElement,
 ) -> impl IntoElement {
-    let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
-    view()
-        .test_id(test_id)
-        .w_full()
-        .max_w(px(800.0))
-        .gap_1()
-        .style_when(is_mobile, |s| s.px_2p5().pt_1p5().pb_1p5())
-        .style_when(!is_mobile, |s| s.px_3().pt_2().pb_1p5())
-        .rounded(px(14.0))
-        .border_1()
-        .border_color(move || theme().border)
-        .bg(move || theme().card)
-        .shadow_sm()
-        .child(chips)
-        .child(field)
-        .child(
-            view()
-                .test_id(&format!("{test_id}-bar"))
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_1p5()
-                .min_h(px(28.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_1()
-                        .items_center()
-                        .gap_1()
-                        .min_w(px(0.0))
-                        .child(left_bar),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .flex_shrink_0()
-                        .child(right_bar),
-                ),
-        )
+    let is_mobile = tokens::is_touch();
+    tokens::apply_glass_surface(
+        view()
+            .test_id(test_id)
+            .w_full()
+            .max_w(px(800.0))
+            .gap_1()
+            .style_when(is_mobile, |s| s.px_3().pt_2().pb_1p5())
+            .style_when(!is_mobile, |s| s.px_3p5().pt_2().pb_1p5()),
+        || theme().card,
+        tokens::CORNER_COMPOSER,
+    )
+    .child(chips)
+    .child(field)
+    .child(
+        view()
+            .test_id(&format!("{test_id}-bar"))
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_1p5()
+            .min_h(px(if is_mobile { 32.0 } else { 28.0 }))
+            .child(
+                view()
+                    .flex_row()
+                    .flex_1()
+                    .items_center()
+                    .gap_1()
+                    .min_w(px(0.0))
+                    .child(left_bar),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .child(right_bar),
+            ),
+    )
 }
 
 /// Pasted screenshots and files become attachment chips; text pastes go into the field as is.
@@ -367,12 +367,22 @@ where
         move |event: &PasteEvent| forward_paste(event, cb.on_paste_file),
     );
 
-    let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
+    let is_mobile = tokens::is_touch();
     view()
         .w_full()
         .items_center()
-        .style_when(is_mobile, |s| s.px_3().pt_1().pb_2().gap_1())
+        .style_when(is_mobile, |s| s.px_3().pt_1().gap_1())
         .style_when(!is_mobile, |s| s.px_5().pt_1p5().pb_3().gap_1p5())
+        .when(is_mobile, |v| {
+            // Hug the soft keyboard tightly when open, else leave comfortable breathing room.
+            v.pb(move || {
+                if keyboard_height().0 > 0.0 {
+                    px(6.0)
+                } else {
+                    px(10.0)
+                }
+            })
+        })
         .child(above)
         .child(glass_capsule(
             "composer-capsule",

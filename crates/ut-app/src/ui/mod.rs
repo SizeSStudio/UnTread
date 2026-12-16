@@ -10,6 +10,7 @@ pub mod dock;
 pub mod icons;
 pub mod markdown;
 pub mod probe;
+pub mod tokens;
 pub mod tray;
 pub mod webview;
 

@@ -22,9 +22,9 @@ use crate::store::AppStore;
 use crate::ui::{
     self,
     controls::{
-        action_button, clickable_row, empty_state, filter_pill, icon_button, ime_input_field,
-        pill_badge, quiet_button, segmented_control, settings_group, settings_row, status_dot,
-        text_field, toggle_switch,
+        action_button, bottom_sheet, clickable_row, empty_state, filter_pill, icon_button,
+        ime_input_field, pill_badge, quiet_button, segmented_control, settings_group, settings_row,
+        status_dot, text_field, toggle_switch,
     },
     icons::{Icon, logo},
     probe::{attach_probe_hooks, note_first_layout},
@@ -645,9 +645,10 @@ fn mobile_projects_view(store: AppStore, active_tab: Signal<MobileTab>) -> impl 
                         .test_id("mobile-quick-jump")
                         .p_3()
                         .gap_2()
-                        .rounded(ui::radius)
+                        .rounded(px(ui::tokens::CORNER_GROUP))
+                        .border_curve(BorderCurve::Continuous)
                         .border_1()
-                        .border_color(ui::border_color)
+                        .border_color(ui::tokens::subtle_edge)
                         .bg(ui::card_bg)
                         .child(
                             text("新回复 · 运行中")
@@ -806,9 +807,10 @@ fn mobile_project_card(
 
     view()
         .test_id(&card_tid)
-        .rounded(ui::radius)
+        .rounded(px(ui::tokens::CORNER_GROUP))
+        .border_curve(BorderCurve::Continuous)
         .border_1()
-        .border_color(ui::border_color)
+        .border_color(ui::tokens::subtle_edge)
         .bg(ui::card_bg)
         .overflow_hidden()
         // Tappable project header -> Project Dossier
@@ -1216,9 +1218,10 @@ fn mobile_waiting_view(store: AppStore, active_tab: Signal<MobileTab>) -> impl I
                                     .test_id(&card_tid)
                                     .p_3()
                                     .gap_2()
-                                    .rounded(ui::radius)
+                                    .rounded(px(ui::tokens::CORNER_GROUP))
+                                    .border_curve(BorderCurve::Continuous)
                                     .border_1()
-                                    .border_color(ui::border_color)
+                                    .border_color(ui::tokens::subtle_edge)
                                     .bg(ui::card_bg)
                                     .child(clickable_row(
                                         &open_tid,
@@ -1340,13 +1343,8 @@ fn mobile_quick_note_sheet(
     });
 
     view()
-        .test_id("mobile-quick-note-sheet")
-        .absolute()
-        .inset_0()
-        .z_index(40)
+        .flex_1()
         .bg(ui::surface_bg)
-        .pt(move || safe_area().top)
-        .pb(move || safe_area().bottom)
         .child(
             view()
                 .h(px(48.0))
@@ -2077,30 +2075,32 @@ pub(crate) fn mobile_shell_with_store(store: AppStore) -> impl IntoElement {
             move || !in_thread_route.get(),
             move || mobile_bottom_bar(store, active_tab),
         ))
-        // Full-screen contextual `活页` sheet (Outbox / Approval / Diff / Progress / HTML / Files).
-        .child(when(
+        // Native swipe-to-dismiss `活页` bottom sheet (Outbox / Approval / Diff / Progress / HTML / Files).
+        .child(bottom_sheet(
+            "mobile-inspector-overlay",
+            "活页",
             move || inspector_open.get(),
-            move || {
-                view()
-                    .test_id("mobile-inspector-overlay")
-                    .absolute()
-                    .inset_0()
-                    .z_index(30)
-                    .bg(ui::surface_bg)
-                    .child(inspector_panel_mobile(store))
-            },
+            move || store.close_inspector(),
+            inspector_panel_mobile(store),
         ))
-        .child(when(
+        // Native swipe-to-dismiss `3 秒随手记` / system share-ingress bottom sheet.
+        .child(bottom_sheet(
+            "mobile-quick-note-sheet",
+            "3 秒随手记",
             move || quick_note_open.get(),
             move || {
-                mobile_quick_note_sheet(
-                    store,
-                    active_tab,
-                    quick_note_open,
-                    quick_note_draft,
-                    share_ingress_active,
-                )
+                store.mutate(|app| app.dismiss_shared_ingress());
+                quick_note_draft.set(String::new());
+                share_ingress_active.set(false);
+                quick_note_open.set(false);
             },
+            mobile_quick_note_sheet(
+                store,
+                active_tab,
+                quick_note_open,
+                quick_note_draft,
+                share_ingress_active,
+            ),
         ))
         .child(when(
             move || store.read(|app| app.toast.is_some()),

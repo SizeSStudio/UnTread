@@ -1296,6 +1296,8 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
         .test_id("conversation-scroll")
         .element_ref(&scroll_ref)
         .flex_1()
+        // 12 pt fade at the bottom where messages glide smoothly toward the frosted composer.
+        .mask_linear(deg(0.0), ui::tokens::fade_edge_stops())
         .on_scroll(move |e: &ScrollEvent| {
             let gap = e.content_size.height.0 - (e.offset.y.0 + e.size.height.0);
             let near = gap <= NEAR_BOTTOM_PT;
@@ -1340,26 +1342,30 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                 .items_center()
                 .pointer_events(nsh_core::PointerEvents::BoxNone)
                 .child(
-                    view()
-                        .test_id("jump-to-latest-btn")
-                        .role(AccessibilityRole::Button)
-                        .label("回到最新")
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .px_3()
-                        .h(px(32.0))
-                        .rounded(px(16.0))
-                        .border_1()
-                        .border_color(ui::border_color)
-                        .bg(ui::surface_bg)
-                        .shadow_sm()
-                        .on_press(move || {
-                            near_bottom.set(true);
-                            scroll_ref.scroll_to_end(true);
-                        })
-                        .child(icon(Icon::ChevronDown, 13.0, ui::muted_fg))
-                        .child(text("回到最新").text_xs().text_color(ui::muted_fg)),
+                    ui::tokens::apply_glass_surface(
+                        view()
+                            .test_id("jump-to-latest-btn")
+                            .role(AccessibilityRole::Button)
+                            .label("回到最新")
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .px_3p5()
+                            .h(px(34.0)),
+                        ui::surface_bg,
+                        17.0,
+                    )
+                    .on_press(move || {
+                        near_bottom.set(true);
+                        scroll_ref.scroll_to_end(true);
+                    })
+                    .child(icon(Icon::ChevronDown, 13.0, ui::fg))
+                    .child(
+                        text("回到最新")
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ui::fg),
+                    ),
                 )
         },
     );
