@@ -261,4 +261,40 @@ fn native_router_exposes_ontology_entity_graph_and_people() {
         .unwrap();
     assert_eq!(people["data"].as_array().unwrap().len(), 1);
     assert_eq!(people["data"][0]["orgs"], json!(["Harbor Group"]));
+
+    // Owner-private person birth/Bazi/communication profile MUST only appear on KbScope::Owner.
+    let prof_path = super::person_profiles::people_profiles_path(tmp.path());
+    std::fs::create_dir_all(prof_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &prof_path,
+        "version: 1\npeople:\n  ent:person:alice:\n    name: Alice\n    birth_date: '1992-08-15'\n    birth_time: '10:30'\n    comm_style: '先讲结论再给细节'\n",
+    )
+    .unwrap();
+    let scoped_router = KbRouter::new(
+        Some(NativeKbBridge::new(store.path()).with_home(tmp.path())),
+        None,
+    );
+    let work_card = scoped_router
+        .call(KbScope::WorkOnly, "kb_entity", &json!({"query": "Alice"}))
+        .unwrap();
+    assert!(work_card["data"].get("private_profile").is_none());
+    let non_sens_people = scoped_router
+        .call(KbScope::NonSensitive, "kb_people", &json!({"query": "Alice"}))
+        .unwrap();
+    assert!(non_sens_people["data"][0].get("private_profile").is_none());
+
+    let owner_card = scoped_router
+        .call(KbScope::Owner, "kb_entity", &json!({"query": "Alice"}))
+        .unwrap();
+    assert_eq!(
+        owner_card["data"]["private_profile"]["comm_style"],
+        json!("先讲结论再给细节")
+    );
+    assert_eq!(
+        owner_card["data"]["private_profile"]["bazi"]["pillars"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
 }

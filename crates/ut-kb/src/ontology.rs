@@ -2012,8 +2012,11 @@ fn extract_corporate_domain(email: &str) -> Option<String> {
 
 fn load_person_lookup(conn: &Connection) -> Result<HashMap<String, String>, StoreError> {
     let mut map = HashMap::new();
-    let mut stmt =
-        conn.prepare("SELECT id, name, aliases_json FROM entities WHERE kind='person'")?;
+    // Index `ent:person:owner` first so owner aliases always win deterministically.
+    let mut stmt = conn.prepare(
+        "SELECT id, name, aliases_json FROM entities WHERE kind='person'
+         ORDER BY CASE WHEN id='ent:person:owner' THEN 0 ELSE 1 END, id ASC",
+    )?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -2036,18 +2039,49 @@ fn load_person_lookup(conn: &Connection) -> Result<HashMap<String, String>, Stor
     Ok(map)
 }
 
-fn person_lookup_keys(raw: &str) -> Vec<String> {
+pub(crate) fn person_lookup_keys(raw: &str) -> Vec<String> {
     let trimmed = raw.trim();
     let mut keys = Vec::new();
     if trimmed.is_empty() {
         return keys;
     }
-    keys.push(trimmed.to_lowercase());
-    // Also index base name before parentheses: "Alice (Al)" -> "alice", "张三(San)" -> "张三".
+    let mut push_unique = |k: String| {
+        if k.chars().count() >= 2 && !keys.contains(&k) {
+            keys.push(k);
+        }
+    };
+    let lower = trimmed.to_lowercase();
+    push_unique(lower.clone());
+
+    // Compact form without spaces/dots/hyphens (e.g. "Size Shen" -> "sizeshen", "思泽 沈" -> "思泽沈").
+    let compact: String = lower
+        .chars()
+        .filter(|c| c.is_alphanumeric() || (0x4E00..=0x9FFF).contains(&(*c as u32)))
+        .collect();
+    push_unique(compact);
+
+    // Two-token swapped order (handles "Shen Size" <-> "Size Shen" and "思泽 沈" <-> "沈思泽").
+    let tokens: Vec<&str> = lower
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | '.'))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.len() == 2 {
+        push_unique(format!("{} {}", tokens[1], tokens[0]));
+        push_unique(format!("{}{}", tokens[1], tokens[0]));
+    }
+
+    // Also index base name before parentheses and inner alias inside parentheses: "张三(San)" -> "张三", "san".
     if let Some(pos) = trimmed.find(['(', '（']) {
         let base = trimmed[..pos].trim();
         if base.chars().count() >= 2 {
-            keys.push(base.to_lowercase());
+            push_unique(base.to_lowercase());
+        }
+        if let Some(end) = trimmed[pos + 1..].find([')', '）']) {
+            let inner = trimmed[pos + 1..pos + 1 + end].trim();
+            if inner.chars().count() >= 2 && !inner.contains('@') {
+                push_unique(inner.to_lowercase());
+            }
         }
     }
     keys

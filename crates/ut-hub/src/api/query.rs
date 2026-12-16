@@ -1033,24 +1033,84 @@ static LOOPBACK_HEALTH_CLIENT: std::sync::LazyLock<Result<reqwest::Client, Strin
     });
 
 async fn project_view_content_reply(api: &Api, project: &ProjectId, view_id: &str) -> Reply {
+    type ProjectViewMetaRow = (String, String, Option<String>, Option<String>);
     let pid = project.0.clone();
     let vid = view_id.to_owned();
     let loaded = api
         .store()
-        .read(move |c| -> Result<Option<(String, Option<String>)>, StoreError> {
-            c.prepare_cached(
-                "SELECT root_path, config_json FROM projects WHERE id = ?1 AND archived_at IS NULL",
-            )?
-            .query_row([&pid], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()
-            .map_err(StoreError::from)
-        })
+        .read(move |c| -> Result<Option<ProjectViewMetaRow>, StoreError> {
+                c.prepare_cached(
+                    "SELECT root_path, name, summary, config_json FROM projects WHERE id = ?1 AND archived_at IS NULL",
+                )?
+                .query_row([&pid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .optional()
+                .map_err(StoreError::from)
+            },
+        )
         .await;
-    let (root_path, config_json) = match loaded {
+    let (root_path, project_name, project_summary, config_json) = match loaded {
         Ok(Some(v)) => v,
         Ok(None) => return Reply::Error(not_found("project")),
         Err(e) => return Reply::Error(internal(e)),
     };
+
+    // Built-in dynamic KB ontology & source-artifact view for Project Home (`活页`).
+    if vid == crate::kb::ontology_view::KB_ONTOLOGY_VIEW_ID {
+        let Some(kb_db) = api
+            .kb()
+            .and_then(|k| k.native_path().map(Path::to_path_buf))
+            .or_else(|| api.opts().resolved_home_dir().map(|h| h.join("ut-kb.sqlite")))
+            .filter(|p| p.is_file())
+        else {
+            return Reply::Error(api_error(
+                ErrorCode::Unavailable,
+                "原生知识库 ut-kb.sqlite 尚未就绪",
+            ));
+        };
+        let home_dir = api.opts().resolved_home_dir();
+        let aliases: Vec<String> = config_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<ut_protocol::api::project::ProjectFile>(s).ok())
+            .map(|f| f.aliases)
+            .unwrap_or_default();
+        let project_id = project.clone();
+        let pid_str = project.0.clone();
+        let rendered = tokio::task::spawn_blocking(move || {
+            let html = crate::kb::ontology_view::render_project_ontology_html(
+                home_dir.as_deref(),
+                &kb_db,
+                &pid_str,
+                &project_name,
+                project_summary.as_deref(),
+                &aliases,
+            )?;
+            use sha2::{Digest as _, Sha256};
+            let sha256 = hex::encode(Sha256::digest(html.as_bytes()));
+            let mtime_ms = std::fs::metadata(&kb_db)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_millis() as i64);
+            Ok::<_, String>(ProjectViewContentView {
+                project_id,
+                view_id: crate::kb::ontology_view::KB_ONTOLOGY_VIEW_ID.into(),
+                title: crate::kb::ontology_view::KB_ONTOLOGY_VIEW_TITLE.into(),
+                resolved_path: kb_db.to_string_lossy().into_owned(),
+                html,
+                sha256,
+                mtime_ms: Some(mtime_ms),
+            })
+        })
+        .await;
+        return match rendered {
+            Ok(Ok(view)) => Reply::Ok {
+                result: QueryResult::ProjectViewContent(view),
+            },
+            Ok(Err(msg)) => Reply::Error(api_error(ErrorCode::NotFound, msg)),
+            Err(e) => Reply::Error(internal(e)),
+        };
+    }
+
     let Some(file) = config_json
         .as_deref()
         .and_then(|s| serde_json::from_str::<ut_protocol::api::project::ProjectFile>(s).ok())

@@ -281,11 +281,31 @@ impl NativeKbBridge {
                         .get("include_inferred")
                         .and_then(Value::as_bool)
                         .unwrap_or(true);
-                    serde_json::to_value(
+                    let card =
                         ontology::entity_card(pool, native_scope, target, limit, include_inferred)
-                            .map_err(|e| e.to_string())?,
-                    )
-                    .map_err(|e| e.to_string())?
+                            .map_err(|e| e.to_string())?;
+                    let mut val = serde_json::to_value(&card).map_err(|e| e.to_string())?;
+                    // Owner-only private person profile (birth / Bazi / comm_style from self/people.yaml).
+                    if scope == KbScope::Owner
+                        && let Some(ref c) = card
+                        && c.entity.kind == "person"
+                        && let Some(home) = self.home.as_deref()
+                    {
+                        let profiles = super::person_profiles::load_owner_profiles(home);
+                        if let Some(p) = super::person_profiles::match_profile(
+                            &profiles,
+                            &c.entity.id,
+                            &c.entity.name,
+                            &c.entity.aliases,
+                        ) && let Some(obj) = val.as_object_mut()
+                        {
+                            obj.insert(
+                                "private_profile".into(),
+                                serde_json::to_value(p).map_err(|e| e.to_string())?,
+                            );
+                        }
+                    }
+                    val
                 }
                 "kb_graph" => {
                     let start = args
@@ -327,16 +347,39 @@ impl NativeKbBridge {
                     )
                     .map_err(|e| e.to_string())?
                 }
-                "kb_people" => serde_json::to_value(
-                    ontology::people_directory(
+                "kb_people" => {
+                    let list = ontology::people_directory(
                         pool,
                         native_scope,
                         args.get("query").and_then(Value::as_str),
                         args.get("limit").and_then(Value::as_u64).unwrap_or(30) as u32,
                     )
-                    .map_err(|e| e.to_string())?,
-                )
-                .map_err(|e| e.to_string())?,
+                    .map_err(|e| e.to_string())?;
+                    let mut val = serde_json::to_value(&list).map_err(|e| e.to_string())?;
+                    if scope == KbScope::Owner
+                        && let Some(home) = self.home.as_deref()
+                        && let Some(arr) = val.as_array_mut()
+                    {
+                        let profiles = super::person_profiles::load_owner_profiles(home);
+                        if !profiles.is_empty() {
+                            for (item, person) in arr.iter_mut().zip(list.iter()) {
+                                if let Some(p) = super::person_profiles::match_profile(
+                                    &profiles,
+                                    &person.id,
+                                    &person.name,
+                                    &person.aliases,
+                                ) && let Some(obj) = item.as_object_mut()
+                                {
+                                    obj.insert(
+                                        "private_profile".into(),
+                                        serde_json::to_value(p).map_err(|e| e.to_string())?,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    val
+                }
                 _ => return Err(format!("unknown KB tool: {name}")),
             };
             if name == "kb_search"
