@@ -136,55 +136,18 @@ fn running_popover(store: AppStore) -> impl IntoElement {
                 .collect::<Vec<_>>()
         })
     });
-    let counts = computed(move || store.read(active_thread_counts));
-
-    when(
-        move || store.read(|app| app.running_popover_open),
-        move || {
+    scroll()
+        .test_id("running-popover")
+        .w(px(268.0))
+        .max_h(px(280.0))
+        .child(
             view()
-                .test_id("running-popover")
                 .p_2()
                 .gap_1()
-                .rounded(ui::radius)
-                .border_1()
-                .border_color(ui::border_color)
-                .bg(ui::surface_bg)
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .px_1()
-                        .child(
-                            text(move || {
-                                let (unread, _, _) = counts.get();
-                                SharedString::from(if unread > 0 {
-                                    "新回复 / 运行中"
-                                } else {
-                                    "运行中 / 待复核"
-                                })
-                            })
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(ui::muted_fg),
-                        )
-                        .child(
-                            text(move || {
-                                let (unread, running, review) = counts.get();
-                                SharedString::from(if unread > 0 {
-                                    format!("未读 {unread} · 运行中 {running} · 待复核 {review}")
-                                } else {
-                                    format!("运行中 {running} · 待复核 {review}")
-                                })
-                            })
-                            .text_xs()
-                            .text_color(ui::muted_fg),
-                        ),
-                )
                 .child(when(
                     move || threads.with(Vec::is_empty),
                     || {
-                        text("暂无未读、运行中或待复核线程")
+                        text("暂无动态")
                             .px_1()
                             .py_1()
                             .text_xs()
@@ -296,9 +259,8 @@ fn running_popover(store: AppStore) -> impl IntoElement {
                                 .child(text("→").text_xs().text_color(ui::muted_fg)),
                         )
                     },
-                ))
-        },
-    )
+                )),
+        )
 }
 
 fn project_tree_item(store: AppStore, proj: ReadSignal<ProjectView>) -> impl IntoElement {
@@ -667,14 +629,9 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
 
     view()
         .flex_1()
-        // Let the macOS sidebar vibrancy material breathe through when enabled on the root window.
-        .bg(move || {
-            if ui::tokens::has_window_material() {
-                AdaptiveColor::rgb(0x000000, 0x000000).opacity(0.0)
-            } else {
-                ui::sidebar_bg()
-            }
-        })
+        // Keep the sidebar readable against the native window material without letting the
+        // desktop show through the app's top edge.
+        .bg(ui::tokens::sidebar_material_tint)
         .child(
             view()
                 .flex_1()
@@ -988,37 +945,38 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                                 .flex_row()
                                 .items_center()
                                 .gap_1()
-                                .child(quiet_button_with_tooltip(
-                                    "running-popover-btn",
-                                    move || {
-                                        let (unread, running, review) = active_counts.get();
-                                        let total = running + review;
-                                        if unread > 0 {
-                                            SharedString::from(format!("● 未读 {unread}"))
-                                        } else if running == 0 && review > 0 {
-                                            SharedString::from(format!("● 待复核 {review}"))
-                                        } else {
-                                            SharedString::from(format!("● 运行中 {total}"))
+                                .child(ui::controls::anchored_panel(
+                                    move || store.read(|app| app.running_popover_open),
+                                    move |open| {
+                                        if store.read_untracked(|app| app.running_popover_open) != open {
+                                            store.toggle_running_popover();
                                         }
                                     },
-                                    move || {
-                                        let (unread, running, review) = active_counts.get();
-                                        if unread > 0 {
-                                            SharedString::from(format!(
-                                                "未读 {unread} 条 · 运行中 {running} 条 · 待复核 {review} 条"
-                                            ))
-                                        } else {
-                                            SharedString::from(format!(
-                                                "运行中 {running} 条 · 待复核 {review} 条"
-                                            ))
-                                        }
-                                    },
-                                    move || {
-                                        store.read(|app| app.running_popover_open)
-                                            || active_counts.get().0 > 0
-                                    },
-                                    || false,
-                                    move || store.toggle_running_popover(),
+                                    view()
+                                        .test_id("running-popover-btn")
+                                        .role(AccessibilityRole::Button)
+                                        .label("项目动态")
+                                        .focusable(true)
+                                        .h(ui::tokens::control_height())
+                                        .px_2()
+                                        .justify_center()
+                                        .rounded(ui::radius)
+                                        .hover(|s| s.bg(ui::muted_bg))
+                                        .style_when(move || store.read(|app| app.running_popover_open), |s| s.bg(ui::muted_bg))
+                                        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || nsh_base::theme().ring))
+                                        .child(text(move || {
+                                            let (unread, running, review) = active_counts.get();
+                                            SharedString::from(match (unread, running, review) {
+                                                (0, 0, 0) => "动态".to_owned(),
+                                                (0, 0, n) => format!("待复核 {n}"),
+                                                (0, n, 0) => format!("运行中 {n}"),
+                                                (0, r, v) => format!("动态 {}", r + v),
+                                                (n, _, _) => format!("未读 {n}"),
+                                            })
+                                        }).text_xs().font_weight(FontWeight::MEDIUM).text_color(move || {
+                                            if active_counts.get().0 > 0 { ui::status_unread_color() } else { ui::muted_fg() }
+                                        })),
+                                    running_popover(store),
                                 ))
                                 .child(icon_button(
                                     "add-project-btn",
@@ -1030,7 +988,6 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                                 )),
                         ),
                 )
-                .child(running_popover(store))
                 // 5. Filter row (IME-safe keyword filter + `仅看活跃`)
                 .child(
                     view()
@@ -1039,7 +996,7 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                         .gap_1p5()
                         .child(ime_input_field(
                             "sidebar-filter-input",
-                            "筛选项目 / 线程…",
+                            "筛选…",
                             || false,
                             move || store.read(|app| app.sidebar_filter.clone()),
                             move |val| store.set_sidebar_filter(val.to_owned()),
@@ -1257,11 +1214,9 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                 .p_2p5()
                 .border_t_1()
                 .border_color(ui::border_color)
-                .flex_row()
-                .items_center()
-                .gap_1p5()
+                .gap_1()
                 .child(
-                    view().flex_1().min_w(px(0.0)).child(clickable_row(
+                    view().min_w(px(0.0)).child(clickable_row(
                         "nav-seat",
                         move || {
                             store.read(|app| {
@@ -1306,34 +1261,37 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                             ),
                     )),
                 )
-                .child(icon_button(
-                    "nav-terminal",
-                    Icon::Terminal,
-                    "内置终端（⌘J）",
-                    move || store.read(|app| app.terminal_open),
-                    || false,
-                    move || store.toggle_terminal(),
-                ))
-                .child(quiet_button_with_tooltip(
-                    "nav-pairing",
-                    "配对",
-                    "配对、规则与技能",
-                    move || {
-                        store.read(|app| {
-                            app.seat_modal_open && app.seat_modal_tab == SeatModalTab::Pairing
-                        })
-                    },
-                    || false,
-                    move || store.open_seat_modal(SeatModalTab::Pairing),
-                ))
-                .child(quiet_button_with_tooltip(
-                    "nav-settings",
-                    "设置",
-                    "设置（⌘,）",
-                    move || store.read(|app| matches!(app.route, DesktopRoute::Settings(_))),
-                    || false,
-                    move || store.open_settings(SettingsSection::General),
-                )),
+                .child(
+                    view().flex_row().items_center().justify_between().gap_1()
+                        .child(icon_button(
+                            "nav-terminal",
+                            Icon::Terminal,
+                            "内置终端（⌘J）",
+                            move || store.read(|app| app.terminal_open),
+                            || false,
+                            move || store.toggle_terminal(),
+                        ))
+                        .child(quiet_button_with_tooltip(
+                            "nav-pairing",
+                            "配对",
+                            "配对、规则与技能",
+                            move || {
+                                store.read(|app| {
+                                    app.seat_modal_open && app.seat_modal_tab == SeatModalTab::Pairing
+                                })
+                            },
+                            || false,
+                            move || store.open_seat_modal(SeatModalTab::Pairing),
+                        ))
+                        .child(quiet_button_with_tooltip(
+                            "nav-settings",
+                            "设置",
+                            "设置（⌘,）",
+                            move || store.read(|app| matches!(app.route, DesktopRoute::Settings(_))),
+                            || false,
+                            move || store.open_settings(SettingsSection::General),
+                        )),
+                ),
         )
         .into_element()
 }

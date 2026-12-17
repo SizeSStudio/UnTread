@@ -1,18 +1,84 @@
 use super::*;
+use ut_protocol::api::views::EntityKind;
 
 impl DesktopAppState {
     // ---------------------------------------------------------------- Waiting, approvals, outbox, seat
 
-    /// Returns waiting items matching `self.waiting_filter`, ordered by priority (`rank DESC, since ASC`).
-    pub fn filtered_waiting(&self) -> Vec<&WaitingView> {
-        let groups = self.session.store.waiting_groups();
-        match self.waiting_filter {
-            WaitingFilter::All => self.session.store.waiting_sorted(),
-            WaitingFilter::ApprovalsAndOutbox => groups.approvals_and_outbox,
-            WaitingFilter::AsksAndGlances => groups.asks_and_glances,
-            WaitingFilter::ReviewsAndDeliveries => groups.reviews_and_deliveries,
-            WaitingFilter::SeatAndTasks => groups.seat_and_tasks,
+    pub fn waiting_outbox_id(&self, w: &WaitingView) -> Option<OutboxId> {
+        let store = &self.session.store;
+        crate::store::waiting_outbox_id(w, &store.approvals)
+            .filter(|id| w.target.entity == EntityKind::Outbox || store.outbox.contains_key(id))
+    }
+
+    pub fn waiting_label(&self, w: &WaitingView) -> &'static str {
+        let outbox = self
+            .waiting_outbox_id(w)
+            .and_then(|id| self.session.store.outbox.get(&id));
+        match outbox.map(|o| o.status) {
+            Some(OutboxStatus::Unknown) => "可能已发出，请先核实",
+            Some(OutboxStatus::Failed) => "发送失败",
+            _ => format_waiting_kind(w.kind),
         }
+    }
+
+    pub(super) fn unlisted_failures(&self) -> impl Iterator<Item = &OutboxView> {
+        let store = &self.session.store;
+        crate::store::unlisted_failures(&store.waiting, &store.approvals, &store.outbox)
+    }
+
+    pub fn waiting_items(&self, filter: WaitingFilter) -> Vec<WaitingView> {
+        let store = &self.session.store;
+        let rows = match filter {
+            WaitingFilter::All => store.waiting_sorted(),
+            WaitingFilter::ApprovalsAndOutbox => store.waiting_groups().approvals_and_outbox,
+            WaitingFilter::AsksAndGlances => store.waiting_groups().asks_and_glances,
+            WaitingFilter::ReviewsAndDeliveries => store.waiting_groups().reviews_and_deliveries,
+            WaitingFilter::SeatAndTasks => store.waiting_groups().seat_and_tasks,
+        };
+        let mut items: Vec<_> = rows.into_iter().cloned().collect();
+        if matches!(
+            filter,
+            WaitingFilter::All | WaitingFilter::ApprovalsAndOutbox
+        ) {
+            let offset = items.len();
+            items.extend(self.unlisted_failures().map(|o| WaitingView {
+                id: format!("outbox-failed:{}", o.id),
+                kind: WaitingKind::NeedsYou,
+                title: o.target.display.clone(),
+                target: ut_protocol::api::views::EntityRef {
+                    entity: EntityKind::Outbox,
+                    id: o.id.0.clone(),
+                },
+                lane: Some(o.origin_lane.clone()),
+                project_id: o.project_id.clone(),
+                since: o.updated_at,
+                rank: 0,
+                due_at: None,
+                silent_consent: false,
+                suggested_project: None,
+                detail: None,
+                source_path: None,
+                snoozed_until: None,
+                snooze_options: Vec::new(),
+            }));
+            items[offset..].sort_by_key(|w| std::cmp::Reverse(w.since));
+        }
+        items
+    }
+
+    pub fn today_waiting(&self) -> Vec<WaitingView> {
+        let mut rows = self.waiting_items(WaitingFilter::All);
+        rows.sort_by_key(|w| {
+            !self
+                .waiting_outbox_id(w)
+                .and_then(|id| self.session.store.outbox.get(&id))
+                .is_some_and(|o| matches!(o.status, OutboxStatus::Unknown | OutboxStatus::Failed))
+        });
+        rows
+    }
+
+    pub fn filtered_waiting(&self) -> Vec<WaitingView> {
+        self.waiting_items(self.waiting_filter)
     }
 
     /// Sets the active filter bucket in `等你 N` and ensures a valid selection.
@@ -25,19 +91,22 @@ impl DesktopAppState {
     pub fn select_waiting_item(&mut self, id: String) {
         self.save_active_draft();
         self.route = DesktopRoute::Waiting;
+        if self.waiting_filter != WaitingFilter::All
+            && !self.filtered_waiting().iter().any(|w| w.id == id)
+        {
+            self.waiting_filter = WaitingFilter::All;
+        }
         self.selected_waiting_id = Some(id);
         self.conflict_notice = None;
     }
 
     /// Returns the currently selected [`WaitingView`] (falling back to the first filtered item).
-    pub fn selected_waiting(&self) -> Option<&WaitingView> {
-        let filtered = self.filtered_waiting();
-        if let Some(sel) = &self.selected_waiting_id
-            && let Some(found) = filtered.iter().find(|w| &w.id == sel)
-        {
-            return Some(*found);
-        }
-        filtered.into_iter().next()
+    pub fn selected_waiting(&self) -> Option<WaitingView> {
+        let items = self.filtered_waiting();
+        let index = items
+            .iter()
+            .position(|w| Some(&w.id) == self.selected_waiting_id.as_ref());
+        items.into_iter().nth(index.unwrap_or(0))
     }
 
     /// Pending approval/ask cards linked to `lane` (rendered inline inside the thread header).
@@ -507,6 +576,9 @@ impl DesktopAppState {
 
     /// Runs dry-run preflight on an outbox draft (`Command::OutboxPreflight`) at its viewed version.
     pub fn run_outbox_preflight(&mut self, outbox_id: OutboxId) {
+        if self.outbox_has_unsaved_edits(&outbox_id) || self.outbox_is_stale(&outbox_id) {
+            return;
+        }
         let Some(base_version) = self.outbox_rendered_version(&outbox_id) else {
             return;
         };
@@ -967,12 +1039,13 @@ impl DesktopAppState {
     }
 
     pub(crate) fn ensure_waiting_selection(&mut self) {
+        let items = self.filtered_waiting();
         let valid = self
             .selected_waiting_id
             .as_ref()
-            .is_some_and(|sel| self.filtered_waiting().iter().any(|w| &w.id == sel));
+            .is_some_and(|sel| items.iter().any(|w| &w.id == sel));
         if !valid {
-            self.selected_waiting_id = self.filtered_waiting().first().map(|w| w.id.clone());
+            self.selected_waiting_id = items.into_iter().next().map(|w| w.id);
         }
     }
 }

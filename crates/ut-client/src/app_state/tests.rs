@@ -3,6 +3,57 @@
     use tempfile::TempDir;
 
     #[test]
+    fn waiting_queue_includes_missing_receipts_once_and_selects_across_filters() {
+        let mut app = DesktopAppState::new_connected_demo();
+        let unknown = OutboxId::from("ob_harbor_unknown_4");
+        let first = app.today_waiting().remove(0);
+        assert_eq!(app.waiting_outbox_id(&first), Some(unknown.clone()));
+        assert_eq!(app.waiting_count(), 6);
+        assert_eq!(app.filtered_waiting().len(), 6);
+        assert_eq!(app.approval_queue_groups()[0].count, 6);
+        app.set_waiting_filter(WaitingFilter::AsksAndGlances);
+        assert!(!app.filtered_waiting().contains(&first));
+        app.select_waiting_item(first.id.clone());
+        assert_eq!(app.selected_waiting(), Some(first.clone()));
+        // A direct target and a pending approval each already cover their own outbox item.
+        app.session.store.waiting.insert(first.id.clone(), first);
+        let vendor = OutboxId::from("ob_harbor_vendor_2");
+        app.session.store.outbox.get_mut(&vendor).unwrap().status = OutboxStatus::Failed;
+        assert_eq!(app.waiting_count(), 6);
+        assert_eq!(app.today_waiting().len(), 6);
+        app.session.store.waiting.clear();
+        app.set_waiting_filter(WaitingFilter::ApprovalsAndOutbox);
+        assert_eq!(app.filtered_waiting().len(), 2);
+        for id in [unknown, vendor] {
+            app.session.store.outbox.get_mut(&id).unwrap().status = OutboxStatus::Sent;
+        }
+        assert_eq!(app.waiting_count(), 0);
+        assert!(app.selected_waiting().is_none());
+    }
+
+    #[test]
+    fn dossier_draft_restores_mentions_branch_and_worktree_only_in_its_project() {
+        let mut app = DesktopAppState::new_connected_demo();
+        let harbor = ProjectId::from("proj-harbor-roster");
+        app.open_project(harbor.clone(), ProjectMode::Dossier);
+        app.set_dossier_draft("排班".to_owned());
+        app.assist.dossier_mentions.push(composer_assist::ComposerMention::Kb {
+            artifact_id: "schedule".to_owned(),
+            title: "值班表".to_owned(),
+        });
+        app.toggle_dossier_worktree();
+        app.set_dossier_branch(Some("shift".to_owned()));
+        app.open_project(ProjectId::from("proj-ops-handbook"), ProjectMode::Dossier);
+        assert!(app.assist.dossier_mentions.is_empty());
+        assert_eq!(app.take_dossier_thread_options(), (None, false));
+        assert_eq!(app.take_dossier_submission(), None);
+        app.open_project(harbor, ProjectMode::Dossier);
+        assert_eq!(app.assist.dossier_draft, "排班");
+        assert_eq!(app.assist.dossier_mentions.len(), 1);
+        assert_eq!(app.take_dossier_thread_options(), (Some("shift".to_owned()), true));
+    }
+
+    #[test]
     fn switching_threads_preserves_per_lane_composer_drafts() {
         let mut app = DesktopAppState::new_connected_demo();
         app.composer.set_draft("主对话未发草稿");
@@ -3712,6 +3763,10 @@
         app.set_inspector_custom_width(100.0, 1000.0);
         assert_eq!(app.inspector_custom_width, Some(INSPECTOR_MIN_WIDTH));
         app.set_inspector_custom_width(990.0, 1000.0);
+        assert_eq!(app.inspector_custom_width, Some(780.0));
+        // The full-width preset is a request for the current maximum, not a sentinel that may
+        // leak into layout as `f32::MAX`.
+        app.set_inspector_custom_width(f32::MAX, 1000.0);
         assert_eq!(app.inspector_custom_width, Some(780.0));
         assert!(!app.inspector_preset_selected(InspectorWidthPreset::Half));
         // A preset snaps back.

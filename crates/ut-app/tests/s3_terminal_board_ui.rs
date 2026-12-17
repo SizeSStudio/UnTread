@@ -228,14 +228,22 @@ fn terminal_drawer_toggles_runs_real_pty_command_and_closes() -> Result<(), Stri
     )?;
     app.wait_for_within("id:terminal-status >> text:运行中", Duration::from_secs(20))?;
 
-    // `收起` closes the drawer (and drops the session).
+    // A hidden shell keeps its state and the input the user has not submitted.
+    app.type_text("id:terminal-input", "UT_TEST_MARK=KEPT")?;
+    app.submit("id:terminal-input")?;
+    app.type_text("id:terminal-input", "printf 'UT_S3_%s\\n' $UT_TEST_MARK")?;
     app.press("id:terminal-close-btn")?;
     app.wait_for_gone("id:terminal-drawer", Duration::from_secs(5))?;
     assert!(!app.screen().selected("id:nav-terminal")?);
 
-    // `⌘J` toggles it back with a new session, then closes again.
+    // A new shell would have lost both the variable and the draft.
     app.press_key("mod+j")?;
     app.wait_for("id:terminal-drawer")?;
+    app.submit("id:terminal-input")?;
+    app.wait_for_within(
+        "id:terminal-screen >> text:UT_S3_KEPT",
+        Duration::from_secs(20),
+    )?;
     app.press_key("mod+j")?;
     app.wait_for_gone("id:terminal-drawer", Duration::from_secs(5))?;
     Ok(())

@@ -17,6 +17,7 @@ use nsh_core::{
     prelude::*,
 };
 use ut_client::preferences::NotificationMode;
+use ut_protocol::api::types::Domain;
 use ut_protocol::api::views::{WaitingKind, WaitingView};
 
 use crate::store::AppStore;
@@ -62,10 +63,14 @@ fn truncate_body(raw: &str) -> String {
 
 /// Returns `true` when a waiting item touches personal / `self/` context whose text must stay
 /// redacted on OS notification banners and lock screens (`DESIGN §读5.1`).
-fn is_personal_waiting(item: &WaitingView) -> bool {
-    item.lane
-        .as_ref()
-        .is_some_and(|l| l.0 == "personal" || l.0.starts_with("personal:"))
+fn redact_waiting(item: &WaitingView, domain: Option<Domain>) -> bool {
+    domain != Some(Domain::Work)
+        || item.lane.as_ref().is_some_and(|l| {
+            l.0 == "personal"
+                || l.0.starts_with("personal:")
+                || l.0 == "console:main"
+                || l.0.starts_with("console:personal:")
+        })
         || item
             .source_path
             .as_deref()
@@ -80,12 +85,13 @@ fn is_personal_waiting(item: &WaitingView) -> bool {
 pub(crate) fn format_waiting_notification(
     item: &WaitingView,
     mode: NotificationMode,
+    domain: Option<Domain>,
 ) -> Option<Notification> {
     if mode == NotificationMode::Off {
         return None;
     }
-    let (title, body) = if is_personal_waiting(item) {
-        ("UnTread", "有一条私人的，点开查看".to_owned())
+    let (title, body) = if redact_waiting(item, domain) {
+        ("UnTread", "有新的待办，请打开查看".to_owned())
     } else {
         let title = waiting_notification_title(item.kind);
         let body = truncate_body(if item.title.trim().is_empty() {
@@ -176,7 +182,11 @@ pub(crate) fn install_desktop_notifications(store: AppStore) {
         let pending: Vec<(String, Notification)> = fresh
             .iter()
             .filter_map(|item| {
-                format_waiting_notification(item, mode).map(|n| (item.id.clone(), n))
+                let domain = store.read(|app| {
+                    let lane = item.lane.as_ref()?;
+                    app.session.store.threads.get(lane).map(|t| t.domain)
+                });
+                format_waiting_notification(item, mode, domain).map(|n| (item.id.clone(), n))
             })
             .collect();
         if pending.is_empty() {
@@ -260,21 +270,29 @@ mod tests {
     #[test]
     fn notification_respects_mode_and_truncates_long_titles() {
         let item = sample_waiting(WaitingKind::OutboxConfirm, "请确认发送给合作方的进度回复");
-        assert!(format_waiting_notification(&item, NotificationMode::Off).is_none());
+        assert!(
+            format_waiting_notification(&item, NotificationMode::Off, Some(Domain::Work)).is_none()
+        );
 
-        let banner = format_waiting_notification(&item, NotificationMode::Banner)
-            .expect("banner mode builds notification");
+        let banner =
+            format_waiting_notification(&item, NotificationMode::Banner, Some(Domain::Work))
+                .expect("banner mode builds notification");
         assert_eq!(banner.id, "ut-waiting:w_sample_1");
         assert_eq!(banner.title, "需要你确认");
         assert!(banner.silent);
 
-        let loud = format_waiting_notification(&item, NotificationMode::BannerAndSound)
-            .expect("banner+sound mode builds notification");
+        let loud = format_waiting_notification(
+            &item,
+            NotificationMode::BannerAndSound,
+            Some(Domain::Work),
+        )
+        .expect("banner+sound mode builds notification");
         assert!(!loud.silent);
 
         let long_item = sample_waiting(WaitingKind::Ask, &"字".repeat(150));
-        let truncated = format_waiting_notification(&long_item, NotificationMode::Banner)
-            .expect("long title truncates cleanly");
+        let truncated =
+            format_waiting_notification(&long_item, NotificationMode::Banner, Some(Domain::Work))
+                .expect("long title truncates cleanly");
         assert_eq!(truncated.body.chars().count(), MAX_BODY_CHARS + 1);
         assert!(truncated.body.ends_with('…'));
     }
@@ -282,10 +300,7 @@ mod tests {
     #[test]
     fn notification_id_round_trips() {
         let nid = waiting_notification_id("approval:ap_42");
-        assert_eq!(
-            parse_waiting_notification_id(&nid),
-            Some("approval:ap_42")
-        );
+        assert_eq!(parse_waiting_notification_id(&nid), Some("approval:ap_42"));
         assert_eq!(parse_waiting_notification_id("other:id"), None);
     }
 
@@ -293,17 +308,33 @@ mod tests {
     fn personal_waiting_items_are_redacted_for_os_banners() {
         let mut personal = sample_waiting(WaitingKind::Ask, "私人记录原文不应上锁屏");
         personal.lane = Some(ut_protocol::api::types::LaneId("personal".to_owned()));
-        let notif = format_waiting_notification(&personal, NotificationMode::Banner)
-            .expect("personal waiting still notifies gently");
+        let notif =
+            format_waiting_notification(&personal, NotificationMode::Banner, Some(Domain::Work))
+                .expect("personal waiting still notifies gently");
         assert_eq!(notif.title, "UnTread");
-        assert_eq!(notif.body, "有一条私人的，点开查看");
+        assert_eq!(notif.body, "有新的待办，请打开查看");
         assert!(!notif.body.contains("私人记录原文"));
+
+        for (lane, domain) in [
+            ("console:main", Some(Domain::Work)),
+            ("private-thread", Some(Domain::Personal)),
+            ("not-loaded", None),
+        ] {
+            personal.lane = Some(ut_protocol::api::types::LaneId::from(lane));
+            let banner =
+                format_waiting_notification(&personal, NotificationMode::Banner, domain).unwrap();
+            assert_eq!(banner.body, "有新的待办，请打开查看");
+        }
 
         let mut self_path = sample_waiting(WaitingKind::Glance, "命盘细节不应上锁屏");
         self_path.source_path = Some("self/notes.md".to_owned());
-        let self_notif = format_waiting_notification(&self_path, NotificationMode::BannerAndSound)
-            .expect("self path waiting redacted");
+        let self_notif = format_waiting_notification(
+            &self_path,
+            NotificationMode::BannerAndSound,
+            Some(Domain::Work),
+        )
+        .expect("self path waiting redacted");
         assert_eq!(self_notif.title, "UnTread");
-        assert_eq!(self_notif.body, "有一条私人的，点开查看");
+        assert_eq!(self_notif.body, "有新的待办，请打开查看");
     }
 }

@@ -117,12 +117,12 @@ fn main_chat_renders_and_submits_message_via_fake_hub() -> Result<(), String> {
     let mut app = start_desktop();
 
     // Direction A v8 lands on `今日` (pure decision board, no bottom chat composer).
-    app.wait_for("text:/5 件事等你定夺/")?;
+    app.wait_for("id:nav-today-badge >> text:6")?;
     assert!(!app.screen().matches("id:composer-input")?);
 
     // Switch to independent `主对话` route (clean stream without unrelated project source-stack clutter).
     app.press("id:nav-main-chat")?;
-    app.wait_for("text:/当前共 5 项等你/")?;
+    app.wait_for("text:/当前共 6 项等你/")?;
     assert!(!app.screen().matches("id:source-stack")?);
     assert!(!app.screen().enabled("id:composer-send")?);
 
@@ -341,9 +341,9 @@ fn desktop_tray_shows_live_waiting_count_from_fake_hub() -> Result<(), String> {
         }
     });
     let tray = tray_cmd.expect("expected DesktopCommand::SetTray on macOS");
-    assert!(tray.tooltip.contains("等你 5"), "tooltip: {}", tray.tooltip);
+    assert!(tray.tooltip.contains("等你 6"), "tooltip: {}", tray.tooltip);
     assert!(
-        tray.title.iter().any(|run| run.text.contains("等你 5")),
+        tray.title.iter().any(|run| run.text.contains("等你 6")),
         "tray title runs: {:?}",
         tray.title
     );
@@ -537,10 +537,14 @@ fn outbox_edit_preflight_and_approve_locks_hash_and_updates_waiting_count() -> R
     app.wait_for(&format!("text:/{orig_hash_prefix}/"))?;
     app.wait_for("v1")?;
 
-    // Unsaved edit MUST disable one-click send (3A guard) and reveal `保存手改`.
+    app.press("id:inspector-outbox-preflight-btn")?;
+    app.wait_for("发送前检查已通过")?;
+    // A saved preflight must disappear as soon as the editor diverges.
     app.type_text("id:inspector-outbox-editor", "（改稿确认）")?;
     app.wait_for("id:inspector-outbox-save-btn")?;
 
+    assert!(!app.screen().matches("发送前检查已通过")?);
+    assert!(!app.screen().enabled("id:inspector-outbox-preflight-btn")?);
     // Save edit -> bumps draft_version to v2 and locks the new content_hash prefix.
     app.press("id:inspector-outbox-save-btn")?;
     app.wait_for("v2")?;
@@ -548,11 +552,11 @@ fn outbox_edit_preflight_and_approve_locks_hash_and_updates_waiting_count() -> R
     assert!(app.screen().enabled("id:outbox-one-click-send")?);
 
     app.press("id:inspector-outbox-preflight-btn")?;
-    app.wait_for("text:/target_resolved/")?;
+    app.wait_for("发送前检查已通过")?;
 
     app.press("id:outbox-one-click-send")?;
     app.press("id:nav-today")?;
-    app.wait_for("text:/4 件事等你定夺/")?;
+    app.wait_for("id:nav-today-badge >> text:5")?;
     Ok(())
 }
 
@@ -560,22 +564,25 @@ fn outbox_edit_preflight_and_approve_locks_hash_and_updates_waiting_count() -> R
 fn outbox_awaiting_auth_and_unknown_follow_outbox_retryable_policy() -> Result<(), String> {
     let mut app = start_desktop();
 
-    app.press("id:project-proj-harbor-roster")?;
+    app.wait_for("id:today-band-decisions >> text:6")?;
 
     // `Unknown` card explicitly warns "可能已发出" and permits manual retry per `policy::outbox_retryable`.
-    app.press("id:dossier-outbox-ob_harbor_unknown_4")?;
+    app.press("id:today-action-outbox-failed-ob_harbor_unknown_4")?;
+    app.wait_for("id:nav-today-badge >> text:6")?;
     app.wait_for("text:/可能已发出/")?;
     assert!(app.screen().enabled("id:inspector-outbox-retry-btn")?);
     app.press("id:inspector-outbox-retry-btn")?;
     app.wait_for("text:/已批待发/")?;
 
     // `AwaitingAuth` allows retry and clears waiting item once queued for resend.
+    app.wait_for("id:nav-today-badge >> text:5")?;
+    app.press("id:project-proj-harbor-roster")?;
     app.press("id:dossier-outbox-ob_harbor_auth_3")?;
     app.wait_for("id:inspector-outbox-retry-btn")?;
     assert!(app.screen().enabled("id:inspector-outbox-retry-btn")?);
     app.press("id:inspector-outbox-retry-btn")?;
     app.press("id:nav-today")?;
-    app.wait_for("text:/4 件事等你定夺/")?;
+    app.wait_for("id:nav-today-badge >> text:4")?;
     Ok(())
 }
 
@@ -587,7 +594,7 @@ fn waiting_list_handles_ask_reply_review_ack_and_optimistic_lock_conflict() -> R
     assert!(normal.screen().enabled("id:appr-sim-conflict-btn").is_err());
     normal.type_text("id:appr-reject-reason-input", "时间改到下周")?;
     normal.press("id:appr-reject-btn")?;
-    normal.wait_for("等你 4")?;
+    normal.wait_for("等你 5")?;
 
     let mut app = start_desktop_with_demo_controls();
 
@@ -604,20 +611,20 @@ fn waiting_list_handles_ask_reply_review_ack_and_optimistic_lock_conflict() -> R
     app.press("id:conflict-ack-btn")?;
     assert!(app.screen().enabled("id:appr-approve-btn")?);
     app.press("id:appr-approve-btn")?;
-    app.wait_for("等你 4")?;
+    app.wait_for("等你 5")?;
 
     // Filter to Ask card and submit reply.
     app.press("id:waiting-filter-asks")?;
     app.wait_for("text:/夜班跨日津贴按起算日还是结束日归属/")?;
     app.type_text("id:appr-reply-input", "按起算日归属")?;
     app.press("id:appr-reply-btn")?;
-    app.wait_for("等你 3")?;
+    app.wait_for("等你 4")?;
 
     // Filter to Review verdict card and acknowledge.
     app.press("id:waiting-filter-reviews")?;
     app.wait_for("text:/src\\/vendor.rs:48/")?;
     app.press("id:appr-ack-btn")?;
-    app.wait_for("等你 2")?;
+    app.wait_for("等你 3")?;
     Ok(())
 }
 
@@ -785,10 +792,10 @@ fn today_route_opens_outbox_in_right_inspector_and_supports_ai_revise_and_one_cl
 -> Result<(), String> {
     let mut app = start_desktop();
 
-    // 1. Starts on `今日` without a bottom chat composer and shows all 5 pending items
+    // 1. Starts on `今日` without a bottom chat composer and shows all 6 pending items
     //    with synced running / pending-review counts matching the sidebar quick-jump button.
-    app.wait_for("text:/5 件事等你定夺 · 2 个项目 · 0 条运行中 · 1 条待复核/")?;
-    app.wait_for("● 待复核 1")?;
+    app.wait_for("text:2 个项目 · 1 条待复核")?;
+    app.wait_for("待复核 1")?;
     assert!(!app.screen().matches("id:composer-input")?);
 
     // Switch cross-project board tabs (`需关注` -> `全部项目` -> `按分组`).
@@ -798,14 +805,14 @@ fn today_route_opens_outbox_in_right_inspector_and_supports_ai_revise_and_one_cl
     app.wait_for("id:today-project-proj-harbor-roster")?;
     app.press("id:board-tab-attention")?;
 
-    // 2. Click `核对并发出 →` on the owner-identity vendor email -> opens right `活页` without leaving `今日`.
+    // 2. Click `核对` on the owner-identity vendor email -> opens right `活页` without leaving `今日`.
     app.press("id:today-action-approval-ap_send_vendor")?;
     app.wait_for("id:right-inspector")?;
     app.wait_for("发件箱核对")?;
     app.wait_for("以我名义发出")?;
     app.wait_for("v1")?;
     // Still on `今日`!
-    app.wait_for("text:/5 件事等你定夺/")?;
+    app.wait_for("id:nav-today-badge >> text:6")?;
 
     // Toggle inspector width presets (`⅔` then back to `½`).
     app.press("id:inspector-width-wide")?;
@@ -830,14 +837,14 @@ fn today_route_opens_outbox_in_right_inspector_and_supports_ai_revise_and_one_cl
 
     // 5. One-click send performs dry-run preflight + hash-lock verification + approve/send cleanly.
     app.press("id:outbox-one-click-send")?;
-    app.wait_for("text:/4 件事等你定夺/")?;
+    app.wait_for("id:nav-today-badge >> text:5")?;
 
     // 6. Clicking an Ask item opens Approval inspector right on `今日`, allowing direct reply.
     app.press("id:today-action-approval-ap_ask_shift")?;
     app.wait_for("text:/夜班跨日津贴按起算日还是结束日归属/")?;
     app.type_text("id:appr-reply-input", "按起算日归属")?;
     app.press("id:appr-reply-btn")?;
-    app.wait_for("text:/3 件事等你定夺/")?;
+    app.wait_for("id:nav-today-badge >> text:4")?;
 
     // Close inspector cleanly.
     app.press("id:inspector-close-btn")?;
@@ -906,35 +913,35 @@ fn sidebar_group_collapse_filter_active_only_and_running_popover_work() -> Resul
     app.wait_for("id:project-proj-ops-handbook")?;
 
     // 6. Running/review quick-jump popover distinguishes running vs review counts and jumps cleanly.
-    app.wait_for("● 待复核 1")?;
+    app.wait_for("待复核 1")?;
     app.press("id:running-popover-btn")?;
     app.wait_for("id:running-popover")?;
-    app.wait_for("运行中 0 · 待复核 1")?;
+    app.wait_for("id:running-popover >> text:/待复核/")?;
     app.wait_for("id:running-jump-th_harbor_api")?;
     app.press("id:running-jump-th_harbor_api")?;
     app.wait_for("text:/供应商字段 v2 兼容适配草稿/")?;
     assert!(!app.screen().matches("id:running-popover")?);
 
     // 7. Starting a run on the review thread itself transitions to `review == 0, running == 1`
-    //    (`● 运行中 1` in sidebar and `1 条线程运行中` on `今日`); starting another thread while
-    //    `th_harbor_api` is back in review shows `● 运行中 2` and `1 条运行中 · 1 条待复核`.
+    //    (`运行中 1` in sidebar and `1 条线程运行中` on `今日`); starting another thread while
+    //    `th_harbor_api` is back in review shows `动态 2` and `1 条运行中 · 1 条待复核`.
     app.press("id:interrupt-sim-btn")?;
     app.press("id:resume-run-btn")?;
-    app.wait_for("● 运行中 1")?;
+    app.wait_for("运行中 1")?;
     app.press("id:nav-today")?;
-    app.wait_for("text:/5 件事等你定夺 · 2 个项目 · 1 条线程运行中/")?;
+    app.wait_for("text:2 个项目 · 1 条运行中")?;
     // The board names it next to the group.
     app.wait_for("id:today-running-proj-harbor-roster >> text:运行中 1")?;
 
     app.press("id:sidebar-thread-th_harbor_api")?;
     app.press("id:stop-run-btn")?;
-    app.wait_for("● 待复核 1")?;
+    app.wait_for("待复核 1")?;
     app.press("id:sidebar-thread-th_harbor_sched")?;
     app.press("id:interrupt-sim-btn")?;
     app.press("id:resume-run-btn")?;
-    app.wait_for("● 运行中 2")?;
+    app.wait_for("动态 2")?;
     app.press("id:nav-today")?;
-    app.wait_for("text:/5 件事等你定夺 · 2 个项目 · 1 条运行中 · 1 条待复核/")?;
+    app.wait_for("text:2 个项目 · 1 条运行中 · 1 条待复核")?;
     Ok(())
 }
 
@@ -1016,7 +1023,7 @@ fn command_palette_and_theme_toggle_work() -> Result<(), String> {
     app.wait_for("id:cmdk-item-route-main_chat")?;
     app.press("id:cmdk-item-route-main_chat")?;
     assert!(!app.screen().matches("id:cmdk-overlay")?);
-    app.wait_for("text:/当前共 5 项等你/")?;
+    app.wait_for("text:/当前共 6 项等你/")?;
 
     // 3. Re-open palette, search for `巡检文档库`, submit with Enter -> jumps to its dossier.
     app.press("id:open-cmdk-btn")?;
@@ -1057,7 +1064,7 @@ fn today_folio_renders_briefing_project_board_and_unassigned_events() -> Result<
     app.wait_for("text:/今日宜先回信/")?;
     app.press("id:briefing-refresh-btn")?;
     app.wait_for("早报已刷新")?;
-    app.wait_for("text:/件事等你定夺，\\d+ 个卡点未消解/")?;
+    app.wait_for("text:/6 件事等你定夺，\\d+ 个卡点未消解/")?;
 
     // `项目` board: four tabs with live counts and a 7-day activity strip per row.
     app.wait_for("text:/^需关注 \\d+$/")?;
@@ -1234,7 +1241,7 @@ fn command_palette_rows_have_height_keyboard_nav_and_backdrop_dismiss() -> Resul
     assert!(app.screen().selected("id:cmdk-item-route-main_chat")?);
     app.submit("id:cmdk-input")?;
     assert!(!app.screen().matches("id:cmdk-overlay")?);
-    app.wait_for("text:/当前共 5 项等你/")?;
+    app.wait_for("text:/当前共 6 项等你/")?;
 
     // A press on the card stays in the palette; a press on the scrim outside closes it.
     app.press("id:open-cmdk-btn")?;
@@ -1493,6 +1500,36 @@ fn today_starts_at_the_top_with_board_head_blockers_and_day_hints() -> Result<()
 }
 
 #[test]
+fn dossier_project_switch_keeps_drafts_and_discards_the_other_definition_editor()
+-> Result<(), String> {
+    let mut app = start_desktop();
+    app.press("id:project-proj-harbor-roster")?;
+    app.press("id:dossier-intent-note")?;
+    app.type_text("id:dossier-composer-input", "排班备注")?;
+    app.press("id:dossier-def-edit-btn")?;
+    app.type_text("id:dossier-def-editor", "排班定义")?;
+    app.press("id:project-proj-ops-handbook")?;
+    assert!(!app.screen().matches("id:dossier-def-editor")?);
+    assert_eq!(
+        app.screen().input_text("id:dossier-composer-input")?,
+        Some("")
+    );
+    app.wait_for("text:问进展，或派活开一条新线程…")?;
+    app.type_text("id:dossier-composer-input", "巡检任务")?;
+    app.press("id:project-proj-harbor-roster")?;
+    assert_eq!(
+        app.screen().input_text("id:dossier-composer-input")?,
+        Some("排班备注")
+    );
+    app.press("id:project-proj-ops-handbook")?;
+    assert_eq!(
+        app.screen().input_text("id:dossier-composer-input")?,
+        Some("巡检任务")
+    );
+    Ok(())
+}
+
+#[test]
 fn dossier_quick_sync_multiline_composer_and_definition_focus() -> Result<(), String> {
     let mut app = start_desktop();
 
@@ -1683,6 +1720,13 @@ fn sidebar_and_inspector_dividers_resize_panes_and_presets_snap() -> Result<(), 
     assert!(!app.screen().selected("id:inspector-width-wide")?);
     drag_x(&mut app, "label:拖动调整活页宽度", 2000.0)?;
     assert!(near(width_of(&app, "id:right-inspector")?, 320.0));
+    drag_x(&mut app, "label:拖动调整侧边栏宽度", -190.0)?;
+    drag_x(&mut app, "label:拖动调整活页宽度", -2000.0)?;
+    drag_x(&mut app, "label:拖动调整侧边栏宽度", 190.0)?;
+    assert!(near(
+        width_of(&app, "id:right-inspector")?,
+        width_of(&app, "id:main-stage")? * 0.78
+    ));
     app.press("id:inspector-width-wide")?;
     assert!(app.screen().selected("id:inspector-width-wide")?);
     let stage = width_of(&app, "id:main-stage")?;
@@ -2316,7 +2360,13 @@ fn pending_outbox_can_be_deleted_from_today_dossier_and_inspector() -> Result<()
     let mut app = start_desktop();
 
     // 1. Delete a pending send directly from the `今日` queue without opening the inspector.
+    assert!(
+        !app.screen()
+            .matches("id:today-discard-outbox-approval-ap_send_vendor")?
+    );
+    app.press("id:today-more-approval-ap_send_vendor")?;
     app.wait_for("id:today-discard-outbox-approval-ap_send_vendor")?;
+    app.wait_for("id:nav-today-badge >> text:6")?;
     app.press("id:today-discard-outbox-approval-ap_send_vendor")?;
     app.wait_for("已删除待发消息")?;
     assert!(
@@ -2326,6 +2376,7 @@ fn pending_outbox_can_be_deleted_from_today_dossier_and_inspector() -> Result<()
 
     // 2. Open the project dossier and delete an awaiting_auth outbox row directly.
     app.press("id:project-proj-harbor-roster")?;
+    app.press("id:dossier-more-ob_harbor_auth_3")?;
     app.wait_for("id:dossier-discard-outbox-ob_harbor_auth_3")?;
     app.press("id:dossier-discard-outbox-ob_harbor_auth_3")?;
     app.wait_for("已删除待发消息")?;
@@ -2378,11 +2429,11 @@ fn android_os_launches_mobile_shell_and_opens_outbox_in_fullscreen_sheet() -> Re
 
     // Tap a pending outbox action on `今日` -> opens full-screen mobile `活页` sheet.
     app.wait_for("text:/排班助手项目群/")?;
-    app.press("核对并发出 → >> nth=0")?;
+    app.press("id:today-action-approval-ap_send_vendor")?;
     app.wait_for("id:mobile-inspector-overlay")?;
     app.wait_for("id:mobile-inspector-back-btn")?;
     app.press("id:mobile-inspector-back-btn")?;
-    assert!(!app.screen().matches("id:mobile-inspector-overlay")?);
+    app.wait_for_gone("id:mobile-inspector-overlay", std::time::Duration::from_secs(2))?;
 
     // Switch to `连接` tab and confirm Android pairing/seat UI is accessible.
     app.press("id:mobile-tab-connect")?;
@@ -2421,6 +2472,7 @@ fn create_project_modal_creates_project_in_selected_group_without_preexisting_di
     // 2. Group header `+` button pre-fills that exact group in the modal.
     app.press("id:group-add-project-自研条线")?;
     app.wait_for("id:create-project-modal")?;
+    app.wait_for("id:create-project-group-select >> text:自研条线")?;
     app.type_text("id:create-project-name-input", "六爻工具线")?;
     app.press("id:create-project-submit-btn")?;
     assert!(!app.screen().matches("id:create-project-modal")?);

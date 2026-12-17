@@ -9,7 +9,7 @@ use ut_client::app_state::{
     TodayProjectTab, UNGROUPED_PROJECT_LABEL, civil_from_days, event_distinct_summary,
     event_headline, event_kind_label, format_channel, format_clock, format_component_state,
     format_day_label, format_deadline_countdown, format_kb_freshness, format_outbox_status,
-    format_thread_status, format_waiting_kind, local_day,
+    format_thread_status, local_day,
 };
 use ut_protocol::api::types::{ApprovalId, OutboxId, ProjectId};
 use ut_protocol::api::views::{
@@ -23,7 +23,7 @@ use crate::ui::{
     self,
     controls::{
         ButtonTone, MenuOption, accent_row, action_button, activity_strip, clickable_row,
-        danger_button, eyebrow_text, filter_pill, icon_label_button, menu_select, quiet_button,
+        danger_button, disclosure, more_actions, eyebrow_text, filter_pill, icon_label_button, menu_select, quiet_button,
         quiet_button_with_tooltip, section_heading, status_dot,
     },
     icons::Icon,
@@ -91,20 +91,6 @@ fn current_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn resolve_waiting_outbox(app: &DesktopAppState, w: &WaitingView) -> Option<OutboxId> {
-    match w.target.entity {
-        EntityKind::Outbox => Some(OutboxId(w.target.id.clone())),
-        EntityKind::Approval => app
-            .session
-            .store
-            .approvals
-            .get(&ApprovalId(w.target.id.clone()))
-            .and_then(|a| a.outbox_id.clone())
-            .filter(|ob_id| app.session.store.outbox.contains_key(ob_id)),
-        _ => None,
-    }
-}
-
 pub(crate) fn open_waiting_in_inspector(store: AppStore, w: &WaitingView) {
     if w.kind == WaitingKind::MailDeadline {
         if let Some(lane) = &w.lane {
@@ -116,7 +102,7 @@ pub(crate) fn open_waiting_in_inspector(store: AppStore, w: &WaitingView) {
             return;
         }
     }
-    let resolved_outbox = store.read_untracked(|app| resolve_waiting_outbox(app, w));
+    let resolved_outbox = store.read_untracked(|app| app.waiting_outbox_id(w));
     if let Some(ob_id) = resolved_outbox {
         store.open_outbox_inspector(ob_id);
         return;
@@ -133,26 +119,6 @@ pub(crate) fn open_waiting_in_inspector(store: AppStore, w: &WaitingView) {
             }
         }
     }
-}
-
-/// Failed / unknown outbox cards not already represented by a waiting item: surfaced first.
-fn failed_outbox(app: &DesktopAppState) -> Vec<OutboxView> {
-    let waiting = app.session.store.waiting_sorted();
-    let mut list: Vec<OutboxView> = app
-        .session
-        .store
-        .outbox
-        .values()
-        .filter(|o| matches!(o.status, OutboxStatus::Failed | OutboxStatus::Unknown))
-        .filter(|o| {
-            !waiting
-                .iter()
-                .any(|w| resolve_waiting_outbox(app, w).as_ref() == Some(&o.id))
-        })
-        .cloned()
-        .collect();
-    list.sort_by_key(|o| std::cmp::Reverse(o.updated_at));
-    list
 }
 
 fn band(test_id: &str, head: impl IntoElement, body: impl IntoElement) -> impl IntoElement {
@@ -196,205 +162,122 @@ fn band_head(
 // ---------------------------------------------------------------- Hero header
 
 fn hero(store: AppStore) -> impl IntoElement {
+    let alerts = computed(move || {
+        store.read(|app| {
+            let mut labels = Vec::new();
+            if let Some(status) = &app.session.store.hub_status {
+                for c in &status.components {
+                    if matches!(c.state, ComponentState::Degraded | ComponentState::Down) {
+                        let name = match c.name.as_str() {
+                            "feishu-user" => "飞书账号",
+                            "feishu-bot" => "飞书机器人",
+                            other => other,
+                        };
+                        let detail = c
+                            .detail
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| format_component_state(c.state));
+                        labels.push(format!("{name} · {detail}"));
+                    }
+                }
+            }
+            labels.join("\n")
+        })
+    });
     view()
         .gap_2()
-        .child(eyebrow_text(move || {
-            store.read(|app| SharedString::from(briefing_date_label(app)))
-        }))
         .child(
-            text("今日")
-                .test_id("route-title")
-                .text_3xl()
-                .font_weight(FontWeight::BOLD)
-                .text_color(ui::fg),
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_3()
+                .child(
+                    text("今日")
+                        .test_id("route-title")
+                        .text_2xl()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(ui::fg),
+                )
+                .child(
+                    text(move || store.read(|app| SharedString::from(briefing_date_label(app))))
+                        .text_sm()
+                        .text_color(ui::muted_fg),
+                ),
         )
         .child(
             text(move || {
                 store.read(|app| {
-                    let waiting = app.waiting_count();
-                    let projects = app.session.store.projects.len();
                     let active = app.running_and_review_threads();
                     let running = active
                         .iter()
                         .filter(|t| t.current_run.is_some() || t.status == ThreadStatus::Running)
                         .count();
-                    let review = active.len().saturating_sub(running);
-                    SharedString::from(if review > 0 {
-                        format!(
-                            "{waiting} 件事等你定夺 · {projects} 个项目 · {running} 条运行中 · {review} 条待复核"
-                        )
-                    } else {
-                        format!(
-                            "{waiting} 件事等你定夺 · {projects} 个项目 · {running} 条线程运行中"
-                        )
-                    })
-                })
-            })
-            .test_id("today-summary")
-            .text_base()
-            .tabular_nums()
-            .text_color(ui::fg),
-        )
-        .child(
-            text(move || {
-                store.read(|app| {
-                    let attention = app.today_tab_count(TodayProjectTab::Attention).unwrap_or(0);
-                    let active = app.today_tab_count(TodayProjectTab::ActiveToday).unwrap_or(0);
-                    let mut parts = vec![format!("{attention} 个需关注，{active} 个今日有动静")];
-                    if let Some(status) = &app.session.store.hub_status {
-                        for c in &status.components {
-                            if matches!(c.state, ComponentState::Degraded | ComponentState::Down) {
-                                parts.push(format!(
-                                    "{} {}{}",
-                                    c.name,
-                                    format_component_state(c.state),
-                                    c.detail
-                                        .as_deref()
-                                        .map(|d| format!("（{d}）"))
-                                        .unwrap_or_default()
-                                ));
-                            }
-                        }
+                    let review = active.len() - running;
+                    let mut parts = vec![format!("{} 个项目", app.session.store.projects.len())];
+                    if running > 0 {
+                        parts.push(format!("{running} 条运行中"));
+                    }
+                    if review > 0 {
+                        parts.push(format!("{review} 条待复核"));
                     }
                     SharedString::from(parts.join(" · "))
                 })
             })
-            .test_id("today-lede-soft")
+            .test_id("today-summary")
             .text_sm()
             .tabular_nums()
             .text_color(ui::muted_fg),
         )
+        .child(when(
+            move || alerts.with(|a| !a.is_empty()),
+            move || {
+                text(move || SharedString::from(alerts.get()))
+                    .test_id("today-lede-soft")
+                    .text_sm()
+                    .text_color(ui::status_pending_color)
+            },
+        ))
 }
 
-// ---------------------------------------------------------------- Band 1 · 待你定夺
-
-fn failed_outbox_row(store: AppStore, ob: ReadSignal<OutboxView>) -> impl IntoElement {
-    let id = ob.get_untracked().id;
-    let clean = sanitize_id(&id.0);
-    let id_open = id.clone();
-    let id_retry = id.clone();
-    let id_can = id.clone();
-    let id_discard = id.clone();
-    let id_can_discard = id.clone();
-    let id_dismiss = id.clone();
-    let id_has_dismiss = id.clone();
-    view()
-        .test_id(&format!("today-failed-{clean}"))
-        .flex_row()
-        .items_stretch()
-        .border_l(px(3.0))
-        .border_l_color(ui::status_danger_color)
-        .border_b_1()
-        .border_color(ui::border_color)
-        .child(
-            view()
-                .flex_1()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .px_4()
-                .py_3()
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .gap_1p5()
-                        .child(
-                            text(move || {
-                                ob.with(|o| {
-                                    let state = if o.status == OutboxStatus::Unknown {
-                                        "送达情况待核实"
-                                    } else {
-                                        "发送失败"
-                                    };
-                                    SharedString::from(format!("{state} · {}", o.target.display))
-                                })
-                            })
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .number_of_lines(1)
-                            .text_color(ui::fg),
-                        )
-                        .child(
-                            text(move || {
-                                ob.with(|o| {
-                                    let reason = o
-                                        .error
-                                        .as_ref()
-                                        .map(|e| e.reason.clone())
-                                        .unwrap_or_default();
-                                    SharedString::from(format!(
-                                        "{} · {} · {reason}",
-                                        format_channel(o.channel),
-                                        format_outbox_status(o.status)
-                                    ))
-                                })
-                            })
-                            .text_xs()
-                            .number_of_lines(1)
-                            .text_color(ui::muted_fg),
-                        ),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .child(quiet_button(
-                            &format!("today-failed-open-{clean}"),
-                            "核对",
-                            || false,
-                            || false,
-                            move || store.open_outbox_inspector(id_open.clone()),
-                        ))
-                        .child(action_button(
-                            &format!("today-retry-{clean}"),
-                            move || {
-                                ob.with(|o| {
-                                    if o.status == OutboxStatus::Unknown {
-                                        "重试（可能重复）"
-                                    } else {
-                                        "重试"
-                                    }
-                                })
-                            },
-                            true,
-                            move || !store.read(|app| app.can_retry_outbox(&id_can)),
-                            move || store.retry_outbox(id_retry.clone()),
-                        ))
-                        .child(danger_button(
-                            &format!("today-discard-failed-{clean}"),
-                            "删除",
-                            move || !store.read(|app| app.can_discard_outbox(&id_can_discard)),
-                            move || store.discard_outbox(id_discard.clone()),
-                        ))
-                        .child(when(
-                            move || {
-                                store.read(|app| {
-                                    app.failed_or_unknown_write_for_outbox(&id_has_dismiss)
-                                        .is_some()
-                                })
-                            },
-                            move || {
-                                let id_dismiss = id_dismiss.clone();
-                                quiet_button(
-                                    &format!("today-dismiss-{}", sanitize_id(&id_dismiss.0)),
-                                    "清除提示",
-                                    || false,
-                                    || false,
-                                    move || {
-                                        if let Some((op, _, _)) = store.read_untracked(|app| {
-                                            app.failed_or_unknown_write_for_outbox(&id_dismiss)
-                                        }) {
-                                            store.dismiss_failed_write(op);
-                                        }
-                                    },
-                                )
-                            },
-                        )),
-                ),
-        )
+fn waiting_detail(app: &DesktopAppState, w: &WaitingView) -> String {
+    let outbox = app
+        .waiting_outbox_id(w)
+        .and_then(|id| app.session.store.outbox.get(&id));
+    let mut parts = vec![app.waiting_label(w).to_owned()];
+    if let Some(due) = w.due_at {
+        parts.push(format_deadline_countdown(
+            due,
+            current_epoch_ms(),
+            w.silent_consent,
+        ));
+    } else if w.silent_consent {
+        parts.push("超期视为无异议".to_owned());
+    }
+    if let Some(project) = w
+        .project_id
+        .as_ref()
+        .and_then(|id| app.session.store.projects.get(id))
+    {
+        parts.push(project.name.clone());
+    }
+    if let Some(detail) = w.detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(detail.to_owned());
+    }
+    if let Some(ob) = outbox {
+        let channel = format_channel(ob.channel);
+        if w.title.contains(&ob.target.display) {
+            parts.push(channel.to_owned());
+        } else {
+            parts.push(format!("{channel} → {}", ob.target.display));
+        }
+        if ob.draft_version > 1 {
+            parts.push(format!("v{}", ob.draft_version));
+        }
+    }
+    parts.join(" · ")
 }
 
 fn waiting_row(store: AppStore, w_sig: ReadSignal<WaitingView>) -> impl IntoElement {
@@ -409,7 +292,7 @@ fn waiting_row(store: AppStore, w_sig: ReadSignal<WaitingView>) -> impl IntoElem
             let Some(insp) = &app.inspector else {
                 return false;
             };
-            if let Some(ob_id) = resolve_waiting_outbox(app, &w) {
+            if let Some(ob_id) = app.waiting_outbox_id(&w) {
                 return matches!(insp, InspectorState::Outbox(id) if id == &ob_id);
             }
             matches!(
@@ -422,203 +305,153 @@ fn waiting_row(store: AppStore, w_sig: ReadSignal<WaitingView>) -> impl IntoElem
     view()
         .test_id(&row_tid)
         .flex_row()
-        .items_stretch()
-        .border_l(px(3.0))
-        .border_l_color(move || w_sig.with(waiting_accent))
+        .items_center()
+        .flex_wrap()
         .border_b_1()
         .border_color(ui::border_color)
-        .bg(move || {
-            if is_selected.get() {
-                ui::accent_bg()
-            } else {
-                ui::surface_bg()
-            }
-        })
+        .child(
+            view().flex_1().min_w(px(0.0)).child(clickable_row(
+                &btn_tid,
+                move || is_selected.get(),
+                move || open_waiting_in_inspector(store, &w_sig.get_untracked()),
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_3()
+                    .child(status_dot(move || w_sig.with(waiting_accent)))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap_1()
+                            .child(
+                                text(move || w_sig.with(|w| SharedString::from(w.title.clone())))
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .number_of_lines(2)
+                                    .text_color(ui::fg),
+                            )
+                            .child(
+                                text(move || {
+                                    w_sig.with(|w| {
+                                        store.read(|app| SharedString::from(waiting_detail(app, w)))
+                                    })
+                                })
+                                .text_xs()
+                                .number_of_lines(2)
+                                .text_color(ui::muted_fg),
+                            ),
+                    )
+                    .child(
+                        text(move || {
+                            w_sig.with(|w| match w.kind {
+                                WaitingKind::MailDeadline if w.lane.is_some() => "看预研",
+                                WaitingKind::Ask => "回复",
+                                WaitingKind::OutboxConfirm => "核对",
+                                WaitingKind::ReviewVerdict => "复核",
+                                _ if w.target.entity == EntityKind::Outbox => "核对",
+                                _ => "查看",
+                            })
+                        })
+                        .text_xs()
+                        .text_color(ui::fg),
+                    ),
+            )),
+        )
         .child(
             view()
-                .flex_1()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
-                .justify_between()
-                .gap_3()
-                .px_4()
-                .py_3()
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .gap_0p5()
-                        .child(
-                            text(move || w_sig.with(|w| SharedString::from(w.title.clone())))
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .number_of_lines(1)
-                                .text_color(ui::fg),
-                        )
-                        .child(
-                            text(move || {
-                                let w = w_sig.get();
-                                store.read(|app| {
-                                    let mut parts = vec![format_waiting_kind(w.kind).to_owned()];
-                                    if let Some(due_at) = w.due_at {
-                                        parts.push(format_deadline_countdown(
-                                            due_at,
-                                            current_epoch_ms(),
-                                            w.silent_consent,
-                                        ));
-                                    } else if w.silent_consent {
-                                        parts.push("超期视为无异议".to_owned());
-                                    }
-                                    if let Some(p) = w
-                                        .project_id
-                                        .as_ref()
-                                        .and_then(|pid| app.session.store.projects.get(pid))
-                                    {
-                                        parts.push(p.name.clone());
-                                    }
-                                    if let Some(detail) =
-                                        w.detail.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                                    {
-                                        parts.push(detail.to_owned());
-                                    }
-                                    if let Some(ob) = resolve_waiting_outbox(app, &w)
-                                        .and_then(|id| app.session.store.outbox.get(&id))
-                                    {
-                                        parts.push(format!(
-                                            "{} → {}",
-                                            format_channel(ob.channel),
-                                            ob.target.display
-                                        ));
-                                    }
-                                    SharedString::from(parts.join(" · "))
-                                })
-                            })
-                            .text_xs()
-                            .number_of_lines(1)
-                            .text_color(ui::muted_fg),
-                        ),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .child(when(
-                            move || {
-                                w_sig.with(|w| {
-                                    w.kind == WaitingKind::MailDeadline
-                                        && w.project_id.is_none()
-                                        && w.suggested_project
-                                            .as_deref()
-                                            .is_some_and(|s| !s.trim().is_empty())
-                                })
-                            },
-                            {
-                                let clean = clean.clone();
+                .gap_1()
+                .child(when(
+                    move || {
+                        w_sig.with(|w| {
+                            w.kind == WaitingKind::MailDeadline
+                                && w.project_id.is_none()
+                                && w.suggested_project
+                                    .as_deref()
+                                    .is_some_and(|s| !s.trim().is_empty())
+                        })
+                    },
+                    {
+                        let clean = clean.clone();
+                        move || {
+                            quiet_button(
+                                &format!("today-mail-promote-{clean}"),
+                                "建项目",
+                                || false,
+                                move || store.read(|app| app.is_unpaired()),
                                 move || {
-                                    quiet_button(
-                                        &format!("today-mail-promote-{clean}"),
-                                        "建项目",
-                                        || false,
-                                        move || store.read(|app| app.is_unpaired()),
-                                        move || {
-                                            let w = w_sig.get_untracked();
-                                            if let (Some(eid), Some(name)) = (
-                                                parse_mail_event_id(&w),
-                                                w.suggested_project.clone(),
-                                            ) {
-                                                store.promote_event_project(eid, name, None);
-                                            }
-                                        },
-                                    )
-                                }
-                            },
-                        ))
-                        .child(when(
-                            move || w_sig.with(|w| parse_mail_event_id(w).is_some()),
-                            {
-                                let clean = clean.clone();
-                                move || {
-                                    quiet_button(
-                                        &format!("today-mail-done-{clean}"),
-                                        "已处理",
-                                        || false,
-                                        move || store.read(|app| app.is_unpaired()),
-                                        move || {
-                                            let w = w_sig.get_untracked();
-                                            if let Some(eid) = parse_mail_event_id(&w) {
-                                                store.resolve_mail_event(eid, "done");
-                                            }
-                                        },
-                                    )
-                                }
-                            },
-                        ))
-                        .child(when(
-                            move || {
-                                let w = w_sig.get();
-                                store.read(|app| {
-                                    resolve_waiting_outbox(app, &w)
-                                        .is_some_and(|ob_id| app.can_discard_outbox(&ob_id))
-                                })
-                            },
-                            {
-                                let clean = clean.clone();
-                                move || {
-                                    danger_button(
-                                        &format!("today-discard-outbox-{clean}"),
-                                        "删除",
-                                        move || {
-                                            let w = w_sig.get();
-                                            store.read(|app| {
-                                                resolve_waiting_outbox(app, &w).is_none_or(
-                                                    |ob_id| !app.can_discard_outbox(&ob_id),
-                                                )
-                                            })
-                                        },
-                                        move || {
-                                            let w = w_sig.get_untracked();
-                                            if let Some(ob_id) = store.read_untracked(|app| {
-                                                resolve_waiting_outbox(app, &w)
-                                            }) {
-                                                store.discard_outbox(ob_id);
-                                            }
-                                        },
-                                    )
-                                }
-                            },
-                        ))
-                        .child(quiet_button(
-                            &btn_tid,
-                            move || {
-                                let w = w_sig.get();
-                                if w.kind == WaitingKind::MailDeadline {
-                                    return SharedString::from(if w.lane.is_some() {
-                                        "看预研 →"
-                                    } else {
-                                        "查看 →"
-                                    });
-                                }
-                                store.read(|app| {
-                                    match resolve_waiting_outbox(app, &w)
-                                        .and_then(|id| app.session.store.outbox.get(&id))
+                                    let w = w_sig.get_untracked();
+                                    if let (Some(eid), Some(name)) =
+                                        (parse_mail_event_id(&w), w.suggested_project.clone())
                                     {
-                                        Some(ob) if ob.draft_version > 1 => SharedString::from(
-                                            format!("核对 v{} →", ob.draft_version),
-                                        ),
-                                        Some(_) => SharedString::from("核对并发出 →"),
-                                        None => SharedString::from("处理 →"),
+                                        store.promote_event_project(eid, name, None);
                                     }
-                                })
-                            },
-                            move || is_selected.get(),
-                            || false,
-                            move || {
-                                let w = w_sig.get_untracked();
-                                open_waiting_in_inspector(store, &w);
-                            },
-                        )),
-                ),
+                                },
+                            )
+                        }
+                    },
+                ))
+                .child(when(
+                    move || w_sig.with(|w| parse_mail_event_id(w).is_some()),
+                    {
+                        let clean = clean.clone();
+                        move || {
+                            quiet_button(
+                                &format!("today-mail-done-{clean}"),
+                                "已处理",
+                                || false,
+                                move || store.read(|app| app.is_unpaired()),
+                                move || {
+                                    let w = w_sig.get_untracked();
+                                    if let Some(eid) = parse_mail_event_id(&w) {
+                                        store.resolve_mail_event(eid, "done");
+                                    }
+                                },
+                            )
+                        }
+                    },
+                ))
+                .child(when(
+                    move || {
+                        let w = w_sig.get();
+                        store.read(|app| {
+                            app.waiting_outbox_id(&w)
+                                .is_some_and(|ob_id| app.can_discard_outbox(&ob_id))
+                        })
+                    },
+                    {
+                        let clean = clean.clone();
+                        move || {
+                            more_actions(
+                                &format!("today-more-{clean}"),
+                                danger_button(
+                                    &format!("today-discard-outbox-{clean}"),
+                                    "删除待发",
+                                    move || {
+                                        let w = w_sig.get();
+                                        store.read(|app| {
+                                            app.waiting_outbox_id(&w)
+                                                .is_none_or(|ob_id| !app.can_discard_outbox(&ob_id))
+                                        })
+                                    },
+                                    move || {
+                                        let w = w_sig.get_untracked();
+                                        if let Some(ob_id) =
+                                            store.read_untracked(|app| app.waiting_outbox_id(&w))
+                                        {
+                                            store.discard_outbox(ob_id);
+                                        }
+                                    },
+                                ),
+                            )
+                        }
+                    },
+                )),
         )
 }
 
@@ -644,17 +477,7 @@ fn group_header(group: ReadSignal<ApprovalQueueGroup>) -> impl IntoElement {
 
 fn decision_band(store: AppStore) -> impl IntoElement {
     let show_done = signal(false);
-    let waiting_items = computed(move || {
-        store.read(|app| {
-            app.session
-                .store
-                .waiting_sorted()
-                .into_iter()
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-    });
-    let failed = computed(move || store.read(failed_outbox));
+    let waiting_items = computed(move || store.read(DesktopAppState::today_waiting));
     let groups = computed(move || store.read(|app| app.approval_queue_groups()));
     let group = move |id: &'static str| {
         computed(move || groups.with(|gs| gs.iter().find(|g| g.id == id).cloned()))
@@ -685,68 +508,35 @@ fn decision_band(store: AppStore) -> impl IntoElement {
             list
         })
     });
-    let total = computed(move || waiting_items.with(Vec::len) + failed.with(Vec::len));
-
-    let is_android = cfg!(target_os = "android") || os() == Os::Android;
     let head = band_head(
         "待你定夺",
-        Some(total),
-        view()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .style_when(is_android, |s| s.w_full().min_w(px(0.0)))
-            .child(eyebrow_text(if is_android {
-                "点开在活页核对，可让 AI 改稿，确认后亲手发出"
-            } else {
-                "点开在右侧活页核对，可让 AI 改稿，确认后亲手发出"
-            }))
-            .child(quiet_button(
-                "nav-waiting",
-                "分类队列",
-                || false,
-                || false,
-                move || store.open_waiting(),
-            )),
+        Some(computed(move || waiting_items.with(Vec::len))),
+        quiet_button(
+            "nav-waiting",
+            "按分类查看",
+            || false,
+            || false,
+            move || store.open_waiting(),
+        ),
     );
 
     let body = view()
         .test_id("approval-queue-groups")
         .gap_1()
         .child(when(
-            move || groups.with(Vec::is_empty),
+            move || needs_you.get().is_none(),
             || {
-                text("今天没有待确认或待回复的事项。往下看早报了解项目进展。")
+                text("待办已清空")
                     .test_id("today-decisions-empty")
                     .text_sm()
                     .text_color(ui::muted_fg)
             },
         ))
-        // Group 1 · 需要我决定: failed sends first, then waiting cards.
-        .child(each(
-            computed(move || needs_you.get().into_iter().collect::<Vec<_>>()),
-            |g: &ApprovalQueueGroup| g.id,
-            move |g, _| {
-                view().child(group_header(g)).child(
-                    view()
-                        .rounded(ui::radius)
-                        .border_1()
-                        .border_color(ui::border_color)
-                        .overflow_hidden()
-                        .child(each(
-                            failed,
-                            |o: &OutboxView| o.id.0.clone(),
-                            move |ob, _| failed_outbox_row(store, ob),
-                        ))
-                        .child(each(
-                            waiting_items,
-                            |w: &WaitingView| w.id.clone(),
-                            move |w, _| waiting_row(store, w),
-                        )),
-                )
-            },
-        ))
+        .child(view().test_id("needs-you").child(each(
+            waiting_items,
+            |w: &WaitingView| w.id.clone(),
+            move |w, _| waiting_row(store, w),
+        )))
         // Group 2 · 正在运行
         .child(each(
             computed(move || running_group.get().into_iter().collect::<Vec<_>>()),
@@ -797,62 +587,57 @@ fn decision_band(store: AppStore) -> impl IntoElement {
             computed(move || done_group.get().into_iter().collect::<Vec<_>>()),
             |g: &ApprovalQueueGroup| g.id,
             move |g, _| {
-                view()
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(group_header(g))
-                            .child(quiet_button(
-                                "today-done-toggle",
-                                move || {
-                                    SharedString::from(if show_done.get() {
-                                        "收起"
-                                    } else {
-                                        "展开"
-                                    })
-                                },
-                                move || show_done.get(),
+                disclosure(
+                    move || show_done.get(),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(group_header(g))
+                        .child(quiet_button(
+                            "today-done-toggle",
+                            move || {
+                                SharedString::from(if show_done.get() {
+                                    "收起"
+                                } else {
+                                    "展开"
+                                })
+                            },
+                            move || show_done.get(),
+                            || false,
+                            move || show_done.update(|v| *v = !*v),
+                        )),
+                    view().child(each(
+                        done,
+                        |o: &OutboxView| o.id.0.clone(),
+                        move |ob, _| {
+                            let id = ob.get_untracked().id;
+                            let tid = format!("today-done-{}", sanitize_id(&id.0));
+                            clickable_row(
+                                &tid,
                                 || false,
-                                move || show_done.update(|v| *v = !*v),
-                            )),
-                    )
-                    .child(when(
-                        move || show_done.get(),
-                        move || {
-                            view().child(each(
-                                done,
-                                |o: &OutboxView| o.id.0.clone(),
-                                move |ob, _| {
-                                    let id = ob.get_untracked().id;
-                                    let tid = format!("today-done-{}", sanitize_id(&id.0));
-                                    clickable_row(
-                                        &tid,
-                                        || false,
-                                        move || store.open_outbox_inspector(id.clone()),
-                                        view().w_full().min_w(px(0.0)).px_3().py_2().child(
-                                            text(move || {
-                                                ob.with(|o| {
-                                                    SharedString::from(format!(
-                                                        "{} · {} → {}",
-                                                        format_outbox_status(o.status),
-                                                        format_channel(o.channel),
-                                                        o.target.display
-                                                    ))
-                                                })
-                                            })
-                                            .w_full()
-                                            .min_w(px(0.0))
-                                            .text_xs()
-                                            .number_of_lines(1)
-                                            .text_color(ui::muted_fg),
-                                        ),
-                                    )
-                                },
-                            ))
+                                move || store.open_outbox_inspector(id.clone()),
+                                view().w_full().min_w(px(0.0)).px_3().py_2().child(
+                                    text(move || {
+                                        ob.with(|o| {
+                                            SharedString::from(format!(
+                                                "{} · {} → {}",
+                                                format_outbox_status(o.status),
+                                                format_channel(o.channel),
+                                                o.target.display
+                                            ))
+                                        })
+                                    })
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .text_xs()
+                                    .number_of_lines(1)
+                                    .text_color(ui::muted_fg),
+                                ),
+                            )
                         },
-                    ))
+                    )),
+                )
             },
         ));
 
@@ -1012,7 +797,7 @@ fn briefing_band(store: AppStore) -> impl IntoElement {
                     .justify_between()
                     .gap_3()
                     .child(
-                        text("点「生成早报」，汇总今天的卡点、待回复和外发事项。")
+                        text("还没有早报")
                             .test_id("briefing-empty")
                             .flex_1()
                             .min_w(px(180.0))
@@ -1811,7 +1596,7 @@ fn assign_menu(store: AppStore, event_id: String) -> impl IntoElement {
         116.0,
         move || {
             store.read(|app| {
-                app.grouped_projects()
+                app.all_project_groups()
                     .into_iter()
                     .flat_map(|(group, list)| {
                         list.into_iter().map(move |p| {
@@ -1833,13 +1618,13 @@ fn misc_band(store: AppStore) -> impl IntoElement {
     let head = band_head(
         "未归项事件",
         Some(count),
-        eyebrow_text("选择所属项目，或点「不归项」收起事件"),
+        view(),
     );
     let body = view()
         .child(when(
             move || events.with(Vec::is_empty),
             move || {
-                text("目前没有待归类的事件。可到项目时间线查看已归类的记录。")
+                text("没有待归类的事件")
                 .test_id("misc-empty")
                 .text_sm()
                 .text_color(ui::muted_fg)
@@ -1952,7 +1737,7 @@ pub(crate) fn today_view(store: AppStore) -> impl IntoElement {
                 .w_full()
                 .items_center()
                 .style_when(is_mobile, |s| s.px_4().pt_5().pb_10())
-                .style_when(!is_mobile, |s| s.px_6().pt_10().pb_12())
+                .style_when(!is_mobile, |s| s.px_6().pt_6().pb_12())
                 .child(
                     view()
                         .w_full()

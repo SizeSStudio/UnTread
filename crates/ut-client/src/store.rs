@@ -23,6 +23,40 @@ use ut_protocol::api::{Bootstrap, QueryResult};
 
 use crate::write_queue::WriteQueue;
 
+pub(crate) fn waiting_outbox_id(
+    item: &WaitingView,
+    approvals: &BTreeMap<ApprovalId, ApprovalView>,
+) -> Option<OutboxId> {
+    match item.target.entity {
+        EntityKind::Outbox => Some(OutboxId(item.target.id.clone())),
+        EntityKind::Approval => approvals
+            .get(&ApprovalId(item.target.id.clone()))
+            .and_then(|approval| approval.outbox_id.clone()),
+        _ => None,
+    }
+}
+
+// A missing delivery receipt may outlive the approval that originally listed the message.
+pub(crate) fn unlisted_failures<'a>(
+    waiting: &'a BTreeMap<String, WaitingView>,
+    approvals: &'a BTreeMap<ApprovalId, ApprovalView>,
+    outbox: &'a BTreeMap<OutboxId, OutboxView>,
+) -> impl Iterator<Item = &'a OutboxView> {
+    use ut_protocol::api::views::OutboxStatus;
+    let mut listed = None;
+    outbox.values().filter(move |o| {
+        matches!(o.status, OutboxStatus::Failed | OutboxStatus::Unknown)
+            && !listed
+                .get_or_insert_with(|| {
+                    waiting
+                        .values()
+                        .filter_map(|w| waiting_outbox_id(w, approvals))
+                        .collect::<HashSet<_>>()
+                })
+                .contains(&o.id)
+    })
+}
+
 /// Result of applying a streaming [`Delta`] frame to [`ClientStore`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeltaApplyOutcome {

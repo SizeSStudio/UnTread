@@ -1,7 +1,6 @@
 //! S3 embedded PTY terminal drawer (`⌘J`, 12 §9.1).
 //!
-//! The drawer owns one [`TerminalSession`] for as long as it is mounted: closing the drawer
-//! disposes its owner, which drops the session (and so reaps the shell) and ends the poll timer.
+//! The workbench owns the shell. Hiding the drawer stops UI polling without killing a job.
 //! The view only re-renders when the PTY's revision moves, so an idle shell costs no redraws.
 
 use nsh_core::prelude::*;
@@ -15,22 +14,33 @@ const HEIGHT_TALL: f32 = 380.0;
 
 pub(crate) fn terminal_drawer(store: AppStore) -> AnyElement {
     let tall = signal(false);
-    view()
-        .test_id("terminal-drawer")
-        .h(move || {
-            px(if tall.get() {
-                HEIGHT_TALL
-            } else {
-                HEIGHT_STANDARD
-            })
-        })
-        .w_full()
-        .flex_shrink_0()
-        .border_t_1()
-        .border_color(ui::border_color)
-        .bg(ui::sidebar_bg)
-        .child(drawer_body(store, tall))
-        .into_element()
+    #[cfg(not(target_os = "android"))]
+    let term = desktop::Term::new(store);
+    when(
+        move || store.read(|app| app.terminal_open),
+        move || {
+            #[cfg(not(target_os = "android"))]
+            let body = desktop::drawer_body(term, tall);
+            #[cfg(target_os = "android")]
+            let body = drawer_body(store, tall);
+            view()
+                .test_id("terminal-drawer")
+                .h(move || {
+                    px(if tall.get() {
+                        HEIGHT_TALL
+                    } else {
+                        HEIGHT_STANDARD
+                    })
+                })
+                .w_full()
+                .flex_shrink_0()
+                .border_t_1()
+                .border_color(ui::border_color)
+                .bg(ui::sidebar_bg)
+                .child(body)
+        },
+    )
+    .into_element()
 }
 
 #[cfg(target_os = "android")]
@@ -68,11 +78,6 @@ fn drawer_body(store: AppStore, _tall: Signal<bool>) -> AnyElement {
 }
 
 #[cfg(not(target_os = "android"))]
-fn drawer_body(store: AppStore, tall: Signal<bool>) -> AnyElement {
-    desktop::drawer_body(store, tall)
-}
-
-#[cfg(not(target_os = "android"))]
 mod desktop {
     use std::path::Path;
     use std::time::Duration;
@@ -101,9 +106,10 @@ mod desktop {
     const SCREEN_PAD_X: f32 = 12.0;
     const SCREEN_PAD_Y: f32 = 8.0;
 
-    /// Terminal state owned by the mounted drawer.
+    /// Terminal state owned by the workbench.
     #[derive(Clone, Copy)]
-    struct Term {
+    pub(super) struct Term {
+        draft: Signal<String>,
         store: AppStore,
         /// Dropping the session kills and reaps its shell (`TerminalSession: Drop`).
         session: Stored<Option<TerminalSession>>,
@@ -116,10 +122,15 @@ mod desktop {
     }
 
     impl Term {
-        fn new(store: AppStore) -> Self {
+        pub(super) fn new(store: AppStore) -> Self {
+            let session = stored(None);
+            cleanup(move || {
+                session.try_with(Option::take);
+            });
             Self {
+                draft: signal(String::new()),
                 store,
-                session: stored(None),
+                session,
                 snapshot: signal(None),
                 error: signal(None),
                 last_rev: stored(0),
@@ -226,15 +237,13 @@ mod desktop {
         }
     }
 
-    pub(super) fn drawer_body(store: AppStore, tall: Signal<bool>) -> AnyElement {
-        let term = Term::new(store);
-        term.spawn();
-        // Ends with the drawer's owner, so closing the drawer stops polling.
+    pub(super) fn drawer_body(term: Term, tall: Signal<bool>) -> AnyElement {
+        if term.session.with(|s| s.is_none()) {
+            term.spawn();
+        } else {
+            term.poll();
+        }
         set_interval(POLL_PERIOD, move || term.poll());
-        // Drop the session eagerly on unmount (and when the owner re-runs) so the shell is reaped.
-        cleanup(move || {
-            term.session.try_with(Option::take);
-        });
 
         view()
             .flex_1()
@@ -483,7 +492,7 @@ mod desktop {
     }
 
     fn input_row(term: Term) -> impl IntoElement {
-        let draft = signal(String::new());
+        let draft = term.draft;
         let submit = move |line: String| {
             term.write_line(&line);
             draft.set(String::new());

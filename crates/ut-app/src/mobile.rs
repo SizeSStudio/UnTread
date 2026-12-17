@@ -9,7 +9,7 @@ use nsh_base::button;
 use nsh_core::prelude::*;
 use ut_client::app_state::{
     DesktopRoute, ProjectMode, ToastTone, WaitingFilter, format_deadline_countdown,
-    format_seat_badge, format_thread_status, format_waiting_kind,
+    format_seat_badge, format_thread_status,
 };
 use ut_client::preferences::{SendShortcut, ThemeMode};
 use ut_protocol::api::types::{AgentSlot, ApprovalId, LaneId, OutboxId, ProjectId};
@@ -1106,14 +1106,7 @@ fn mobile_connect_view(store: AppStore, sub: Signal<ConnectSubTab>) -> impl Into
 /// Single-column touch-friendly mobile `等你 N` inbox (approvals, outbox, asks, 3-tier snooze).
 fn mobile_waiting_view(store: AppStore, active_tab: Signal<MobileTab>) -> impl IntoElement {
     let filter = computed(move || store.read(|app| app.waiting_filter));
-    let items = computed(move || {
-        store.read(|app| {
-            app.filtered_waiting()
-                .into_iter()
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-    });
+    let items = computed(move || store.read(|app| app.filtered_waiting()));
 
     view()
         .test_id("mobile-waiting-view")
@@ -1239,9 +1232,7 @@ fn mobile_waiting_view(store: AppStore, active_tab: Signal<MobileTab>) -> impl I
                                                     .child(pill_badge(
                                                         move || {
                                                             w.with(|x| {
-                                                                SharedString::from(format_waiting_kind(
-                                                                    x.kind,
-                                                                ))
+                                                                SharedString::from(store.read(|app| app.waiting_label(x)))
                                                             })
                                                         },
                                                         true,

@@ -1399,7 +1399,7 @@ fn pending_outbox_strip(store: AppStore) -> impl IntoElement {
                                                 ),
                                         )
                                         .child(
-                                            text("核对并发出 →")
+                                            text("核对")
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(ui::status_pending_color),
@@ -1407,11 +1407,14 @@ fn pending_outbox_strip(store: AppStore) -> impl IntoElement {
                                 )),
                             )
                             .child(
-                                view().pr_2().child(danger_button(
-                                    &del_tid,
-                                    "删除",
-                                    move || !store.read(|app| app.can_discard_outbox(&id_del_dis)),
-                                    move || store.discard_outbox(id_del.clone()),
+                                view().pr_2().child(ui::controls::more_actions(
+                                    &format!("dossier-more-{}", id.0),
+                                    danger_button(
+                                        &del_tid,
+                                        "删除待发",
+                                        move || !store.read(|app| app.can_discard_outbox(&id_del_dis)),
+                                        move || store.discard_outbox(id_del.clone()),
+                                    ),
                                 )),
                             )
                     },
@@ -2200,7 +2203,7 @@ fn dossier_composer(store: AppStore) -> impl IntoElement {
                 DossierComposerMode::RecordNote { .. } => "记入时间线",
             })
         },
-        "Enter 发出 · Shift+Enter 换行",
+        store.read_untracked(|app| app.preferences.send_shortcut.hint()),
         ButtonTone::Primary,
         || false,
         move || {
@@ -2469,9 +2472,19 @@ pub(crate) fn project_workbench_view(store: AppStore) -> impl IntoElement {
         .flex_1()
         .min_w(px(0.0))
         .bg(ui::surface_bg)
-        .child(when(
-            move || mode.get() == ProjectMode::Dossier,
-            move || project_dossier_view(store),
+        // Editor signals and callbacks must never follow a different project.
+        .child(each(
+            computed(move || {
+                store.read(|app| match &app.route {
+                    DesktopRoute::Project {
+                        project_id,
+                        mode: ProjectMode::Dossier,
+                    } => vec![project_id.clone()],
+                    _ => Vec::new(),
+                })
+            }),
+            |id: &ProjectId| id.0.clone(),
+            move |_, _| project_dossier_view(store),
         ))
         .child(when(
             move || mode.get() == ProjectMode::Thread,

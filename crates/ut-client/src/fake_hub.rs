@@ -566,7 +566,7 @@ impl FakeHub {
                         thinking: None,
                     }),
                     text: Some(
-                        "当前共 5 项等你：\n1. 1 封以你名义发给供应商联系人的确认邮件待批。\n2. 1 条机器人发往排班助手项目群的进度催办待确认。\n3. 1 条授权过期外发待重试。\n4. 1 个夜班口径问题等你回复。\n5. 1 份兜底期代码复核结论待确认。".to_owned(),
+                        "当前共 6 项等你：\n1. 1 封以你名义发给供应商联系人的确认邮件待批。\n2. 1 条机器人发往排班助手项目群的进度催办待确认。\n3. 1 条授权过期外发待重试。\n4. 1 个夜班口径问题等你回复。\n5. 1 份兜底期代码复核结论待确认。\n6. 1 条 GitHub 评论需要核实是否发出。".to_owned(),
                     ),
                     truncated: false,
                     tool: None,
@@ -4640,7 +4640,13 @@ impl FakeHub {
                 self.briefing = Some(crate::fake_hub_folio::refreshed_briefing(
                     now,
                     date_label,
-                    self.waiting.len(),
+                    self.waiting.len()
+                        + crate::store::unlisted_failures(
+                            &self.waiting,
+                            &self.approvals,
+                            &self.outbox,
+                        )
+                        .count(),
                     open_blockers,
                     must_reply,
                 ));
