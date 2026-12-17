@@ -57,13 +57,14 @@ fn start() -> TestApp {
         ..EngineConfig::new(Root::of::<ut_app::App>())
     })
     .expect("headless engine should start");
-    app.wait_for("id:nav-five-rings")
+    app.wait_for("id:nav-more")
         .expect("demo workbench should render");
     ut_app::clear_startup_provider_for_tests();
     TestApp { _dir: dir, app }
 }
 
 fn open_ring(app: &mut TestApp, ring: &str) -> Result<(), String> {
+    app.press("id:nav-more")?;
     app.press("id:nav-five-rings")?;
     app.wait_for("id:five-rings-view")?;
     app.wait_for(&format!("id:ring-tab-{ring}"))?;
@@ -75,6 +76,7 @@ fn open_ring(app: &mut TestApp, ring: &str) -> Result<(), String> {
 #[test]
 fn do_ring_shows_the_weekly_work_checkup_as_plain_metrics() -> Result<(), String> {
     let mut app = start();
+    app.press("id:nav-more")?;
     app.press("id:nav-five-rings")?;
     app.wait_for("id:five-rings-view")?;
 

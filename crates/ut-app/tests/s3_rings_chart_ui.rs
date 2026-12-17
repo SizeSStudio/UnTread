@@ -57,7 +57,7 @@ fn start() -> TestApp {
         ..EngineConfig::new(Root::of::<ut_app::App>())
     })
     .expect("headless engine should start");
-    app.wait_for("id:nav-chart")
+    app.wait_for("id:nav-more")
         .expect("demo workbench should render");
     ut_app::clear_startup_provider_for_tests();
     TestApp { _dir: dir, app }
@@ -66,6 +66,7 @@ fn start() -> TestApp {
 #[test]
 fn five_rings_view_shows_all_five_rings_metrics_and_focus_filter() -> Result<(), String> {
     let mut app = start();
+    app.press("id:nav-more")?;
     app.press("id:nav-five-rings")?;
     app.wait_for("id:five-rings-view")?;
     for (id, ring, metric) in [
@@ -98,12 +99,14 @@ fn five_rings_view_shows_all_five_rings_metrics_and_focus_filter() -> Result<(),
     app.wait_for("id:ring-card-do")?;
     app.press("id:ring-highlight-read-0")?;
     app.wait_for("id:knowledge-view")?;
+    app.press("id:nav-more")?;
     app.press("id:nav-five-rings")?;
     app.press("id:ring-highlight-do-0")?;
     app.wait_for("id:board-view")?;
 
     // Clicking a `self:<path>` highlight on 觉 must land directly on the `self` reader tab,
     // and later clicking `chart` (`nav-chart`) must return cleanly to `bazi` (no sticky `self` hijack).
+    app.press("id:nav-more")?;
     app.press("id:nav-five-rings")?;
     app.wait_for("id:ring-highlight-aware-0")?;
     app.press("id:ring-highlight-aware-0")?;
@@ -111,8 +114,10 @@ fn five_rings_view_shows_all_five_rings_metrics_and_focus_filter() -> Result<(),
     assert!(app.screen().selected("id:chart-tab-self")?);
     app.wait_for("id:self-page-reader")?;
 
+    app.press("id:nav-more")?;
     app.press("id:nav-five-rings")?;
     app.wait_for("id:five-rings-view")?;
+    app.press("id:nav-more")?;
     app.press("id:nav-chart")?;
     app.wait_for("id:chart-view")?;
     assert!(app.screen().selected("id:chart-tab-bazi")?);
@@ -122,6 +127,7 @@ fn five_rings_view_shows_all_five_rings_metrics_and_focus_filter() -> Result<(),
 #[test]
 fn chart_view_shows_privacy_badge_bazi_palaces_self_page_and_profile_save() -> Result<(), String> {
     let mut app = start();
+    app.press("id:nav-more")?;
     app.press("id:nav-chart")?;
     app.wait_for("id:chart-view")?;
     app.wait_for("text:仅本人可见 · 不入知识库")?;

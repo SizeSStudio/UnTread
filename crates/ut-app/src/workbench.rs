@@ -66,7 +66,7 @@ fn main_panel(store: AppStore) -> AnyElement {
     let drag_from = stored(0.0_f32);
 
     let sidebar_open = computed(move || store.read(|app| !app.sidebar_collapsed));
-    let floating_pane = ui::tokens::has_window_material();
+    let floating_pane = ui::tokens::uses_inset_pane();
 
     view()
         .test_id("main-stage")
@@ -196,7 +196,7 @@ fn sidebar_column(store: AppStore) -> impl IntoElement {
         .child(when(
             move || !collapsed.get(),
             move || {
-                if ui::tokens::has_window_material() {
+                if ui::tokens::uses_inset_pane() {
                     floating_pane_divider(
                         "sidebar-resize-divider",
                         "拖动调整侧边栏宽度",
@@ -229,13 +229,7 @@ fn sidebar_column(store: AppStore) -> impl IntoElement {
                     .items_center()
                     .gap_2()
                     .pt_3()
-                    .bg(move || {
-                        if ui::tokens::has_window_material() {
-                            AdaptiveColor::rgb(0x000000, 0x000000).opacity(0.0)
-                        } else {
-                            ui::sidebar_bg()
-                        }
-                    })
+                    .bg(ui::sidebar_bg)
                     .border_r_1()
                     .border_color(ui::border_color)
                     .child(icon_button(

@@ -96,6 +96,11 @@ fn today_water_level_toggles_between_rest_and_normal() -> Result<(), String> {
 fn today_dream_diff_rolls_back_and_learned_strip_vetoes() -> Result<(), String> {
     let mut app = start_desktop();
 
+    // Low-frequency memory context stays collapsed until it is useful.
+    app.wait_for("id:today-memory-toggle")?;
+    assert!(!app.screen().matches("id:today-dream-diff")?);
+    app.press("id:today-memory-toggle")?;
+
     // Last night's memory diff: summary, compact per-file counts, lines only on demand.
     app.wait_for("id:today-dream-diff >> text:昨晚记忆变动")?;
     app.wait_for("text:昨晚记忆改了 1 处：USER.md +1")?;

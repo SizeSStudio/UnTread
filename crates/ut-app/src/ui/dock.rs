@@ -24,7 +24,7 @@ pub fn pane_divider(
 }
 
 /// Same draggable boundary as [`pane_divider`], but hides its idle 1 pt hairline when paired with
-/// a floating rounded pane (`Backdrop::Sidebar` on macOS) so no vertical line cuts past the curves.
+/// a rounded inset pane on macOS so no vertical line cuts past the curves.
 pub fn floating_pane_divider(
     test_id: &str,
     label: &'static str,
