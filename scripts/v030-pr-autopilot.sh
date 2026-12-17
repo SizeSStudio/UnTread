@@ -1,26 +1,26 @@
 #!/usr/bin/env bash
-# Agile PR autopilot for UnTread v0.30 (`refactor/rust-v030`).
+# Agile PR autopilot for UnTread v0.30 (`main`).
 #
 # Modes:
 #   --watch <PR>             Watch CI for one PR; auto squash-merge once CI is green & mergeable;
 #                            exit 10 with failing log tail on CI failure; exit 20 if held.
-#   --sweep                  Scan all open non-draft PRs targeting refactor/rust-v030 (oldest first),
+#   --sweep                  Scan all open non-draft PRs targeting main (oldest first),
 #                            auto squash-merge green PRs, report red/conflicting/held PRs
 #                            (deduped per head_sha).
-#   --sync-local             If local ~/.local/share/ut-rs/bin/COMMIT lags origin/refactor/rust-v030,
+#   --sync-local             If local ~/.local/share/ut-rs/bin/COMMIT lags origin/main,
 #                            build release binaries in a clean detached worktree and install via
 #                            scripts/install-local-v030.sh (stable macOS cert signing + rollback).
 #   --install-launchagent    Install a 5-min macOS LaunchAgent running `--sweep` (zero LLM cost).
 #   --uninstall-launchagent  Unload and remove the LaunchAgent.
 #
 # Remaining merge guards (exit 20 / HOLD; sensitive-path blocking removed per owner decision 2026-12-14):
-#   - Any PR whose base branch is not `refactor/rust-v030` (never touches `main`).
+#   - Any PR whose base branch is not `$BASE_BRANCH` (default `main`).
 #   - Draft PRs or PRs explicitly labeled `hold`, `do-not-merge`, or `manual-merge`.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO_DIR=$(cd "$SCRIPT_DIR/.." && pwd)
-BASE_BRANCH="refactor/rust-v030"
+BASE_BRANCH="${UT_PR_AUTOPILOT_BASE:-main}"
 UT_HOME="${UT_HOME:-$HOME/.local/share/ut-rs/home}"
 BIN_DIR="${BIN_DIR:-$HOME/.local/share/ut-rs/bin}"
 STATE_FILE="${UT_PR_AUTOPILOT_STATE:-$UT_HOME/pr-autopilot-state.json}"
@@ -434,7 +434,7 @@ run_sync_local() {
         (cd "$BUILD_WT" && git fetch origin "$BASE_BRANCH" --quiet && git checkout --detach "$remote_sha")
     fi
 
-    (cd "$BUILD_WT" && cargo build --release --bin ut-hub --bin ut-node --bin ut --bin ut-app)
+    (cd "$BUILD_WT" && UT_BUILD_COMMIT="$remote_sha" UT_GIT_COMMIT="$remote_sha" UT_GIT_SHA="$remote_sha" cargo build --release --bin ut-hub --bin ut-node --bin ut --bin ut-app)
 
     if [ "$FORCE_SYNC" -eq 0 ] && [ -f "$UT_HOME/ut.db" ] && command -v sqlite3 >/dev/null 2>&1; then
         local active

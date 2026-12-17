@@ -107,18 +107,16 @@ jobs:
           filter: blob:none
           sparse-checkout: deploy/v030/release-signing.pub
           sparse-checkout-cone-mode: false
-      - name: tagged commit is on refactor/rust-v030 or main
+      - name: tagged commit is on main
         run: |
           set -euo pipefail
           # Guards against a mistagged commit (a side branch, an unmerged PR head). Not the access gate: who may tag
           # and who approves the signing are the tag ruleset and the environment's Required reviewers.
-          for b in refactor/rust-v030 main; do
-            if git rev-parse -q --verify "refs/remotes/origin/$b" >/dev/null &&
-              git merge-base --is-ancestor "$GITHUB_SHA" "refs/remotes/origin/$b"; then
-              echo "$GITHUB_SHA is on $b"; exit 0
-            fi
-          done
-          echo "::error::$GITHUB_SHA is not an ancestor of refactor/rust-v030 or main; not signing"
+          if git rev-parse -q --verify "refs/remotes/origin/main" >/dev/null &&
+            git merge-base --is-ancestor "$GITHUB_SHA" "refs/remotes/origin/main"; then
+            echo "$GITHUB_SHA is on main"; exit 0
+          fi
+          echo "::error::$GITHUB_SHA is not an ancestor of main; not signing"
           exit 1
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
