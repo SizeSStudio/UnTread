@@ -71,6 +71,60 @@ where
         .tooltip(hint_tooltip(hint))
 }
 
+/// Keep focus, dismissal and positioning in the same native popup on desktop and touch.
+pub fn anchored_panel<O, F, T, C>(open: O, change: F, trigger: T, content: C) -> impl IntoElement
+where
+    O: Fn() -> bool + 'static,
+    F: Fn(bool) + 'static,
+    T: IntoElement,
+    C: IntoElement,
+{
+    let fade = (!reduce_motion()).then(|| SharedString::from("opacity-0"));
+    nsh_base::popover()
+        .open(move || Some(open()))
+        .on_open_change(move |event: &nsh_base::PopoverEvent| {
+            if let nsh_base::PopoverEvent::OpenChange(next, _) = event { change(*next); }
+        })
+        .offset(px(4.0)).margin(px(8.0))
+        .popup_class("bg-background border border-border rounded-lg shadow-md transition-opacity duration-100")
+        .popup_starting_class(fade.clone()).popup_ending_class(fade)
+        .trigger(trigger).child(content)
+}
+
+pub fn more_actions<C: IntoElement>(test_id: &str, content: C) -> impl IntoElement + use<C> {
+    let open = signal(false);
+    anchored_panel(
+        move || open.get(),
+        move |next| open.set(next),
+        view()
+            .test_id(test_id)
+            .role(AccessibilityRole::Button)
+            .label("更多操作")
+            .focusable(true)
+            .size(tokens::control_height())
+            .items_center()
+            .justify_center()
+            .rounded(px(tokens::CORNER_CONTROL))
+            .hover(|s| s.bg(move || theme().accent))
+            .active(|s| s.opacity(0.75))
+            .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+            .child(icon(Icon::More, 16.0, move || theme().muted_foreground)),
+        view().p_1().child(content),
+    )
+}
+
+pub fn disclosure<O: Fn() -> bool + 'static, C: IntoElement, H: IntoElement>(
+    open: O,
+    header: H,
+    content: C,
+) -> impl IntoElement {
+    nsh_base::collapsible()
+        .open(open)
+        .reveal(true)
+        .content(content)
+        .child(header)
+}
+
 /// Visual weight of an [`icon_label_button`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ButtonTone {
@@ -313,11 +367,11 @@ where
         .selected(active)
         .disabled(disabled)
         .on_press(on_press)
-        .h_7()
+        .h(tokens::control_height())
         .px_2()
         .items_center()
         .justify_center()
-        .rounded(move || theme().radius)
+        .rounded(px(tokens::CORNER_CONTROL))
         .hover(|s| s.bg(move || theme().accent))
         .style_when(active, |s| s.bg(move || theme().accent))
         .active(|s| s.opacity(0.78))
@@ -738,6 +792,10 @@ where
         .border_curve(BorderCurve::Continuous)
         .hover(|s| s.bg(move || theme().accent))
         .style_when(selected, |s| s.bg(move || theme().accent))
+        .transition_colors()
+        .duration(if reduce_motion() { 0.0 } else { 100.0 })
+        .ease_out()
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .active(|s| s.opacity(0.85))
         .child(content)
 }
@@ -944,6 +1002,10 @@ where
         .border_l_color(accent)
         .hover(|s| s.bg(move || theme().accent))
         .style_when(selected, |s| s.bg(move || theme().accent))
+        .transition_colors()
+        .duration(if reduce_motion() { 0.0 } else { 100.0 })
+        .ease_out()
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .active(|s| s.opacity(0.85))
         .child(content)
 }

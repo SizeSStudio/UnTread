@@ -214,7 +214,7 @@ fn outbox_revision_history_restores_v1_as_a_new_version() -> Result<(), String> 
     // Approval lock stays: still one decision pending, still sendable after re-confirming.
     assert!(app.screen().enabled("id:outbox-one-click-send")?);
     app.press("id:nav-today")?;
-    app.wait_for("text:/5 件事等你定夺/")?;
+    app.wait_for("id:nav-today-badge >> text:6")?;
     Ok(())
 }
 
@@ -233,7 +233,7 @@ fn non_editable_outbox_hides_revision_restore() -> Result<(), String> {
     // Discarding marks it rejected (and closes the `活页`); reopened from its timeline event, the
     // history stays readable but restore is gone.
     app.press("id:inspector-outbox-reject-btn")?;
-    app.wait_for("text:4")?;
+    app.wait_for("id:nav-today-badge >> text:5")?;
     app.press("id:tl-event-ev_harbor_blk_vendor")?;
     app.press("id:inspector-event-open-outbox")?;
     app.wait_for("id:right-inspector >> text:/已拒绝/")?;

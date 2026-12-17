@@ -728,15 +728,17 @@ impl DesktopAppState {
                     }
                     (Some(PendingWriteAction::RetryOutbox { outbox_id }), _) => {
                         let status = self.session.store.outbox.get(&outbox_id).map(|o| o.status);
-                        self.notice = Some(match status {
-                            Some(OutboxStatus::Sent) => "已发出".to_owned(),
-                            Some(OutboxStatus::Sending) => "已提交重试，发送中".to_owned(),
-                            Some(OutboxStatus::Failed) => "重试发送失败".to_owned(),
+                        let (message, tone) = match status {
+                            Some(OutboxStatus::Sent) => ("已发出", ToastTone::Positive),
+                            Some(OutboxStatus::Sending) => ("正在重试发送", ToastTone::Neutral),
+                            Some(OutboxStatus::Failed) => ("重试发送失败", ToastTone::Danger),
                             Some(OutboxStatus::Unknown) => {
-                                "结果不明（unknown），请先核实对方是否收到".to_owned()
+                                ("可能已发出，请核实对方是否收到", ToastTone::Neutral)
                             }
-                            _ => "已提交重试，等待发送".to_owned(),
-                        });
+                            _ => ("已提交重试，等待发送", ToastTone::Neutral),
+                        };
+                        self.notice = Some(message.to_owned());
+                        self.push_toast(message, tone);
                     }
                     (Some(PendingWriteAction::DiscardOutbox { outbox_id }), _) => {
                         let approval_id = self
@@ -942,6 +944,9 @@ impl DesktopAppState {
                         ));
                     } else {
                         self.notice = Some(error.message);
+                    }
+                    if let Some(message) = self.notice.clone() {
+                        self.push_toast(message, ToastTone::Danger);
                     }
                 }
                 Some(PendingWriteAction::DiscardOutbox { .. }) => {

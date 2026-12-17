@@ -77,7 +77,7 @@ fn feishu_card_wysiwyg_preview_and_inline_edit_updates_hash_and_saves_v2() -> Re
 
     // In-place WYSIWYG edit: switch tone to green -> live preview & live hash update immediately!
     app.press("id:card-tone-green")?;
-    app.wait_for("text:/实时预览·待保存/")?;
+    app.wait_for("text:/校验码 .*待保存/")?;
 
     // Save edit -> bumps v1 -> v2 on server and refreshes authoritative checksum.
     app.press("id:inspector-outbox-save-btn")?;
@@ -100,6 +100,6 @@ fn feishu_card_auto_layout_reformats_losslessly_and_collapses_manual_form() -> R
     app.wait_for("id:feishu-card-preview")?;
     app.wait_for("展开微调")?;
     assert!(!app.screen().matches("id:card-tone-green")?);
-    assert!(app.screen().matches("text:/实时预览·待保存/")?);
+    assert!(app.screen().matches("text:/校验码 .*待保存/")?);
     Ok(())
 }

@@ -63,7 +63,6 @@ fn sanitize_cmdk_id(raw: &str) -> String {
 fn main_panel(store: AppStore) -> AnyElement {
     let route = computed(move || store.read(|app| app.route.clone()));
     let inspector_open = computed(move || store.read(|app| app.inspector.is_some()));
-    let terminal_open = computed(move || store.read(|app| app.terminal_open));
     let drag_from = stored(0.0_f32);
 
     let sidebar_open = computed(move || store.read(|app| !app.sidebar_collapsed));
@@ -150,10 +149,7 @@ fn main_panel(store: AppStore) -> AnyElement {
                             move || chart_view(store),
                         )),
                 )
-                .child(when(
-                    move || terminal_open.get(),
-                    move || terminal_drawer(store),
-                )),
+                .child(terminal_drawer(store)),
         )
         // `活页` divider: drag left to widen (320 pt … 78% of the stage); `½` / `⅔` snap back.
         .child(when(
@@ -990,12 +986,19 @@ fn create_project_modal_overlay(store: AppStore) -> impl IntoElement {
                                         .child(menu_select(
                                             "create-project-group-select",
                                             "选择项目分组",
-                                            UNGROUPED_PROJECT_LABEL,
+                                            move || store.read(|app| {
+                                                let modal = &app.create_project_modal;
+                                                if modal.creating_new_group {
+                                                    SharedString::from("新建分组…")
+                                                } else {
+                                                    SharedString::from(modal.group.clone().unwrap_or_else(|| UNGROUPED_PROJECT_LABEL.to_owned()))
+                                                }
+                                            }),
                                             220.0,
                                             move || {
                                                 let mut opts = Vec::new();
                                                 store.read(|app| {
-                                                    for (g, _) in app.grouped_projects() {
+                                                    for g in app.project_group_names() {
                                                         if g != UNGROUPED_PROJECT_LABEL {
                                                             opts.push(MenuOption::new(
                                                                 format!("{GROUP_PREFIX}{g}"),
@@ -1563,7 +1566,7 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
     view()
         .relative()
         .flex_1()
-        .bg(ui::tokens::sidebar_material_tint)
+        .bg(ui::surface_bg)
         .text_color(ui::fg)
         .on_layout(|_: &Bounds<Points>| note_first_layout())
         .child(
@@ -1674,7 +1677,7 @@ mod unread_ui_tests {
 
         // Unread badges show on `主对话`, top quick-jump button, and project row (even while collapsed).
         app.wait_for("id:nav-main-chat-unread")?;
-        app.wait_for("● 未读 2")?;
+        app.wait_for("未读 2")?;
         app.wait_for("id:project-unread-proj-harbor-roster")?;
         app.wait_for("id:today-unread-proj-harbor-roster")?;
 
@@ -1693,7 +1696,7 @@ mod unread_ui_tests {
         // Quick-jump popover lists unread threads first with `新回复` and jumps directly to read them.
         app.press("id:running-popover-btn")?;
         app.wait_for("id:running-popover")?;
-        app.wait_for("新回复 / 运行中")?;
+        app.wait_for("id:running-popover >> text:/新回复/")?;
         app.wait_for("id:running-jump-th_harbor_sched")?;
 
         // Expanding the project shows the thread-level `新` badge before reading it.
@@ -1705,12 +1708,12 @@ mod unread_ui_tests {
         app.wait_for("id:thread-workbench")?;
         assert!(!app.screen().matches("id:sidebar-thread-unread-th_harbor_sched")?);
         assert!(!app.screen().matches("id:project-unread-proj-harbor-roster")?);
-        app.wait_for("● 未读 1")?;
+        app.wait_for("未读 1")?;
 
         // Opening `主对话` clears the remaining unread badge.
         app.press("id:nav-main-chat")?;
         assert!(!app.screen().matches("id:nav-main-chat-unread")?);
-        app.wait_for("● 待复核 1")?;
+        app.wait_for("待复核 1")?;
         Ok(())
     }
 }

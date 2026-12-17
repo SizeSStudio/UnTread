@@ -9,7 +9,6 @@ use nsh_core::{
     element::desktop::{MenuItem, set_application_menu},
     prelude::*,
 };
-use ut_client::app_state::SettingsSection;
 use ut_client::preferences::ThemeMode;
 
 use crate::store::AppStore;
@@ -55,7 +54,7 @@ pub(crate) fn build_app_menu(state: AppMenuState, store: AppStore) -> Vec<MenuIt
                 MenuItem::separator(),
                 MenuItem::new("设置…")
                     .shortcut("mod+,")
-                    .on_select(move || store.open_settings(SettingsSection::General)),
+                    .on_select(move || store.toggle_settings()),
                 MenuItem::separator(),
                 MenuItem::role(MenuRole::Hide).label("隐藏 UnTread"),
                 MenuItem::role(MenuRole::HideOthers).label("隐藏其他"),

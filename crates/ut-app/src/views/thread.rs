@@ -1195,7 +1195,7 @@ fn composer_right_bar(store: AppStore, is_running: Memo<bool>) -> impl IntoEleme
             "composer-send",
             Icon::Send,
             move || SharedString::from(if is_running.get() { "插话" } else { "发送" }),
-            "Enter 发送 · Shift+Enter 换行",
+            store.read_untracked(|app| app.preferences.send_shortcut.hint()),
             ButtonTone::Primary,
             || false,
             move || !store.read(|app| app.can_send_active_lane() && app.composer_can_submit()),

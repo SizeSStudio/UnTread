@@ -297,7 +297,7 @@ impl AppStore {
                     }
                 }
                 DesktopRoute::Today | DesktopRoute::Waiting => {
-                    if app.session.store.waiting_sorted().is_empty() {
+                    if app.waiting_count() == 0 {
                         Open::Nothing
                     } else {
                         Open::Waiting
@@ -320,12 +320,11 @@ impl AppStore {
             Open::Event(ev) => self.open_event_inspector(*ev),
             Open::Waiting => {
                 if let Some(w) = self.read_untracked(|app| {
-                    app.session
-                        .store
-                        .waiting_sorted()
-                        .into_iter()
-                        .next()
-                        .cloned()
+                    if matches!(app.route, DesktopRoute::Waiting) {
+                        app.selected_waiting()
+                    } else {
+                        app.today_waiting().into_iter().next()
+                    }
                 }) {
                     crate::views::today::open_waiting_in_inspector(self, &w);
                 }

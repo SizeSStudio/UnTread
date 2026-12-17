@@ -3,13 +3,13 @@
 use nsh_core::{platform::Os, prelude::*};
 use ut_client::app_state::{
     DesktopAppState, WaitingFilter, civil_from_days, format_approval_status, format_clock,
-    format_deadline_countdown, format_identity, format_review_verdict, format_waiting_kind,
+    format_deadline_countdown, format_identity, format_review_verdict,
     local_day,
 };
 use ut_protocol::api::Decision;
 use ut_protocol::api::types::{ApprovalId, OutboxId, TsMs};
 use ut_protocol::api::views::{
-    ApprovalKind, ApprovalOption, ApprovalStatus, ApprovalView, EntityKind, SnoozeOptionView,
+    ApprovalKind, ApprovalOption, ApprovalStatus, ApprovalView, EntityKind, OutboxStatus, SnoozeOptionView,
     SnoozePresetKind, WaitingKind, WaitingView,
 };
 
@@ -606,6 +606,9 @@ pub(crate) fn approval_detail_card(store: AppStore, approval_id: ApprovalId) -> 
 fn outbox_waiting_detail(store: AppStore, outbox_id: OutboxId) -> impl IntoElement {
     let ob_info = outbox_id.clone();
     let ob_title = outbox_id.clone();
+    let status = computed(move || {
+        store.read(|app| app.session.store.outbox.get(&ob_title).map(|ob| ob.status))
+    });
     let ob_dis = outbox_id.clone();
     let ob_offline = outbox_id.clone();
     let ob_inflight = outbox_id.clone();
@@ -635,18 +638,11 @@ fn outbox_waiting_detail(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                 .justify_between()
                 .gap_2()
                 .child(
-                    text(move || {
-                        store.read(|app| {
-                            let is_unknown =
-                                app.session.store.outbox.get(&ob_title).is_some_and(|o| {
-                                    o.status == ut_protocol::api::views::OutboxStatus::Unknown
-                                });
-                            if is_unknown {
-                                SharedString::from("结果不明外发（可能已发出，核实后可手动重试）")
-                            } else {
-                                SharedString::from("授权过期外发（等待续期后补发）")
-                            }
-                        })
+                    text(move || match status.get() {
+                        Some(OutboxStatus::Unknown) => "可能已发出，请先核实对方是否收到",
+                        Some(OutboxStatus::AwaitingAuth) => "授权已过期",
+                        Some(OutboxStatus::Failed) => "发送失败",
+                        _ => "发送详情",
                     })
                     .text_lg()
                     .font_weight(FontWeight::BOLD)
@@ -709,15 +705,12 @@ fn outbox_waiting_detail(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                     let Some(ob) = app.session.store.outbox.get(&ob_info) else {
                         return SharedString::default();
                     };
-                    let err = ob
-                        .error
-                        .as_ref()
-                        .map(|e| e.reason.as_str())
-                        .unwrap_or("等待授权");
-                    SharedString::from(format!(
-                        "目标：{} · 原因：{err}\n正文：{}",
-                        ob.target.display, ob.text
-                    ))
+                    let mut lines = vec![ob.target.display.as_str()];
+                    if let Some(error) = &ob.error {
+                        lines.push(&error.reason);
+                    }
+                    lines.push(&ob.text);
+                    SharedString::from(lines.join("\n\n"))
                 })
             })
             .text_base()
@@ -728,10 +721,15 @@ fn outbox_waiting_detail(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                 .flex_row()
                 .items_center()
                 .gap_2()
+                .flex_wrap()
                 .child(action_button(
                     "waiting-retry-outbox-btn",
-                    "续期后立即重试",
-                    true,
+                    move || match status.get() {
+                        Some(OutboxStatus::Unknown) => "重试发送（可能重复）",
+                        Some(OutboxStatus::AwaitingAuth) => "重新授权后重试",
+                        _ => "重试发送",
+                    },
+                    false,
                     move || !store.read(|app| app.can_retry_outbox(&ob_dis)),
                     move || store.retry_outbox(ob_retry.clone()),
                 ))
@@ -747,15 +745,8 @@ fn outbox_waiting_detail(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
 /// Renders the global `等你 N` operational inbox with filters and interactive cards.
 pub(crate) fn waiting_view(store: AppStore) -> impl IntoElement {
     let filter = computed(move || store.read(|app| app.waiting_filter));
-    let items = computed(move || {
-        store.read(|app| {
-            app.filtered_waiting()
-                .into_iter()
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-    });
-    let selected = computed(move || store.read(|app| app.selected_waiting().cloned()));
+    let items = computed(move || store.read(|app| app.filtered_waiting()));
+    let selected = computed(move || store.read(|app| app.selected_waiting()));
 
     view()
         .flex_1()
@@ -902,7 +893,7 @@ pub(crate) fn waiting_view(store: AppStore) -> impl IntoElement {
                                     &test_id,
                                     move || w.with(|x| SharedString::from(x.title.clone())),
                                     move || {
-                                        w.with(|x| SharedString::from(format_waiting_kind(x.kind)))
+                                        w.with(|x| SharedString::from(store.read(|app| app.waiting_label(x))))
                                     },
                                     move || {
                                         selected.with(|sel| {

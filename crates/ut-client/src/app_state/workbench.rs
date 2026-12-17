@@ -1063,75 +1063,24 @@ impl DesktopAppState {
 
     /// Returns the three approval queue groups. Empty groups are absent by construction.
     pub fn approval_queue_groups(&self) -> Vec<ApprovalQueueGroup> {
-        // Exhaustive over `WaitingKind` so `待你定夺` never displays a non-zero count whose rows
-        // disappear because `needs-you` omitted a variant.
-        let needs_you = self
-            .session
-            .store
-            .waiting_sorted()
-            .into_iter()
-            .filter(|w| match w.kind {
-                WaitingKind::Approval
-                | WaitingKind::OutboxConfirm
-                | WaitingKind::AwaitingAuth
-                | WaitingKind::Ask
-                | WaitingKind::Glance
-                | WaitingKind::ReviewVerdict
-                | WaitingKind::NotInstalled
-                | WaitingKind::NeedsYou
-                | WaitingKind::SeatAlert
-                | WaitingKind::MailDeadline => true,
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let failed_outbox = self
-            .session
-            .store
-            .outbox
-            .values()
-            .filter(|o| matches!(o.status, OutboxStatus::Failed | OutboxStatus::Unknown))
-            .map(|o| WaitingView {
-                id: format!("outbox-failed:{}", o.id),
-                kind: WaitingKind::NeedsYou,
-                title: format!("发送失败：{}", o.target.display),
-                target: ut_protocol::api::views::EntityRef {
-                    entity: ut_protocol::api::views::EntityKind::Outbox,
-                    id: o.id.0.clone(),
-                },
-                lane: Some(o.origin_lane.clone()),
-                project_id: o.project_id.clone(),
-                since: o.updated_at,
-                rank: 120,
-                due_at: None,
-                silent_consent: false,
-                suggested_project: None,
-                detail: None,
-                source_path: None,
-                snoozed_until: None,
-                snooze_options: Vec::new(),
-            });
-        let mut needs_you = needs_you;
-        needs_you.extend(failed_outbox);
         let running = self
             .session
             .store
             .threads
             .values()
             .filter(|t| self.thread_is_running(t))
-            .cloned()
-            .collect::<Vec<_>>();
+            .count();
         let done = self
             .session
             .store
             .outbox
             .values()
             .filter(|o| matches!(o.status, OutboxStatus::Sent | OutboxStatus::Rejected))
-            .cloned()
-            .collect::<Vec<_>>();
+            .count();
         [
-            ("needs-you", "需要我决定", needs_you.len()),
-            ("running", "正在运行", running.len()),
-            ("done", "已完成", done.len()),
+            ("needs-you", "需要我决定", self.waiting_count()),
+            ("running", "正在运行", running),
+            ("done", "已完成", done),
         ]
         .into_iter()
         .filter(|(_, _, count)| *count > 0)
@@ -1379,12 +1328,20 @@ impl DesktopAppState {
     /// thread title in the project) and `sidebar_active_only` (running/review threads, pending
     /// outbox, waiting items, or active patrol).
     pub fn grouped_projects(&self) -> Vec<(String, Vec<&ProjectView>)> {
-        let query = self.sidebar_filter.trim().to_lowercase();
+        self.project_groups(self.sidebar_filter.trim(), self.sidebar_active_only)
+    }
+
+    pub fn all_project_groups(&self) -> Vec<(String, Vec<&ProjectView>)> {
+        self.project_groups("", false)
+    }
+
+    fn project_groups(&self, query: &str, active_only: bool) -> Vec<(String, Vec<&ProjectView>)> {
+        let query = query.to_lowercase();
         let mut named: BTreeMap<String, Vec<&ProjectView>> = BTreeMap::new();
         let mut ungrouped: Vec<&ProjectView> = Vec::new();
 
         for project in self.session.store.projects_sorted() {
-            if self.sidebar_active_only && !self.project_is_active(project) {
+            if active_only && !self.project_is_active(project) {
                 continue;
             }
             let group_label = normalized_group_label(project.group.as_deref());
@@ -1791,8 +1748,8 @@ impl DesktopAppState {
         }
 
         // 4. All waiting items (`WaitingView`).
-        for waiting in self.session.store.waiting_sorted() {
-            let kind_label = format_waiting_kind(waiting.kind);
+        for waiting in self.waiting_items(WaitingFilter::All) {
+            let kind_label = self.waiting_label(&waiting);
             let proj_label = waiting
                 .project_id
                 .as_ref()
@@ -2077,6 +2034,7 @@ impl DesktopAppState {
                     .set_cached_active_location(Some(project_id), Some(self.active_lane.clone()));
             }
             ProjectMode::Dossier => {
+                self.switch_dossier_draft(&project_id);
                 self.route = DesktopRoute::Project {
                     project_id: project_id.clone(),
                     mode: ProjectMode::Dossier,
@@ -3867,7 +3825,7 @@ impl DesktopAppState {
 
     /// Total waiting count for sidebar badge and tray.
     pub fn waiting_count(&self) -> usize {
-        self.session.store.waiting_count()
+        self.session.store.waiting_count() + self.unlisted_failures().count()
     }
 
     /// Whether the active lane currently accepts new user messages.

@@ -133,10 +133,12 @@ pub fn App() -> impl IntoElement {
     let is_macos = os() == Os::MacOs;
     let mut win = app_window().id("main").title("UnTread");
     if is_macos {
-        // macOS native chat-app behavior (`huacnlee/noop`): sidebar vibrancy material + closing
+        // macOS native chat-app behavior (`huacnlee/noop`): a restrained window material + closing
         // the window hides to the menu bar tray instead of dropping the live hub connection.
         let mut attrs = WindowAttributes::default();
-        attrs.backdrop = Some(Backdrop::Sidebar);
+        // Keep the native titlebar and the content canvas on one stable window surface. The
+        // sidebar still gets its own restrained tint inside the workbench below.
+        attrs.backdrop = Some(Backdrop::Window);
         attrs.close_on_press = Some(false);
         win = win
             .attributes(attrs)

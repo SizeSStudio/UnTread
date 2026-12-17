@@ -25,6 +25,15 @@ pub enum AssistTarget {
 /// `(current branch, local branches)` of a project's local directory.
 pub type GitBranches = (Option<String>, Vec<String>);
 
+#[derive(Debug, Clone, Default)]
+struct DossierDraft {
+    text: String,
+    mentions: Vec<ComposerMention>,
+    worktree: bool,
+    branch: Option<String>,
+    mode: DossierComposerMode,
+}
+
 /// Composer-assist state. In memory only, reset with the rest of the per-hub UI state.
 #[derive(Debug, Clone, Default)]
 pub struct ComposerAssistState {
@@ -54,6 +63,8 @@ pub struct ComposerAssistState {
     pub context_popover_open: bool,
     pub compacting: bool,
     /// The dossier composer's draft and IME state.
+    dossier_owner: Option<ProjectId>,
+    dossier_drafts: BTreeMap<ProjectId, DossierDraft>,
     pub dossier_draft: String,
     pub dossier_composing: bool,
     /// `独立 worktree` and the branch picked for the next thread spawned from the dossier.
@@ -115,6 +126,37 @@ impl DesktopAppState {
         if self.assist_target() == AssistTarget::Lane {
             self.on_assist_draft_changed();
         }
+    }
+
+    pub(super) fn switch_dossier_draft(&mut self, project: &ProjectId) {
+        let a = &mut self.assist;
+        if a.dossier_owner.as_ref() == Some(project) {
+            return;
+        }
+        if let Some(previous) = a.dossier_owner.replace(project.clone()) {
+            a.dossier_drafts.insert(
+                previous,
+                DossierDraft {
+                    text: std::mem::take(&mut a.dossier_draft),
+                    mentions: std::mem::take(&mut a.dossier_mentions),
+                    branch: a.dossier_branch.take(),
+                    worktree: a.dossier_worktree,
+                    mode: self.dossier_composer_mode,
+                },
+            );
+        }
+        let draft = a.dossier_drafts.remove(project).unwrap_or_default();
+        a.dossier_draft = draft.text;
+        a.dossier_mentions = draft.mentions;
+        a.dossier_branch = draft.branch;
+        a.dossier_worktree = draft.worktree;
+        self.dossier_composer_mode = draft.mode;
+        a.dossier_composing = false;
+        a.slash_forced = false;
+        a.slash_dismissed = None;
+        a.mention_dismissed = None;
+        a.slash_selected = 0;
+        a.mention_selected = 0;
     }
 
     pub fn set_dossier_draft(&mut self, text: String) {
@@ -565,7 +607,10 @@ impl DesktopAppState {
 
     /// The dossier draft with its chips, cleared for the next one.
     pub fn take_dossier_submission(&mut self) -> Option<String> {
-        if self.assist.dossier_composing {
+        if self.assist.dossier_composing
+            || !matches!(&self.route, DesktopRoute::Project { project_id, mode: ProjectMode::Dossier }
+                if self.assist.dossier_owner.as_ref() == Some(project_id))
+        {
             return None;
         }
         let text = compose_with_mentions(&self.assist.dossier_draft, &self.assist.dossier_mentions);

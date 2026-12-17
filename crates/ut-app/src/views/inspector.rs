@@ -27,9 +27,8 @@ use ut_client::diff_parser::ParsedFileDiff;
 use ut_client::workbench::DiffViewMode;
 use ut_protocol::api::types::{ActionId, ApprovalId, LaneId, OutboxId, ProjectId};
 use ut_protocol::api::views::{
-    ChannelKind, Identity, KbHitView, OutboxRevisionView, OutboxStatus, OutboxView, PreflightCheck,
-    ProgressView, ProjectEventCategory, ProjectEventView, ProjectView, ProjectViewKind,
-    ThreadStatus,
+    ChannelKind, Identity, KbHitView, OutboxRevisionView, OutboxStatus, OutboxView, ProgressView,
+    ProjectEventCategory, ProjectEventView, ProjectView, ProjectViewKind, ThreadStatus,
 };
 
 use crate::store::AppStore;
@@ -138,12 +137,16 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
         }
     });
     let live_hash = computed(move || store.read(|app| app.outbox_live_content_hash(&id_live_hash)));
-    let checks = computed(move || {
+    // A preflight belongs to the exact saved draft it checked; never show it for a dirty
+    // editor or after the server has replaced the draft underneath us.
+    let current_check = computed(move || {
+        if is_stale.get() || has_unsaved.get() {
+            return None;
+        }
         ob_memo.with(|opt| {
-            opt.as_ref()
-                .and_then(|o| o.preflight.as_ref())
-                .map(|p| p.checks.clone())
-                .unwrap_or_default()
+            let ob = opt.as_ref()?;
+            let check = ob.preflight.as_ref()?;
+            (check.content_hash == ob.content_hash).then(|| check.clone())
         })
     });
     let is_editable = move || {
@@ -458,7 +461,7 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                             .border_color(ui::status_danger_color)
                                             .bg(ui::status_danger_soft)
                                             .child(
-                                                text("可能已发出：发件结果不明，重试前请先核实对方是否已收到")
+                                                text("可能已发出。重试前请先核实对方是否收到。")
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(ui::status_danger_color),
@@ -581,24 +584,11 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                         .items_center()
                                                         .gap_1p5()
                                                         .child(status_dot(move || {
-                                                            ob_memo.with(|opt| {
-                                                                let ok = opt.as_ref().is_some_and(
-                                                                    |o| {
-                                                                        o.preflight
-                                                                            .as_ref()
-                                                                            .is_some_and(|p| {
-                                                                                p.ok
-                                                                                    && p.content_hash
-                                                                                        == o.content_hash
-                                                                            })
-                                                                    },
-                                                                );
-                                                                if ok {
-                                                                    ui::status_online_color()
-                                                                } else {
-                                                                    ui::muted_fg()
-                                                                }
-                                                            })
+                                                            if current_check.with(|p| p.as_ref().is_some_and(|p| p.ok)) {
+                                                                ui::status_online_color()
+                                                            } else {
+                                                                ui::muted_fg()
+                                                            }
                                                         }))
                                                         .child(
                                                             text(move || {
@@ -608,7 +598,7 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                                     current.chars().take(12).collect();
                                                                 if dirty {
                                                                     SharedString::from(format!(
-                                                                        "校验码 {short}（实时预览·待保存）"
+                                                                        "校验码 {short}（待保存）"
                                                                     ))
                                                                 } else {
                                                                     SharedString::from(format!(
@@ -626,17 +616,6 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                                 }
                                                             }),
                                                         ),
-                                                )
-                                                .child(
-                                                    text(move || {
-                                                        if feishu_card.with(Option::is_some) {
-                                                            "校验范围包含卡片内容"
-                                                        } else {
-                                                            "保存修改后会更新校验码"
-                                                        }
-                                                    })
-                                                    .text_xs()
-                                                    .text_color(ui::muted_fg),
                                                 ),
                                         ),
                                 )
@@ -786,31 +765,34 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                 )),
                                         )
                                 }))
-                                // Preflight check chips
                                 .child(when(
-                                    move || checks.with(|list| !list.is_empty()),
+                                    move || current_check.with(Option::is_some),
                                     move || {
-                                        view().flex_row().flex_wrap().gap_1p5().child(each(
-                                            checks,
-                                            |c: &PreflightCheck| c.name.clone(),
-                                            |chk, _| {
-                                                pill_badge(
-                                                    move || {
-                                                        chk.with(|c| {
-                                                            let mark =
-                                                                if c.ok { "通过" } else { "失败" };
-                                                            let detail =
-                                                                c.detail.as_deref().unwrap_or("");
-                                                            SharedString::from(format!(
-                                                                "{}：{mark} {detail}",
-                                                                c.name
-                                                            ))
-                                                        })
-                                                    },
-                                                    false,
-                                                )
-                                            },
-                                        ))
+                                        text(move || current_check.with(|result| {
+                                            let Some(check) = result else { return SharedString::default() };
+                                            if check.ok {
+                                                return SharedString::from("发送前检查已通过");
+                                            }
+                                            let reasons = check.checks.iter()
+                                                .filter(|c| !c.ok)
+                                                .filter_map(|c| c.detail.as_deref())
+                                                .filter(|reason| !reason.trim().is_empty())
+                                                .collect::<Vec<_>>();
+                                            if reasons.is_empty() {
+                                                SharedString::from("检查未通过，请核对收件人和内容")
+                                            } else {
+                                                SharedString::from(reasons.join("\n"))
+                                            }
+                                        }))
+                                        .test_id("inspector-preflight-result")
+                                        .text_sm()
+                                        .text_color(move || {
+                                            if current_check.with(|p| p.as_ref().is_some_and(|p| p.ok)) {
+                                                ui::muted_fg()
+                                            } else {
+                                                ui::status_danger_color()
+                                            }
+                                        })
                                     },
                                 )),
                         ),
@@ -824,52 +806,11 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                             .border_t_1()
                             .border_color(ui::border_color)
                             .bg(ui::card_bg)
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        text(move || {
-                                            ob_memo.with(|opt| {
-                                                let Some(o) = opt else {
-                                                    return SharedString::default();
-                                                };
-                                                let current = live_hash
-                                                    .get()
-                                                    .unwrap_or_else(|| o.content_hash.clone());
-                                                let short: String =
-                                                    current.chars().take(8).collect();
-                                                let tag = if has_unsaved.get() {
-                                                    "（未保存）"
-                                                } else {
-                                                    ""
-                                                };
-                                                SharedString::from(format!(
-                                                    "草稿 v{} · 校验码 {short}{tag}",
-                                                    o.draft_version
-                                                ))
-                                            })
-                                        })
-                                        .text_xs()
-                                        .text_color(ui::muted_fg),
-                                    )
-                                    .child(
-                                        text(move || {
-                                            if !is_pending_send() {
-                                                ""
-                                            } else if has_unsaved.get() {
-                                                "有未保存的修改，保存后请再次确认发送"
-                                            } else {
-                                                "发送前会自动检查收件人和草稿版本"
-                                            }
-                                        })
-                                        .text_xs()
-                                        .text_color(ui::muted_fg),
-                                    ),
-                            )
+                            .child(when(
+                                move || is_pending_send() && has_unsaved.get(),
+                                || text("修改尚未保存，保存后再确认发送。")
+                                    .text_xs().text_color(ui::status_pending_color),
+                            ))
                             .child(when(
                                 move || ob_memo.with(|opt| opt.as_ref().is_some_and(|o| o.status == OutboxStatus::QueuedUnsent))
                                     && card_body_memo.with(|body| outbox_mentions_attachment(body)),
@@ -946,6 +887,7 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                 move || {
                                                     is_busy.get()
                                                         || is_stale.get()
+                                                        || has_unsaved.get()
                                                         || ai_pending.get()
                                                         || store.read(|app| app.is_unpaired())
                                                 },
@@ -982,8 +924,12 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                             .child(action_button(
                                                 "inspector-outbox-retry-btn",
                                                 move || {
-                                                    if is_unknown() {
-                                                        SharedString::from("重试发送（可能已发出）")
+                                                    if is_in_flight.get() {
+                                                        SharedString::from("正在重试…")
+                                                    } else if is_queued_offline.get() {
+                                                        SharedString::from("等待联网")
+                                                    } else if is_unknown() {
+                                                        SharedString::from("重试发送（可能重复）")
                                                     } else {
                                                         SharedString::from("重试发送")
                                                     }
@@ -2031,7 +1977,7 @@ fn event_inspector_body(store: AppStore, event: ReadSignal<ProjectEventView>) ->
                                 176.0,
                                 move || {
                                     store.read(|app| {
-                                        app.grouped_projects()
+                                        app.all_project_groups()
                                             .into_iter()
                                             .flat_map(|(group, list)| {
                                                 list.into_iter().map(move |p| {
@@ -2792,7 +2738,7 @@ fn inspector_panel_inner(store: AppStore, mobile: bool) -> impl IntoElement {
             // Share of the stage, as the prototype's 55% / 70% presets, or the width it was dragged to.
             .w(move || -> Length {
                 match custom_width.get() {
-                    Some(w) => px(w).into(),
+                    Some(w) => px(clamp_inspector_width(w, store.stage_width.get())).into(),
                     None => relative(width_preset.get().fraction()).into(),
                 }
             })
