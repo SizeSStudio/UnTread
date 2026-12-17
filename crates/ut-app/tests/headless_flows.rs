@@ -1064,11 +1064,15 @@ fn command_palette_and_theme_toggle_work() -> Result<(), String> {
 fn today_folio_renders_briefing_project_board_and_unassigned_events() -> Result<(), String> {
     let mut app = start_desktop();
 
-    // Hero + four bands, in prototype order.
-    app.wait_for("id:today-band-decisions")?;
-    app.wait_for("id:today-band-briefing")?;
-    app.wait_for("id:today-band-projects")?;
-    app.wait_for("id:today-band-misc")?;
+    // Verify the rendered order, not just the presence of the four sections.
+    let mut previous_y = f32::NEG_INFINITY;
+    for band in ["decisions", "projects", "briefing", "misc"] {
+        let id = format!("id:today-band-{band}");
+        app.wait_for(&id)?;
+        let bounds = app.screen().layout(&id)?.ok_or(id)?.bounds;
+        assert!(bounds.origin.y.0 > previous_y, "{band}: {bounds:?}");
+        previous_y = bounds.origin.y.0;
+    }
     app.wait_for("待你定夺")?;
     app.wait_for("早报")?;
     app.wait_for("未归项事件")?;

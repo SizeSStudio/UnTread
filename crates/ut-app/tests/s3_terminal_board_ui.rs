@@ -69,11 +69,24 @@ const HANDBOOK_THREAD: &str = "核对发布说明清单";
 #[test]
 fn board_view_renders_five_columns_filters_and_navigates_to_card_target() -> Result<(), String> {
     let mut app = start_desktop();
+    assert!(!app.screen().matches("id:nav-board")?);
+    let filter = "id:sidebar-filter-input";
+    let before = app.screen().layout(filter)?.ok_or(filter)?.bounds;
+    app.press("id:nav-more")?;
+    app.wait_for("id:nav-board")?;
+    assert_eq!(app.screen().layout(filter)?.ok_or(filter)?.bounds, before);
     app.press("id:nav-board")?;
     app.wait_for("id:board-view")?;
     app.wait_for("id:board-title >> text:跨项目看板")?;
     app.wait_for("id:board-summary >> text:/^共 \\d+ 条 · 进行中 \\d+ · 待定夺 \\d+$/")?;
+    app.wait_for_gone("id:nav-board", Duration::from_secs(2))?;
+    assert!(app.screen().selected("id:nav-more")?);
+    app.wait_for("id:nav-more >> text:看板")?;
+    app.press("id:nav-more")?;
     assert!(app.screen().selected("id:nav-board")?);
+    app.press_key("Escape")?;
+    app.wait_for_gone("id:nav-board", Duration::from_secs(2))?;
+    app.wait_for("id:board-view")?;
 
     for (id, label) in [
         ("board-col-decide", "待定夺"),

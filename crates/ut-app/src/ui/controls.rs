@@ -125,6 +125,45 @@ pub fn disclosure<O: Fn() -> bool + 'static, C: IntoElement, H: IntoElement>(
         .child(header)
 }
 
+/// Keep the press target, spoken state and reveal bound to the same signal.
+pub fn disclosure_row<C: IntoElement>(
+    id: &str,
+    label: &'static str,
+    content: C,
+) -> impl IntoElement + use<C> {
+    let open = signal(false);
+    disclosure(
+        move || open.get(),
+        view()
+            .test_id(id)
+            .role(AccessibilityRole::Button)
+            .focusable(true)
+            .label(label)
+            .accessibility_state(move || AccessibilityState {
+                expanded: Some(open.get()),
+                ..Default::default()
+            })
+            .on_press(move || open.update(|v| *v = !*v))
+            .min_h(tokens::control_height())
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .rounded(px(tokens::CORNER_CONTROL))
+            .hover(|s| s.bg(move || theme().accent))
+            .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+            .active(|s| s.opacity(0.78))
+            .child(
+                when(
+                    move || open.get(),
+                    || icon(Icon::ChevronDown, 13.0, super::muted_fg),
+                )
+                .otherwise(|| icon(Icon::ChevronRight, 13.0, super::muted_fg)),
+            )
+            .child(text(label).text_sm().text_color(super::muted_fg)),
+        content,
+    )
+}
+
 /// Visual weight of an [`icon_label_button`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ButtonTone {

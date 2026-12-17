@@ -128,6 +128,84 @@ fn active_thread_counts(app: &ut_client::app_state::DesktopAppState) -> (usize, 
     (unread, running, review)
 }
 
+fn secondary_navigation(store: AppStore) -> impl IntoElement {
+    let open = signal(false);
+    let current = computed(move || {
+        store.read(|app| match app.route {
+            DesktopRoute::Board => Some("看板"),
+            DesktopRoute::FiveRings => Some("五环"),
+            DesktopRoute::Chart => Some("命盘"),
+            _ => None,
+        })
+    });
+    let item = move |id: &str, label: &'static str, glyph: Icon, navigate: fn(AppStore)| {
+        clickable_row(
+            id,
+            move || current.get() == Some(label),
+            move || {
+                open.set(false);
+                navigate(store);
+            },
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_2p5()
+                .py_1p5()
+                .child(icon(glyph, 15.0, ui::muted_fg))
+                .child(text(label).text_sm().text_color(ui::fg)),
+        )
+    };
+    ui::controls::anchored_panel(
+        move || open.get(),
+        move |next| open.set(next),
+        view()
+            .test_id("nav-more")
+            .role(AccessibilityRole::Button)
+            .focusable(true)
+            .label("更多页面")
+            .accessibility_state(move || AccessibilityState {
+                expanded: Some(open.get()),
+                selected: current.get().is_some(),
+                ..Default::default()
+            })
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_2p5()
+            .py_1p5()
+            .rounded(px(ui::tokens::CORNER_ITEM))
+            .hover(|s| s.bg(ui::accent_bg))
+            .style_when(
+                move || open.get() || current.get().is_some(),
+                |s| s.bg(ui::accent_bg),
+            )
+            .active(|s| s.opacity(0.85))
+            .focus_visible(|s| {
+                s.outline(px(2.0))
+                    .outline_color(move || nsh_base::theme().ring)
+            })
+            .child(icon(Icon::More, 15.0, ui::muted_fg))
+            .child(text("更多").flex_1().text_sm().text_color(ui::fg))
+            .child(
+                text(move || SharedString::from(current.get().unwrap_or_default()))
+                    .text_sm()
+                    .text_color(ui::muted_fg),
+            ),
+        view()
+            .w(px(176.0))
+            .p_1()
+            .child(item("nav-board", "看板", Icon::Board, AppStore::open_board))
+            .child(item(
+                "nav-five-rings",
+                "五环",
+                Icon::Rings,
+                AppStore::open_five_rings,
+            ))
+            .child(item("nav-chart", "命盘", Icon::Chart, AppStore::open_chart)),
+    )
+}
+
 fn running_popover(store: AppStore) -> impl IntoElement {
     let threads = computed(move || {
         store.read(|app| {
@@ -675,9 +753,7 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
 
     view()
         .flex_1()
-        // Keep the sidebar readable against the native window material without letting the
-        // desktop show through the app's top edge.
-        .bg(ui::tokens::sidebar_material_tint)
+        .bg(ui::sidebar_bg)
         .child(
             view()
                 .flex_1()
@@ -912,60 +988,7 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                                         .text_color(ui::fg),
                                 ),
                         ))
-                        .child(clickable_row(
-                            "nav-board",
-                            move || store.read(|app| matches!(app.route, DesktopRoute::Board)),
-                            move || store.open_board(),
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .px_2p5()
-                                .py_1p5()
-                                .child(icon(Icon::Board, 15.0, ui::muted_fg))
-                                .child(
-                                    text("看板")
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(ui::fg),
-                                ),
-                        ))
-                        .child(clickable_row(
-                            "nav-five-rings",
-                            move || store.read(|app| matches!(app.route, DesktopRoute::FiveRings)),
-                            move || store.open_five_rings(),
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .px_2p5()
-                                .py_1p5()
-                                .child(icon(Icon::Rings, 15.0, ui::muted_fg))
-                                .child(
-                                    text("五环")
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(ui::fg),
-                                ),
-                        ))
-                        .child(clickable_row(
-                            "nav-chart",
-                            move || store.read(|app| matches!(app.route, DesktopRoute::Chart)),
-                            move || store.open_chart(),
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .px_2p5()
-                                .py_1p5()
-                                .child(icon(Icon::Chart, 15.0, ui::muted_fg))
-                                .child(
-                                    text("命盘")
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(ui::fg),
-                                ),
-                        )),
+                        .child(secondary_navigation(store)),
                 )
                 // 4. `项目 N` header + `● 运行中 M` quick-jump + `+` add directory
                 .child(

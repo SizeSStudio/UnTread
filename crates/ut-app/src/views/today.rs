@@ -644,11 +644,21 @@ fn decision_band(store: AppStore) -> impl IntoElement {
     band("today-band-decisions", head, body)
 }
 
-// ---------------------------------------------------------------- Band 2 · 早报
+// ---------------------------------------------------------------- Band 2 · 项目
 
 fn briefing_band(store: AppStore) -> impl IntoElement {
     let has_briefing = computed(move || store.read(|app| app.today_briefing.is_some()));
     let refreshing = computed(move || store.read(|app| app.briefing_refreshing));
+    let has_context = computed(move || {
+        store.read(|app| {
+            pending_dream_diff(app).is_some()
+                || app.today_briefing.as_ref().is_some_and(|b| {
+                    b.learned_recent
+                        .iter()
+                        .any(|item| item.status == LearnedStatusView::Active)
+                })
+        })
+    });
     let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
     let head = band_head(
         "早报",
@@ -819,8 +829,20 @@ fn briefing_band(store: AppStore) -> impl IntoElement {
                     ))
             },
         ))
-        .child(dream_diff_card(store))
-        .child(learned_strip(store));
+        .child(when(
+            move || has_context.get(),
+            move || {
+                ui::controls::disclosure_row(
+                    "today-memory-toggle",
+                    "近期记忆变化",
+                    view()
+                        .pt_2()
+                        .gap_2()
+                        .child(dream_diff_card(store))
+                        .child(learned_strip(store)),
+                )
+            },
+        ));
 
     band("today-band-briefing", head, body)
 }
@@ -1112,7 +1134,7 @@ fn learned_strip(store: AppStore) -> impl IntoElement {
     )
 }
 
-// ---------------------------------------------------------------- Band 3 · 项目
+// ---------------------------------------------------------------- Band 3 · 早报
 
 /// Only projects with something to say get a dot: red failure, amber waiting on me, green running.
 fn project_dot(app: &DesktopAppState, p: &ProjectView) -> Option<AdaptiveColor> {
@@ -1746,8 +1768,8 @@ pub(crate) fn today_view(store: AppStore) -> impl IntoElement {
                         .style_when(!is_mobile, |s| s.gap_10())
                     .child(hero(store))
                     .child(decision_band(store))
-                    .child(briefing_band(store))
                     .child(project_band(store))
+                    .child(briefing_band(store))
                     .child(misc_band(store))
                     .child(when(
                         move || store.read(|app| app.kb_overview.is_some()),
