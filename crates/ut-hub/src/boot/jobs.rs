@@ -344,6 +344,10 @@ struct CompanionScheduleHandler {
 }
 
 impl TimerHandler for CompanionScheduleHandler {
+    fn handles_lane(&self) -> bool {
+        true
+    }
+
     fn fire(&self, tx: &WriteTx<'_>, t: &Fired) -> Result<(), StoreError> {
         let what = t
             .payload
@@ -368,6 +372,11 @@ impl TimerHandler for CompanionScheduleHandler {
         let source_msg_id = format!("{}:{}", t.id, t.due_at);
         let outcome = rhythm::run_sync_companion_job_in_tx(tx, kind, &tz, source_msg_id, false)?;
         tracing::info!(timer = %t.id, ?kind, ?outcome, "companion schedule job handled");
+        let lanes = self.rhythm.lanes.clone();
+        self.rt.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            lanes.wake();
+        });
         Ok(())
     }
 }
@@ -379,6 +388,10 @@ struct GatedFollowupHandler {
 }
 
 impl TimerHandler for GatedFollowupHandler {
+    fn handles_lane(&self) -> bool {
+        true
+    }
+
     fn fire(&self, tx: &WriteTx<'_>, t: &Fired) -> Result<(), StoreError> {
         let owner_scheduled = t
             .payload
@@ -620,6 +633,167 @@ mod tests {
         assert_eq!(
             rows,
             vec![("job:b".into(), MAIN_LANE.into(), "30 9 * * *".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn lane_bound_schedule_and_followup_timers_run_through_companion_handlers() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::store::Store::open(
+            dir.path().join("ut.db"),
+            crate::store::StoreOptions::default(),
+        )
+        .unwrap();
+        let lanes = Lanes::new(store.clone());
+        let roles = crate::config::roles::RolesHandle::fixed(
+            crate::config::roles::RoleTable::defaults(),
+        );
+        let nodes = NodeHub::new(
+            store.clone(),
+            lanes.clone(),
+            roles.clone(),
+            crate::node::NodeOptions::default(),
+        );
+        let secrets = Arc::new(crate::mcp::redact::SecretRegistry::new());
+        let memory = Arc::new(
+            crate::memory::MemoryRepo::open_or_init(
+                dir.path().join("memory"),
+                store.clone(),
+                secrets.clone(),
+            )
+            .unwrap(),
+        );
+        let settings =
+            crate::boot::settings::Settings::load(&crate::home::UtHome::new(dir.path())).unwrap();
+        let rt = crate::boot::runtime_settings::RuntimeSettings::from_settings(&settings, false, 0);
+        let (_rt_tx, rt_rx) = tokio::sync::watch::channel(rt);
+        let deps = RhythmDeps {
+            store: store.clone(),
+            lanes: lanes.clone(),
+            nodes: Arc::new(nodes.clone()),
+            roles,
+            memory: Some(memory),
+            secrets,
+            rt_rx,
+        };
+        let handlers = handlers_with_rhythm(None, nodes, lanes, Some(deps));
+        let clock = TimerClock {
+            tz: jiff::tz::TimeZone::fixed(jiff::tz::offset(8)),
+            ..TimerClock::default()
+        };
+        let due_at = crate::store::now_ms() - 1_000;
+        store
+            .write(move |tx| {
+                crate::lane::ensure_main_lane(tx)?;
+                // 1. Companion lens_day timer WITH lane = console:main (matches sync_jobs_in_tx)
+                upsert_in_tx(
+                    tx,
+                    &TimerSpec {
+                        id: "job:lens_day".into(),
+                        kind: TimerKind::Schedule,
+                        lane: Some(LaneId(MAIN_LANE.into())),
+                        project_id: None,
+                        cadence: Cadence::Once,
+                        first_due: Some(due_at),
+                        payload: json!({
+                            "do": "lens_day",
+                            "label": "定时·lens_day",
+                            "text": "定时任务：lens_day",
+                        }),
+                        created_by: "test".into(),
+                    },
+                    &clock,
+                )?;
+                // 2. Push-gated followup timer WITH lane = console:main
+                upsert_in_tx(
+                    tx,
+                    &TimerSpec {
+                        id: "fu:test_gated".into(),
+                        kind: TimerKind::Followup,
+                        lane: Some(LaneId(MAIN_LANE.into())),
+                        project_id: None,
+                        cadence: Cadence::Once,
+                        first_due: Some(due_at),
+                        payload: json!({
+                            "text": "跟进：核对回执",
+                            "owner_scheduled": false,
+                        }),
+                        created_by: "test".into(),
+                    },
+                    &clock,
+                )?;
+                // 3. Non-companion custom schedule WITH explicit lane -> still lands on its lane
+                crate::lane::ensure_lane(
+                    tx,
+                    &crate::lane::LaneSpec {
+                        id: LaneId("task:triage".into()),
+                        kind: ut_protocol::api::views::ThreadKind::Task,
+                        domain: ut_protocol::api::types::Domain::Work,
+                        role: ut_protocol::api::types::RoleName::Main,
+                        title: Some("triage".into()),
+                        ..crate::lane::LaneSpec::main()
+                    },
+                )?;
+                upsert_in_tx(
+                    tx,
+                    &TimerSpec {
+                        id: "job:custom_triage".into(),
+                        kind: TimerKind::Schedule,
+                        lane: Some(LaneId("task:triage".into())),
+                        project_id: None,
+                        cadence: Cadence::Once,
+                        first_due: Some(due_at),
+                        payload: json!({
+                            "do": "triage",
+                            "label": "定时·triage",
+                            "text": "custom triage run",
+                        }),
+                        created_by: "test".into(),
+                    },
+                    &clock,
+                )?;
+                let out = crate::timers::fire_due(tx, due_at + 500, &clock, &handlers)?;
+                assert_eq!(out.fired.len(), 3, "all three timers should fire");
+                Ok::<_, crate::timers::TimerError>(())
+            })
+            .await
+            .unwrap();
+
+        let (readings, raw_lens_inputs, push_rows, triage_inputs): (i64, i64, i64, i64) = store
+            .read(|c| {
+                Ok::<_, StoreError>((
+                    c.query_row("SELECT COUNT(*) FROM readings", [], |r| r.get(0))?,
+                    c.query_row(
+                        "SELECT COUNT(*) FROM inputs WHERE lane = 'console:main' AND payload_json LIKE '%定时任务：lens_day%'",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                    c.query_row(
+                        "SELECT COUNT(*) FROM push_queue WHERE entity_ref = 'timer:fu:test_gated'",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                    c.query_row(
+                        "SELECT COUNT(*) FROM inputs WHERE lane = 'task:triage' AND payload_json LIKE '%custom triage run%'",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(readings, 1, "lens_day must write an offline reading row");
+        assert_eq!(
+            raw_lens_inputs, 0,
+            "lens_day must not bypass CompanionScheduleHandler to dump raw prompt text"
+        );
+        assert_eq!(
+            push_rows, 1,
+            "followup timer with lane must still flow through GatedFollowupHandler"
+        );
+        assert_eq!(
+            triage_inputs, 1,
+            "non-companion schedule must still deliver to its explicit target lane"
         );
     }
 }

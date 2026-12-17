@@ -2073,12 +2073,14 @@ pub(crate) fn person_lookup_keys(raw: &str) -> Vec<String> {
 
     // Also index base name before parentheses and inner alias inside parentheses: "张三(San)" -> "张三", "san".
     if let Some(pos) = trimmed.find(['(', '（']) {
+        let open_len = trimmed[pos..].chars().next().map_or(1, char::len_utf8);
         let base = trimmed[..pos].trim();
         if base.chars().count() >= 2 {
             push_unique(base.to_lowercase());
         }
-        if let Some(end) = trimmed[pos + 1..].find([')', '）']) {
-            let inner = trimmed[pos + 1..pos + 1 + end].trim();
+        let after_open = &trimmed[pos + open_len..];
+        if let Some(end) = after_open.find([')', '）']) {
+            let inner = after_open[..end].trim();
             if inner.chars().count() >= 2 && !inner.contains('@') {
                 push_unique(inner.to_lowercase());
             }
@@ -2350,4 +2352,20 @@ fn format_mtime_date(mtime: i64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(m <= 2);
     format!("{year:04}-{m:02}-{d:02}")
+}
+
+#[cfg(test)]
+mod utf8_tests {
+    use super::person_lookup_keys;
+
+    #[test]
+    fn person_lookup_keys_handles_fullwidth_cjk_parentheses_without_panicking() {
+        let keys = person_lookup_keys("张明（工程组）");
+        assert!(keys.contains(&"张明".to_owned()), "keys={keys:?}");
+        assert!(keys.contains(&"工程组".to_owned()), "keys={keys:?}");
+
+        let mixed = person_lookup_keys("Alex（产品）");
+        assert!(mixed.contains(&"alex".to_owned()), "mixed={mixed:?}");
+        assert!(mixed.contains(&"产品".to_owned()), "mixed={mixed:?}");
+    }
 }

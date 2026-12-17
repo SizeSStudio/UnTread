@@ -385,9 +385,16 @@ pub struct Fired {
     pub payload: serde_json::Value,
 }
 
-/// Handles fires of non-lane timers of one kind. Runs inside the firing transaction: keep it to SQL
+/// Handles fires of timers of one kind. Runs inside the firing transaction: keep it to SQL
 /// (enqueue work, flip state) and return quickly; an `Err` rolls back only this timer's fire.
+///
+/// By default a handler only runs when the timer has no explicit `lane`; override
+/// [`TimerHandler::handles_lane`] to return `true` when the handler owns delivery for lane-bound
+/// timers of that kind as well (e.g. companion schedules and push-gated follow-ups).
 pub trait TimerHandler: Send + Sync + 'static {
+    fn handles_lane(&self) -> bool {
+        false
+    }
     fn fire(&self, tx: &WriteTx<'_>, timer: &Fired) -> Result<(), StoreError>;
 }
 
@@ -685,6 +692,9 @@ fn deliver_inner(
     key: &str,
     handlers: &Handlers,
 ) -> Result<(), TimerError> {
+    if let Some(h) = handlers.get(&fired.kind).filter(|h| h.handles_lane()) {
+        return Ok(h.fire(tx, fired)?);
+    }
     if let Some(lane) = &fired.lane {
         let text = fired
             .payload
