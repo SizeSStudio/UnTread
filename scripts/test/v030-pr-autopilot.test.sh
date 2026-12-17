@@ -43,13 +43,13 @@ exit 1
 EOF
 chmod 755 "$TMP/stub/gh"
 
-# 1. Green non-sensitive PR targeting refactor/rust-v030 -> auto-merged (exit 0)
+# 1. Green non-sensitive PR targeting main -> auto-merged (exit 0)
 cat > "$TMP/fixtures/pr-101.json" <<'EOF'
 {
   "number": 101,
   "state": "OPEN",
   "isDraft": false,
-  "baseRefName": "refactor/rust-v030",
+  "baseRefName": "main",
   "headRefName": "fix/ui-polish",
   "headRefOid": "aaaa1111",
   "mergeable": "MERGEABLE",
@@ -63,13 +63,13 @@ AUTOPILOT_TEST_FIXTURES="$TMP/fixtures" PATH="$TMP/stub:$PATH" \
     bash "$AUTOPILOT" --watch 101 --repo "$REPO_DIR" --state-file "$TMP/state.json" >/dev/null
 grep -q '^MERGED:101$' "$TMP/fixtures/merged.log"
 
-# 2. PR touching outbox/CLAUDE.md targeting refactor/rust-v030 -> auto-merged once CI is green (no sensitive-file gate)
+# 2. PR touching outbox/CLAUDE.md targeting main -> auto-merged once CI is green (no sensitive-file gate)
 cat > "$TMP/fixtures/pr-102.json" <<'EOF'
 {
   "number": 102,
   "state": "OPEN",
   "isDraft": false,
-  "baseRefName": "refactor/rust-v030",
+  "baseRefName": "main",
   "headRefName": "fix/outbox",
   "headRefOid": "bbbb2222",
   "mergeable": "MERGEABLE",
@@ -89,7 +89,7 @@ cat > "$TMP/fixtures/pr-105.json" <<'EOF'
   "number": 105,
   "state": "OPEN",
   "isDraft": false,
-  "baseRefName": "refactor/rust-v030",
+  "baseRefName": "main",
   "headRefName": "wip/manual",
   "headRefOid": "eeee5555",
   "mergeable": "MERGEABLE",
@@ -105,17 +105,17 @@ AUTOPILOT_TEST_FIXTURES="$TMP/fixtures" PATH="$TMP/stub:$PATH" \
 [ "$rc" -eq 20 ] || { echo "expected exit 20 for hold-labeled PR, got $rc" >&2; exit 1; }
 ! grep -q '^MERGED:105$' "$TMP/fixtures/merged.log"
 
-# 3. PR targeting main -> HOLD (exit 20), NOT merged
+# 3. PR targeting non-main branch -> HOLD (exit 20), NOT merged
 cat > "$TMP/fixtures/pr-103.json" <<'EOF'
 {
   "number": 103,
   "state": "OPEN",
   "isDraft": false,
-  "baseRefName": "main",
-  "headRefName": "fix/main-touch",
+  "baseRefName": "legacy/ts",
+  "headRefName": "fix/legacy-touch",
   "headRefOid": "cccc3333",
   "mergeable": "MERGEABLE",
-  "title": "fix: touch main",
+  "title": "fix: touch legacy",
   "labels": [],
   "files": [{"path": "crates/ut-app/src/views/project.rs"}],
   "statusCheckRollup": [{"name": "rust", "status": "COMPLETED", "conclusion": "SUCCESS"}]
@@ -124,7 +124,8 @@ EOF
 rc=0
 AUTOPILOT_TEST_FIXTURES="$TMP/fixtures" PATH="$TMP/stub:$PATH" \
     bash "$AUTOPILOT" --watch 103 --repo "$REPO_DIR" --state-file "$TMP/state.json" >/dev/null || rc=$?
-[ "$rc" -eq 20 ] || { echo "expected exit 20 for non-v030 base, got $rc" >&2; exit 1; }
+[ "$rc" -eq 20 ] || { echo "expected exit 20 for non-main base, got $rc" >&2; exit 1; }
+! grep -q '^MERGED:103$' "$TMP/fixtures/merged.log"
 
 # 4. Failing CI PR -> CI_FAILED (exit 10) with failing log tail
 cat > "$TMP/fixtures/pr-104.json" <<'EOF'
@@ -132,7 +133,7 @@ cat > "$TMP/fixtures/pr-104.json" <<'EOF'
   "number": 104,
   "state": "OPEN",
   "isDraft": false,
-  "baseRefName": "refactor/rust-v030",
+  "baseRefName": "main",
   "headRefName": "fix/clippy-fail",
   "headRefOid": "dddd4444",
   "mergeable": "MERGEABLE",

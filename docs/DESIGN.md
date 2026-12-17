@@ -1,6 +1,6 @@
 # SStudioBot / UnTread 设计文档（v0.30 修订）
 
-> 状态：M0–M8 在作者自己的实例上跑过（§附3，历史里程碑）。v0.26–v0.27 是第一代 TypeScript 基线，已冻结只修故障。**v0.30（2026-12-08，分支 `refactor/rust-v030`）全栈 Rust 重来，施工真源 `tech/12-rust-migration.md`，正文与它冲突以它为准**：UT 不跑模型循环，每个角色指定一个 agent（`roles.yaml`）；主 agent = 节点上常驻的 agy 会话（Mac 优先，VPS 兜底，Claude Code 接手）；底线靠拿走能力守；客户端用 `longbridge/nsh` 自写，桌面先行；`ut.db` 空库起步；`sbot` 全部改名 `ut`。
+> 状态：M0–M8 在作者自己的实例上跑过（§附3，历史里程碑）。v0.26–v0.27 是第一代 TypeScript 基线，已冻结只修故障。**v0.30（2026-12-08 起全栈 Rust 重来，2026-12-17 已由 #331 切回 `main` 主线），施工真源 `tech/12-rust-migration.md`，正文与它冲突以它为准**：UT 不跑模型循环，每个角色指定一个 agent（`roles.yaml`）；主 agent = 节点上常驻的 agy 会话（Mac 优先，VPS 兜底，Claude Code 接手）；底线靠拿走能力守；客户端用 `longbridge/nsh` 自写，桌面先行；`ut.db` 空库起步；`sbot` 全部改名 `ut`。
 > 一句话：**一个常驻的伙伴，陪我修自己、离苦得乐。它替我办事，也借办事、日常和镜头读懂我；把这几种看法放在一起互相参照，帮我补齐视角、先看见问题，再陪我一点点改。看可以主动，说要克制，抓得住也放得下。飞书管工作，所有对外出口都要我批准。**
 
 <!-- index:start -->

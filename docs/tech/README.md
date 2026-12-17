@@ -2,7 +2,7 @@
 
 设计（`docs/DESIGN.md`、`docs/design/`）定做什么、为什么；这里定怎么搭：目录、协议、表、模块、施工顺序。两边对不上时，行为以设计为准，实现细节以这里为准；改了哪边都在同一个 PR 里把另一边对上。
 
-整体重写（T1）：第一代 TS 重写落在新目录 `protocol/`、`hub/`、`node/`、`relay/`、`clients/`，`core/` 冻结；**v0.30 起在集成分支 `refactor/rust-v030` 用 Rust 整体重来（见 [12-rust-migration.md](12-rust-migration.md)）**：`ut.db` 空库起步，S1 原地切换后清理旧 TS 目录与 `core/`。01–11 为第一代 TS 规约，只作参考。
+整体重写（T1）：第一代 TS 重写落在新目录 `protocol/`、`hub/`、`node/`、`relay/`、`clients/`，`core/` 冻结；**v0.30 用 Rust 整体重来（见 [12-rust-migration.md](12-rust-migration.md)），已于 2026-12-17 切回 `main` 主线**：`ut.db` 空库起步，旧 TS 目录与 `core/` 冻结待择机清理。01–11 为第一代 TS 规约，只作参考。
 
 ## 文件
 
