@@ -168,6 +168,9 @@ fn dossier_header(store: AppStore) -> impl IntoElement {
                 .is_some_and(|p| p.patrol.status == PatrolStatus::Running)
         })
     });
+    let pinned = computed(move || {
+        store.read(|app| app.active_project().is_some_and(|p| p.pinned))
+    });
     let actions = computed(move || {
         store.read(|app| {
             app.active_project()
@@ -244,6 +247,26 @@ fn dossier_header(store: AppStore) -> impl IntoElement {
         .child(when(
             move || actions.with(|a| !a.is_empty()),
             || view().w(px(1.0)).h(px(16.0)).mx_1().bg(ui::border_color),
+        ))
+        .child(icon_label_button(
+            "project-pin-btn",
+            Icon::Pin,
+            move || {
+                SharedString::from(if pinned.get() {
+                    "已置顶"
+                } else {
+                    "置顶"
+                })
+            },
+            "置顶项目（仅看活跃时仍会显示）",
+            ButtonTone::Quiet,
+            move || pinned.get(),
+            move || store.read(|app| app.is_unpaired()),
+            move || {
+                if let Some(pid) = store.read_untracked(|app| app.active_project_id()) {
+                    store.set_project_pinned(pid, !pinned.get_untracked());
+                }
+            },
         ))
         .child(icon_label_button(
             "patrol-now-btn",

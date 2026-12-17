@@ -31,10 +31,11 @@ pub enum Icon {
     Rings,
     Chart,
     Terminal,
+    Pin,
 }
 
 impl Icon {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::Sun,
         Self::Moon,
         Self::Search,
@@ -59,6 +60,7 @@ impl Icon {
         Self::Rings,
         Self::Chart,
         Self::Terminal,
+        Self::Pin,
     ];
 
     /// The icon's shapes, copied from the prototype's `ICON_PATHS`.
@@ -113,6 +115,9 @@ impl Icon {
             }
             Self::Terminal => {
                 r#"<rect x="2.25" y="2.75" width="11.5" height="10.5" rx="1.75"/><path d="m4.75 6.25 2.25 1.75-2.25 1.75M8.25 10h3"/>"#
+            }
+            Self::Pin => {
+                r#"<path d="M9.5 2.75 13.25 6.5l-1.5 1.5-1.15-.35-2.35 2.35.35 1.9L7.5 13 5.25 10.75 2.75 13.25M5.25 10.75 3 8.5l1.1-1.1 1.9.35 2.35-2.35-.35-1.15Z"/>"#
             }
         }
     }

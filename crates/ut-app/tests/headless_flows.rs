@@ -912,6 +912,21 @@ fn sidebar_group_collapse_filter_active_only_and_running_popover_work() -> Resul
     app.press("id:sidebar-active-only-btn")?;
     app.wait_for("id:project-proj-ops-handbook")?;
 
+    // 5b. Pinning calm `巡检文档库` hoists it to `已置顶` and keeps it visible under `仅看活跃`;
+    //     unpinning from the dossier header restores normal active-only hiding.
+    app.press("id:project-pin-proj-ops-handbook")?;
+    app.wait_for("id:group-toggle-已置顶")?;
+    app.press("id:sidebar-active-only-btn")?;
+    app.wait_for("id:project-proj-ops-handbook")?;
+    app.wait_for("id:project-proj-harbor-roster")?;
+    app.press("id:project-proj-ops-handbook")?;
+    app.wait_for("id:project-pin-btn >> text:已置顶")?;
+    app.press("id:project-pin-btn")?;
+    app.wait_for("id:project-pin-btn >> text:置顶")?;
+    assert!(!app.screen().matches("id:project-proj-ops-handbook")?);
+    app.press("id:sidebar-active-only-btn")?;
+    app.wait_for("id:project-proj-ops-handbook")?;
+
     // 6. Running/review quick-jump popover distinguishes running vs review counts and jumps cleanly.
     app.wait_for("待复核 1")?;
     app.press("id:running-popover-btn")?;

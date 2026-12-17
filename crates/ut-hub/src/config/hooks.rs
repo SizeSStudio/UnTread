@@ -43,13 +43,14 @@ pub(crate) struct ProjectCreateInput<'a> {
     pub group: Option<&'a str>,
     pub summary: Option<&'a str>,
     pub aliases: Option<&'a [String]>,
+    pub pinned: Option<bool>,
     /// `/api/v1` `Command::ProjectAdd` requires a non-empty `path`; MCP `project_create` allows
     /// virtual projects with no `root_path` when `name` is provided.
     pub require_path: bool,
 }
 
 /// Partial-update payload for an existing active work project inside a hub write transaction.
-/// Shared by `/api/v1` (`Command::ProjectGroupSet`) and `untread` MCP (`project_update`).
+/// Shared by `/api/v1` (`Command::ProjectGroupSet`, `Command::ProjectPin`) and `untread` MCP (`project_update`).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ProjectUpdateInput<'a> {
     pub name: Option<&'a str>,
@@ -57,6 +58,7 @@ pub(crate) struct ProjectUpdateInput<'a> {
     pub summary: Option<&'a str>,
     pub root_path: Option<&'a str>,
     pub aliases: Option<&'a [String]>,
+    pub pinned: Option<bool>,
 }
 
 /// Snapshot of a created or updated project row returned to hub callers.
@@ -71,6 +73,7 @@ pub(crate) struct ProjectRecord {
     pub node_id: Option<String>,
     pub default_role: String,
     pub aliases: Vec<String>,
+    pub pinned: bool,
     pub config_path: Option<String>,
     pub config_error: Option<String>,
 }
@@ -165,6 +168,7 @@ impl CommandHooks for ProjectHooks {
             Command::ProjectArchive { project, archived } => {
                 project_archive_in_tx(tx, project, *archived)
             }
+            Command::ProjectPin { project, pinned } => project_pin_in_tx(tx, project, *pinned),
             _ => return None,
         };
         Some(r)
@@ -909,10 +913,11 @@ pub(crate) fn create_project_in_tx(
 
     let id = ids::new_id("pj");
     let now = tx.now();
+    let pinned = input.pinned.unwrap_or(false);
     tx.prepare_cached(
         "INSERT INTO projects(id, slug, name, node_id, root_path, config_path, config_hash,
-                              config_json, config_error, default_role, group_name, summary, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+                              config_json, config_error, default_role, group_name, summary, pinned, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
     )
     .map_err(internal_err)?
     .execute(params![
@@ -928,6 +933,7 @@ pub(crate) fn create_project_in_tx(
         role,
         group_name,
         summary_text,
+        pinned,
         now,
     ])
     .map_err(internal_err)?;
@@ -948,6 +954,7 @@ pub(crate) fn create_project_in_tx(
         node_id,
         default_role: role,
         aliases,
+        pinned,
         config_path,
         config_error,
     })
@@ -963,9 +970,10 @@ pub(crate) fn update_project_in_tx(
         && input.summary.is_none()
         && input.root_path.is_none()
         && input.aliases.is_none()
+        && input.pinned.is_none()
     {
         return Err(bad_request(
-            "project_update requires at least one field to update (name, group, summary, root_path, or aliases)",
+            "project_update requires at least one field to update (name, group, summary, root_path, aliases, or pinned)",
         ));
     }
 
@@ -981,11 +989,12 @@ pub(crate) fn update_project_in_tx(
         String,
         Option<String>,
         Option<String>,
+        bool,
     );
     let existing: Option<ExistingRow> = tx
         .prepare_cached(
             "SELECT slug, name, node_id, root_path, config_path, config_hash, config_json,
-                    config_error, default_role, group_name, summary
+                    config_error, default_role, group_name, summary, pinned
              FROM projects WHERE id = ?1 AND archived_at IS NULL",
         )
         .map_err(internal_err)?
@@ -1002,6 +1011,7 @@ pub(crate) fn update_project_in_tx(
                 r.get(8)?,
                 r.get(9)?,
                 r.get(10)?,
+                r.get(11)?,
             ))
         })
         .optional()
@@ -1018,6 +1028,7 @@ pub(crate) fn update_project_in_tx(
         mut default_role,
         mut group_name,
         mut summary,
+        mut pinned,
     )) = existing
     else {
         return Err(not_found("no such project"));
@@ -1086,6 +1097,9 @@ pub(crate) fn update_project_in_tx(
     if let Some(raw_summary) = input.summary {
         summary = normalize_summary(Some(raw_summary));
     }
+    if let Some(next_pinned) = input.pinned {
+        pinned = next_pinned;
+    }
 
     if let Some(aliases_vec) = validated_aliases {
         if let Some(err_msg) = &config_error
@@ -1126,7 +1140,7 @@ pub(crate) fn update_project_in_tx(
         "UPDATE projects
          SET name = ?2, root_path = ?3, config_path = ?4, config_hash = ?5,
              config_json = ?6, config_error = ?7, default_role = ?8,
-             group_name = ?9, summary = ?10, updated_at = ?11
+             group_name = ?9, summary = ?10, pinned = ?11, updated_at = ?12
          WHERE id = ?1 AND archived_at IS NULL",
     )
     .map_err(internal_err)?
@@ -1141,6 +1155,7 @@ pub(crate) fn update_project_in_tx(
         default_role,
         group_name,
         summary,
+        pinned,
         now,
     ])
     .map_err(internal_err)?;
@@ -1161,6 +1176,7 @@ pub(crate) fn update_project_in_tx(
         node_id,
         default_role,
         aliases,
+        pinned,
         config_path,
         config_error,
     })
@@ -1183,6 +1199,7 @@ fn project_add_in_tx(
             group: explicit_group,
             summary: explicit_summary,
             aliases: None,
+            pinned: None,
             require_path: true,
         },
     )?;
@@ -1199,6 +1216,22 @@ fn project_group_set_in_tx(
         project,
         &ProjectUpdateInput {
             group: Some(group.unwrap_or("")),
+            ..ProjectUpdateInput::default()
+        },
+    )?;
+    Ok(WriteResult::Done)
+}
+
+fn project_pin_in_tx(
+    tx: &WriteTx<'_>,
+    project: &ProjectId,
+    pinned: bool,
+) -> Result<WriteResult, Box<ApiError>> {
+    update_project_in_tx(
+        tx,
+        project,
+        &ProjectUpdateInput {
+            pinned: Some(pinned),
             ..ProjectUpdateInput::default()
         },
     )?;
@@ -2471,5 +2504,107 @@ actions:
             unassigned_after_done.is_empty(),
             "resolving mail as done must dismiss its unassigned project_event: {unassigned_after_done:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn project_pin_persists_emits_and_rejects_missing_or_archived() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap();
+        let hooks: Arc<dyn CommandHooks> = Arc::new(ProjectHooks::new(Lanes::new(store.clone())));
+
+        let pdir = dir.path().join("pin-proj");
+        std::fs::create_dir_all(&pdir).unwrap();
+        let WriteResult::ProjectAdded { project } = run_cmd(
+            &store,
+            &hooks,
+            "pin-add",
+            Command::ProjectAdd {
+                path: pdir.to_string_lossy().into_owned(),
+                node: None,
+                name: Some("Pin Target".into()),
+                group: Some("Core".into()),
+                summary: None,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected ProjectAdded");
+        };
+
+        let before = store
+            .read({
+                let id = project.0.clone();
+                move |c| Ok::<_, StoreError>(views::project(c, &id)?.unwrap())
+            })
+            .await
+            .unwrap();
+        assert!(!before.pinned);
+
+        let res = run_cmd(
+            &store,
+            &hooks,
+            "pin-on",
+            Command::ProjectPin {
+                project: project.clone(),
+                pinned: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res, WriteResult::Done);
+        let pinned_view = store
+            .read({
+                let id = project.0.clone();
+                move |c| Ok::<_, StoreError>(views::project(c, &id)?.unwrap())
+            })
+            .await
+            .unwrap();
+        assert!(pinned_view.pinned);
+        assert_eq!(pinned_view.group.as_deref(), Some("Core"));
+
+        run_cmd(
+            &store,
+            &hooks,
+            "pin-off",
+            Command::ProjectPin {
+                project: project.clone(),
+                pinned: false,
+            },
+        )
+        .await
+        .unwrap();
+        let unpinned_view = store
+            .read({
+                let id = project.0.clone();
+                move |c| Ok::<_, StoreError>(views::project(c, &id)?.unwrap())
+            })
+            .await
+            .unwrap();
+        assert!(!unpinned_view.pinned);
+
+        // Archiving makes `ProjectPin` return NotFound.
+        run_cmd(
+            &store,
+            &hooks,
+            "pin-archive",
+            Command::ProjectArchive {
+                project: project.clone(),
+                archived: true,
+            },
+        )
+        .await
+        .unwrap();
+        let err = run_cmd(
+            &store,
+            &hooks,
+            "pin-archived-fail",
+            Command::ProjectPin {
+                project,
+                pinned: true,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
     }
 }

@@ -990,10 +990,15 @@ impl ClientStore {
             .collect()
     }
 
-    /// Projects sorted alphabetically by name for deterministic sidebar order.
+    /// Projects sorted with pinned projects first, then alphabetically by name for deterministic order.
     pub fn projects_sorted(&self) -> Vec<&ProjectView> {
         let mut list: Vec<&ProjectView> = self.projects.values().collect();
-        list.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        list.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
         list
     }
 

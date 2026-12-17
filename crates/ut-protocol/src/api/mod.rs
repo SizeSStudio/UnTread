@@ -594,6 +594,11 @@ pub enum Command {
         project: ProjectId,
         archived: bool,
     },
+    /// 置顶或取消置顶项目（置顶项目显示在侧栏顶部，且在「仅看活跃」筛选下保持可见）。
+    ProjectPin {
+        project: ProjectId,
+        pinned: bool,
+    },
     /// 立即触发一次外部数据源同步（`only` 可选：`mail` | `git` | `plugins`）。
     SourcesSync {
         #[serde(default, skip_serializing_if = "Option::is_none")]

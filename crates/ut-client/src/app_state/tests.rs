@@ -2524,6 +2524,7 @@
                     summary: None,
                     activity_7d: Vec::new(),
                     archived: false,
+                    pinned: false,
                 },
             );
             if i == 0 {
@@ -2598,6 +2599,30 @@
         assert!(active_ids.contains(&ProjectId::from("proj-harbor-roster")));
         assert!(active_ids.contains(&ProjectId::from("proj-extra-00")));
         assert!(!active_ids.contains(&ProjectId::from("proj-ops-handbook")));
+
+        // 3b. Pinning an inactive project hoists it into `已置顶` at the top and keeps it
+        //     visible even while `sidebar_active_only` is enabled; unpinning restores its group.
+        let calm_pid = ProjectId::from("proj-ops-handbook");
+        assert!(app.set_project_group(calm_pid.clone(), Some("运维知识".to_owned())));
+        assert!(app.set_project_pinned(calm_pid.clone(), true));
+        let pinned_groups = app.grouped_projects();
+        assert_eq!(pinned_groups[0].0, PINNED_PROJECT_LABEL);
+        assert!(pinned_groups[0].1.iter().any(|p| p.id == calm_pid));
+        assert_eq!(
+            app.session.store.projects[&calm_pid].group.as_deref(),
+            Some("运维知识"),
+            "pinning must preserve the project's original group"
+        );
+        // Unpinning returns it to `运维知识` and hides it again under `sidebar_active_only`.
+        assert!(app.set_project_pinned(calm_pid.clone(), false));
+        let after_unpin_active: Vec<ProjectId> = app
+            .grouped_projects()
+            .into_iter()
+            .flat_map(|(_, ps)| ps)
+            .map(|p| p.id.clone())
+            .collect();
+        assert!(!after_unpin_active.contains(&calm_pid));
+        assert!(app.set_project_group(calm_pid, None));
         app.toggle_sidebar_active_only();
 
         // 4. Independent UI toggles (theme, collapse, multi-project expand, >4 thread fold, popover).

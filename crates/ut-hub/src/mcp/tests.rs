@@ -3897,7 +3897,7 @@ roles:
     assert_eq!(cleared_view.group, None);
     assert_eq!(cleared_view.summary, None);
 
-    // Clear aliases and root_path explicitly.
+    // Clear aliases and root_path explicitly, and toggle `pinned`.
     let upd_clear_more = fx
         .call(
             &owner_client,
@@ -3905,14 +3905,23 @@ roles:
             json!({
                 "project": "Harbor Dispatch v2",
                 "root_path": "",
-                "aliases": []
+                "aliases": [],
+                "pinned": true
             }),
         )
         .await;
     assert!(upd_clear_more.ok, "{upd_clear_more:?}");
     assert_eq!(upd_clear_more.result["root_path"], "");
     assert_eq!(upd_clear_more.result["aliases"], json!([]));
+    assert_eq!(upd_clear_more.result["pinned"], true);
     assert!(upd_clear_more.result["config_path"].is_null());
+
+    // `projects_list` puts pinned projects first and exposes `pinned`.
+    let listed_after_pin = fx.call(&owner_client, "projects_list", json!({})).await;
+    assert!(listed_after_pin.ok, "{listed_after_pin:?}");
+    let first = &listed_after_pin.result["projects"].as_array().unwrap()[0];
+    assert_eq!(first["id"], pid);
+    assert_eq!(first["pinned"], true);
 
     // 4. Validation rejections.
     for (tool, args, needle) in [

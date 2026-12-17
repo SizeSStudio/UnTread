@@ -473,7 +473,7 @@ fn v5_to_v6_migration_is_lossless_and_adds_projects_group_name() {
 /// sha256 of each landed migration section (trailing whitespace trimmed, so appending the next marker
 /// after a blank line or not does not count as an edit). Landed sections never change: to alter the
 /// schema, append `-- @migration <n>` at the end of `schema.sql` and add its hash here.
-const FROZEN_SECTIONS: [&str; 15] = [
+const FROZEN_SECTIONS: [&str; 16] = [
     "6d1a88a9bcf011c1e48b65ab59eec6d479cb1763dd28962b527a4f6385d99049",
     "e24a91eb9be873c88232bb3a8533c73cffdff4d6e165b3e77791a1bc269ca3ad",
     // 3: outbox status/lock/fixed-column triggers + outbox.retries (#364, round 3).
@@ -502,6 +502,8 @@ const FROZEN_SECTIONS: [&str; 15] = [
     "8186e4225a8d5561abfff6aa7c346de0b4d03a43633bd188757fbc48b7f97b4e",
     // 15: allow editing outbox feishu_card and mentions via OutboxEdit while keeping target/identity/reply_to/confirm fixed.
     "18de6e35a8a31467fbb8288bbe215153b0bd970c744d1e7e52e6c735f5a3733a",
+    // 16: projects.pinned (keep pinned projects at top of sidebar and visible under active-only filter).
+    "30bd05f972db7f026f09dbe59ae7184b96735703b8688ec94a731ed7c818dec7",
 ];
 
 fn section_hash(sql: &str) -> String {

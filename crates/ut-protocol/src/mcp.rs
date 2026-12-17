@@ -307,13 +307,13 @@ impl McpTool {
                 "Record a project timeline event (decision, blocker, progress, milestone, note, other) on a work project."
             }
             Self::ProjectsList => {
-                "List active work projects (id, slug, name, group, root_path, default_role, node_id, aliases) for targeting threads or project events."
+                "List active work projects (id, slug, name, group, root_path, default_role, node_id, pinned, aliases) for targeting threads or project events."
             }
             Self::ProjectCreate => {
-                "Create a new active work project (name, optional group, summary, root_path, aliases). Loads ut-project.yaml when root_path contains one. Owner sessions only."
+                "Create a new active work project (name, optional group, summary, root_path, aliases, pinned). Loads ut-project.yaml when root_path contains one. Owner sessions only."
             }
             Self::ProjectUpdate => {
-                "Update an existing active work project's metadata (name, group, summary, root_path, aliases). Pass empty string to clear group/summary/root_path or [] to clear aliases. Owner sessions only."
+                "Update an existing active work project's metadata (name, group, summary, root_path, aliases, pinned). Pass empty string to clear group/summary/root_path or [] to clear aliases. Owner sessions only."
             }
             Self::ThreadLaunch => {
                 "Create a new top-level ACP thread/process under a project (or inherit this thread's project) and optionally send an initial message to start its run immediately. Reuse client_request_id on retry for idempotency. Owner sessions only."
@@ -565,6 +565,9 @@ pub struct ProjectCreateArgs {
     /// Optional display-name aliases used by triage and KB matching (no internal Feishu IDs).
     #[serde(default)]
     pub aliases: Option<Vec<String>>,
+    /// Pin this project to the top of the sidebar (stays visible even when filtering active-only).
+    #[serde(default)]
+    pub pinned: Option<bool>,
 }
 
 /// `project_update`：更新已有活跃工作项目的元数据（仅 owner 会话可调）。
@@ -588,6 +591,9 @@ pub struct ProjectUpdateArgs {
     /// Optional replacement list of display-name aliases (pass `[]` to clear; no internal Feishu IDs).
     #[serde(default)]
     pub aliases: Option<Vec<String>>,
+    /// Pin or unpin this project in the sidebar (pinned projects stay visible under active-only).
+    #[serde(default)]
+    pub pinned: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1143,13 +1149,21 @@ mod tests {
 
         let create = McpTool::ProjectCreate.input_schema();
         let create_props = create["properties"].as_object().unwrap();
-        for key in ["name", "group", "summary", "root_path", "aliases"] {
+        for key in ["name", "group", "summary", "root_path", "aliases", "pinned"] {
             assert!(create_props.contains_key(key), "project_create missing `{key}`");
         }
 
         let update = McpTool::ProjectUpdate.input_schema();
         let update_props = update["properties"].as_object().unwrap();
-        for key in ["project", "name", "group", "summary", "root_path", "aliases"] {
+        for key in [
+            "project",
+            "name",
+            "group",
+            "summary",
+            "root_path",
+            "aliases",
+            "pinned",
+        ] {
             assert!(update_props.contains_key(key), "project_update missing `{key}`");
         }
         let req: Vec<&str> = update["required"]

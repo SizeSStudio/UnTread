@@ -753,11 +753,12 @@ pub fn project(c: &Connection, id: &str) -> rusqlite::Result<Option<ProjectView>
         Option<String>,
         Option<String>,
         Option<i64>,
+        bool,
     );
     let row: Option<ProjectRow> = c
         .prepare_cached(
             "SELECT id, name, node_id, root_path, config_path, config_hash, config_json, config_error,
-                    default_role, group_name, summary, archived_at
+                    default_role, group_name, summary, archived_at, pinned
              FROM projects WHERE id = ?1",
         )?
         .query_row([id], |r| {
@@ -774,6 +775,7 @@ pub fn project(c: &Connection, id: &str) -> rusqlite::Result<Option<ProjectView>
                 r.get(9)?,
                 r.get(10)?,
                 r.get(11)?,
+                r.get(12)?,
             ))
         })
         .optional()?;
@@ -790,6 +792,7 @@ pub fn project(c: &Connection, id: &str) -> rusqlite::Result<Option<ProjectView>
         group_name,
         summary,
         archived_at,
+        pinned,
     )) = row
     else {
         return Ok(None);
@@ -922,6 +925,7 @@ pub fn project(c: &Connection, id: &str) -> rusqlite::Result<Option<ProjectView>
         summary,
         activity_7d,
         archived: archived_at.is_some(),
+        pinned,
     }))
 }
 

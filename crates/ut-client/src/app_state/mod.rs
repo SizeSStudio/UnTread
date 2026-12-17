@@ -72,6 +72,9 @@ pub const MAX_HTML_PREVIEW_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum local HTML size kept inline as a fallback `String` when no local server URL is used.
 const INLINE_HTML_FALLBACK_MAX_BYTES: u64 = 256 * 1024;
 
+/// Group label assigned to pinned projects shown at the top of the sidebar.
+pub const PINNED_PROJECT_LABEL: &str = "已置顶";
+
 /// Group label assigned to projects without an explicit `project.group`.
 pub const UNGROUPED_PROJECT_LABEL: &str = "未分组";
 
@@ -757,6 +760,9 @@ enum PendingWriteAction {
     },
     SetProjectGroup {
         group: Option<String>,
+    },
+    SetProjectPinned {
+        pinned: bool,
     },
     RefreshBriefing,
     SaveProjectDefinition {

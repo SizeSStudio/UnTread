@@ -12,7 +12,8 @@
 
 use nsh_core::prelude::*;
 use ut_client::app_state::{
-    DesktopRoute, ProjectMode, SeatModalTab, SettingsSection, format_seat_badge,
+    DesktopRoute, PINNED_PROJECT_LABEL, ProjectMode, SeatModalTab, SettingsSection,
+    format_seat_badge,
 };
 use ut_protocol::api::types::AgentSlot;
 use ut_protocol::api::views::{
@@ -23,7 +24,7 @@ use crate::store::AppStore;
 use crate::ui::{
     self,
     controls::{
-        clickable_row, icon_button, ime_input_field, pill_badge, quiet_button,
+        clickable_row, hint_tooltip, icon_button, ime_input_field, pill_badge, quiet_button,
         quiet_button_with_tooltip, status_dot,
     },
     icons::{Icon, icon, logo},
@@ -279,8 +280,11 @@ fn project_tree_item(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
     let expand_btn_id = format!("project-expand-{}", pid.0);
     let proj_btn_id = format!("project-{}", pid.0);
     let more_btn_id = format!("show-all-threads-{}", pid.0);
+    let pin_btn_id = format!("project-pin-{}", pid.0);
     let new_thread_btn_id = format!("project-new-thread-{}", pid.0);
+    let pid_pin = pid.clone();
     let pid_new = pid.clone();
+    let is_pinned = computed(move || proj.with(|p| p.pinned));
 
     let pid_unread = pid.clone();
     let unread_badge_id = format!("project-unread-{}", pid.0);
@@ -463,6 +467,48 @@ fn project_tree_item(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                                 },
                             )),
                     )),
+                )
+                .child(
+                    nsh_base::button()
+                        .test_id(&pin_btn_id)
+                        .accessibility_label(move || {
+                            SharedString::from(if is_pinned.get() {
+                                "取消置顶项目"
+                            } else {
+                                "置顶项目"
+                            })
+                        })
+                        .selected(is_pinned)
+                        .disabled(move || store.read(|app| app.is_unpaired()))
+                        .on_press(move || {
+                            let next = !is_pinned.get_untracked();
+                            store.set_project_pinned(pid_pin.clone(), next);
+                        })
+                        .size(px(22.0))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(ui::tokens::CORNER_ICON))
+                        .border_curve(BorderCurve::Continuous)
+                        .style_when(move || !is_pinned.get(), |s| s.opacity(0.42))
+                        .hover(|s| s.opacity(1.0).bg(ui::accent_bg))
+                        .style_when(is_pinned, |s| s.opacity(1.0).bg(ui::accent_bg))
+                        .active(|s| s.opacity(0.78))
+                        .disabled_style(|s| s.opacity(0.25))
+                        .child(icon(Icon::Pin, 12.0, move || {
+                            if is_pinned.get() {
+                                ui::fg()
+                            } else {
+                                ui::muted_fg()
+                            }
+                        }))
+                        .tooltip(hint_tooltip(move || {
+                            SharedString::from(if is_pinned.get() {
+                                "取消置顶"
+                            } else {
+                                "置顶项目（仅看活跃时仍会显示）"
+                            })
+                        })),
                 )
                 .child(icon_button(
                     &new_thread_btn_id,
@@ -1039,6 +1085,7 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                                 |(group_name, _): &(String, Vec<ProjectView>)| group_name.clone(),
                                 move |group_sig, _| {
                                     let group_name = group_sig.get_untracked().0;
+                                    let is_pinned_group = group_name == PINNED_PROJECT_LABEL;
                                     let g_toggle_id = format!("group-toggle-{group_name}");
                                     let g_add_id = format!("group-add-project-{group_name}");
                                     let g_check = group_name.clone();
@@ -1117,6 +1164,16 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                                                                                 )
                                                                             },
                                                                         ))
+                                                                        .child(when(
+                                                                            move || is_pinned_group,
+                                                                            || {
+                                                                                icon(
+                                                                                    Icon::Pin,
+                                                                                    10.0,
+                                                                                    ui::muted_fg,
+                                                                                )
+                                                                            },
+                                                                        ))
                                                                         .child(
                                                                             text(g_label)
                                                                                 .text_xs()
@@ -1179,16 +1236,23 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                                                         ),
                                                     ),
                                                 )
-                                                .child(icon_button(
-                                                    &g_add_id,
-                                                    Icon::Plus,
-                                                    "在此分组下新建项目",
-                                                    || false,
-                                                    move || store.read(|app| app.is_unpaired()),
+                                                .child(when(
+                                                    move || !is_pinned_group,
                                                     move || {
-                                                        store.open_create_project_modal(Some(
-                                                            g_add_target.clone(),
-                                                        ))
+                                                        let gid = g_add_id.clone();
+                                                        let target = g_add_target.clone();
+                                                        icon_button(
+                                                            &gid,
+                                                            Icon::Plus,
+                                                            "在此分组下新建项目",
+                                                            || false,
+                                                            move || store.read(|app| app.is_unpaired()),
+                                                            move || {
+                                                                store.open_create_project_modal(
+                                                                    Some(target.clone()),
+                                                                )
+                                                            },
+                                                        )
                                                     },
                                                 )),
                                         )
