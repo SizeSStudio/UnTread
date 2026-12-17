@@ -2981,6 +2981,27 @@
           "type": "object"
         },
         {
+          "description": "置顶或取消置顶项目（置顶项目显示在侧栏顶部，且在「仅看活跃」筛选下保持可见）。",
+          "properties": {
+            "cmd": {
+              "const": "project_pin",
+              "type": "string"
+            },
+            "pinned": {
+              "type": "boolean"
+            },
+            "project": {
+              "$ref": "#/$defs/ProjectId"
+            }
+          },
+          "required": [
+            "cmd",
+            "project",
+            "pinned"
+          ],
+          "type": "object"
+        },
+        {
           "description": "立即触发一次外部数据源同步（`only` 可选：`mail` | `git` | `plugins`）。",
           "properties": {
             "cmd": {
@@ -9666,6 +9687,10 @@
         },
         "patrol": {
           "$ref": "#/$defs/PatrolView"
+        },
+        "pinned": {
+          "description": "Whether this project is pinned to the top of the sidebar (stays visible even under `仅看活跃`).",
+          "type": "boolean"
         },
         "sources": {
           "default": [],

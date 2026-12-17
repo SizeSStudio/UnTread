@@ -262,6 +262,7 @@ impl FakeHub {
                 summary: Some("排班助手的工作背景与当前边界。".to_owned()),
                 activity_7d: vec![1, 2, 1, 0, 3, 2, 4],
                 archived: false,
+                pinned: false,
                 automations: vec![ProjectAutomationView {
                     id: "pr-autopilot".to_owned(),
                     title: "PR 自动巡检与合入".to_owned(),
@@ -341,6 +342,7 @@ impl FakeHub {
                 summary: Some("运维手册与发布校对工作区。".to_owned()),
                 activity_7d: vec![0, 1, 0, 2, 1, 0, 1],
                 archived: false,
+                pinned: false,
                 automations: Vec::new(),
                 views: Vec::new(),
             },
@@ -3961,6 +3963,7 @@ impl FakeHub {
                     summary,
                     activity_7d: Vec::new(),
                     archived: false,
+                    pinned: false,
                     automations: Vec::new(),
                     views: Vec::new(),
                 };
@@ -4308,6 +4311,7 @@ impl FakeHub {
                     summary: None,
                     activity_7d: Vec::new(),
                     archived: false,
+                    pinned: false,
                 };
                 self.projects.insert(pid.clone(), view.clone());
                 events.push(self.emit_durable(Change::Upsert {
@@ -4331,6 +4335,20 @@ impl FakeHub {
                         data: Box::new(EntityView::Project(updated)),
                     }));
                 }
+                Ok((WriteResult::Done, None))
+            }
+            Command::ProjectPin { project, pinned } => {
+                let Some(entry) = self.projects.get_mut(&project) else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到目标项目"));
+                };
+                if entry.archived {
+                    return Err(api_err(ErrorCode::NotFound, "找不到目标项目"));
+                }
+                entry.pinned = pinned;
+                let updated = entry.clone();
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Project(updated)),
+                }));
                 Ok((WriteResult::Done, None))
             }
             Command::SourcesSync { .. } => {

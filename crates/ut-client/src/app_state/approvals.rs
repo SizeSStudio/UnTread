@@ -798,6 +798,38 @@ impl DesktopAppState {
         }
     }
 
+    /// Pins or unpins a project (`Command::ProjectPin`) via `WriteQueue`.
+    /// Pinned projects appear at the top of the sidebar and remain visible under `仅看活跃`.
+    pub fn set_project_pinned(&mut self, project: ProjectId, pinned: bool) -> bool {
+        if self.is_unpaired() {
+            self.push_toast("本机已解除配对，请重新配对后再操作", ToastTone::Danger);
+            return false;
+        }
+        if !self.session.store.projects.contains_key(&project) {
+            self.push_toast("找不到目标项目", ToastTone::Danger);
+            return false;
+        }
+        match self.session.send_command(Command::ProjectPin {
+            project,
+            pinned,
+        }) {
+            Ok(op_id) => {
+                self.pending_actions
+                    .insert(op_id, PendingWriteAction::SetProjectPinned { pinned });
+                self.poll_events();
+                !self.toast.as_ref().is_some_and(|t| {
+                    t.tone == ToastTone::Danger && t.text.starts_with("置顶项目失败")
+                        || t.tone == ToastTone::Danger && t.text.starts_with("取消置顶失败")
+                })
+            }
+            Err(err) => {
+                let verb = if pinned { "置顶项目" } else { "取消置顶" };
+                self.push_toast(format!("{verb}失败：{err}"), ToastTone::Danger);
+                false
+            }
+        }
+    }
+
     pub fn decide_approval(
         &mut self,
         approval_id: ApprovalId,

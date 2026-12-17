@@ -1187,3 +1187,7 @@ WHEN NEW.identity IS NOT OLD.identity OR NEW.channel IS NOT OLD.channel
   OR json_extract(NEW.meta_json, '$.reply_to') IS NOT json_extract(OLD.meta_json, '$.reply_to')
   OR NEW.confirm_required < OLD.confirm_required
 BEGIN SELECT RAISE(ABORT, 'outbox: target, identity and confirmation are fixed once queued'); END;
+
+-- @migration 16：项目置顶字段（置顶项目排在侧栏顶部，且在「仅看活跃」筛选下保持显示）。
+PRAGMA user_version = 16;
+ALTER TABLE projects ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1));

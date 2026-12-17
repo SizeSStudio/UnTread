@@ -980,9 +980,9 @@ pub(crate) async fn exec_projects_list(store: &Store) -> Result<Value, String> {
     let projects = store
         .read(|c| {
             let mut stmt = c.prepare_cached(
-                "SELECT id, slug, name, group_name, node_id, root_path, default_role, summary, config_json
+                "SELECT id, slug, name, group_name, node_id, root_path, default_role, summary, config_json, pinned
                  FROM projects WHERE archived_at IS NULL
-                 ORDER BY updated_at DESC, id ASC",
+                 ORDER BY pinned DESC, updated_at DESC, id ASC",
             )?;
             let rows = stmt.query_map([], |r| {
                 let config_json: Option<String> = r.get(8)?;
@@ -1000,6 +1000,7 @@ pub(crate) async fn exec_projects_list(store: &Store) -> Result<Value, String> {
                     "default_role": r.get::<_, String>(6)?,
                     "summary": r.get::<_, Option<String>>(7)?,
                     "aliases": aliases,
+                    "pinned": r.get::<_, bool>(9)?,
                 }))
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -1024,6 +1025,7 @@ fn project_record_json(rec: &crate::config::hooks::ProjectRecord) -> Value {
         "node_id": rec.node_id,
         "default_role": rec.default_role,
         "aliases": rec.aliases,
+        "pinned": rec.pinned,
         "config_path": rec.config_path,
         "config_error": rec.config_error,
     })
@@ -1051,6 +1053,7 @@ pub(crate) async fn exec_project_create(
                 group: args.group.as_deref(),
                 summary: args.summary.as_deref(),
                 aliases: args.aliases.as_deref(),
+                pinned: args.pinned,
                 require_path: false,
             };
             crate::config::hooks::create_project_in_tx(tx, &input)
@@ -1083,6 +1086,7 @@ pub(crate) async fn exec_project_update(
                 summary: args.summary.as_deref(),
                 root_path: args.root_path.as_deref(),
                 aliases: args.aliases.as_deref(),
+                pinned: args.pinned,
             };
             crate::config::hooks::update_project_in_tx(tx, &ProjectId(target.id), &input)
                 .map_err(|err| ProjectEventError::Refused(err.message))

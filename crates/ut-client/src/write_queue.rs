@@ -174,6 +174,7 @@ impl WriteQueue {
             | Command::EventResolve { .. }
             | Command::EventPromoteProject { .. }
             | Command::ProjectArchive { .. }
+            | Command::ProjectPin { .. }
             | Command::SourcesSync { .. }
             | Command::HubSettingsUpdate { .. }
             | Command::JobToggle { .. }

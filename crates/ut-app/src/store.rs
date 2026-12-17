@@ -791,6 +791,12 @@ impl AppStore {
         });
     }
 
+    pub(crate) fn set_project_pinned(self, project: ProjectId, pinned: bool) {
+        self.mutate(|app| {
+            let _ = app.set_project_pinned(project, pinned);
+        });
+    }
+
     // ---------------------------------------------------------------- Right-hand `活页` (Inspector)
 
     pub(crate) fn open_outbox_inspector(self, id: OutboxId) {

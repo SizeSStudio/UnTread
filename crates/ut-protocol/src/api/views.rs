@@ -903,6 +903,9 @@ pub struct ProjectView {
     /// Whether this project has been archived (hidden from the active sidebar; restorable in Settings).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
+    /// Whether this project is pinned to the top of the sidebar (stays visible even under `仅看活跃`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

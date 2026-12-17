@@ -588,7 +588,7 @@ fn mobile_projects_view(store: AppStore, active_tab: Signal<MobileTab>) -> impl 
                                 || t.status == ThreadStatus::Running
                                 || app.is_thread_unread(&t.id)
                         });
-                    if active_only && !has_active {
+                    if active_only && !p.pinned && !has_active {
                         return false;
                     }
                     if q.is_empty() {
@@ -604,7 +604,7 @@ fn mobile_projects_view(store: AppStore, active_tab: Signal<MobileTab>) -> impl 
                 })
                 .cloned()
                 .collect();
-            list.sort_by(|a, b| a.name.cmp(&b.name));
+            list.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| a.name.cmp(&b.name)));
             list
         })
     });
@@ -882,6 +882,10 @@ fn mobile_project_card(
                         .items_center()
                         .gap_1p5()
                         .flex_shrink_0()
+                        .child(when(
+                            move || project.with(|p| p.pinned),
+                            || crate::ui::icons::icon(Icon::Pin, 12.0, ui::muted_fg),
+                        ))
                         .child(when(
                             move || unread_count.get() > 0,
                             move || {

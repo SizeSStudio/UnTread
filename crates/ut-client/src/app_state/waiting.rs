@@ -726,6 +726,14 @@ impl DesktopAppState {
                         };
                         self.push_toast(msg, ToastTone::Positive);
                     }
+                    (Some(PendingWriteAction::SetProjectPinned { pinned }), _) => {
+                        let msg = if pinned {
+                            "已置顶项目（仅看活跃时仍会显示）"
+                        } else {
+                            "已取消置顶"
+                        };
+                        self.push_toast(msg, ToastTone::Positive);
+                    }
                     (Some(PendingWriteAction::RetryOutbox { outbox_id }), _) => {
                         let status = self.session.store.outbox.get(&outbox_id).map(|o| o.status);
                         let (message, tone) = match status {
@@ -1103,6 +1111,10 @@ impl DesktopAppState {
                         format!("设置项目分组失败：{}", error.message),
                         ToastTone::Danger,
                     );
+                }
+                Some(PendingWriteAction::SetProjectPinned { pinned }) => {
+                    let verb = if pinned { "置顶项目" } else { "取消置顶" };
+                    self.push_toast(format!("{verb}失败：{}", error.message), ToastTone::Danger);
                 }
                 Some(PendingWriteAction::ArchiveProject { archived, .. }) => {
                     self.push_toast(

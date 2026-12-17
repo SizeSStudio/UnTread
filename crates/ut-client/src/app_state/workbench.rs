@@ -1323,10 +1323,10 @@ impl DesktopAppState {
         self.notice = None;
     }
 
-    /// Projects grouped by `project.group` (empty/blank grouped under `"未分组"`, placed last),
-    /// filtered by `sidebar_filter` (case-insensitive match on project name, group name, or any
-    /// thread title in the project) and `sidebar_active_only` (running/review threads, pending
-    /// outbox, waiting items, or active patrol).
+    /// Projects grouped by `project.group` (pinned projects hoisted first under `"已置顶"`,
+    /// empty/blank grouped under `"未分组"` placed last), filtered by `sidebar_filter`
+    /// (case-insensitive match on project name, group name, or any thread title in the project)
+    /// and `sidebar_active_only` (pinned projects always stay visible even when inactive).
     pub fn grouped_projects(&self) -> Vec<(String, Vec<&ProjectView>)> {
         self.project_groups(self.sidebar_filter.trim(), self.sidebar_active_only)
     }
@@ -1337,18 +1337,24 @@ impl DesktopAppState {
 
     fn project_groups(&self, query: &str, active_only: bool) -> Vec<(String, Vec<&ProjectView>)> {
         let query = query.to_lowercase();
+        let mut pinned: Vec<&ProjectView> = Vec::new();
         let mut named: BTreeMap<String, Vec<&ProjectView>> = BTreeMap::new();
         let mut ungrouped: Vec<&ProjectView> = Vec::new();
 
         for project in self.session.store.projects_sorted() {
-            if active_only && !self.project_is_active(project) {
+            if active_only && !project.pinned && !self.project_is_active(project) {
                 continue;
             }
             let group_label = normalized_group_label(project.group.as_deref());
-            if !query.is_empty() && !self.project_matches_filter(project, group_label, &query) {
+            if !query.is_empty()
+                && !self.project_matches_filter(project, group_label, &query)
+                && !(project.pinned && PINNED_PROJECT_LABEL.to_lowercase().contains(&query))
+            {
                 continue;
             }
-            if group_label == UNGROUPED_PROJECT_LABEL {
+            if project.pinned {
+                pinned.push(project);
+            } else if group_label == UNGROUPED_PROJECT_LABEL {
                 ungrouped.push(project);
             } else {
                 named
@@ -1358,7 +1364,11 @@ impl DesktopAppState {
             }
         }
 
-        let mut result: Vec<(String, Vec<&ProjectView>)> = named.into_iter().collect();
+        let mut result: Vec<(String, Vec<&ProjectView>)> = Vec::new();
+        if !pinned.is_empty() {
+            result.push((PINNED_PROJECT_LABEL.to_owned(), pinned));
+        }
+        result.extend(named);
         if !ungrouped.is_empty() {
             result.push((UNGROUPED_PROJECT_LABEL.to_owned(), ungrouped));
         }
