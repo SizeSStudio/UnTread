@@ -4349,3 +4349,136 @@ async fn companion_life_and_followup_mcp_tools_end_to_end_and_strict_privacy() {
         );
     }
 }
+
+#[tokio::test]
+async fn delegate_launch_replays_creation_and_projects_real_runs() {
+    use crate::api::views;
+    use crate::lane::{Action, RunEnd, end_run, tick};
+    use ut_protocol::api::views::{RunStatus, TaskStatus, ThreadRelation, ThreadStatus};
+
+    let fx = TestFixture::new();
+    let owner = fx.issue("r_parent", OriginKind::Owner, Venue::Client, None).await;
+    const PARENT: &str = "th_c_r_parent";
+    const REFRESH: &str = "SELECT count(*) FROM change_log WHERE entity = 'thread' AND ref = 'th_c_r_parent' AND op = 'upsert'";
+    let before = fx.count(REFRESH).await;
+    let args = json!({"delegate":true,"title":"Verify", "message":"Check changes", "client_request_id":"one"});
+    let launch = fx.call(&owner, "thread_launch", args.clone()).await;
+    assert!(launch.ok, "{launch:?}");
+    let result = launch.result;
+    assert_eq!(result["status"], "queued");
+    assert_eq!(result["parent_lane"], PARENT);
+    assert_eq!(result["parent_run"], "r_parent");
+    assert_eq!(result["task_id"], "t1");
+    assert_eq!(result["lane"], "task:t1");
+    assert!(fx.count(REFRESH).await > before);
+    fx.store.write(|tx| end_run(tx, &RunId::from("r_parent"), &RunEnd::new(RunStatus::Done))).await.unwrap();
+    assert!(!fx.call(&owner, "thread_launch", args.clone()).await.ok);
+    fx.seed_run(PARENT, "general", "personal", "r_retry", OriginKind::Owner, None).await;
+    let retry = fx.issue_on(PARENT, "r_retry", OriginKind::Owner, None).await;
+    let replay = fx.call(&retry, "thread_launch", args.clone()).await;
+    assert!(replay.ok, "{replay:?}");
+    for key in ["lane", "task_id", "input_id", "parent_lane", "parent_run"] {
+        assert_eq!(result[key], replay.result[key]);
+    }
+    assert_eq!(replay.result["deduplicated"], true);
+    assert_eq!(fx.count("SELECT count(*) FROM inputs").await, 1);
+    assert_eq!(fx.count("SELECT count(*) FROM tasks").await, 1);
+    fx.store.read(|c| {
+        let parent = views::thread(c, PARENT)?.unwrap();
+        assert_eq!(parent.children_summary.unwrap().queued, 1);
+        assert_eq!(parent.last_item_at, None);
+        let task = views::task(c, "t1", &RoleTable::defaults())?.unwrap();
+        assert!(task.origin_lane.is_none() && task.parent_task.is_none());
+        assert_eq!(task.parent_lane, Some(parent.id.clone()));
+        assert_eq!(task.parent_run, Some(RunId::from("r_parent")));
+        assert_eq!(task.relation, Some(ThreadRelation::Delegate));
+        assert_eq!(task.status, TaskStatus::Queued);
+        let child = views::thread(c, "task:t1")?.unwrap();
+        assert_eq!(child.task_id, Some(task.id));
+        assert_eq!(child.parent_run, task.parent_run);
+        assert_eq!(child.status, ThreadStatus::Queued);
+        let (first, cursor) = views::threads(c, None, None, None, 1)?;
+        let (second, end) = views::threads(c, None, None, Some(&cursor.unwrap()), 1)?;
+        assert!(end.is_none());
+        assert_ne!(first[0].id, second[0].id);
+        Ok::<_, StoreError>(())
+    }).await.unwrap();
+
+    for (i, status) in [RunStatus::Failed, RunStatus::Stopped, RunStatus::Done].into_iter().enumerate() {
+        if i > 0 {
+            let mut another = args.clone();
+            another["client_request_id"] = json!(format!("next-{i}"));
+            assert!(fx.call(&retry, "thread_launch", another).await.ok);
+        }
+        let before = fx.count(REFRESH).await;
+        let mut ticked = fx.store.write(|tx| tick(tx, tx.now(), &RoleTable::defaults(), &|_| true)).await.unwrap();
+        let Action::Start(start) = ticked.actions.pop().unwrap() else { panic!("expected start") };
+        assert_eq!(start.origin.kind, OriginKind::System);
+        assert_eq!(start.origin.label, "system@task");
+        assert_eq!(ut_protocol::api::policy::self_scope(start.origin.kind, start.venue), SelfScope::Item);
+        assert!(fx.count(REFRESH).await > before);
+        let parent = fx.call(&retry, "thread_read", json!({"lane":PARENT})).await;
+        assert_eq!(parent.result["thread"]["children_summary"]["running"], 1);
+        if i == 0 {
+            fx.sql("INSERT INTO approvals(id,kind,status,origin_lane,run_id,title,detail,options_json,created_at)
+                    VALUES ('ap_test','ask','pending','task:t1',?1,'test','test','[]',1)", vec![start.run.0.clone().into()]).await;
+            let waiting = fx.call(&retry, "thread_read", json!({"lane":PARENT})).await;
+            assert_eq!(waiting.result["thread"]["children_summary"]["waiting"], 1);
+        }
+        if i == 0 {
+            assert_eq!(fx.call(&retry, "thread_launch", args.clone()).await.result["status"], "waiting");
+        }
+        let before = fx.count(REFRESH).await;
+        fx.store.write(move |tx| end_run(tx, &start.run, &RunEnd::new(status))).await.unwrap();
+        assert!(fx.count(REFRESH).await > before);
+    }
+    assert_eq!(fx.call(&retry, "thread_launch", args).await.result["status"], "failed");
+    fx.store.read(|c| {
+        let (rows, _) = views::threads(c, None, None, None, 20)?;
+        let parent = rows.iter().find(|t| t.id.0 == PARENT).unwrap();
+        let summary = parent.children_summary.unwrap();
+        assert_eq!((summary.total, summary.failed, summary.stopped, summary.done, summary.active()), (3, 1, 1, 1, 0));
+        assert!(parent.last_item_at.is_none());
+        let first = rows.iter().find(|t| t.id.0 == "task:t1").unwrap();
+        assert_eq!(first.status, ThreadStatus::Idle);
+        assert_eq!(first.last_run_status, Some(RunStatus::Failed));
+        let roles = RoleTable::defaults();
+        let failed = views::task(c, "t1", &roles)?.unwrap();
+        assert_eq!(failed.status, TaskStatus::Failed);
+        assert!(failed.ended_at.is_some());
+        assert_eq!(first.delegate_status, Some(failed.status));
+        for (status, id) in [(TaskStatus::Failed,"t1"),(TaskStatus::NeedsYou,"t2"),(TaskStatus::Done,"t3")] {
+            let (tasks, _) = views::tasks(c, &roles, Some(status), false, None, 20)?;
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].id.0, id);
+            assert_eq!(tasks[0].status, status);
+        }
+        let (open, _) = views::tasks(c, &roles, None, true, None, 20)?;
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id.0, "t2");
+        Ok::<_, StoreError>(())
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn delegate_denies_forged_scope_and_rolls_back_failed_input() {
+    let fx = TestFixture::new();
+    let args = json!({"delegate":true,"title":"Review", "message":"Review changes"});
+    for (id, origin) in [("r_job_d", OriginKind::Job), ("r_sys_d", OriginKind::System), ("r_other_d", OriginKind::Other)] {
+        let token = fx.issue(id, origin, Venue::Client, None).await;
+        assert!(!fx.call(&token, "thread_launch", args.clone()).await.ok);
+    }
+    let owner = fx.issue("r_test_d", OriginKind::Owner, Venue::Client, None).await;
+    fx.sql("INSERT INTO projects(id,slug,name,root_path,default_role,created_at,updated_at) VALUES ('pj_test','test','Test','/tmp/test','main',1,1)", vec![]).await;
+    for extra in [json!({"parent_lane":"forged"}), json!({"parent_run":"forged"}), json!({"message":" "}), json!({"project":"pj_test"})] {
+        let mut attempt = args.clone();
+        attempt.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        assert!(!fx.call(&owner, "thread_launch", attempt).await.ok);
+    }
+    fx.sql("CREATE TRIGGER reject_input BEFORE INSERT ON inputs BEGIN SELECT RAISE(ABORT, 'test rollback'); END", vec![]).await;
+    assert!(!fx.call(&owner, "thread_launch", args).await.ok);
+    assert_eq!(fx.count("SELECT count(*) FROM lanes WHERE relationship='delegate'").await, 0);
+    assert_eq!(fx.count("SELECT count(*) FROM tasks").await, 0);
+    assert_eq!(fx.count("SELECT count(*) FROM inputs").await, 0);
+    assert_eq!(fx.count("SELECT side_effects FROM runs WHERE id='r_test_d'").await, 0);
+}

@@ -1432,13 +1432,7 @@ impl DesktopAppState {
     /// project dossier (so background replies in any thread are flagged unread).
     pub fn currently_viewed_lane(&self) -> Option<LaneId> {
         match &self.route {
-            DesktopRoute::MainChat => self
-                .session
-                .store
-                .main_thread()
-                .map(|t| t.id.clone())
-                .or_else(|| Some(self.active_lane.clone())),
-            DesktopRoute::Project {
+            DesktopRoute::MainChat | DesktopRoute::Project {
                 mode: ProjectMode::Thread,
                 ..
             } => Some(self.active_lane.clone()),
@@ -2213,6 +2207,9 @@ impl DesktopAppState {
         let Some(thread) = self.active_thread() else {
             return false;
         };
+        if thread.delegate_status.is_some() {
+            return thread.status == ThreadStatus::Interrupted;
+        }
         if thread.status == ThreadStatus::Interrupted {
             return true;
         }

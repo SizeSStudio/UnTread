@@ -16,7 +16,10 @@ use ut_client::app_state::{
 use ut_client::diff_parser::extract_html_paths;
 use ut_client::store::OPTIMISTIC_ITEM_PREFIX;
 use ut_protocol::api::types::{AgentSpec, ItemId, LaneId, OriginKind};
-use ut_protocol::api::views::{ItemKind, ItemStatus, ThreadStatus, TimelineItem};
+use ut_protocol::api::views::{
+    ChildrenSummary, ItemKind, ItemStatus, RunStatus, TaskStatus, ThreadRelation, ThreadStatus,
+    ThreadView, TimelineItem,
+};
 
 use crate::store::AppStore;
 use crate::ui::{
@@ -24,7 +27,7 @@ use crate::ui::{
     composer::{ComposerCallbacks, chat_composer},
     controls::{
         ButtonTone, MenuOption, action_button, chip_button, empty_state, focused_ime_input_field,
-        icon_button, icon_label_button, menu_select, pill_badge, quiet_button, status_dot,
+        clickable_row, icon_button, icon_label_button, menu_select, pill_badge, quiet_button, status_dot,
     },
     icons::{Icon, icon},
     markdown::markdown_with_code_copy,
@@ -1750,6 +1753,7 @@ fn transcript_find_bar(store: AppStore) -> impl IntoElement {
 /// The stream opens at the latest message and follows new output while the reader is near the
 /// bottom; scrolled up, it stays put and a quiet `↓ 回到最新` pill brings it back.
 pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
+    let relation = relation_navigation(store);
     let items = computed(move || {
         store.read(|app| {
             let all = app.session.store.items_for_lane(&app.active_lane);
@@ -2068,6 +2072,7 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                     ))
             },
         ))
+        .child(relation)
         .child(transcript_find_bar(store))
         // Mount empty-composer `↑` / `↓` history bindings ONLY when allowed so arrows keep
         // moving carets normally while editing multi-line text.
@@ -2125,6 +2130,8 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                                     SharedString::from(
                                         "本机已解除配对：输入与发送已禁用，请前往「配对」重新配对",
                                     )
+                                } else if app.active_thread().is_some_and(|t| t.delegate_status == Some(TaskStatus::Cancelled)) {
+                                    SharedString::from("委派任务已取消，当前线程只读")
                                 } else {
                                     SharedString::from(
                                         "席位受阻：当前席位线程只读，等待首选节点或主助手恢复",
@@ -2225,6 +2232,256 @@ pub(crate) fn inspector_toggle_button(store: AppStore, test_id: &str) -> impl In
         ))
 }
 
+fn relation_navigation(store: AppStore) -> impl IntoElement {
+    let expanded = signal(false);
+    let seen_lane = stored(None::<LaneId>);
+    let lane = computed(move || store.read(|app| app.active_lane.clone()));
+    effect(move || {
+        let current = lane.get();
+        seen_lane.with(|seen| {
+            if seen.as_ref() != Some(&current) {
+                *seen = Some(current);
+                expanded.set(false);
+            }
+        });
+    });
+
+    let parent = computed(move || {
+        store.read(|app| {
+            app.active_thread()
+                .and_then(|thread| thread.parent_lane.as_ref())
+                .and_then(|parent| app.session.store.threads.get(parent))
+                .cloned()
+        })
+    });
+    let children = computed(move || {
+        store.read(|app| {
+            let parent_lane = app.active_lane.clone();
+            let mut rows: Vec<ThreadView> = app
+                .session
+                .store
+                .threads
+                .values()
+                .filter(|thread| {
+                    thread.relation == Some(ThreadRelation::Delegate)
+                        && thread.parent_lane.as_ref() == Some(&parent_lane)
+                })
+                .cloned()
+                .collect();
+            rows.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+            rows
+        })
+    });
+    let summary = computed(move || {
+        store.read(|app| {
+            app.active_thread()
+                .and_then(|thread| thread.children_summary)
+        })
+    });
+    let has_navigation = computed(move || parent.get().is_some() || summary.get().is_some());
+    let summary_text = computed(move || {
+        let Some(s) = summary.get() else { return SharedString::from("") };
+        children_summary_label(s)
+    });
+    let parent_name = computed(move || {
+        parent
+            .get()
+            .and_then(|thread| thread.title)
+            .unwrap_or_else(|| "父线程".to_owned())
+    });
+
+    when(
+        move || has_navigation.get(),
+        move || {
+            view()
+                .test_id("thread-relation")
+                .flex_col()
+                .gap_1()
+                .px_4()
+                .py_1()
+                .child(when(
+                    move || parent.get().is_some(),
+                    move || {
+                        quiet_button(
+                            "thread-parent-back",
+                            move || SharedString::from(format!("‹ 返回 {}", parent_name.get())),
+                            || false,
+                            || false,
+                            move || {
+                                if let Some(parent) = parent.get_untracked() {
+                                    store.select_thread(parent.id);
+                                }
+                            },
+                        )
+                    },
+                ))
+                .child(when(
+                    move || summary.get().is_some(),
+                    move || {
+                        view()
+                            .test_id("thread-children-disclosure")
+                            .role(AccessibilityRole::Button)
+                            .focusable(true)
+                            .label("查看直接子线程")
+                            .accessibility_state(move || AccessibilityState {
+                                expanded: Some(expanded.get()),
+                                ..Default::default()
+                            })
+                            .on_press(move || expanded.update(|open| *open = !*open))
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .min_h(px(28.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(ui::accent_bg))
+                            .child(when(
+                                move || expanded.get(),
+                                || icon(Icon::ChevronDown, 13.0, ui::muted_fg),
+                            ))
+                            .child(when(
+                                move || !expanded.get(),
+                                || icon(Icon::ChevronRight, 13.0, ui::muted_fg),
+                            ))
+                            .child(
+                                text(move || {
+                                    let label = summary_text.get();
+                                    if label.is_empty() {
+                                        SharedString::from("子线程")
+                                    } else {
+                                        label
+                                    }
+                                })
+                                .text_xs()
+                                .text_color(ui::muted_fg),
+                            )
+                    },
+                ))
+                .child(when(
+                    move || expanded.get() && !children.with(Vec::is_empty),
+                    move || {
+                        scroll()
+                            .test_id("thread-children-list")
+                            .max_h(px(180.0))
+                            .child(
+                                view().gap_0p5().child(each(
+                                    children,
+                                    |thread: &ThreadView| thread.id.0.clone(),
+                                    move |thread, _| {
+                                        let lane = thread.get_untracked().id;
+                                        let lane_press = lane.clone();
+                                        let row_id = format!("thread-child-{}", lane.0);
+                                        clickable_row(
+                                            &row_id,
+                                            move || store.read(|app| app.active_lane == lane),
+                                            move || store.select_thread(lane_press.clone()),
+                                            child_relation_row(store, thread),
+                                        )
+                                    },
+                                )),
+                            )
+                    },
+                ))
+        },
+    )
+}
+
+fn children_summary_label(summary: ChildrenSummary) -> SharedString {
+    let mut parts = vec![format!("子线程 {}", summary.total)];
+    for (label, count) in [
+        ("排队", summary.queued),
+        ("运行", summary.running),
+        ("等待", summary.waiting),
+        ("中断", summary.interrupted),
+        ("完成", summary.done),
+        ("失败", summary.failed),
+        ("已停", summary.stopped),
+        ("已取消", summary.cancelled),
+        ("空闲", summary.idle),
+    ] {
+        if count > 0 {
+            parts.push(format!("{label} {count}"));
+        }
+    }
+    SharedString::from(parts.join(" · "))
+}
+
+fn child_relation_row(store: AppStore, thread: ReadSignal<ThreadView>) -> impl IntoElement {
+    let lane = thread.get_untracked().id;
+    let title = computed(move || {
+        thread.with(|child| SharedString::from(child.title.clone().unwrap_or_else(|| child.id.0.clone())))
+    });
+    let status = computed(move || thread.with(child_relation_status));
+    let agent = computed(move || {
+        store.read(|app| {
+            let child = thread.get();
+            child
+                .current_run
+                .as_ref()
+                .and_then(|run_id| app.session.store.runs.get(run_id))
+                .map(|run| agent_spec_label(Some(&run.agent)))
+                .or_else(|| child.delegate_agent.as_ref().map(|agent| agent_spec_label(Some(agent))))
+        })
+    });
+    view()
+        .test_id(&format!("thread-child-row-{}", lane.0))
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .child(status_dot(move || child_status_color(&status.get())))
+        .child(text(move || title.get()).flex_1().min_w(px(0.0)).text_xs().number_of_lines(1).text_color(ui::fg))
+        .child(text(move || SharedString::from(status.get())).text_xs().text_color(ui::muted_fg))
+        .child(when(
+            move || agent.get().is_some(),
+            move || text(move || SharedString::from(agent.get().unwrap_or_default())).text_xs().text_color(ui::muted_fg),
+        ))
+}
+
+fn child_relation_status(thread: &ThreadView) -> String {
+    if let Some(status) = thread.delegate_status {
+        return match status {
+            TaskStatus::Queued => "排队",
+            TaskStatus::Running => "运行",
+            TaskStatus::Waiting | TaskStatus::WaitingNode => "等待",
+            TaskStatus::NeedsYou => match thread.last_run_status {
+                Some(RunStatus::Stopped) => "已停",
+                Some(RunStatus::Interrupted | RunStatus::Fenced) => "中断",
+                _ => "需处理",
+            },
+            TaskStatus::Done => "完成",
+            TaskStatus::Failed => "失败",
+            TaskStatus::Cancelled => "已取消",
+        }
+        .to_owned();
+    }
+    match thread.last_run_status {
+        Some(RunStatus::Starting | RunStatus::Running) => "运行".to_owned(),
+        Some(RunStatus::Stopped) => "已停".to_owned(),
+        Some(RunStatus::Interrupted | RunStatus::Fenced) => "中断".to_owned(),
+        Some(RunStatus::Done) => "完成".to_owned(),
+        Some(RunStatus::Failed) => "失败".to_owned(),
+        None => match thread.status {
+            ThreadStatus::Queued => "排队",
+            ThreadStatus::Running => "运行",
+            ThreadStatus::Waiting => "等待",
+            ThreadStatus::Interrupted => "中断",
+            ThreadStatus::Idle | ThreadStatus::Archived => "空闲",
+        }
+        .to_owned(),
+    }
+}
+
+fn child_status_color(status: &str) -> AdaptiveColor {
+    match status {
+        "运行" => ui::status_online_color(),
+        "等待" | "需处理" | "排队" => ui::status_pending_color(),
+        "失败" | "已取消" => ui::status_danger_color(),
+        "完成" => ui::status_online_color(),
+        _ => ui::muted_fg(),
+    }
+}
+
 /// Project thread body under the single `<项目> / <线程>` header (`renderThreadWorkbench`): the
 /// inline pending strip and the conversation; thread controls live in the composer bar.
 pub(crate) fn thread_workspace_view(store: AppStore) -> impl IntoElement {
@@ -2276,6 +2533,93 @@ mod tests {
         let store = AppStore::from_state(state);
         provide_context(store);
         lane_conversation_view(store)
+    }
+
+    #[component]
+    fn DelegateTestApp() -> impl IntoElement {
+        crate::views::main_chat::main_chat_view(delegate_store(false))
+    }
+
+    #[component]
+    fn ProjectDelegateTestApp() -> impl IntoElement {
+        crate::views::project::project_workbench_view(delegate_store(true))
+    }
+
+    fn delegate_store(project: bool) -> AppStore {
+        let mut state = DesktopAppState::new_connected_demo();
+        if project {
+            let id = state.session.store.threads.values()
+                .find(|t| t.project_id.is_some() && t.status == ThreadStatus::Idle).unwrap().id.clone();
+            state.select_thread(id);
+        } else {
+            state.open_main_chat();
+        }
+        let parent_lane = state.active_lane.clone();
+        let child_lane = LaneId::from("task:demo_child");
+        let parent = state.session.store.threads.get_mut(&parent_lane).unwrap();
+        parent.title = Some(if project { "示例项目线程" } else { "主对话" }.into());
+        parent.children_summary = Some(ChildrenSummary {
+            total: 1,
+            failed: 1,
+            ..Default::default()
+        });
+        let child = ThreadView {
+            kind: ut_protocol::api::views::ThreadKind::Task,
+            children_summary: None,
+            task_id: Some(ut_protocol::api::types::TaskId::from("demo_child")),
+            relation: Some(ThreadRelation::Delegate),
+            parent_lane: Some(parent_lane),
+            title: Some("整理示例资料".to_owned()),
+            status: ThreadStatus::Idle,
+            current_run: None,
+            last_run_status: Some(RunStatus::Failed),
+            delegate_status: Some(TaskStatus::Failed),
+            delegate_agent: Some(AgentSpec {
+                agent: ut_protocol::api::types::AgentId::from("agy"),
+                model: None,
+                thinking: None,
+            }),
+            id: child_lane,
+            ..parent.clone()
+        };
+        state.session.store.threads.insert(child.id.clone(), child);
+        let store = AppStore::from_state(state);
+        provide_context(store);
+        store
+    }
+
+    #[test]
+    fn delegate_main_chat_round_trip() -> Result<(), String> {
+        delegate_round_trip(Root::of::<DelegateTestApp>(), "主对话")
+    }
+
+    #[test]
+    fn delegate_project_round_trip() -> Result<(), String> {
+        delegate_round_trip(Root::of::<ProjectDelegateTestApp>(), "示例项目线程")
+    }
+
+    fn delegate_round_trip(root: Root, name: &str) -> Result<(), String> {
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(Points(960.0), Points(900.0)),
+            ..EngineConfig::new(root)
+        }).expect("delegate fixture");
+        app.wait_for("id:thread-relation")?;
+        app.wait_for("text:子线程 1 · 失败 1")?;
+        assert!(!app.screen().matches("id:thread-children-list")?);
+        app.press("id:thread-children-disclosure")?;
+        app.wait_for("id:thread-children-list")?;
+        app.wait_for("text:整理示例资料")?;
+        app.wait_for("text:agy")?;
+        app.wait_for("id:thread-children-list >> text:失败")?;
+        app.press("id:thread-child-task:demo_child")?;
+        app.wait_for("id:thread-parent-back")?;
+        app.wait_for(&format!("text:‹ 返回 {name}"))?;
+        assert!(!app.screen().matches("id:thread-children-disclosure")?);
+        app.press("id:thread-parent-back")?;
+        app.wait_for("id:thread-children-disclosure")?;
+        assert!(!app.screen().matches("id:thread-parent-back")?);
+        assert!(!app.screen().matches("id:thread-children-list")?);
+        Ok(())
     }
 
     fn conversation() -> Headless {

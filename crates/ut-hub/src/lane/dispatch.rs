@@ -420,6 +420,9 @@ fn tick_lane(
         }
         Lookup::Unreadable => return Ok(None),
     };
+    if row.info.kind == ThreadKind::Task && super::inbox::cancelled_delegate(tx, lane)? {
+        return Ok(None);
+    }
     let queue = pending(tx, lane)?;
     // Nothing at or after the first exclusive input may run or interject until it is done.
     let barrier = queue

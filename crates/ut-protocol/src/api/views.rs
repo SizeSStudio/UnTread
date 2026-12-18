@@ -88,6 +88,35 @@ pub enum ThreadStatus {
     Archived,
 }
 
+/// Only explicit delegation creates lineage; ordinary threads omit it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadRelation {
+    Delegate,
+}
+
+/// Direct children only. An idle lane with no known outcome is not a success.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ChildrenSummary {
+    pub total: u32,
+    pub queued: u32,
+    pub running: u32,
+    pub waiting: u32,
+    pub interrupted: u32,
+    pub done: u32,
+    pub failed: u32,
+    pub stopped: u32,
+    pub cancelled: u32,
+    pub idle: u32,
+}
+
+impl ChildrenSummary {
+    pub fn active(&self) -> u32 {
+        self.queued + self.running + self.waiting
+    }
+}
+
 /// 线程在哪台机器、哪个目录干活。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkdirView {
@@ -104,6 +133,22 @@ pub struct WorkdirView {
 /// 线程 = lane（一条线程一条 lane，一一对应，不另设 thread id）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ThreadView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation: Option<ThreadRelation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_lane: Option<LaneId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub children_summary: Option<ChildrenSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_status: Option<RunStatus>,
+    /// Bootstrap omits terminal tasks, so the thread also carries their actual outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate_status: Option<TaskStatus>,
+    /// Agent recorded on the most recent delegated run, not the current role default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate_agent: Option<AgentSpec>,
     pub id: LaneId,
     pub kind: ThreadKind,
     pub domain: Domain,
@@ -633,6 +678,16 @@ pub struct ExecSegment {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TaskView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation: Option<ThreadRelation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_lane: Option<LaneId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub children_summary: Option<ChildrenSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task: Option<TaskId>,
     pub id: TaskId,
     pub lane: LaneId,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -43,6 +43,10 @@ async fn hub() -> Hub {
 async fn hub_with_beat(beat: Duration) -> Hub {
     let dir = TempDir::new().unwrap();
     let store = Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap();
+    hub_with_store(dir, store, beat).await
+}
+
+async fn hub_with_store(dir: TempDir, store: Store, beat: Duration) -> Hub {
     let lanes = Lanes::new(store.clone());
     lanes.ensure(LaneSpec::main()).await.unwrap();
     let mut opts = ApiOptions::new(dir.path().join("blobs"));
@@ -285,6 +289,85 @@ fn send(lane: &str, text: &str) -> Command {
         text: text.into(),
         attachments: vec![],
     }
+}
+
+#[tokio::test]
+async fn delegate_status_replays_and_reopens_but_cancel_is_final() {
+    use crate::lane::{Action, RunEnd, end_run, tick};
+    use crate::mcp::tests::TestFixture;
+    use ut_protocol::api::policy::Venue;
+    use ut_protocol::api::views::{RunStatus, TaskStatus};
+
+    let fx = TestFixture::new();
+    let h = hub_with_store(TempDir::new().unwrap(), fx.store.clone(), T).await;
+    let (mut client, _, _) = ready(&h).await;
+    fx.sql("PRAGMA recursive_triggers = ON", vec![]).await;
+    let owner = fx.issue("r_source", OriginKind::Owner, Venue::Client, None).await;
+    let args = serde_json::json!({"delegate":true, "title":"Check", "message":"Verify", "client_request_id":"a"});
+    let launch = fx.call(&owner, "thread_launch", args.clone()).await;
+    assert!(launch.ok, "{launch:?}");
+    let lane = LaneId::from(launch.result["lane"].as_str().unwrap());
+    let task = TaskId::from(launch.result["task_id"].as_str().unwrap());
+    let cancel = Command::TaskCancel { task: task.clone() };
+    let claim = || fx.store.write(|tx| {
+        let mut out = tick(tx, tx.now(), &RoleTable::defaults(), &|_| true)?;
+        let Some(Action::Start(start)) = out.actions.pop() else { panic!("expected claim") };
+        Ok::<_, crate::lane::LaneError>(start.run)
+    });
+    let first = claim().await.unwrap();
+    let Reply::Ok { result: QueryResult::Bootstrap(before) } = client.query(Query::Bootstrap).await else { panic!("bootstrap") };
+    assert_eq!(before.tasks.len(), 1);
+    assert_eq!(before.tasks[0].status, TaskStatus::Running);
+    fx.store.write(move |tx| end_run(tx, &first, &RunEnd::new(RunStatus::Failed))).await.unwrap();
+    let Reply::Ok { result: QueryResult::Bootstrap(after) } = client.query(Query::Bootstrap).await else { panic!("bootstrap") };
+    assert!(after.tasks.is_empty());
+    for (status, n) in [(TaskStatus::Failed, 1), (TaskStatus::Queued, 0)] {
+        let query = Query::TaskList { status: Some(status), before: None, limit: None };
+        let Reply::Ok { result: QueryResult::TaskList(page) } = client.query(query).await else { panic!("task list") };
+        assert_eq!(page.tasks.len(), n);
+        assert!(page.tasks.iter().all(|t| t.id == task && t.status == status));
+    }
+    let (from, to) = (before.seq, after.seq);
+    fx.store.read(move |c| {
+        let (rows, cursor) = super::stream::next_batch(c, from, to, 100)?;
+        assert_eq!(cursor, to);
+        let mut seen = (false, false, false);
+        for row in rows {
+            let event = super::stream::durable(c, &RoleTable::defaults(), &|_| NodeLive::default(), &jiff::tz::TimeZone::UTC, &row)?.unwrap();
+            if let Change::Upsert { data } = event.change {
+                match *data {
+                    EntityView::Task(t) if t.id.0 == "t1" => seen.0 = t.status == TaskStatus::Failed,
+                    EntityView::Thread(t) if t.id.0 == "task:t1" => seen.1 = t.delegate_status == Some(TaskStatus::Failed) && t.delegate_agent.is_some(),
+                    EntityView::Thread(t) if t.id.0 == "th_c_r_source" => seen.2 = t.children_summary.is_some_and(|s| s.failed == 1 && s.total == 1),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(seen, (true, true, true));
+        Ok::<_, crate::store::StoreError>(())
+    }).await.unwrap();
+    assert_eq!(error(client.write("ended", cancel.clone()).await).code, ErrorCode::Conflict);
+    written(client.write("again", send(&lane.0, "Continue")).await);
+    let Reply::Ok { result: QueryResult::TaskGet(reopened) } = client.query(Query::TaskGet { task: task.clone() }).await else { panic!("task get") };
+    assert_eq!(reopened.status, TaskStatus::Queued);
+    assert!(reopened.ended_at.is_none());
+    let second = claim().await.unwrap();
+    fx.store.write(move |tx| end_run(tx, &second, &RunEnd::new(RunStatus::Interrupted))).await.unwrap();
+    assert_eq!(fx.call(&owner, "thread_launch", args.clone()).await.result["status"], "needs_you");
+    written(client.write("resume", Command::RunResume { lane: lane.clone() }).await);
+    assert_eq!(fx.call(&owner, "thread_launch", args.clone()).await.result["status"], "queued");
+    let third = claim().await.unwrap();
+    fx.store.write(move |tx| end_run(tx, &third, &RunEnd::new(RunStatus::Stopped))).await.unwrap();
+    written(client.write("restart", send(&lane.0, "Another round")).await);
+    let last = claim().await.unwrap();
+    written(client.write("cancel", cancel).await);
+    fx.store.write(move |tx| end_run(tx, &last, &RunEnd::new(RunStatus::Done))).await.unwrap();
+    assert_eq!(error(client.write("late", send(&lane.0, "Late")).await).code, ErrorCode::Conflict);
+    assert_eq!(fx.call(&owner, "thread_launch", args).await.result["status"], "cancelled");
+    let Reply::Ok { result: QueryResult::Bootstrap(final_state) } = client.query(Query::Bootstrap).await else { panic!("bootstrap") };
+    assert!(final_state.tasks.is_empty());
+    assert!(final_state.threads.iter().any(|t| t.children_summary.is_some_and(|s| s.cancelled == 1 && s.stopped == 0)));
+    assert_eq!(fx.count("SELECT COUNT(*) FROM inputs WHERE lane = 'task:t1' AND status IN ('received','processing','interrupted')").await, 0);
 }
 
 #[tokio::test]

@@ -1210,6 +1210,8 @@ async fn daemon_heartbeat_lease_fence_reconnect_and_epoch_revocation() {
                             })
                             .await;
                         }
+                        // Startup telemetry may arrive after the first heartbeat, before replay.
+                        NodeFrame::Version(_) | NodeFrame::Probes { .. } => {}
                         other => panic!("unexpected frame waiting for Fenced: {other:?}"),
                     }
                 }

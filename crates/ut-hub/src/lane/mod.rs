@@ -219,6 +219,9 @@ pub enum LaneError {
     /// runs of any origin, so only the hub's own status lines may be one.
     #[error("passive input must be origin=system and not exclusive (got {0:?})")]
     BadPassive(OriginKind),
+    /// A permanently cancelled delegated task cannot receive or resume more work.
+    #[error("delegated task lane {0} is cancelled")]
+    TaskCancelled(LaneId),
 }
 
 impl From<rusqlite::Error> for LaneError {
