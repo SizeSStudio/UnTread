@@ -390,6 +390,7 @@ impl DesktopAppState {
         self.composer.set_composition(false, "");
         self.reset_composer_history();
         self.close_transcript_find();
+        crate::app_state::artifacts::invalidate_artifact_stat_cache();
         let _ = self.session.load_thread(lane.clone());
         let _ = self.session.load_diff(lane.clone());
         let _ = self.session.load_progress(lane);

@@ -7088,6 +7088,17 @@
     "LiveSession": {
       "description": "节点上一条活着的会话。",
       "properties": {
+        "agent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "该会话当前加载的 agent/model/thinking，用于主判断是否可直接复用或需原地切换模型/思考深度。"
+        },
         "busy": {
           "description": "正在跑一轮。",
           "type": "boolean"
@@ -7294,6 +7305,17 @@
         {
           "description": "往活着的 session 发一轮；`interject` = 会话中插话。\n\n桥令牌绑 run（12 §3.2）：新 run（`interject = false`）必须带新签发的 `bridge`，\n节点换给桥进程，上一个 run 的令牌随之作废；插话（`interject = true`）不带，\n沿用当前 run 的令牌和来源，所以定时 run 里我插话不会把它升级成 `owner`。",
           "properties": {
+            "agent": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AgentSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "复用活会话时下发的最新 `AgentSpec`（同 agent 换 model / thinking 时由节点原地切换）。"
+            },
             "bridge": {
               "anyOf": [
                 {

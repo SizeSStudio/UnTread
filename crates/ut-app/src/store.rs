@@ -57,6 +57,9 @@ pub(crate) struct AppStore {
     pub owner: Owner,
     inner: Stored<DesktopAppState>,
     rev: Signal<u64>,
+    /// Scoped revision for high-frequency composer draft / IME edits so keystrokes only
+    /// re-evaluate composer & assist widgets instead of invalidating the sidebar and transcript.
+    composer_rev: Signal<u64>,
     /// Set when something asks for the dossier composer's focus (`+ 新线程`, the sidebar `+`);
     /// the composer takes it as it renders and clears it.
     pub dossier_focus_request: Signal<bool>,
@@ -100,6 +103,7 @@ impl AppStore {
             owner: Owner::current(),
             inner: stored(state),
             rev: signal(0),
+            composer_rev: signal(0),
             dossier_focus_request: signal(false),
             composer_focus_tick: signal(0),
             composer_focused: signal(false),
@@ -118,6 +122,7 @@ impl AppStore {
             owner: Owner::current(),
             inner: stored(state),
             rev: signal(0),
+            composer_rev: signal(0),
             dossier_focus_request: signal(false),
             composer_focus_tick: signal(0),
             composer_focused: signal(false),
@@ -136,6 +141,13 @@ impl AppStore {
         self.inner.with(|app| f(app))
     }
 
+    /// Reads composer / assist state reactively (tracks both `rev` and `composer_rev`).
+    pub(crate) fn read_composer<R>(self, f: impl FnOnce(&DesktopAppState) -> R) -> R {
+        let _ = self.rev.get();
+        let _ = self.composer_rev.get();
+        self.inner.with(|app| f(app))
+    }
+
     /// Reads state without subscribing to reactive updates (safe inside event handlers).
     pub(crate) fn read_untracked<R>(self, f: impl FnOnce(&DesktopAppState) -> R) -> R {
         self.inner.with(|app| f(app))
@@ -145,6 +157,13 @@ impl AppStore {
     pub(crate) fn mutate<R>(self, f: impl FnOnce(&mut DesktopAppState) -> R) -> R {
         let result = self.inner.with(f);
         self.rev.update(|v| *v = v.wrapping_add(1));
+        result
+    }
+
+    /// Mutates composer draft / IME state without invalidating non-composer views.
+    pub(crate) fn mutate_composer<R>(self, f: impl FnOnce(&mut DesktopAppState) -> R) -> R {
+        let result = self.inner.with(f);
+        self.composer_rev.update(|v| *v = v.wrapping_add(1));
         result
     }
 
@@ -428,11 +447,11 @@ impl AppStore {
     }
 
     pub(crate) fn set_dossier_draft(self, text: String) {
-        self.mutate(|app| app.set_dossier_draft(text));
+        self.mutate_composer(|app| app.set_dossier_draft(text));
     }
 
     pub(crate) fn set_dossier_composition(self, composing: bool) {
-        self.mutate(|app| app.set_dossier_composition(composing));
+        self.mutate_composer(|app| app.set_dossier_composition(composing));
     }
 
     pub(crate) fn toggle_dossier_worktree(self) {
@@ -1550,7 +1569,7 @@ impl AppStore {
     // ---------------------------------------------------------------- `/` `@` popovers, context, skills
 
     pub(crate) fn set_composer_draft(self, text: String) {
-        self.mutate(|app| {
+        self.mutate_composer(|app| {
             if !app.is_unpaired() {
                 app.set_composer_draft(text);
             }

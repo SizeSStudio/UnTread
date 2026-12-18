@@ -249,6 +249,7 @@ impl SeatController {
                 busy: l.busy,
                 waiting: l.waiting,
                 warm: l.warm && !l.busy,
+                agent: None,
             })
             .collect()
     }

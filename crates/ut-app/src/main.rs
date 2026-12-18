@@ -19,13 +19,14 @@ struct PairFromFileCli {
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
-    LaunchGui,
+    LaunchGui { ctl_socket: Option<std::path::PathBuf> },
     PairFromFile(PairFromFileCli),
     Error(String),
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-const CLI_USAGE: &str = "usage: ut-app --pair-from-file <path> [--name <device-name>]";
+const CLI_USAGE: &str =
+    "usage: ut-app [--ctl-socket <path>] | --pair-from-file <path> [--name <device-name>]";
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 const CLI_PAIRING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -40,7 +41,39 @@ fn parse_cli_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> CliActi
                 .is_some_and(|s| s.starts_with("--pair-from-file="))
     });
     if !has_pair_flag {
-        return CliAction::LaunchGui;
+        let mut ctl_socket: Option<std::path::PathBuf> = None;
+        let mut i = 0;
+        while i < args.len() {
+            let arg = &args[i];
+            if arg == "--ctl-socket" {
+                let Some(val) = args.get(i + 1) else {
+                    return CliAction::Error(format!(
+                        "missing path for --ctl-socket ({CLI_USAGE})"
+                    ));
+                };
+                if val.is_empty() || val.to_str().is_some_and(|s| s.starts_with('-')) {
+                    return CliAction::Error(format!(
+                        "invalid path for --ctl-socket ({CLI_USAGE})"
+                    ));
+                }
+                ctl_socket = Some(std::path::PathBuf::from(val));
+                i += 2;
+            } else if let Some(rest) = arg
+                .to_str()
+                .and_then(|s| s.strip_prefix("--ctl-socket="))
+            {
+                if rest.is_empty() {
+                    return CliAction::Error(format!(
+                        "missing path for --ctl-socket ({CLI_USAGE})"
+                    ));
+                }
+                ctl_socket = Some(std::path::PathBuf::from(rest));
+                i += 1;
+            } else {
+                i += 1;
+            }
+        }
+        return CliAction::LaunchGui { ctl_socket };
     }
 
     let mut path: Option<std::path::PathBuf> = None;
@@ -143,7 +176,9 @@ fn main() -> std::process::ExitCode {
     use std::process::Termination as _;
 
     match parse_cli_args(std::env::args_os().skip(1)) {
-        CliAction::LaunchGui => {}
+        CliAction::LaunchGui { ctl_socket } => {
+            ut_app::ui::ctl::set_ctl_socket_path(ctl_socket);
+        }
         CliAction::PairFromFile(cli) => return run_pair_from_file(cli),
         CliAction::Error(err) => {
             eprintln!("pair failed: {err}");
@@ -203,8 +238,20 @@ mod tests {
 
     #[test]
     fn cli_launches_gui_when_pair_flag_absent() {
-        assert_eq!(parse_cli_args(os(&[])), CliAction::LaunchGui);
-        assert_eq!(parse_cli_args(os(&["-psn_0_12345"])), CliAction::LaunchGui);
+        assert_eq!(
+            parse_cli_args(os(&[])),
+            CliAction::LaunchGui { ctl_socket: None }
+        );
+        assert_eq!(
+            parse_cli_args(os(&["-psn_0_12345"])),
+            CliAction::LaunchGui { ctl_socket: None }
+        );
+        assert_eq!(
+            parse_cli_args(os(&["--ctl-socket", "/tmp/ut-app.sock"])),
+            CliAction::LaunchGui {
+                ctl_socket: Some(PathBuf::from("/tmp/ut-app.sock"))
+            }
+        );
     }
 
     #[test]

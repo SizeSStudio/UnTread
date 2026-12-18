@@ -239,12 +239,25 @@ pub(super) async fn start(hub: NodeHub, run: RunStart) {
     let isolate_personal_non_owner = run.lane.domain == ut_protocol::api::types::Domain::Personal
         && run.origin.kind != ut_protocol::api::types::OriginKind::Owner
         && session_has_anchors;
+    // Reuse idle live sessions for both seat lanes and interactive `General` threads (e.g. coder /
+    // research) when the underlying agent binary still matches; switching model/thinking reuses
+    // the warm session and updates in-place via `NodeCmd::Prompt.agent`, while switching agent
+    // binary forces a fresh session.
+    let reusable_kind = matches!(
+        run.lane.kind,
+        ut_protocol::api::views::ThreadKind::Main | ut_protocol::api::views::ThreadKind::General
+    );
     let live = !isolate_personal_non_owner
-        && run.lane.seat_lane
+        && reusable_kind
         && lock(&hub.inner.links).get(&node).is_some_and(|l| {
             run.attempt > 0
                 && l.sessions.iter().any(|s| {
-                    s.fence.lane == run.lane.id && s.fence.attempt == run.attempt && !s.busy
+                    s.fence.lane == run.lane.id
+                        && s.fence.attempt == run.attempt
+                        && !s.busy
+                        && s.agent
+                            .as_ref()
+                            .is_none_or(|a| a.agent == run.agent.agent)
                 })
         });
     let ttl = hub.inner.opts.bridge_ttl_ms;
@@ -439,10 +452,27 @@ fn prepare(
             [&run.run.0],
         )?;
     }
+    // Even if an older node omitted `LiveSession.agent`, verify the recorded `lane_sessions` row
+    // uses the same underlying agent binary before reusing it.
+    let reuse = reuse
+        && tx
+            .query_row(
+                "SELECT json_extract(agent_json, '$.agent') FROM lane_sessions
+                 WHERE lane = ?1 AND attempt = ?2",
+                params![run.lane.id.0, run.attempt],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .is_none_or(|recorded| recorded == run.agent.agent.0);
     let (attempt, resume) = if reuse {
         tx.execute(
             "UPDATE runs SET node_id = ?2 WHERE id = ?1",
             params![run.run.0, node.0],
+        )?;
+        tx.execute(
+            "UPDATE lane_sessions SET agent_json = ?3 WHERE lane = ?1 AND attempt = ?2",
+            params![run.lane.id.0, run.attempt, agent_json],
         )?;
         (run.attempt, None)
     } else {
@@ -507,6 +537,7 @@ fn prepare(
                 input,
                 interject: false,
                 bridge: Some(bridge),
+                agent: Some(Box::new(run.agent.clone())),
             },
             last_seq as u64,
         )));
@@ -822,6 +853,7 @@ pub(super) async fn interject(hub: NodeHub, req: InterjectRequest) {
                         input,
                         interject: true,
                         bridge: None,
+                        agent: None,
                     },
                     Pending::Interject(req.clone()),
                 )

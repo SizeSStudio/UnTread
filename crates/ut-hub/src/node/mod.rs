@@ -944,6 +944,7 @@ impl NodeHub {
                     busy: !idle,
                     waiting: false,
                     warm,
+                    agent: None,
                 });
             }
         }
@@ -1086,6 +1087,32 @@ impl NodeEntry for NodeHub {
     ) -> Pin<Box<dyn Future<Output = Result<OneShotReply, OneShotError>> + Send>> {
         let hub = self.clone();
         Box::pin(async move { NodeHub::one_shot(&hub, role, agent, prompt, None, timeout).await })
+    }
+
+    fn git_diff(
+        &self,
+        node: Option<DeviceId>,
+        req: ut_protocol::node::DiffRequest,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Option<ut_protocol::api::views::DiffPayload>> + Send>> {
+        let hub = self.clone();
+        Box::pin(async move { NodeHub::git_diff(&hub, node, req, timeout).await })
+    }
+
+    fn stream_snapshot_state(&self, run: &RunId, item_row_id: &str) -> Option<(u32, String)> {
+        let row_num: i64 = item_row_id.parse().ok()?;
+        let streams = lock(&self.inner.streams);
+        let ((_, node_item), buf) = streams
+            .iter()
+            .find(|((r, _), b)| r == run && b.row == row_num)?;
+        let pending = buf.pending.clone();
+        let node_item = node_item.clone();
+        drop(streams);
+        let seq = lock(&self.inner.chunks)
+            .get(&(run.0.clone(), node_item))
+            .copied()
+            .unwrap_or(0);
+        Some((seq, pending))
     }
 }
 

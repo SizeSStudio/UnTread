@@ -321,6 +321,7 @@ pub struct ClientSession<T: HubTransport = FakeHubTransport> {
     cached_active_thread_id: Option<LaneId>,
     restored_active_location: Option<(Option<ProjectId>, Option<LaneId>)>,
     cache_store: Option<HubCacheStore>,
+    cache_writer: Option<crate::store::AsyncCacheWriter>,
     bootstrapped_since_poll: bool,
 }
 
@@ -417,6 +418,7 @@ impl<T: HubTransport> ClientSession<T> {
             Err("本机未配对，拒绝使用演示设备密钥签名认证挑战".to_owned())
         });
 
+        let cache_writer = cache_store.clone().map(crate::store::AsyncCacheWriter::new);
         Self {
             connection,
             write_queue,
@@ -435,6 +437,7 @@ impl<T: HubTransport> ClientSession<T> {
             cached_active_thread_id,
             restored_active_location,
             cache_store,
+            cache_writer,
             bootstrapped_since_poll: false,
         }
     }
@@ -810,10 +813,12 @@ impl<T: HubTransport> ClientSession<T> {
         let count = frames.len();
         let mut should_persist = false;
         for frame in frames {
-            // Streaming text (Delta / Snapshot) and blob chunk replies don't change what the cache
-            // holds; writing cache.json for each of them would hit the disk ~20×/s on the UI thread.
-            let transient = matches!(&frame, HubFrame::Delta(_) | HubFrame::Snapshot(_))
-                || matches!(&frame, HubFrame::Reply { id, .. } if self.pending_blob_puts.contains_key(id));
+            // Streaming text (Delta / Snapshot), heartbeats (Beat), and blob chunk replies don't
+            // need to rewrite cache.json.
+            let transient = matches!(
+                &frame,
+                HubFrame::Delta(_) | HubFrame::Snapshot(_) | HubFrame::Beat(_)
+            ) || matches!(&frame, HubFrame::Reply { id, .. } if self.pending_blob_puts.contains_key(id));
             if !transient {
                 should_persist = true;
             }
@@ -824,7 +829,11 @@ impl<T: HubTransport> ClientSession<T> {
             }
         }
         if should_persist {
-            self.persist_cache();
+            self.schedule_persist_cache();
+        } else if let Some(writer) = &self.cache_writer
+            && let Some(err) = writer.last_error()
+        {
+            self.last_cache_error = Some(err);
         }
         Ok(count)
     }
@@ -928,7 +937,15 @@ impl<T: HubTransport> ClientSession<T> {
     /// Transitions the session into a terminal unpaired state (never auto-reconnects, clears queue,
     /// replaces signer with an always-refusing stub, closes transport, wipes any configured disk
     /// cache, and blocks all further enqueues/persistence per N9).
+    /// Cancels any debounced background cache save and joins the writer thread before wiping disk.
+    pub fn cancel_pending_cache_writes(&mut self) {
+        if let Some(mut writer) = self.cache_writer.take() {
+            writer.cancel_and_stop();
+        }
+    }
+
     pub fn mark_unpaired(&mut self, reason: impl Into<String>) {
+        self.cancel_pending_cache_writes();
         let hub_id = self.store.hub_id.clone();
         self.pending_queries.clear();
         self.view_replies.clear();
@@ -973,7 +990,27 @@ impl<T: HubTransport> ClientSession<T> {
         self.last_api_error = None;
     }
 
-    /// Persists the G5-isolated cache snapshot if a [`HubCacheStore`] is configured.
+    /// Queues a debounced off-UI-thread cache persistence so `poll_events` never stalls on `fsync`.
+    pub fn schedule_persist_cache(&mut self) {
+        if self.connection.state().is_terminal() {
+            return;
+        }
+        if let Some(writer) = &self.cache_writer {
+            let snap = self.store.export_cache_with_pending_actions(
+                self.cached_active_project_id.clone(),
+                self.cached_active_thread_id.clone(),
+                self.write_queue.without_sensitive_commands(),
+                self.restored_pending_actions.clone(),
+            );
+            writer.schedule(snap);
+            if let Some(err) = writer.last_error() {
+                self.last_cache_error = Some(err);
+            }
+        }
+    }
+
+    /// Persists the G5-isolated cache snapshot synchronously (flushed through the background writer
+    /// when configured) so callers/tests reading disk immediately see the latest state.
     ///
     /// N9 / Round 4 #2: never persists after entering any terminal state (`Unpaired` or `Refused`).
     /// The atomic store preserves the previous snapshot, while failures remain observable through
@@ -982,17 +1019,21 @@ impl<T: HubTransport> ClientSession<T> {
         if self.connection.state().is_terminal() {
             return;
         }
-        if let Some(cache) = &self.cache_store {
-            let snap = self.store.export_cache_with_pending_actions(
-                self.cached_active_project_id.clone(),
-                self.cached_active_thread_id.clone(),
-                self.write_queue.without_sensitive_commands(),
-                self.restored_pending_actions.clone(),
-            );
-            if let Err(err) = cache.save(&snap) {
-                self.last_cache_error = Some(err.to_string());
-            } else {
-                self.last_cache_error = None;
+        if self.cache_store.is_none() {
+            return;
+        }
+        let snap = self.store.export_cache_with_pending_actions(
+            self.cached_active_project_id.clone(),
+            self.cached_active_thread_id.clone(),
+            self.write_queue.without_sensitive_commands(),
+            self.restored_pending_actions.clone(),
+        );
+        if let Some(writer) = &self.cache_writer {
+            self.last_cache_error = writer.flush_now(snap);
+        } else if let Some(cache) = &self.cache_store {
+            match cache.save(&snap) {
+                Ok(()) => self.last_cache_error = None,
+                Err(err) => self.last_cache_error = Some(err.to_string()),
             }
         }
     }

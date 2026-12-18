@@ -38,8 +38,8 @@ use crate::store::{ChangeOp, StoreError, WriteTx, ids, now_ms};
 #[derive(Debug, Clone)]
 pub(super) struct StreamBuf {
     fence: Fence,
-    row: i64,
-    pending: String,
+    pub(super) row: i64,
+    pub(super) pending: String,
     since: TsMs,
 }
 
@@ -406,7 +406,10 @@ impl<'a> Item<'a> {
     }
 }
 
-fn upsert_item(tx: &WriteTx<'_>, ev: &AgentEventFrame, it: Item<'_>) -> Result<i64, LaneError> {
+/// Maximum inline unified diff retained directly on a `run_items.tool_json` row when no blob is attached.
+const INLINE_TOOL_DIFF_MAX_BYTES: usize = 16 * 1024;
+
+fn upsert_item(tx: &WriteTx<'_>, ev: &AgentEventFrame, it: Item<'_>) -> Result<(i64, bool), LaneError> {
     let Item {
         node_item,
         kind,
@@ -415,6 +418,13 @@ fn upsert_item(tx: &WriteTx<'_>, ev: &AgentEventFrame, it: Item<'_>) -> Result<i
         done,
         tool,
     } = it;
+    let existed: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM run_items WHERE run_id = ?1 AND node_item = ?2",
+            params![ev.fence.run.0, node_item],
+            |r| r.get(0),
+        )
+        .optional()?;
     let author: Option<String> = tx
         .query_row(
             "SELECT agent_json FROM runs WHERE id = ?1",
@@ -460,11 +470,15 @@ fn upsert_item(tx: &WriteTx<'_>, ev: &AgentEventFrame, it: Item<'_>) -> Result<i
         "UPDATE lanes SET last_item_at = ?2 WHERE id = ?1",
         params![ev.fence.lane.0, ev.ts],
     )?;
-    Ok(tx.query_row(
-        "SELECT id FROM run_items WHERE run_id = ?1 AND node_item = ?2",
-        params![ev.fence.run.0, node_item],
-        |r| r.get(0),
-    )?)
+    let id = match existed {
+        Some(id) => id,
+        None => tx.query_row(
+            "SELECT id FROM run_items WHERE run_id = ?1 AND node_item = ?2",
+            params![ev.fence.run.0, node_item],
+            |r| r.get(0),
+        )?,
+    };
+    Ok((id, existed.is_none()))
 }
 
 /// Result of applying one event in its transaction.
@@ -513,7 +527,7 @@ fn apply(
             set_session_ref(tx, &ev.fence, session_ref)?;
         }
         AgentEvent::MessageChunk { item, text } => {
-            let id = upsert_item(
+            let (id, created_new) = upsert_item(
                 tx,
                 ev,
                 Item {
@@ -522,16 +536,20 @@ fn apply(
                     ..Item::new(item, "assistant")
                 },
             )?;
-            after.delta = Some(Delta {
-                run: ev.fence.run.clone(),
-                item: ItemId(id.to_string()),
-                chunk_seq: chunk_seq(item),
-                text: text.clone(),
-            });
+            // Initial insert already emits `Durable(EntityView::Item)` carrying chunk 1's text;
+            // only slow-path appends to an existing row need a live `Delta` increment.
+            if !created_new {
+                after.delta = Some(Delta {
+                    run: ev.fence.run.clone(),
+                    item: ItemId(id.to_string()),
+                    chunk_seq: chunk_seq(item),
+                    text: text.clone(),
+                });
+            }
             after.row = Some((item.clone(), id));
         }
         AgentEvent::ThoughtChunk { item, text } => {
-            let id = upsert_item(
+            let (id, created_new) = upsert_item(
                 tx,
                 ev,
                 Item {
@@ -540,6 +558,14 @@ fn apply(
                     ..Item::new(item, "thought")
                 },
             )?;
+            if !created_new {
+                after.delta = Some(Delta {
+                    run: ev.fence.run.clone(),
+                    item: ItemId(id.to_string()),
+                    chunk_seq: chunk_seq(item),
+                    text: text.clone(),
+                });
+            }
             after.row = Some((item.clone(), id));
         }
         AgentEvent::MessageDone { item, text } => {
@@ -605,10 +631,28 @@ fn apply(
                 tool.output_summary = output_summary.clone();
             }
             if let Some(d) = diff {
-                // Only stats in the row; the full diff lives in a blob (schema.md run_items).
+                // Keep bounded inline unified diffs when no blob is attached so `活页 · Diff`
+                // renders live tool edits instead of coming back empty.
+                let unified = if d.blob.is_some() {
+                    None
+                } else {
+                    d.unified.as_deref().and_then(|u| {
+                        if u.is_empty() {
+                            None
+                        } else if u.len() <= INLINE_TOOL_DIFF_MAX_BYTES {
+                            Some(u.to_owned())
+                        } else {
+                            let mut end = INLINE_TOOL_DIFF_MAX_BYTES;
+                            while end > 0 && !u.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            Some(u[..end].to_owned())
+                        }
+                    })
+                };
                 tool.diff = Some(ut_protocol::api::views::DiffPayload {
                     files: d.files.clone(),
-                    unified: None,
+                    unified,
                     blob: d.blob.clone(),
                 });
             }
@@ -999,7 +1043,7 @@ fn is_chunk(e: &AgentEvent) -> Option<(&str, &str, bool)> {
 
 /// Fast path for a chunk whose item row exists: memory checks only. `None` = take the slow path.
 fn chunk_in_memory(hub: &NodeHub, device: &DeviceId, ev: &AgentEventFrame) -> Option<bool> {
-    let (item, text, message) = is_chunk(&ev.event)?;
+    let (item, text, _message) = is_chunk(&ev.event)?;
     let key = (ev.fence.run.clone(), item.to_owned());
     let mut streams = lock(&hub.inner.streams);
     let buf = streams.get_mut(&key)?;
@@ -1025,7 +1069,7 @@ fn chunk_in_memory(hub: &NodeHub, device: &DeviceId, ev: &AgentEventFrame) -> Op
     let row = buf.row;
     drop(runs);
     drop(streams);
-    if message && let Some(api) = hub.api() {
+    if let Some(api) = hub.api() {
         let n = {
             let mut chunks = lock(&hub.inner.chunks);
             let n = chunks

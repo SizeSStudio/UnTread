@@ -6,6 +6,7 @@
 pub mod app_menu;
 pub mod composer;
 pub mod controls;
+pub mod ctl;
 pub mod diff;
 pub mod dock;
 pub mod icons;

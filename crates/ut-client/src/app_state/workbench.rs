@@ -709,8 +709,12 @@ impl DesktopAppState {
         let paired = self.take_pairing_result();
         let key_loaded = self.take_pending_key_load();
         let update_changed = self.poll_local_update(false);
-        let mut progressed =
-            self.advance_uploads(&mut chunk_budget) || paired || key_loaded || update_changed;
+        let scan_changed = self.poll_workspace_scans();
+        let mut progressed = self.advance_uploads(&mut chunk_budget)
+            || paired
+            || key_loaded
+            || update_changed
+            || scan_changed;
         let frames = match &mut self.reconnector {
             // Live: a transport error is a drop (writes back to Pending, backoff, redial), not lost.
             Some(r) => match r.pump(&mut self.session) {
@@ -2502,6 +2506,7 @@ impl DesktopAppState {
         self.reconnector = None;
         self.pairing = None;
         self.pairing_target_hub_id = None;
+        self.session.cancel_pending_cache_writes();
 
         let mut errors: Vec<String> = Vec::new();
         if let Err(err) = unpair_hub(&hub_id, &self.key_store, self.session.cache_store()) {

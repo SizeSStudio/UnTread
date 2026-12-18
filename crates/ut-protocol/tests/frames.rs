@@ -161,6 +161,7 @@ fn new_run_prompt_carries_bridge_and_interject_does_not() {
                 token: SecretToken("fresh".into()),
                 expires_at: 1,
             }),
+            agent: None,
         },
     };
     let v = serde_json::to_value(&new_run).unwrap();
@@ -172,6 +173,7 @@ fn new_run_prompt_carries_bridge_and_interject_does_not() {
         input,
         interject: true,
         bridge: None,
+        agent: None,
     };
     assert!(
         serde_json::to_value(&interject)

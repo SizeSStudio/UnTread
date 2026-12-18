@@ -1163,6 +1163,7 @@ async fn node_gets_seat_runs_turns_and_reconnects_across_epochs() {
             busy: false,
             waiting: false,
             warm: false,
+            agent: None,
         }],
     }))
     .await;
@@ -1332,6 +1333,7 @@ fn session(fence: &Fence, busy: bool) -> LiveSession {
         busy,
         waiting: false,
         warm: false,
+        agent: None,
     }
 }
 
@@ -3226,6 +3228,7 @@ fn warm_session(fence: &Fence) -> LiveSession {
         busy: false,
         waiting: false,
         warm: true,
+        agent: None,
     }
 }
 
@@ -3282,6 +3285,7 @@ async fn the_main_lane_is_warmed_after_a_grant_and_the_first_run_reuses_it() {
         input,
         interject,
         bridge,
+        ..
     } = cmd.cmd
     else {
         panic!(
@@ -3832,4 +3836,227 @@ async fn agent_error_records_notice_without_queuing_a_followup_input() {
         total_runs, 1,
         "AgentEvent::Error must not trigger a follow-up agent run"
     );
+}
+
+#[tokio::test]
+async fn wave_a_live_deltas_cover_thought_without_duplicating_chunk_one_and_preserve_tool_diff() {
+    let r = rig_with(fast()).await;
+    let api = r.hub.api().expect("rig attaches api");
+    let mut deltas = api.subscribe_deltas();
+
+    let mut node = connect(&r.hub, None);
+    r.hub.tick_once().await.unwrap();
+    let _grant = node.command().await;
+
+    r.lanes.post(user("m1", "stream test")).await.unwrap();
+    let start = match node.command().await.cmd {
+        NodeCmd::StartSession(s) => s,
+        other => panic!("expected StartSession, got {other:?}"),
+    };
+
+    // Chunk 1 creates the row (Durable carries chunk 1, so NO duplicate Delta for chunk 1).
+    node.event(
+        &start.fence,
+        1,
+        AgentEvent::ThoughtChunk {
+            item: "t1".into(),
+            text: "思考1".into(),
+        },
+    )
+    .await;
+    // Chunk 2 takes the fast path and emits Delta(chunk_seq = 1) for ThoughtChunk too!
+    node.event(
+        &start.fence,
+        2,
+        AgentEvent::ThoughtChunk {
+            item: "t1".into(),
+            text: "思考2".into(),
+        },
+    )
+    .await;
+    let d_thought = tokio::time::timeout(Duration::from_secs(2), deltas.recv())
+        .await
+        .expect("thought delta timeout")
+        .expect("thought delta recv");
+    assert_eq!(d_thought.chunk_seq, 1);
+    assert_eq!(d_thought.text, "思考2");
+
+    node.event(
+        &start.fence,
+        3,
+        AgentEvent::MessageChunk {
+            item: "a1".into(),
+            text: "答复1".into(),
+        },
+    )
+    .await;
+    node.event(
+        &start.fence,
+        4,
+        AgentEvent::MessageChunk {
+            item: "a1".into(),
+            text: "答复2".into(),
+        },
+    )
+    .await;
+    let d_msg = tokio::time::timeout(Duration::from_secs(2), deltas.recv())
+        .await
+        .expect("msg delta timeout")
+        .expect("msg delta recv");
+    assert_eq!(d_msg.chunk_seq, 1);
+    assert_eq!(d_msg.text, "答复2");
+
+    // ToolUpdate with inline unified diff (no blob) preserves unified diff for `活页 · Diff`.
+    node.event(
+        &start.fence,
+        5,
+        AgentEvent::ToolCall {
+            item: "tool1".into(),
+            title: "edit src/lib.rs".into(),
+            kind: Some("edit".into()),
+            input_summary: Some("src/lib.rs".into()),
+            locations: vec![],
+        },
+    )
+    .await;
+    node.event(
+        &start.fence,
+        6,
+        AgentEvent::ToolUpdate {
+            item: "tool1".into(),
+            status: ut_protocol::node::ToolStatus::Completed,
+            output_summary: Some("ok".into()),
+            diff: Some(ut_protocol::api::views::DiffPayload {
+                files: vec![ut_protocol::api::views::DiffFileStat {
+                    path: "src/lib.rs".into(),
+                    added: 2,
+                    removed: 1,
+                }],
+                unified: Some("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1,2 @@\n-old\n+new\n+line2\n".into()),
+                blob: None,
+            }),
+        },
+    )
+    .await;
+    node.event(&start.fence, 7, turn_end_ev()).await;
+    eventually(
+        &r.store,
+        "SELECT COUNT(*) FROM runs WHERE lane = 'console:main' AND status = 'done'",
+        1,
+    )
+    .await;
+
+    let diff = r
+        .store
+        .read(|c| crate::api::views::lane_tool_diff(c, "console:main").map_err(StoreError::from))
+        .await
+        .unwrap();
+    assert_eq!(diff.files.len(), 1);
+    assert!(
+        diff.unified
+            .as_deref()
+            .is_some_and(|u| u.contains("+new")),
+        "inline tool unified diff must be preserved: {diff:?}"
+    );
+}
+
+#[tokio::test]
+async fn wave_a_warm_session_passes_updated_model_and_switches_agent_cleanly() {
+    let r = rig_with(fast()).await;
+    let mut node = connect_as(
+        &r.hub,
+        "dev_mac",
+        vec![probe("agy", false), probe("claude", false)],
+        None,
+        vec![],
+    );
+    r.hub.tick_once().await.unwrap();
+    let _grant = node.command().await;
+
+    // Turn 1 starts a session with agy.
+    r.lanes.post(user("m1", "turn 1")).await.unwrap();
+    let start1 = match node.command().await.cmd {
+        NodeCmd::StartSession(s) => s,
+        other => panic!("expected StartSession, got {other:?}"),
+    };
+    node.event(
+        &start1.fence,
+        1,
+        AgentEvent::SessionStarted {
+            session_ref: "s1".into(),
+            resumed: false,
+        },
+    )
+    .await;
+    node.event(&start1.fence, 2, turn_end_ev()).await;
+    eventually(
+        &r.store,
+        "SELECT COUNT(*) FROM runs WHERE lane = 'console:main' AND status = 'done'",
+        1,
+    )
+    .await;
+
+    // Switch model + thinking on the same agent (`agy`): MUST reuse warm session via Prompt.agent!
+    let updated_agy = ut_protocol::api::types::AgentSpec {
+        agent: AgentId("agy".into()),
+        model: Some("gemini-pro-next".into()),
+        thinking: Some("high".into()),
+    };
+    let agy_json = serde_json::to_string(&updated_agy).unwrap();
+    r.store
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE lanes SET agent_override_json = ?1 WHERE id = 'console:main'",
+                [agy_json],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+
+    r.lanes.post(user("m2", "turn 2 with new model")).await.unwrap();
+    let cmd2 = node.command().await;
+    let NodeCmd::Prompt {
+        fence: fence2,
+        agent: prompt_agent,
+        interject: false,
+        ..
+    } = cmd2.cmd
+    else {
+        panic!("expected warm Prompt with updated model, got {:?}", cmd2.cmd);
+    };
+    assert_eq!(prompt_agent.map(|b| *b), Some(updated_agy));
+    node.event(&fence2, 1, turn_end_ev()).await;
+    eventually(
+        &r.store,
+        "SELECT COUNT(*) FROM runs WHERE lane = 'console:main' AND status = 'done'",
+        2,
+    )
+    .await;
+
+    // Now switch the underlying agent binary (`agy` -> `claude`): MUST open a fresh StartSession!
+    let claude_spec = ut_protocol::api::types::AgentSpec {
+        agent: AgentId("claude".into()),
+        model: Some("claude-sonnet".into()),
+        thinking: None,
+    };
+    let claude_json = serde_json::to_string(&claude_spec).unwrap();
+    r.store
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE lanes SET agent_override_json = ?1 WHERE id = 'console:main'",
+                [claude_json],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+
+    r.lanes.post(user("m3", "turn 3 on claude")).await.unwrap();
+    let cmd3 = node.command().await;
+    let NodeCmd::StartSession(start3) = cmd3.cmd else {
+        panic!("switching agent binary must open StartSession, got {:?}", cmd3.cmd);
+    };
+    assert_eq!(start3.agent, claude_spec);
+    assert!(start3.resume.is_none(), "different agent must not resume agy session_ref");
 }

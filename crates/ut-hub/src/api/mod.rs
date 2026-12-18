@@ -110,6 +110,22 @@ pub trait NodeEntry: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = Result<OneShotReply, OneShotError>> + Send>> {
         Box::pin(async move { Err(OneShotError::NoNode(agent.agent.0)) })
     }
+
+    /// Asks a connected node to compute the live git diff of a lane's working directory.
+    fn git_diff(
+        &self,
+        _node: Option<DeviceId>,
+        _req: ut_protocol::node::DiffRequest,
+        _timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Option<ut_protocol::api::views::DiffPayload>> + Send>> {
+        Box::pin(async { None })
+    }
+
+    /// Returns `(current_chunk_seq, pending_unflushed_text)` for an active streaming item row,
+    /// so reconnecting clients receive an accurate `Snapshot` without dropping subsequent `Delta`s.
+    fn stream_snapshot_state(&self, _run: &RunId, _item_row_id: &str) -> Option<(u32, String)> {
+        None
+    }
 }
 
 /// Refuses every node (`/api/v1` alone, tests).

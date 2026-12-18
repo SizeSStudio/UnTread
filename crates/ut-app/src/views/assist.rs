@@ -110,8 +110,8 @@ fn popover_card(test_id: &str, footer: &'static str, body: impl IntoElement) -> 
 
 /// `/` popover.
 fn slash_popover(store: AppStore) -> impl IntoElement {
-    let cands = computed(move || store.read(DesktopAppState::slash_popover_candidates));
-    let selected = computed(move || store.read(DesktopAppState::slash_selected_index));
+    let cands = computed(move || store.read_composer(DesktopAppState::slash_popover_candidates));
+    let selected = computed(move || store.read_composer(DesktopAppState::slash_selected_index));
     let rows = computed(move || {
         cands.with(|c| sectioned(c, |c: &SlashCandidate| c.section, SlashSection::label))
     });
@@ -203,9 +203,9 @@ fn slash_row(
 
 /// `@` popover.
 fn mention_popover(store: AppStore) -> impl IntoElement {
-    let cands = computed(move || store.read(DesktopAppState::mention_popover_candidates));
-    let selected = computed(move || store.read(DesktopAppState::mention_selected_index));
-    let kb_loading = computed(move || store.read(|app| app.assist.mention_kb_loading));
+    let cands = computed(move || store.read_composer(DesktopAppState::mention_popover_candidates));
+    let selected = computed(move || store.read_composer(DesktopAppState::mention_selected_index));
+    let kb_loading = computed(move || store.read_composer(|app| app.assist.mention_kb_loading));
     let has_root = computed(move || store.read(|app| app.workspace_root().is_some()));
     let rows = computed(move || {
         cands.with(|c| sectioned(c, |c: &MentionCandidate| c.section, MentionSection::label))
@@ -407,8 +407,8 @@ fn context_popover(store: AppStore) -> impl IntoElement {
 /// Popovers above the visible composer, plus their keys while one is open (`↑ ↓ Tab`; `Enter`
 /// goes through the field's submit, `Esc` through the workbench). Keys stand down mid-IME.
 pub(crate) fn assist_popovers(store: AppStore) -> impl IntoElement {
-    let slash_open = computed(move || store.read(DesktopAppState::slash_popover_open));
-    let mention_open = computed(move || store.read(DesktopAppState::mention_popover_open));
+    let slash_open = computed(move || store.read_composer(DesktopAppState::slash_popover_open));
+    let mention_open = computed(move || store.read_composer(DesktopAppState::mention_popover_open));
     let context_open = computed(move || {
         store.read(|app| app.context_popover_open() && app.assist_target() == AssistTarget::Lane)
     });

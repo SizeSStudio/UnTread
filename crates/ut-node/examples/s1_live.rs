@@ -607,6 +607,7 @@ async fn main() {
                                     },
                                     interject: true,
                                     bridge: None,
+                                    agent: None,
                                 },
                             }))
                             .await;
@@ -667,6 +668,7 @@ async fn main() {
                     token: SecretToken("ut1.live.cancel".into()),
                     expires_at: 9_999_999_999_000,
                 }),
+                agent: None,
             },
         }))
         .await;
@@ -747,6 +749,7 @@ async fn main() {
                     token: SecretToken("ut1.live.disc".into()),
                     expires_at: 9_999_999_999_000,
                 }),
+                agent: None,
             },
         }))
         .await;
@@ -884,6 +887,7 @@ async fn main() {
                     token: SecretToken("ut1.live.resumed".into()),
                     expires_at: 9_999_999_999_000,
                 }),
+                agent: None,
             },
         }))
         .await;
