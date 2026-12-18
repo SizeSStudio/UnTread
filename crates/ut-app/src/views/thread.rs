@@ -1239,6 +1239,7 @@ fn composer_right_bar(store: AppStore, is_running: Memo<bool>) -> impl IntoEleme
 /// The stream opens at the latest message and follows new output while the reader is near the
 /// bottom; scrolled up, it stays put and a quiet `↓ 回到最新` pill brings it back.
 pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
+    let relation = computed(move || store.read(relation_label));
     let items = computed(move || {
         store.read(|app| app.session.store.items_for_lane(&app.active_lane).to_vec())
     });
@@ -1451,6 +1452,18 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                     ))
             },
         ))
+        .child(when(
+            move || !relation.get().is_empty(),
+            move || {
+                text(move || SharedString::from(relation.get()))
+                    .test_id("thread-relation")
+                    .text_xs()
+                    .text_color(ui::muted_fg)
+                    .number_of_lines(1)
+                    .px_4()
+                    .py_1()
+            },
+        ))
         .child(
             view()
                 .flex_1()
@@ -1573,6 +1586,24 @@ pub(crate) fn inspector_toggle_button(store: AppStore, test_id: &str) -> impl In
         ))
 }
 
+fn relation_label(app: &DesktopAppState) -> String {
+    let Some(thread) = app.active_thread() else { return String::new() };
+    let mut parts = Vec::new();
+    if let Some(parent) = &thread.parent_lane {
+        let name = app.session.store.threads.get(parent).and_then(|t| t.title.as_ref()).unwrap_or(&parent.0);
+        parts.push(format!("委派自 {name}"));
+    }
+    if let Some(summary) = thread.children_summary {
+        parts.push(format!("子任务 {}", summary.total));
+        for (label, count) in [("排队", summary.queued), ("运行", summary.running), ("等待", summary.waiting),
+            ("中断", summary.interrupted), ("完成", summary.done), ("失败", summary.failed),
+            ("已停", summary.stopped), ("空闲", summary.idle)] {
+            if count > 0 { parts.push(format!("{label} {count}")); }
+        }
+    }
+    parts.join(" · ")
+}
+
 /// Project thread body under the single `<项目> / <线程>` header (`renderThreadWorkbench`): the
 /// inline pending strip and the conversation; thread controls live in the composer bar.
 pub(crate) fn thread_workspace_view(store: AppStore) -> impl IntoElement {
@@ -1624,6 +1655,31 @@ mod tests {
         let store = AppStore::from_state(state);
         provide_context(store);
         lane_conversation_view(store)
+    }
+
+    #[component]
+    fn DelegateTestApp() -> impl IntoElement {
+        let mut state = DesktopAppState::new_connected_demo();
+        state.open_main_chat();
+        let thread = state.session.store.threads.get_mut(&state.active_lane).unwrap();
+        thread.parent_lane = Some(LaneId::from("th_example"));
+        thread.children_summary = Some(ut_protocol::api::views::ChildrenSummary {
+            total: 2, running: 1, failed: 1, ..Default::default()
+        });
+        let store = AppStore::from_state(state);
+        provide_context(store);
+        lane_conversation_view(store)
+    }
+
+    #[test]
+    fn delegate_relation_is_visible_in_workspace() -> Result<(), String> {
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(Points(960.0), Points(900.0)),
+            ..EngineConfig::new(Root::of::<DelegateTestApp>())
+        }).expect("delegate fixture");
+        app.wait_for("id:thread-relation")?;
+        app.wait_for("text:委派自 th_example · 子任务 2 · 运行 1 · 失败 1")?;
+        Ok(())
     }
 
     fn conversation() -> Headless {

@@ -1913,6 +1913,66 @@
       ],
       "type": "object"
     },
+    "ChildrenSummary": {
+      "description": "Direct children only. An idle lane with no known outcome is not a success.",
+      "properties": {
+        "done": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "failed": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "idle": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "interrupted": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "queued": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "running": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stopped": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "waiting": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "ClientFrame": {
       "description": "客户端 → 主。",
       "oneOf": [
@@ -13121,6 +13181,16 @@
           "minimum": 0,
           "type": "integer"
         },
+        "children_summary": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChildrenSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "created_at": {
           "format": "int64",
           "type": "integer"
@@ -13155,6 +13225,46 @@
           "anyOf": [
             {
               "$ref": "#/$defs/LaneId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "parent_lane": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LaneId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "parent_run": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "parent_task": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "relation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadRelation"
             },
             {
               "type": "null"
@@ -13258,6 +13368,13 @@
         }
       ]
     },
+    "ThreadRelation": {
+      "description": "Only explicit delegation creates lineage; ordinary threads omit it.",
+      "enum": [
+        "delegate"
+      ],
+      "type": "string"
+    },
     "ThreadStatus": {
       "oneOf": [
         {
@@ -13301,6 +13418,16 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "children_summary": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChildrenSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "context_size": {
           "description": "上下文窗口上限（`usage_update.size`）。",
@@ -13350,6 +13477,36 @@
             "null"
           ]
         },
+        "last_run_status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "parent_lane": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LaneId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "parent_run": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "pinned": {
           "default": false,
           "type": "boolean"
@@ -13370,6 +13527,16 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "relation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadRelation"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "role": {
           "$ref": "#/$defs/RoleName"

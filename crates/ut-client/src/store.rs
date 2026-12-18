@@ -1624,6 +1624,11 @@ mod tests {
         store.threads.insert(
             lane.clone(),
             ThreadView {
+                relation: None,
+                parent_lane: None,
+                parent_run: None,
+                children_summary: None,
+                last_run_status: None,
                 id: lane.clone(),
                 kind: ThreadKind::General,
                 domain: ut_protocol::api::types::Domain::Work,
@@ -1691,6 +1696,11 @@ mod tests {
         let mut store = ClientStore::new(HubId::from("hub-arch"));
         let pid = ProjectId::from("pj_a");
         let mk_thread = |id: &str, status: ThreadStatus| ThreadView {
+            relation: None,
+            parent_lane: None,
+            parent_run: None,
+            children_summary: None,
+            last_run_status: None,
             id: LaneId::from(id),
             kind: ThreadKind::General,
             domain: ut_protocol::api::types::Domain::Work,
@@ -1718,6 +1728,17 @@ mod tests {
             LaneId::from("th_archived"),
             mk_thread("th_archived", ThreadStatus::Archived),
         );
+
+        let mut parent = mk_thread("th_active", ThreadStatus::Idle);
+        parent.children_summary = Some(ut_protocol::api::views::ChildrenSummary {
+            total: 1,
+            running: 1,
+            ..Default::default()
+        });
+        store.upsert_entity(EntityView::Thread(parent.clone()));
+        assert_eq!(store.threads[&parent.id], parent);
+        assert!(!store.unread_threads.contains(&parent.id));
+        assert!(!store.pending_reply_lanes.contains(&parent.id));
 
         let active = store.threads_for_project(&pid);
         assert_eq!(active.len(), 1);

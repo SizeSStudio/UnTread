@@ -316,7 +316,7 @@ impl McpTool {
                 "Update an existing active work project's metadata (name, group, summary, root_path, aliases, pinned). Pass empty string to clear group/summary/root_path or [] to clear aliases. Owner sessions only."
             }
             Self::ThreadLaunch => {
-                "Create a new top-level ACP thread/process under a project (or inherit this thread's project) and optionally send an initial message to start its run immediately. Reuse client_request_id on retry for idempotency. Owner sessions only."
+                "Create a top-level ACP thread with an optional message, or set delegate=true with a message to queue a child task of this run. Omit project to inherit it. Reuse client_request_id on retry for idempotency. Owner sessions only."
             }
             Self::ThreadList => {
                 "List threads newest first, optionally filtered by project (id, slug, or name). Outside owner DM/client, returns work-domain threads only."
@@ -638,6 +638,9 @@ pub struct WaitingListArgs {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadLaunchArgs {
+    /// Explicitly queue a child task of the verified caller. Requires a non-empty message.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegate: bool,
     /// Target project id, slug, or display name. Omit to inherit the caller thread's project.
     #[serde(default)]
     pub project: Option<String>,

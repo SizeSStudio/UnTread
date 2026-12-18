@@ -320,9 +320,28 @@ fn version_one_database_gets_appended_migrations() {
         let c = Connection::open(&path).unwrap();
         c.execute_batch(schema::migrations()[0]).unwrap();
         assert_eq!(schema::user_version(&c).unwrap(), 1);
+        c.execute_batch(
+            "INSERT INTO lanes(id, kind, domain, role, created_at) VALUES ('task:t1','task','work','main',1);
+             INSERT INTO tasks(id, lane, goal, status, created_at) VALUES ('t1','task:t1','old','done',1);",
+        ).unwrap();
     }
-    const { assert!(SCHEMA_VERSION >= 2) };
+    const { assert!(SCHEMA_VERSION >= 17) };
     let store = Store::open(&path, StoreOptions::default()).unwrap();
+    store.read_blocking(|c| {
+        let preserved: bool = c.query_row(
+            "SELECT l.parent_lane IS NULL AND l.parent_run IS NULL AND l.relationship = 'none'
+               AND t.parent_task IS NULL AND t.status = 'done' AND t.goal = 'old'
+             FROM lanes l JOIN tasks t ON t.lane = l.id WHERE t.id = 't1'",
+            [], |r| r.get(0),
+        )?;
+        assert!(preserved);
+        let indexes: u32 = c.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name IN ('lanes_parent','tasks_parent')",
+            [], |r| r.get(0),
+        )?;
+        assert_eq!(indexes, 2);
+        Ok::<_, StoreError>(())
+    }).unwrap();
     let (version, index, failures): (u32, i64, i64) = store
         .read_blocking(|c| {
             Ok::<_, StoreError>((
@@ -473,7 +492,7 @@ fn v5_to_v6_migration_is_lossless_and_adds_projects_group_name() {
 /// sha256 of each landed migration section (trailing whitespace trimmed, so appending the next marker
 /// after a blank line or not does not count as an edit). Landed sections never change: to alter the
 /// schema, append `-- @migration <n>` at the end of `schema.sql` and add its hash here.
-const FROZEN_SECTIONS: [&str; 16] = [
+const FROZEN_SECTIONS: [&str; 17] = [
     "6d1a88a9bcf011c1e48b65ab59eec6d479cb1763dd28962b527a4f6385d99049",
     "e24a91eb9be873c88232bb3a8533c73cffdff4d6e165b3e77791a1bc269ca3ad",
     // 3: outbox status/lock/fixed-column triggers + outbox.retries (#364, round 3).
@@ -504,6 +523,8 @@ const FROZEN_SECTIONS: [&str; 16] = [
     "18de6e35a8a31467fbb8288bbe215153b0bd970c744d1e7e52e6c735f5a3733a",
     // 16: projects.pinned (keep pinned projects at top of sidebar and visible under active-only filter).
     "30bd05f972db7f026f09dbe59ae7184b96735703b8688ec94a731ed7c818dec7",
+    // 17: explicit delegate parent lineage and derived child-task status fields.
+    "66594fd3e42c81dab56da6a284a7131217e0116e4c5d1c3f025596e471dfaae0",
 ];
 
 fn section_hash(sql: &str) -> String {

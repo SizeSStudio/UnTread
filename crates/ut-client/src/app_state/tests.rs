@@ -2614,6 +2614,11 @@
                 app.session.store.threads.insert(
                     lid.clone(),
                     ThreadView {
+                        relation: None,
+                        parent_lane: None,
+                        parent_run: None,
+                        children_summary: None,
+                        last_run_status: None,
                         id: lid,
                         kind: ThreadKind::General,
                         domain: Domain::Work,

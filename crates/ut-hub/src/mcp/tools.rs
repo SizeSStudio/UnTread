@@ -1193,9 +1193,57 @@ pub(crate) async fn exec_thread_launch(
                 ));
             }
 
-            let lane_id = match &req_id {
-                Some(cid) => deterministic_launch_lane(&caller_lane, cid),
-                None => LaneId(crate::store::ids::new_thread_lane()),
+            let domain = if proj.is_some() { Domain::Work } else { Domain::Personal };
+            // Scope the inbox key by caller; transport call IDs are only unique within one run.
+            let mut delegate_key = None;
+            let task_id = if args.delegate {
+                if message.is_none() {
+                    return Err(ProjectEventError::Refused("delegate requires a non-empty message".into()));
+                }
+                if lane_is_work(tx, &caller_lane)? != (domain == Domain::Work) {
+                    return Err(ProjectEventError::Refused("denied: cross-domain delegation".into()));
+                }
+                delegate_key = req_id.as_ref().map(|id| json!([&caller_lane, "request", id]).to_string())
+                    .or_else(|| call_key.as_ref().map(|id| json!([&caller_lane, "call", &run_live.run_id, id]).to_string()));
+                if let Some(key) = &delegate_key
+                    && let Some((lane, input)) = tx.query_row(
+                        "SELECT lane, id FROM inputs WHERE source = 'mcp_delegate' AND source_msg_id = ?1",
+                        [key], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                    ).optional()?
+                {
+                    // Return stored provenance even when a later run retries with different args.
+                    let (task, parent_lane, parent_run, status, title, role, workdir): (
+                        String,
+                        String,
+                        String,
+                        String,
+                        String,
+                        String,
+                        Option<String>,
+                    ) = tx.query_row(
+                        "SELECT t.id, l.parent_lane, l.parent_run, t.status, l.title, l.role, l.workdir_json
+                         FROM lanes l JOIN tasks t ON t.lane = l.id AND t.id = l.task_id
+                         WHERE l.id = ?1 AND l.relationship = 'delegate' AND l.parent_lane = ?2
+                         AND l.project_id IS ?3 AND l.domain = ?4",
+                        params![lane, caller_lane, proj.as_ref().map(|p| &p.id), crate::lane::wire_str(&domain)],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                    ).optional()?.ok_or_else(|| ProjectEventError::Refused("delegate request scope mismatch".into()))?;
+                    return Ok(json!({
+                        "lane": lane, "input_id": input.to_string(), "task_id": task, "status": status,
+                        "parent_lane": parent_lane, "parent_run": parent_run, "deduplicated": true,
+                        "project_id": proj.as_ref().map(|p| &p.id), "project_name": proj.as_ref().map(|p| &p.name),
+                        "title": title, "role": role, "domain": domain, "started": true,
+                        "workdir": workdir.and_then(|w| serde_json::from_str::<WorkdirView>(&w).ok()),
+                    }));
+                }
+                Some(crate::store::ids::next_task_id(tx)?)
+            } else {
+                None
+            };
+            let lane_id = match (&req_id, &task_id) {
+                (_, Some(task)) => LaneId(format!("task:{task}")),
+                (Some(cid), None) => deterministic_launch_lane(&caller_lane, cid),
+                (None, None) => LaneId(crate::store::ids::new_thread_lane()),
             };
             let workdir = workdir_path.map(|path| WorkdirView {
                 node: proj
@@ -1208,18 +1256,31 @@ pub(crate) async fn exec_thread_launch(
                     .map(|b| b.chars().take(THREAD_BRANCH_MAX).collect()),
                 worktree: args.worktree,
             });
-            let domain = if proj.is_some() {
-                Domain::Work
-            } else {
-                Domain::Personal
-            };
-            let mut spec = LaneSpec::new(lane_id.0.clone(), ThreadKind::General, domain, role);
+            let kind = if args.delegate { ThreadKind::Task } else { ThreadKind::General };
+            let mut spec = LaneSpec::new(lane_id.0.clone(), kind, domain, role);
+            spec.task_id = task_id.clone().map(ut_protocol::api::types::TaskId);
             spec.title = Some(title.clone());
             spec.project_id = proj.as_ref().map(|p| ProjectId(p.id.clone()));
             spec.workdir = workdir.clone();
 
             let created = ensure_lane(tx, &spec)
                 .map_err(|e| ProjectEventError::Refused(e.to_string()))?;
+            if let Some(task) = &task_id {
+                if !created || !crate::lane::note_side_effect(tx, &run_live.run_id)
+                    .map_err(|e| ProjectEventError::Refused(e.to_string()))?
+                {
+                    return Err(ProjectEventError::Refused("cannot create delegate".into()));
+                }
+                tx.execute(
+                    "UPDATE lanes SET parent_lane = ?2, parent_run = ?3, relationship = 'delegate' WHERE id = ?1",
+                    params![lane_id.0, caller_lane, run_live.run_id.0],
+                )?;
+                tx.execute(
+                    "INSERT INTO tasks(id, lane, goal, status, created_at, parent_task)
+                     VALUES (?1, ?2, ?3, 'queued', ?4, (SELECT id FROM tasks WHERE lane = ?5))",
+                    params![task, lane_id.0, message, tx.now(), caller_lane],
+                )?;
+            }
             if created {
                 if let Some(a) = &args.agent {
                     tx.prepare_cached("UPDATE lanes SET agent_override_json = ?2 WHERE id = ?1")?
@@ -1251,8 +1312,8 @@ pub(crate) async fn exec_thread_launch(
                     &LaneEvent {
                         lane: lane_id.clone(),
                         kind: InputKind::User,
-                        source: "mcp_thread_launch".into(),
-                        source_msg_id: format!("{caller_lane}:{dedup_token}"),
+                        source: if args.delegate { "mcp_delegate" } else { "mcp_thread_launch" }.into(),
+                        source_msg_id: delegate_key.unwrap_or_else(|| format!("{caller_lane}:{dedup_token}")),
                         origin: Origin {
                             kind: OriginKind::Owner,
                             label: format!("thread_launch:{caller_lane}"),
@@ -1266,6 +1327,9 @@ pub(crate) async fn exec_thread_launch(
                     },
                 )
                 .map_err(|e| ProjectEventError::Refused(e.to_string()))?;
+                if args.delegate && posted.duplicate {
+                    return Err(ProjectEventError::Refused("delegate input conflict".into()));
+                }
                 if !posted.duplicate {
                     tx.prepare_cached("UPDATE lanes SET last_item_at = ?2 WHERE id = ?1")?
                         .execute(params![lane_id.0, tx.now()])?;
@@ -1275,7 +1339,7 @@ pub(crate) async fn exec_thread_launch(
                 started = true;
             }
 
-            Ok::<_, ProjectEventError>(json!({
+            let mut result = json!({
                 "lane": lane_id,
                 "project_id": proj.as_ref().map(|p| &p.id),
                 "project_name": proj.as_ref().map(|p| &p.name),
@@ -1286,7 +1350,14 @@ pub(crate) async fn exec_thread_launch(
                 "input_id": input_id,
                 "started": started,
                 "deduplicated": !created,
-            }))
+            });
+            if let Some(task) = task_id {
+                result["task_id"] = json!(task);
+                result["parent_lane"] = json!(caller_lane);
+                result["parent_run"] = json!(run_live.run_id);
+                result["status"] = json!("queued");
+            }
+            Ok::<_, ProjectEventError>(result)
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -1338,6 +1409,11 @@ pub(crate) async fn exec_thread_list(
                     "role": t.role,
                     "status": t.status,
                     "current_run": t.current_run,
+                    "relation": t.relation,
+                    "parent_lane": t.parent_lane,
+                    "parent_run": t.parent_run,
+                    "last_run_status": t.last_run_status,
+                    "children_summary": t.children_summary,
                     "queued_inputs": t.queued_inputs,
                     "last_item_at": t.last_item_at,
                     "workdir": t.workdir,
@@ -1406,6 +1482,11 @@ pub(crate) async fn exec_thread_read(
                     "role": thread.role,
                     "status": thread.status,
                     "current_run": thread.current_run,
+                    "relation": thread.relation,
+                    "parent_lane": thread.parent_lane,
+                    "parent_run": thread.parent_run,
+                    "last_run_status": thread.last_run_status,
+                    "children_summary": thread.children_summary,
                     "queued_inputs": thread.queued_inputs,
                     "last_item_at": thread.last_item_at,
                     "workdir": thread.workdir,

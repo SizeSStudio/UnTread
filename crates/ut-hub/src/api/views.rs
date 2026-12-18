@@ -44,15 +44,46 @@ const THREAD_COLS: &str =
     (SELECT COUNT(*) FROM approvals a WHERE a.origin_lane = l.id AND a.status = 'pending'
                                            AND a.kind IN ('glance', 'ask')),
     (SELECT COUNT(*) FROM inputs i WHERE i.lane = l.id AND i.status = 'interrupted'),
-    l.context_used, l.context_size, l.available_commands_json";
+    l.context_used, l.context_size, l.available_commands_json,
+    l.relationship, l.parent_lane, l.parent_run,
+    (SELECT status FROM runs WHERE lane = l.id ORDER BY started_at DESC, rowid DESC LIMIT 1)";
 
-fn thread_row(r: &Row<'_>) -> rusqlite::Result<ThreadView> {
+fn children_summary(c: &Connection, parent: &str) -> rusqlite::Result<Option<ChildrenSummary>> {
+    let mut summary = ChildrenSummary::default();
+    let mut stmt = c.prepare_cached(
+        "SELECT state, COUNT(*) FROM delegate_states WHERE parent_lane = ?1 GROUP BY state",
+    )?;
+    let mut rows = stmt.query([parent])?;
+    while let Some(row) = rows.next()? {
+        let n: u32 = row.get(1)?;
+        summary.total += n;
+        match row.get::<_, String>(0)?.as_str() {
+            "queued" => summary.queued += n,
+            "running" => summary.running += n,
+            "waiting" => summary.waiting += n,
+            "interrupted" => summary.interrupted += n,
+            "done" => summary.done += n,
+            "failed" => summary.failed += n,
+            "stopped" => summary.stopped += n,
+            _ => summary.idle += n,
+        }
+    }
+    Ok((summary.total > 0).then_some(summary))
+}
+
+fn thread_row(c: &Connection, r: &Row<'_>) -> rusqlite::Result<ThreadView> {
     let kind = wire_parse(&r.get::<_, String>(1)?).unwrap_or(ThreadKind::General);
     let archived: bool = r.get(8)?;
     let current_run: Option<String> = r.get(13)?;
     let queued: i64 = r.get(14)?;
     let waits: i64 = r.get(15)?;
     let interrupted: i64 = r.get(16)?;
+    let id = LaneId(r.get(0)?);
+    let relation = (r.get::<_, String>(20)? == "delegate").then_some(ThreadRelation::Delegate);
+    let parent_lane = r.get::<_, Option<String>>(21)?.map(LaneId);
+    let parent_run = r.get::<_, Option<String>>(22)?.map(RunId);
+    let last_run_status = r.get::<_, Option<String>>(23)?.and_then(|s| wire_parse(&s));
+    let children_summary = children_summary(c, &id.0)?;
     let status = if archived {
         ThreadStatus::Archived
     } else if current_run.is_some() && waits > 0 {
@@ -67,7 +98,12 @@ fn thread_row(r: &Row<'_>) -> rusqlite::Result<ThreadView> {
         ThreadStatus::Idle
     };
     Ok(ThreadView {
-        id: LaneId(r.get(0)?),
+        relation,
+        parent_lane,
+        parent_run,
+        children_summary,
+        last_run_status,
+        id,
         kind,
         domain: wire_parse(&r.get::<_, String>(2)?).unwrap_or(Domain::Work),
         title: r.get(3)?,
@@ -92,7 +128,7 @@ pub fn thread(c: &Connection, lane: &str) -> rusqlite::Result<Option<ThreadView>
     c.prepare_cached(&format!(
         "SELECT {THREAD_COLS} FROM lanes l WHERE l.id = ?1"
     ))?
-    .query_row([lane], thread_row)
+    .query_row([lane], |r| thread_row(c, r))
     .optional()
 }
 
@@ -109,7 +145,7 @@ pub fn threads(
 ) -> rusqlite::Result<(Vec<ThreadView>, Option<String>)> {
     let (bk, bid) = parse_cursor(before);
     let sql = format!(
-        "SELECT {THREAD_COLS}, {THREAD_ORDER} FROM lanes l
+        "SELECT {THREAD_COLS}, {THREAD_ORDER} AS thread_sort_key FROM lanes l
          WHERE (?1 IS NULL OR l.project_id = ?1) AND (?2 IS NULL OR l.archived = ?2)
            AND (?3 IS NULL OR ({THREAD_ORDER}, l.id) < (?3, ?4))
          ORDER BY {THREAD_ORDER} DESC, l.id DESC LIMIT ?5"
@@ -119,7 +155,10 @@ pub fn threads(
     let mut stmt = c.prepare_cached(&sql)?;
     let rows = stmt.query_map(
         params![project, archived, bk, bid, i64::from(limit) + 1],
-        |r| Ok((thread_row(r)?, r.get::<_, i64>(20)?)),
+        |r| {
+            let sort_key = r.get::<_, i64>("thread_sort_key")?;
+            Ok((thread_row(c, r)?, sort_key))
+        },
     )?;
     for row in rows {
         let (t, key) = row?;
@@ -550,7 +589,8 @@ pub fn outbox_page(
 // ---------------------------------------------------------------- tasks, reviews, progress
 
 const TASK_COLS: &str = "t.id, t.lane, t.origin_lane, t.goal, t.status, t.review_id, t.result_json,
-    t.created_at, t.ended_at, l.workdir_json, l.agent_override_json, l.role";
+    t.created_at, t.ended_at, l.workdir_json, l.agent_override_json, l.role,
+    l.relationship, l.parent_lane, l.parent_run, t.parent_task";
 
 fn task_row(c: &Connection, r: &Row<'_>, roles: &RoleTable) -> rusqlite::Result<TaskView> {
     let lane: String = r.get(1)?;
@@ -572,6 +612,12 @@ fn task_row(c: &Connection, r: &Row<'_>, roles: &RoleTable) -> rusqlite::Result<
     };
     let result: Option<serde_json::Value> = json(r.get(6)?);
     Ok(TaskView {
+        relation: (r.get::<_, Option<String>>(12)?.as_deref() == Some("delegate"))
+            .then_some(ThreadRelation::Delegate),
+        parent_lane: r.get::<_, Option<String>>(13)?.map(LaneId),
+        parent_run: r.get::<_, Option<String>>(14)?.map(RunId),
+        children_summary: children_summary(c, &lane)?,
+        parent_task: r.get::<_, Option<String>>(15)?.map(TaskId),
         id: TaskId(r.get(0)?),
         lane: LaneId(lane.clone()),
         origin_lane: r.get::<_, Option<String>>(2)?.map(LaneId),

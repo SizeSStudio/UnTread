@@ -11,6 +11,7 @@ DDL 在同目录 `schema.sql`，以它为准；这里写每张表为什么存在
   - 每段一个 `IMMEDIATE` 事务，`user_version` 在事务里读：两个进程同时开库，后到的等写锁，再看到前一个提交的版本，不会重跑同一段。
   - v2（#361）：`inputs_received` 部分索引；`timers.failures`、`timers.retry_at`。
   - v3（hub-core ⑤）：`reviews.changed_json`（D23：复核期间节点前后比对出的改动，只列出、不判失败、不回滚）；`runs.native_tools_open`（D22：agent 关不掉原生工具，带着工具跑并在角色、run 视图标出；run 上按 agent 标、不分角色，含 `main` 会话，D25、12-10 真机 F2；角色表只标轻活），触发器 `cl_runs_tools` 让它进事件流。
+  - v17：`lanes.relationship=delegate` 的 `parent_lane`、`parent_run` 是创建来源；有父任务才写 `tasks.parent_task`。首条 `mcp_delegate` 输入用父 lane + 请求号去重（无请求号则按 run + 调用号）。`delegate_states` 视图按审批、活跃轮、非被动输入和最近轮结果投影；触发器同步现有 task 状态并刷新直属父视图，不改父时间线或活动时间。
 - **类型**：全部普通表 `STRICT`，写错类型当场报错。时间是毫秒整数；布尔 0/1；JSON 列以 `_json` 结尾。
 - **枚举**：写在列注释里，不写 `CHECK`。理由：改 `CHECK` 要重建表，而协议只加不减，枚举会长。枚举值和 `ut-protocol` 里的 Rust 枚举同名（snake_case）。例外是守底线的 `CHECK`（`outbox` 的「要确认的必须经审批且哈希一致」、`client_ops` 的「明文邀请不落库」）：这两条只会更严、不会因加枚举值而要改。
 - **外键**：不声明。关系由代码维护；按 id 清理时不想级联。

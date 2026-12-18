@@ -50,6 +50,7 @@
 - **制品**：agent 做的 HTML、图表、原型、问卷等文件。图片、md 在应用内看；HTML 交给系统浏览器打开（§触6.3，tech/12 §5.1）。
 - **Calm ↔ ADE**：作废。S1 桌面是主对话 + 多条并行线程 + 「等你 N」；内置终端、编辑器、知识库工作台 S3 再说（tech/12 §5.1、§9.1）。
 - **Task DAG**：任务间父子层级（`parent_id`）与显式依赖边（`task_deps`，支持 `require_done` 按完成或进入评审解锁），配合 `review_state` 与后台盯守 `watch_json` 在看板与计划图中可视编排（v0.27，§办3.4）。
+- **显式委派**：`thread_launch(delegate=true)` 在 verified live run 的同一事务内创建 task lane、任务、首条输入和 parent lineage；`children_summary` 由服务端直接子 lane 状态派生，父 run 结束不改变子任务。
 - **`ut-w`**（原 `sbot-w` / `sbot-h`）：Linux 服务器上可选的隔离账号，默认不装，节点和插件直接用主账号 `ut`（tech/12 D18、§9.2、§10）。
 - **中继**：端到端加密的中继（`ut-relay`），客户端和节点经它连主，只转密文（§触6.7）。
 - **FlClash**：我安卓上常开的代理客户端；占着 VPN，所以手机不装 Tailscale（§触6.7）。

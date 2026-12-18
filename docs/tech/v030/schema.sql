@@ -1191,3 +1191,81 @@ BEGIN SELECT RAISE(ABORT, 'outbox: target, identity and confirmation are fixed o
 -- @migration 16：项目置顶字段（置顶项目排在侧栏顶部，且在「仅看活跃」筛选下保持显示）。
 PRAGMA user_version = 16;
 ALTER TABLE projects ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1));
+
+-- @migration 17：T3-style delegate lineage and aggregate child-task status.
+-- Parent references are written only by a verified live run. Existing lanes and tasks retain their
+-- ordinary semantics because the new columns are nullable/defaulted.
+PRAGMA user_version = 17;
+ALTER TABLE lanes ADD COLUMN parent_lane TEXT;
+ALTER TABLE lanes ADD COLUMN parent_run TEXT;
+ALTER TABLE lanes ADD COLUMN relationship TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE tasks ADD COLUMN parent_task TEXT;
+CREATE INDEX lanes_parent ON lanes(parent_lane, created_at);
+CREATE INDEX tasks_parent ON tasks(parent_task, created_at);
+
+-- A projection, never a second lifecycle. The initial queued task is not evidence of a live input.
+CREATE VIEW delegate_states AS
+SELECT l.id AS lane, l.parent_lane,
+       CASE
+         WHEN EXISTS (SELECT 1 FROM approvals a WHERE a.origin_lane = l.id
+                      AND a.kind IN ('ask','glance') AND a.status = 'pending') THEN 'waiting'
+         WHEN EXISTS (SELECT 1 FROM runs r WHERE r.lane = l.id AND r.status IN ('starting','running')) THEN 'running'
+         WHEN EXISTS (SELECT 1 FROM inputs i WHERE i.lane = l.id AND i.status = 'interrupted') THEN 'interrupted'
+         WHEN EXISTS (SELECT 1 FROM inputs i WHERE i.lane = l.id AND i.status = 'received'
+                      AND CASE WHEN json_valid(i.payload_json) THEN json_extract(i.payload_json, '$.passive') END IS NOT 1) THEN 'queued'
+         WHEN t.status IN ('waiting_node','needs_you') THEN 'waiting'
+         WHEN t.status = 'cancelled' THEN 'stopped'
+         WHEN last.status IN ('done','failed','stopped','interrupted') THEN last.status
+         WHEN last.status = 'fenced' THEN 'interrupted'
+         ELSE 'idle'
+       END AS state
+FROM lanes l LEFT JOIN tasks t ON t.lane = l.id
+LEFT JOIN runs last ON last.rowid = (SELECT r.rowid FROM runs r WHERE r.lane = l.id
+                                     ORDER BY r.started_at DESC, r.rowid DESC LIMIT 1)
+WHERE l.relationship = 'delegate';
+
+-- Lifecycle remains owned by the existing inputs, runs, approvals, and tasks writers.
+-- These triggers only invalidate the direct parent projection. They do not write task status,
+-- last_item_at, unread state, or timeline rows.
+CREATE TRIGGER delegate_inputs_i AFTER INSERT ON inputs
+WHEN EXISTS (SELECT 1 FROM lanes WHERE id = NEW.lane AND relationship = 'delegate') BEGIN
+  INSERT INTO change_log(ts, entity, ref, op)
+    SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER), 'thread', parent_lane, 'upsert'
+    FROM lanes WHERE id = NEW.lane AND parent_lane IS NOT NULL;
+END;
+CREATE TRIGGER delegate_inputs_u AFTER UPDATE OF status ON inputs
+WHEN EXISTS (SELECT 1 FROM lanes WHERE id = NEW.lane AND relationship = 'delegate') BEGIN
+  INSERT INTO change_log(ts, entity, ref, op)
+    SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER), 'thread', parent_lane, 'upsert'
+    FROM lanes WHERE id = NEW.lane AND parent_lane IS NOT NULL;
+END;
+CREATE TRIGGER delegate_runs_i AFTER INSERT ON runs
+WHEN EXISTS (SELECT 1 FROM lanes WHERE id = NEW.lane AND relationship = 'delegate') BEGIN
+  INSERT INTO change_log(ts, entity, ref, op)
+    SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER), 'thread', parent_lane, 'upsert'
+    FROM lanes WHERE id = NEW.lane AND parent_lane IS NOT NULL;
+END;
+CREATE TRIGGER delegate_runs_u AFTER UPDATE OF status ON runs
+WHEN EXISTS (SELECT 1 FROM lanes WHERE id = NEW.lane AND relationship = 'delegate') BEGIN
+  INSERT INTO change_log(ts, entity, ref, op)
+    SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER), 'thread', parent_lane, 'upsert'
+    FROM lanes WHERE id = NEW.lane AND parent_lane IS NOT NULL;
+END;
+CREATE TRIGGER delegate_approvals_i AFTER INSERT ON approvals
+WHEN EXISTS (SELECT 1 FROM lanes WHERE id = NEW.origin_lane AND relationship = 'delegate') BEGIN
+  INSERT INTO change_log(ts, entity, ref, op)
+    SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER), 'thread', parent_lane, 'upsert'
+    FROM lanes WHERE id = NEW.origin_lane AND parent_lane IS NOT NULL;
+END;
+CREATE TRIGGER delegate_approvals_u AFTER UPDATE OF status ON approvals
+WHEN EXISTS (SELECT 1 FROM lanes WHERE id = NEW.origin_lane AND relationship = 'delegate') BEGIN
+  INSERT INTO change_log(ts, entity, ref, op)
+    SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER), 'thread', parent_lane, 'upsert'
+    FROM lanes WHERE id = NEW.origin_lane AND parent_lane IS NOT NULL;
+END;
+CREATE TRIGGER delegate_tasks_u AFTER UPDATE OF status ON tasks
+WHEN EXISTS (SELECT 1 FROM lanes WHERE id = NEW.lane AND relationship = 'delegate') BEGIN
+  INSERT INTO change_log(ts, entity, ref, op)
+    SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER), 'thread', parent_lane, 'upsert'
+    FROM lanes WHERE id = NEW.lane AND parent_lane IS NOT NULL;
+END;

@@ -417,6 +417,11 @@ impl FakeHub {
         threads.insert(
             lane_main.clone(),
             ThreadView {
+                relation: None,
+                parent_lane: None,
+                parent_run: None,
+                children_summary: None,
+                last_run_status: None,
                 id: lane_main.clone(),
                 kind: ThreadKind::Main,
                 domain: Domain::Personal,
@@ -440,6 +445,11 @@ impl FakeHub {
         threads.insert(
             lane_harbor_sched.clone(),
             ThreadView {
+                relation: None,
+                parent_lane: None,
+                parent_run: None,
+                children_summary: None,
+                last_run_status: None,
                 id: lane_harbor_sched.clone(),
                 kind: ThreadKind::General,
                 domain: Domain::Work,
@@ -473,6 +483,11 @@ impl FakeHub {
         threads.insert(
             lane_harbor_api.clone(),
             ThreadView {
+                relation: None,
+                parent_lane: None,
+                parent_run: None,
+                children_summary: None,
+                last_run_status: None,
                 id: lane_harbor_api.clone(),
                 kind: ThreadKind::General,
                 domain: Domain::Work,
@@ -505,6 +520,11 @@ impl FakeHub {
         threads.insert(
             lane_handbook_sync.clone(),
             ThreadView {
+                relation: None,
+                parent_lane: None,
+                parent_run: None,
+                children_summary: None,
+                last_run_status: None,
                 id: lane_handbook_sync.clone(),
                 kind: ThreadKind::General,
                 domain: Domain::Work,
@@ -1227,6 +1247,11 @@ impl FakeHub {
         tasks.insert(
             TaskId::from("t1"),
             TaskView {
+                relation: None,
+                parent_lane: None,
+                parent_run: None,
+                children_summary: None,
+                parent_task: None,
                 id: TaskId::from("t1"),
                 lane: lane_harbor_api.clone(),
                 origin_lane: Some(lane_main.clone()),
@@ -2949,6 +2974,11 @@ impl FakeHub {
                         .map(|d| d.path.clone())
                 });
                 let thread = ThreadView {
+                    relation: None,
+                    parent_lane: None,
+                    parent_run: None,
+                    children_summary: None,
+                    last_run_status: None,
                     id: lane.clone(),
                     kind: ThreadKind::General,
                     domain: if project.is_some() {
@@ -3155,6 +3185,11 @@ impl FakeHub {
                 let ts = self.tick();
                 let base = src.title.clone().unwrap_or_else(|| "线程".to_owned());
                 let thread = ThreadView {
+                    relation: None,
+                    parent_lane: None,
+                    parent_run: None,
+                    children_summary: None,
+                    last_run_status: None,
                     id: new_lane.clone(),
                     kind: ThreadKind::General,
                     title: Some(
@@ -4090,6 +4125,11 @@ impl FakeHub {
                 let lane = LaneId(format!("act_{}", self.alloc_id()));
                 let ts = self.tick();
                 let thread = ThreadView {
+                    relation: None,
+                    parent_lane: None,
+                    parent_run: None,
+                    children_summary: None,
+                    last_run_status: None,
                     id: lane.clone(),
                     kind: ThreadKind::Action,
                     domain: Domain::Work,

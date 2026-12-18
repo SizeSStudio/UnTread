@@ -33,6 +33,37 @@ use crate::ui::{
 
 const THREAD_FOLD_LIMIT: usize = 4;
 
+// Fold only ordinary threads. Keep the list flat even for nested delegates, and don't lose
+// children when filtering, paging, or archiving hides their parent.
+fn project_rows(app: &DesktopAppState, source: Vec<&ThreadView>, expanded: bool) -> Vec<ThreadView> {
+    let (mut roots, children): (Vec<_>, Vec<_>) = source.into_iter().partition(|t| t.relation.is_none());
+    if !expanded && roots.len() > THREAD_FOLD_LIMIT {
+        roots.sort_by_key(|t| {
+            let selected = t.id == app.active_lane
+                || children.iter().any(|c| c.id == app.active_lane && c.parent_lane.as_ref() == Some(&t.id));
+            let important = app.is_thread_unread(&t.id) || t.pinned || t.current_run.is_some()
+                || t.status == ThreadStatus::Running || t.children_summary.is_some_and(|s| s.active() > 0);
+            (!selected, !important)
+        });
+        roots.truncate(THREAD_FOLD_LIMIT);
+    }
+    let mut rows = Vec::new();
+    let mut remaining = children;
+    for root in roots {
+        rows.push(root.clone());
+        remaining.retain(|child| {
+            if child.parent_lane.as_ref() == Some(&root.id) {
+                rows.push((*child).clone());
+                false
+            } else {
+                true
+            }
+        });
+    }
+    rows.extend(remaining.into_iter().cloned());
+    rows
+}
+
 fn project_status_dot_color(
     app: &ut_client::app_state::DesktopAppState,
     project: &ProjectView,
@@ -69,7 +100,7 @@ fn project_status_dot_color(
         .store
         .threads_for_project(&project.id)
         .into_iter()
-        .any(|t| t.current_run.is_some() || t.status == ThreadStatus::Running);
+        .any(|t| t.current_run.is_some() || t.status == ThreadStatus::Running || t.children_summary.is_some_and(|s| s.active() > 0));
     if has_running || project.patrol.status == PatrolStatus::Running {
         return Some(ui::status_online_color());
     }
@@ -780,29 +811,7 @@ fn project_tree_item(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
             };
             let source: Vec<&ThreadView> = if !matched.is_empty() { matched } else { all };
             let show_all = app.show_all_threads.contains(&pid_threads) || !q.is_empty();
-            if show_all || source.len() <= THREAD_FOLD_LIMIT {
-                return source.into_iter().cloned().collect::<Vec<_>>();
-            }
-            let mut chosen: Vec<&ThreadView> = Vec::with_capacity(THREAD_FOLD_LIMIT);
-            for t in &source {
-                let important = app.is_thread_unread(&t.id)
-                    || t.pinned
-                    || t.current_run.is_some()
-                    || t.status == ThreadStatus::Running
-                    || t.id == app.active_lane;
-                if important && chosen.len() < THREAD_FOLD_LIMIT {
-                    chosen.push(*t);
-                }
-            }
-            for t in &source {
-                if chosen.len() >= THREAD_FOLD_LIMIT {
-                    break;
-                }
-                if !chosen.iter().any(|c| c.id == t.id) {
-                    chosen.push(*t);
-                }
-            }
-            chosen.into_iter().cloned().collect::<Vec<_>>()
+            project_rows(app, source, show_all)
         })
     });
 
@@ -1009,6 +1018,10 @@ fn project_tree_item(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                                     .px_2()
                                     .py_1()
                                     .gap_2()
+                                    .child(when(
+                                        move || th.with(|t| t.relation.is_some()),
+                                        || text("↳").text_xs().text_color(ui::muted_fg),
+                                    ))
                                     .child(
                                         text(move || {
                                             th.with(|t| {
@@ -1046,6 +1059,7 @@ fn project_tree_item(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                                             !is_unread.get()
                                                 && th.with(|t| {
                                                     t.current_run.is_some()
+                                                        || t.children_summary.is_some_and(|s| s.active() > 0)
                                                         || matches!(
                                                             t.status,
                                                             ThreadStatus::Running
@@ -1074,7 +1088,8 @@ fn project_tree_item(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                         move || {
                             store.read(|app| {
                                 app.sidebar_filter.trim().is_empty()
-                                    && app.session.store.threads_for_project(&pmc).len()
+                                    && app.session.store.threads_for_project(&pmc)
+                                        .into_iter().filter(|t| t.relation.is_none()).count()
                                         > THREAD_FOLD_LIMIT
                             })
                         },
@@ -1752,4 +1767,28 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                 ),
         )
         .into_element()
+}
+
+#[cfg(test)]
+mod delegate_tests {
+    use super::*;
+    use ut_protocol::api::{types::LaneId, views::ThreadRelation};
+
+    #[test]
+    fn delegate_does_not_take_a_root_slot_or_disappear_in_search() {
+        let app = DesktopAppState::new_connected_demo();
+        let template = app.session.store.threads.values().next().unwrap();
+        let roots: Vec<_> = (0..5).map(|i| ThreadView {
+            id: LaneId(format!("th_{i}")), ..template.clone()
+        }).collect();
+        let child = ThreadView {
+            id: LaneId::from("task:t1"), relation: Some(ThreadRelation::Delegate),
+            parent_lane: Some(roots[0].id.clone()), ..template.clone()
+        };
+        let source = std::iter::once(&child).chain(&roots).collect();
+        let rows = project_rows(&app, source, false);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[1].id, child.id);
+        assert_eq!(project_rows(&app, vec![&child], true), vec![child]);
+    }
 }
