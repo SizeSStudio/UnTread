@@ -3,16 +3,19 @@
 //! `活页`, D26 native `<WebView>` HTML preview with OS-browser fallback, and the floating composer
 //! whose bar carries attach, the agent / model picker, `进度` / `Diff`, and stop / send.
 
-use nsh_core::{element::ScrollEvent, platform::Os, prelude::*};
+use std::collections::HashSet;
+use std::time::Duration;
+
+use nsh_core::{element::ScrollEvent, keymap::When, platform::Os, prelude::*};
 use ut_client::app_state::format_clock;
 use ut_client::app_state::{
     AGENT_PRESET_DEFAULT, AgentModelGroup, DesktopAppState, FailedUnsentMessage, FileKind,
-    InspectorState, THINKING_DEFAULT, ThreadArtifactTab, agent_spec_label, agent_spec_value,
-    thinking_label,
+    InspectorState, QueuedPromptItem, THINKING_DEFAULT, ThreadArtifactTab, agent_spec_label,
+    agent_spec_value, thinking_label,
 };
 use ut_client::diff_parser::extract_html_paths;
 use ut_client::store::OPTIMISTIC_ITEM_PREFIX;
-use ut_protocol::api::types::{AgentSpec, LaneId, OriginKind};
+use ut_protocol::api::types::{AgentSpec, ItemId, LaneId, OriginKind};
 use ut_protocol::api::views::{ItemKind, ItemStatus, ThreadStatus, TimelineItem};
 
 use crate::store::AppStore;
@@ -20,8 +23,8 @@ use crate::ui::{
     self,
     composer::{ComposerCallbacks, chat_composer},
     controls::{
-        ButtonTone, MenuOption, action_button, chip_button, empty_state, icon_button,
-        icon_label_button, menu_select, pill_badge, quiet_button, status_dot,
+        ButtonTone, MenuOption, action_button, chip_button, empty_state, focused_ime_input_field,
+        icon_button, icon_label_button, menu_select, pill_badge, quiet_button, status_dot,
     },
     icons::{Icon, icon},
     markdown::markdown_with_code_copy,
@@ -439,10 +442,14 @@ pub(crate) fn timeline_item_card(
 
     if kind == ItemKind::User {
         let mine = item.with_untracked(owner_input);
+        let raw_item_id = item.get_untracked().id.0;
         let prefix = if mine { "user-msg" } else { "source-msg" };
-        let msg_id = format!("{prefix}-{}", item.get_untracked().id.0);
+        let msg_id = format!("{prefix}-{raw_item_id}");
         let file_prefix = if mine { "user-file" } else { "source-file" };
-        let user_file_prefix = format!("{file_prefix}-{}", item.get_untracked().id.0);
+        let user_file_prefix = format!("{file_prefix}-{raw_item_id}");
+        let user_copy_id = format!("user-copy-{raw_item_id}");
+        let user_reuse_id = format!("user-reuse-{raw_item_id}");
+        let user_has_text = move || item.with(|i| i.text.as_ref().is_some_and(|t| !t.trim().is_empty()));
         let user_files = computed(move || {
             let body = item.with(|i| i.text.clone().unwrap_or_default());
             store.read(|app| message_artifact_chips(app, &body))
@@ -533,6 +540,39 @@ pub(crate) fn timeline_item_card(
                     .items_center()
                     .gap_1()
                     .pr_1()
+                    .child(when(
+                        move || mine && user_has_text(),
+                        move || {
+                            let copy_tid = user_copy_id.clone();
+                            let reuse_tid = user_reuse_id.clone();
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_0p5()
+                                .child(quiet_button(
+                                    &copy_tid,
+                                    "复制",
+                                    || false,
+                                    || false,
+                                    move || {
+                                        let body = item
+                                            .with_untracked(|i| i.text.clone().unwrap_or_default());
+                                        store.copy_text(body, "提示词");
+                                    },
+                                ))
+                                .child(quiet_button(
+                                    &reuse_tid,
+                                    "复用",
+                                    || false,
+                                    move || store.read(|app| app.is_unpaired()),
+                                    move || {
+                                        let body = item
+                                            .with_untracked(|i| i.text.clone().unwrap_or_default());
+                                        store.reuse_prompt_into_composer(body);
+                                    },
+                                ))
+                        },
+                    ))
                     .child(when(sending, || {
                         text("发送中…").text_xs().text_color(ui::muted_fg)
                     }))
@@ -1198,8 +1238,11 @@ fn composer_left_bar(
         ))
 }
 
-/// Bottom bar, right: `停止` + `插话` while a turn runs, else `发送` (Enter; Shift+Enter newline).
+/// Bottom bar, right: `停止` + `排队` + `插话` while a turn runs, else `发送`.
 fn composer_right_bar(store: AppStore, is_running: Memo<bool>) -> impl IntoElement {
+    let can_submit = computed(move || {
+        store.read(|app| app.can_send_active_lane() && app.composer_can_submit())
+    });
     view()
         .flex_row()
         .items_center()
@@ -1219,6 +1262,18 @@ fn composer_right_bar(store: AppStore, is_running: Memo<bool>) -> impl IntoEleme
                 )
             },
         ))
+        .child(when(
+            move || is_running.get() && store.read(|app| app.assist_submit_label().is_none()),
+            move || {
+                quiet_button(
+                    "composer-queue-btn",
+                    "排队",
+                    || false,
+                    move || !can_submit.get(),
+                    move || store.enqueue_composer_prompt(),
+                )
+            },
+        ))
         .child(icon_label_button(
             "composer-send",
             Icon::Send,
@@ -1229,9 +1284,465 @@ fn composer_right_bar(store: AppStore, is_running: Memo<bool>) -> impl IntoEleme
             store.read_untracked(|app| app.preferences.send_shortcut.hint()),
             ButtonTone::Primary,
             || false,
-            move || !store.read(|app| app.can_send_active_lane() && app.composer_can_submit()),
+            move || !can_submit.get(),
             move || store.submit_or_confirm(),
         ))
+}
+
+/// Compact per-lane prompt queue strip rendered directly above the composer capsule when the user
+/// queues follow-up turns behind a running turn (Mira Ch. 07 `Queues and steering`).
+fn prompt_queue_strip(store: AppStore, is_running: Memo<bool>) -> impl IntoElement {
+    let queue_items = computed(move || {
+        store.read(|app| {
+            app.active_prompt_queue()
+                .map(|q| q.items.clone())
+                .unwrap_or_default()
+        })
+    });
+    let queue_paused = computed(move || {
+        store.read(|app| app.active_prompt_queue().is_some_and(|q| q.paused))
+    });
+    let pause_reason = computed(move || {
+        store.read(|app| {
+            app.active_prompt_queue()
+                .and_then(|q| q.pause_reason.clone())
+                .unwrap_or_else(|| "队列已暂停".to_owned())
+        })
+    });
+
+    when(
+        move || queue_items.with(|list| !list.is_empty()),
+        move || {
+            view()
+                .test_id("prompt-queue-strip")
+                .w_full()
+                .max_w(px(800.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(move || {
+                    if queue_paused.get() {
+                        ui::status_pending_color()
+                    } else {
+                        ui::border_color()
+                    }
+                })
+                .bg(ui::card_bg)
+                .px_3()
+                .py_2()
+                .gap_1p5()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(when(
+                                    move || queue_paused.get(),
+                                    || status_dot(ui::status_pending_color),
+                                ))
+                                .child(
+                                    text(move || {
+                                        let count = queue_items.with(Vec::len);
+                                        if queue_paused.get() {
+                                            SharedString::from(format!(
+                                                "待发队列（{count}）· {}",
+                                                pause_reason.get()
+                                            ))
+                                        } else {
+                                            SharedString::from(format!(
+                                                "待发队列 · {count} 条（本轮结束后顺序发送）"
+                                            ))
+                                        }
+                                    })
+                                    .test_id("prompt-queue-header")
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .number_of_lines(1)
+                                    .text_color(move || {
+                                        if queue_paused.get() {
+                                            ui::status_pending_color()
+                                        } else {
+                                            ui::muted_fg()
+                                        }
+                                    }),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .flex_shrink_0()
+                                .child(when(
+                                    move || queue_paused.get(),
+                                    move || {
+                                        action_button(
+                                            "queue-resume-btn",
+                                            "继续发送",
+                                            true,
+                                            move || store.read(|app| app.is_unpaired()),
+                                            move || {
+                                                let lane = store
+                                                    .read_untracked(|app| app.active_lane.clone());
+                                                store.resume_prompt_queue(lane);
+                                            },
+                                        )
+                                    },
+                                ))
+                                .child(quiet_button(
+                                    "queue-clear-btn",
+                                    "清空",
+                                    || false,
+                                    || false,
+                                    move || {
+                                        let lane =
+                                            store.read_untracked(|app| app.active_lane.clone());
+                                        store.clear_prompt_queue(lane);
+                                    },
+                                )),
+                        ),
+                )
+                .child(each(
+                    queue_items,
+                    |it: &QueuedPromptItem| it.id,
+                    move |item_sig, idx| {
+                        let item_id = item_sig.get_untracked().id;
+                        let row_tid = format!("queue-item-{item_id}");
+                        let steer_tid = format!("queue-steer-{item_id}");
+                        let stop_run_tid = format!("queue-stop-run-{item_id}");
+                        let up_tid = format!("queue-up-{item_id}");
+                        let recall_tid = format!("queue-recall-{item_id}");
+                        let remove_tid = format!("queue-remove-{item_id}");
+                        view()
+                            .test_id(&row_tid)
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(6.0))
+                            .bg(ui::surface_bg)
+                            .border_1()
+                            .border_color(ui::border_color)
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(
+                                        text(move || SharedString::from(format!("#{}", idx.get() + 1)))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .font_family("ui-monospace")
+                                            .text_color(ui::muted_fg),
+                                    )
+                                    .child(
+                                        text(move || {
+                                            item_sig.with(|it| {
+                                                let line = it
+                                                    .text
+                                                    .lines()
+                                                    .next()
+                                                    .unwrap_or("")
+                                                    .trim();
+                                                if line.is_empty() && !it.attachments.is_empty() {
+                                                    SharedString::from(format!(
+                                                        "附件 {} 个",
+                                                        it.attachments.len()
+                                                    ))
+                                                } else {
+                                                    SharedString::from(line.to_owned())
+                                                }
+                                            })
+                                        })
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .number_of_lines(1)
+                                        .text_xs()
+                                        .text_color(ui::fg),
+                                    )
+                                    .child(when(
+                                        move || item_sig.with(|it| !it.attachments.is_empty()),
+                                        move || {
+                                            pill_badge(
+                                                move || {
+                                                    item_sig.with(|it| {
+                                                        SharedString::from(format!(
+                                                            "附件 {}",
+                                                            it.attachments.len()
+                                                        ))
+                                                    })
+                                                },
+                                                false,
+                                            )
+                                        },
+                                    )),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .flex_shrink_0()
+                                    .child(when(
+                                        move || is_running.get(),
+                                        move || {
+                                            let steer_id = steer_tid.clone();
+                                            let stop_id = stop_run_tid.clone();
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_0p5()
+                                                .child(quiet_button(
+                                                    &steer_id,
+                                                    "插话",
+                                                    || false,
+                                                    || false,
+                                                    move || {
+                                                        let lane = store.read_untracked(|app| {
+                                                            app.active_lane.clone()
+                                                        });
+                                                        store.steer_queued_prompt(lane, item_id);
+                                                    },
+                                                ))
+                                                .child(quiet_button(
+                                                    &stop_id,
+                                                    "停并运行",
+                                                    || false,
+                                                    || false,
+                                                    move || {
+                                                        let lane = store.read_untracked(|app| {
+                                                            app.active_lane.clone()
+                                                        });
+                                                        store.stop_and_run_queued_prompt(
+                                                            lane, item_id,
+                                                        );
+                                                    },
+                                                ))
+                                        },
+                                    ))
+                                    .child(when(
+                                        move || idx.get() > 0,
+                                        move || {
+                                            let up_id = up_tid.clone();
+                                            quiet_button(
+                                                &up_id,
+                                                "上移",
+                                                || false,
+                                                || false,
+                                                move || {
+                                                    let lane = store.read_untracked(|app| {
+                                                        app.active_lane.clone()
+                                                    });
+                                                    store.move_queued_prompt(lane, item_id, -1);
+                                                },
+                                            )
+                                        },
+                                    ))
+                                    .child(quiet_button(
+                                        &recall_tid,
+                                        "撤回",
+                                        || false,
+                                        || false,
+                                        move || {
+                                            let lane = store
+                                                .read_untracked(|app| app.active_lane.clone());
+                                            store.recall_queued_prompt(lane, item_id);
+                                        },
+                                    ))
+                                    .child(icon_button(
+                                        &remove_tid,
+                                        Icon::Close,
+                                        "移出队列",
+                                        || false,
+                                        || false,
+                                        move || {
+                                            let lane = store
+                                                .read_untracked(|app| app.active_lane.clone());
+                                            store.remove_queued_prompt(lane, item_id);
+                                        },
+                                    )),
+                            )
+                    },
+                ))
+        },
+    )
+}
+
+/// Live run elapsed / quiet status strip shown quietly above the composer while a turn runs.
+fn run_activity_strip(store: AppStore, is_running: Memo<bool>) -> impl IntoElement {
+    let clock_tick = signal(0_u64);
+    set_interval(Duration::from_secs(1), move || {
+        if is_running.get_untracked() {
+            clock_tick.update(|n| *n = n.wrapping_add(1));
+        }
+    });
+    let activity = computed(move || {
+        let _ = clock_tick.get();
+        if !is_running.get() {
+            return None;
+        }
+        store.read(DesktopAppState::active_run_activity)
+    });
+    when(
+        move || activity.with(Option::is_some),
+        move || {
+            view()
+                .test_id("run-activity-strip")
+                .w_full()
+                .max_w(px(800.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_2p5()
+                .py_1()
+                .rounded(px(8.0))
+                .bg(ui::card_bg)
+                .border_1()
+                .border_color(ui::border_color)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(status_dot(move || {
+                            if activity.get().is_some_and(|a| a.stalled) {
+                                ui::status_pending_color()
+                            } else {
+                                ui::status_online_color()
+                            }
+                        }))
+                        .child(
+                            text(move || {
+                                SharedString::from(
+                                    activity
+                                        .get()
+                                        .map(|a| a.label())
+                                        .unwrap_or_default(),
+                                )
+                            })
+                            .test_id("run-activity-label")
+                            .text_xs()
+                            .tabular_nums()
+                            .text_color(move || {
+                                if activity.get().is_some_and(|a| a.stalled) {
+                                    ui::status_pending_color()
+                                } else {
+                                    ui::muted_fg()
+                                }
+                            }),
+                        ),
+                )
+                .child(
+                    text("Enter 插话 · ⌥↵ 加入待发队列")
+                        .text_xs()
+                        .text_color(ui::muted_fg),
+                )
+        },
+    )
+}
+
+/// Top in-thread find bar (`⌘F`): search body + tool calls, step hits, or filter to matches only.
+fn transcript_find_bar(store: AppStore) -> impl IntoElement {
+    let open = computed(move || store.read(|app| app.transcript_find_open));
+    let only_matches = computed(move || store.read(|app| app.transcript_find_only_matches));
+    let status = computed(move || store.read(DesktopAppState::transcript_find_status_label));
+    let has_hits = computed(move || store.read(|app| !app.transcript_find_hits().is_empty()));
+
+    when(
+        move || open.get(),
+        move || {
+            let find_ref = element_ref();
+            let seen_tick = stored(store.transcript_find_focus_tick.get_untracked());
+            effect(move || {
+                let tick = store.transcript_find_focus_tick.get();
+                let bumped = seen_tick.with(|seen| {
+                    let changed = *seen != tick;
+                    *seen = tick;
+                    changed
+                });
+                if bumped {
+                    nsh_core::element::after_render(move || find_ref.focus());
+                }
+            });
+            view()
+                .test_id("transcript-find-bar")
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_4()
+                .py_1p5()
+                .bg(ui::card_bg)
+                .border_b_1()
+                .border_color(ui::border_color)
+                .child(focused_ime_input_field(
+                    "transcript-find-input",
+                    "查找当前对话正文与工具记录…",
+                    find_ref,
+                    || false,
+                    move || store.read(|app| app.transcript_find_query.clone()),
+                    move |v| store.set_transcript_find_query(v.to_owned()),
+                    move |_| store.step_transcript_find(1),
+                ))
+                .child(when(
+                    move || !status.get().is_empty(),
+                    move || {
+                        text(move || SharedString::from(status.get()))
+                            .test_id("transcript-find-count")
+                            .flex_shrink_0()
+                            .text_xs()
+                            .tabular_nums()
+                            .text_color(move || {
+                                if has_hits.get() {
+                                    ui::fg()
+                                } else {
+                                    ui::status_danger_color()
+                                }
+                            })
+                    },
+                ))
+                .child(quiet_button(
+                    "transcript-find-prev",
+                    "上一个",
+                    || false,
+                    move || !has_hits.get(),
+                    move || store.step_transcript_find(-1),
+                ))
+                .child(quiet_button(
+                    "transcript-find-next",
+                    "下一个",
+                    || false,
+                    move || !has_hits.get(),
+                    move || store.step_transcript_find(1),
+                ))
+                .child(quiet_button(
+                    "transcript-find-filter-btn",
+                    "仅看匹配",
+                    move || only_matches.get(),
+                    || false,
+                    move || store.toggle_transcript_find_only_matches(),
+                ))
+                .child(icon_button(
+                    "transcript-find-close",
+                    Icon::Close,
+                    "关闭查找（Esc）",
+                    || false,
+                    || false,
+                    move || store.close_transcript_find(),
+                ))
+        },
+    )
 }
 
 /// Shared centered editorial timeline + composer area rendered for both `主对话` and project threads.
@@ -1241,8 +1752,39 @@ fn composer_right_bar(store: AppStore, is_running: Memo<bool>) -> impl IntoEleme
 pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
     let relation = computed(move || store.read(relation_label));
     let items = computed(move || {
-        store.read(|app| app.session.store.items_for_lane(&app.active_lane).to_vec())
+        store.read(|app| {
+            let all = app.session.store.items_for_lane(&app.active_lane);
+            if app.transcript_find_open
+                && app.transcript_find_only_matches
+                && !app.transcript_find_query.trim().is_empty()
+            {
+                let hits: HashSet<ItemId> = app
+                    .transcript_find_hits()
+                    .into_iter()
+                    .map(|h| h.item_id)
+                    .collect();
+                all.iter()
+                    .filter(|it| hits.contains(&it.id))
+                    .cloned()
+                    .collect()
+            } else {
+                all.to_vec()
+            }
+        })
     });
+    let find_hit_ids = computed(move || {
+        store.read(|app| {
+            if !app.transcript_find_open || app.transcript_find_query.trim().is_empty() {
+                HashSet::new()
+            } else {
+                app.transcript_find_hits()
+                    .into_iter()
+                    .map(|h| h.item_id)
+                    .collect()
+            }
+        })
+    });
+    let active_find_id = computed(move || store.read(DesktopAppState::active_transcript_find_item));
     let unsent_items =
         computed(move || store.read(|app| app.failed_unsent_for_lane(&app.active_lane).to_vec()));
     let is_running = computed(move || {
@@ -1250,6 +1792,33 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
             app.active_thread()
                 .is_some_and(|t| t.current_run.is_some() || t.status == ThreadStatus::Running)
         })
+    });
+
+    // `⌥Enter` (`Alt+Enter`): enqueue follow-up prompt behind the running turn.
+    on_key_with(
+        "alt+enter",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| {
+            let ok = store.read_untracked(|app| {
+                app.assist_target() == ut_client::app_state::AssistTarget::Lane
+                    && app.assist_submit_label().is_none()
+                    && app.can_send_active_lane()
+                    && app.composer_can_submit()
+            });
+            if ok {
+                store.enqueue_composer_prompt();
+            }
+        },
+    );
+
+    let can_recall_up = computed(move || {
+        store.composer_focused.get() && store.read(|app| app.can_step_prompt_history(-1))
+    });
+    let can_recall_down = computed(move || {
+        store.composer_focused.get() && store.read(|app| app.can_step_prompt_history(1))
     });
 
     // ---- Auto-scroll: open at the bottom, follow while near it.
@@ -1348,13 +1917,61 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                             items.with(|list| list.is_empty())
                                 && unsent_items.with(|list| list.is_empty())
                         },
-                        || empty_state("这里会显示本线程的对话。在下方发一条消息开始。"),
+                        move || {
+                            let filtered = store.read(|app| {
+                                app.transcript_find_open
+                                    && app.transcript_find_only_matches
+                                    && !app.transcript_find_query.trim().is_empty()
+                            });
+                            if filtered {
+                                empty_state("当前查找无匹配条目，可清空关键词或关闭「仅看匹配」。")
+                            } else {
+                                empty_state("这里会显示本线程的对话。在下方发一条消息开始。")
+                            }
+                        },
                     ))
                     .child(each(
                         items,
                         // An authoritative item can replace a preview with the same id.
                         |it: &TimelineItem| (it.id.0.clone(), owner_input(it)),
-                        move |it, _| timeline_item_card(store, it),
+                        move |it, _| {
+                            let id_match = it.get_untracked().id;
+                            let id_active = id_match.clone();
+                            let is_matched =
+                                computed(move || find_hit_ids.with(|s| s.contains(&id_match)));
+                            let is_active_hit = computed(move || {
+                                active_find_id.with(|a| a.as_ref() == Some(&id_active))
+                            });
+                            view()
+                                .style_when(
+                                    move || is_matched.get(),
+                                    |s| {
+                                        s.px_2p5()
+                                            .py_1p5()
+                                            .rounded(px(10.0))
+                                            .border_1()
+                                            .border_color(move || {
+                                                if is_active_hit.get() {
+                                                    ui::fg()
+                                                } else {
+                                                    ui::status_pending_color()
+                                                }
+                                            })
+                                    },
+                                )
+                                .child(when(
+                                    move || is_active_hit.get(),
+                                    || {
+                                        view()
+                                            .test_id("transcript-active-match-badge")
+                                            .flex_row()
+                                            .justify_end()
+                                            .pb_1()
+                                            .child(pill_badge("当前匹配", true))
+                                    },
+                                ))
+                                .child(timeline_item_card(store, it))
+                        },
                     ))
                     .child(each(
                         unsent_items,
@@ -1464,6 +2081,39 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                     .py_1()
             },
         ))
+        .child(transcript_find_bar(store))
+        // Mount empty-composer `↑` / `↓` history bindings ONLY when allowed so arrows keep
+        // moving carets normally while editing multi-line text.
+        .child(when(
+            move || can_recall_up.get(),
+            move || {
+                on_key_with(
+                    "up",
+                    KeyOptions {
+                        when: When::Always,
+                        repeat: true,
+                        ..Default::default()
+                    },
+                    move |_| store.step_prompt_history(-1),
+                );
+                view()
+            },
+        ))
+        .child(when(
+            move || can_recall_down.get(),
+            move || {
+                on_key_with(
+                    "down",
+                    KeyOptions {
+                        when: When::Always,
+                        repeat: true,
+                        ..Default::default()
+                    },
+                    move |_| store.step_prompt_history(1),
+                );
+                view()
+            },
+        ))
         .child(
             view()
                 .flex_1()
@@ -1508,6 +2158,8 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                 .items_center()
                 .gap_1()
                 .child(assist_popovers(store))
+                .child(run_activity_strip(store, is_running))
+                .child(prompt_queue_strip(store, is_running))
                 .child(when(
                     move || compact_mode.get(),
                     move || composer_compact_options_tray(store, options_open),
@@ -1743,5 +2395,61 @@ mod tests {
             "读取 ~/work/app/main.rs"
         );
         assert_eq!(tidy_paths("运行 cargo test"), "运行 cargo test");
+    }
+
+    #[component]
+    fn RunningQueueTestApp() -> impl IntoElement {
+        let mut state = DesktopAppState::new_connected_demo();
+        state.open_main_chat();
+        let lane = state.active_lane.clone();
+        if let Some(fake) = state.session.transport.fake_mut()
+            && let Some(t) = fake.hub.threads.get_mut(&lane)
+        {
+            t.status = ThreadStatus::Running;
+            t.current_run = Some(ut_protocol::api::types::RunId::from("run_ui_q"));
+        }
+        if let Some(t) = state.session.store.threads.get_mut(&lane) {
+            t.status = ThreadStatus::Running;
+            t.current_run = Some(ut_protocol::api::types::RunId::from("run_ui_q"));
+        }
+        let store = AppStore::from_state(state);
+        provide_context(store);
+        lane_conversation_view(store)
+    }
+
+    #[test]
+    fn running_thread_queue_strip_supports_enqueue_reorder_recall_and_pause_on_stop()
+    -> Result<(), String> {
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(Points(960.0), Points(900.0)),
+            ..EngineConfig::new(Root::of::<RunningQueueTestApp>())
+        })
+        .expect("running queue fixture");
+
+        app.wait_for("id:run-activity-strip")?;
+        app.wait_for("id:composer-queue-btn")?;
+
+        // Queue two follow-up prompts while running.
+        app.type_text("id:composer-input", "队列任务一")?;
+        app.press("id:composer-queue-btn")?;
+        app.wait_for("id:prompt-queue-strip")?;
+        app.wait_for("id:queue-item-1 >> text:队列任务一")?;
+
+        app.type_text("id:composer-input", "队列任务二")?;
+        app.press("id:composer-queue-btn")?;
+        app.wait_for("id:queue-item-2 >> text:队列任务二")?;
+
+        // Move item 2 up, then recall item 1 into the composer.
+        app.press("id:queue-up-2")?;
+        app.press("id:queue-recall-1")?;
+        assert_eq!(app.screen().input_text("id:composer-input")?, Some("队列任务一"));
+        assert!(!app.screen().matches("id:queue-item-1")?);
+
+        // Clicking stop pauses the remaining queue item cleanly instead of auto-sending.
+        app.press("id:stop-run-btn")?;
+        app.wait_for("id:queue-resume-btn")?;
+        app.press("id:queue-clear-btn")?;
+        assert!(!app.screen().matches("id:prompt-queue-strip")?);
+        Ok(())
     }
 }

@@ -62,6 +62,12 @@ pub(crate) struct AppStore {
     pub dossier_focus_request: Signal<bool>,
     /// Bumped when the thread composer should get the focus back (after a submit, a lane switch).
     pub composer_focus_tick: Signal<u64>,
+    /// True while a composer multiline field holds keyboard focus (gates empty-composer `↑`/`↓` recall).
+    pub composer_focused: Signal<bool>,
+    /// Bumped when the in-thread `⌘F` find input should be focused.
+    pub transcript_find_focus_tick: Signal<u64>,
+    /// Bumped when `R` in `等你 N` asks to focus the active approval card's rejection-reason input.
+    pub waiting_reject_focus_tick: Signal<u64>,
     /// Laid-out widths (pt) of the stage and the `活页`: where a divider drag starts from.
     pub stage_width: Signal<f32>,
     pub inspector_width_px: Signal<f32>,
@@ -96,6 +102,9 @@ impl AppStore {
             rev: signal(0),
             dossier_focus_request: signal(false),
             composer_focus_tick: signal(0),
+            composer_focused: signal(false),
+            transcript_find_focus_tick: signal(0),
+            waiting_reject_focus_tick: signal(0),
             stage_width: signal(0.0),
             inspector_width_px: signal(0.0),
             quick_note_open: signal(false),
@@ -111,6 +120,9 @@ impl AppStore {
             rev: signal(0),
             dossier_focus_request: signal(false),
             composer_focus_tick: signal(0),
+            composer_focused: signal(false),
+            transcript_find_focus_tick: signal(0),
+            waiting_reject_focus_tick: signal(0),
             stage_width: signal(0.0),
             inspector_width_px: signal(0.0),
             quick_note_open: signal(false),
@@ -1244,6 +1256,133 @@ impl AppStore {
             app.active_upload_wakeup()
         });
         self.drive_upload_pump(wakeup);
+    }
+
+    pub(crate) fn enqueue_composer_prompt(self) {
+        self.composer_focus_tick.update(|t| *t = t.wrapping_add(1));
+        let wakeup = self.mutate(|app| {
+            let _ = app.enqueue_composer_prompt();
+            app.active_upload_wakeup()
+        });
+        self.drive_upload_pump(wakeup);
+    }
+
+    pub(crate) fn steer_queued_prompt(self, lane: LaneId, id: u64) {
+        let wakeup = self.mutate(|app| {
+            let _ = app.steer_queued_prompt(&lane, id);
+            app.active_upload_wakeup()
+        });
+        self.drive_upload_pump(wakeup);
+    }
+
+    pub(crate) fn stop_and_run_queued_prompt(self, lane: LaneId, id: u64) {
+        let wakeup = self.mutate(|app| {
+            let _ = app.stop_and_run_queued_prompt(&lane, id);
+            app.active_upload_wakeup()
+        });
+        self.drive_upload_pump(wakeup);
+    }
+
+    pub(crate) fn move_queued_prompt(self, lane: LaneId, id: u64, delta: isize) {
+        self.mutate(|app| {
+            let _ = app.move_queued_prompt(&lane, id, delta);
+        });
+    }
+
+    pub(crate) fn recall_queued_prompt(self, lane: LaneId, id: u64) {
+        self.composer_focus_tick.update(|t| *t = t.wrapping_add(1));
+        self.mutate(|app| {
+            let _ = app.recall_queued_prompt(&lane, id);
+        });
+    }
+
+    pub(crate) fn remove_queued_prompt(self, lane: LaneId, id: u64) {
+        self.mutate(|app| {
+            let _ = app.remove_queued_prompt(&lane, id);
+        });
+    }
+
+    pub(crate) fn resume_prompt_queue(self, lane: LaneId) {
+        let wakeup = self.mutate(|app| {
+            let _ = app.resume_prompt_queue(&lane);
+            app.active_upload_wakeup()
+        });
+        self.drive_upload_pump(wakeup);
+    }
+
+    pub(crate) fn clear_prompt_queue(self, lane: LaneId) {
+        self.mutate(|app| {
+            let _ = app.clear_prompt_queue(&lane);
+        });
+    }
+
+    pub(crate) fn step_prompt_history(self, delta: isize) {
+        self.mutate(|app| {
+            let _ = app.step_prompt_history(delta);
+        });
+    }
+
+    pub(crate) fn reuse_prompt_into_composer(self, prompt: String) {
+        self.composer_focus_tick.update(|t| *t = t.wrapping_add(1));
+        self.mutate(|app| {
+            let _ = app.reuse_prompt_into_composer(prompt);
+        });
+    }
+
+    pub(crate) fn open_transcript_find(self) {
+        let opened = self.mutate(DesktopAppState::open_transcript_find);
+        if opened {
+            self.transcript_find_focus_tick
+                .update(|t| *t = t.wrapping_add(1));
+        }
+    }
+
+    pub(crate) fn close_transcript_find(self) {
+        self.mutate(|app| {
+            let _ = app.close_transcript_find();
+        });
+    }
+
+    pub(crate) fn set_transcript_find_query(self, query: String) {
+        self.mutate(|app| app.set_transcript_find_query(query));
+    }
+
+    pub(crate) fn step_transcript_find(self, delta: isize) {
+        self.mutate(|app| {
+            let _ = app.step_transcript_find(delta);
+        });
+    }
+
+    pub(crate) fn toggle_transcript_find_only_matches(self) {
+        self.mutate(DesktopAppState::toggle_transcript_find_only_matches);
+    }
+
+    pub(crate) fn toggle_shortcuts_sheet(self) {
+        self.close_quick_note();
+        self.mutate(DesktopAppState::toggle_shortcuts_sheet);
+    }
+
+    pub(crate) fn close_shortcuts_sheet(self) {
+        self.mutate(|app| {
+            let _ = app.close_shortcuts_sheet();
+        });
+    }
+
+    pub(crate) fn step_waiting_selection(self, delta: isize) {
+        self.mutate(|app| {
+            let _ = app.step_waiting_selection(delta);
+        });
+    }
+
+    pub(crate) fn keyboard_approve_selected_waiting(self) {
+        self.mutate(|app| {
+            let _ = app.keyboard_approve_selected_waiting();
+        });
+    }
+
+    pub(crate) fn focus_waiting_reject_input(self) {
+        self.waiting_reject_focus_tick
+            .update(|t| *t = t.wrapping_add(1));
     }
 
     pub(crate) fn retry_failed_unsent(self, lane: LaneId, entry_id: u64) {

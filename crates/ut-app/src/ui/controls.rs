@@ -735,6 +735,25 @@ where
     ime_input(test_id, placeholder, disabled, value, on_change, on_submit)
 }
 
+/// [`ime_input_field`] carrying an explicit [`ElementRef`] without auto-focusing on mount.
+pub fn ime_input_field_with_ref<V, D, FC, FS>(
+    test_id: &str,
+    placeholder: &'static str,
+    input_ref: ElementRef,
+    disabled: D,
+    value: V,
+    on_change: FC,
+    on_submit: FS,
+) -> impl IntoElement + use<V, D, FC, FS>
+where
+    V: IntoReactive<String>,
+    D: Fn() -> bool + 'static,
+    FC: Fn(&str) + 'static,
+    FS: Fn(&str) + 'static,
+{
+    ime_input(test_id, placeholder, disabled, value, on_change, on_submit).element_ref(&input_ref)
+}
+
 /// [`ime_input_field`] that takes the focus as it appears, with a ref for focusing it again
 /// (`⌘K`, `新建分组…`).
 pub fn focused_ime_input_field<V, D, FC, FS>(

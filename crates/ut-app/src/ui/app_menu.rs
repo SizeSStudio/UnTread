@@ -93,6 +93,10 @@ pub(crate) fn build_app_menu(state: AppMenuState, store: AppStore) -> Vec<MenuIt
                 MenuItem::role(MenuRole::Copy).label("拷贝"),
                 MenuItem::role(MenuRole::Paste).label("粘贴"),
                 MenuItem::role(MenuRole::SelectAll).label("全选"),
+                MenuItem::separator(),
+                MenuItem::new("查找当前对话…")
+                    .shortcut("mod+f")
+                    .on_select(move || store.open_transcript_find()),
             ],
         ),
         MenuItem::submenu(
@@ -107,6 +111,9 @@ pub(crate) fn build_app_menu(state: AppMenuState, store: AppStore) -> Vec<MenuIt
                 MenuItem::new(terminal_label)
                     .shortcut("mod+j")
                     .on_select(move || store.toggle_terminal()),
+                MenuItem::new("快捷键速查…")
+                    .shortcut("mod+/")
+                    .on_select(move || store.toggle_shortcuts_sheet()),
                 MenuItem::separator(),
                 MenuItem::submenu(
                     "外观",

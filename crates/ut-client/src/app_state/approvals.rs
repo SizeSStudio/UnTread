@@ -110,6 +110,91 @@ impl DesktopAppState {
         items.into_iter().nth(index.unwrap_or(0))
     }
 
+    /// Moves the selection in `等你 N` by `delta` (`+1` for `J` / `↓`, `-1` for `K` / `↑`), wrapping cleanly.
+    pub fn step_waiting_selection(&mut self, delta: isize) -> bool {
+        let items = self.filtered_waiting();
+        if items.is_empty() {
+            return false;
+        }
+        let cur = items
+            .iter()
+            .position(|w| Some(&w.id) == self.selected_waiting_id.as_ref())
+            .unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(items.len() as isize) as usize;
+        self.selected_waiting_id = Some(items[next].id.clone());
+        self.conflict_notice = None;
+        true
+    }
+
+    /// Whether the currently selected `等你 N` card can be approved safely via keyboard (`A`):
+    /// single-card only, strictly enforcing pending status, non-stale draft version, no conflict,
+    /// non-busy state, and full D26 outbox send-card guards (DESIGN §触6.1).
+    pub fn can_keyboard_approve_selected_waiting(&self) -> bool {
+        let Some(item) = self.selected_waiting() else {
+            return false;
+        };
+        if item.target.entity != ut_protocol::api::views::EntityKind::Approval {
+            return false;
+        }
+        let id = ApprovalId(item.target.id);
+        let Some(appr) = self.session.store.approvals.get(&id) else {
+            return false;
+        };
+        if appr.status != ApprovalStatus::Pending
+            || !matches!(appr.kind, ApprovalKind::Send | ApprovalKind::Plan)
+            || self.is_approval_busy(&id)
+            || self.approval_is_stale(&id)
+            || self
+                .conflict_notice
+                .as_ref()
+                .is_some_and(|c| c.approval_id == id)
+        {
+            return false;
+        }
+        if appr.kind == ApprovalKind::Send && !self.can_approve_send_card(&id) {
+            return false;
+        }
+        true
+    }
+
+    /// Approves the currently selected `等你 N` card via keyboard (`A`) using its exact rendered
+    /// draft version, then advances focus to the next remaining card (DESIGN §触6.1).
+    pub fn keyboard_approve_selected_waiting(&mut self) -> bool {
+        if !self.can_keyboard_approve_selected_waiting() {
+            return false;
+        }
+        let items = self.filtered_waiting();
+        let cur_idx = items
+            .iter()
+            .position(|w| Some(&w.id) == self.selected_waiting_id.as_ref())
+            .unwrap_or(0);
+        let Some(current) = items.get(cur_idx) else {
+            return false;
+        };
+        let next_candidate = items
+            .get(cur_idx + 1)
+            .or_else(|| cur_idx.checked_sub(1).and_then(|p| items.get(p)))
+            .map(|w| w.id.clone());
+        let id = ApprovalId(current.target.id.clone());
+        let ver = self.approval_rendered_version(&id);
+        self.decide_approval(id, Decision::Approve { text: None }, ver);
+        // If the decided item already left the pending queue, land focus on its immediate neighbor.
+        let still_present = self
+            .filtered_waiting()
+            .iter()
+            .any(|w| Some(&w.id) == self.selected_waiting_id.as_ref());
+        if !still_present {
+            if let Some(next_id) = next_candidate
+                && self.filtered_waiting().iter().any(|w| w.id == next_id)
+            {
+                self.selected_waiting_id = Some(next_id);
+            } else {
+                self.ensure_waiting_selection();
+            }
+        }
+        true
+    }
+
     /// Pending approval/ask cards linked to `lane` (rendered inline inside the thread header).
     pub fn pending_approvals_for_lane(&self, lane: &LaneId) -> Vec<&ApprovalView> {
         self.session
