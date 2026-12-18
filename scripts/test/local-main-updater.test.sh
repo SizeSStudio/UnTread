@@ -169,8 +169,11 @@ reset_logs
 run_updater --tick >/dev/null
 assert_eq "$(json_field phase)" "up_to_date" "docs-only tick is up_to_date"
 assert_eq "$(tr -d '[:space:]' < "$BIN_DIR/COMMIT")" "$DOCS_SHA" "docs-only advances COMMIT"
+assert_eq "$(tr -d '[:space:]' < "$BIN_DIR/.hashes/ut-app.commit")" "$BASE_SHA" "docs-only preserves real ut-app compiled commit"
 assert_eq "$(wc -l < "$LOG_DIR/cargo.log" | tr -d ' ')" "0" "docs-only runs zero cargo builds"
 assert_eq "$(wc -l < "$LOG_DIR/launchctl.log" | tr -d ' ')" "0" "docs-only never touches launchctl"
+run_updater --check >/dev/null
+assert_eq "$(json_field phase)" "up_to_date" "follow-up check after docs-only stays up_to_date"
 
 # 2. UI-only commit (crates/ut-app): builds ONLY ut-app, stages `ready`, never touches hub/node!
 echo "// ui tweak" >> "$WORK_REPO/crates/ut-app/src/main.rs"
@@ -228,6 +231,9 @@ if grep -qF -- "kickstart -k gui/$(id -u)/com.untread.rs.node" "$LOG_DIR/launchc
     echo "FAIL: hub-only update must NEVER kill ut-node" >&2
     exit 1
 fi
+assert_eq "$(tr -d '[:space:]' < "$BIN_DIR/.hashes/ut-app.commit")" "$UI_SHA" "hub-only update preserves real ut-app compiled commit (no false restart prompt)"
+run_updater --check >/dev/null
+assert_eq "$(json_field phase)" "up_to_date" "follow-up check after hub-only stays up_to_date"
 
 # 5. NotifyOnly mode in preferences.json: --tick checks only (`available`) without compiling.
 echo "// another ui tweak" >> "$WORK_REPO/crates/ut-app/src/main.rs"

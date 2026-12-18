@@ -340,8 +340,16 @@ if overall_sha and overall_sha != remote_sha and is_valid_ancestor(overall_sha):
                 scripts_changed = True
                 break
 
-# Choose oldest installed sha across components for commit list & behind count so UI reflects all pending changes.
-candidate_bases = [s for s in [overall_sha, *installed_map.values()] if s and s != remote_sha]
+# Choose oldest relevant base sha: overall COMMIT (when behind) plus any *affected* component's sha.
+# Untouched components keep their true compiled commit SHA so the running app never falsely prompts
+# for a restart after a docs-only or backend-only update.
+candidate_bases = []
+if overall_sha and overall_sha != remote_sha:
+    candidate_bases.append(overall_sha)
+for comp in affected:
+    csha = installed_map.get(comp, "")
+    if csha and csha != remote_sha:
+        candidate_bases.append(csha)
 oldest_base = ""
 best_behind = 0
 for b in set(candidate_bases):
@@ -471,14 +479,9 @@ sync_installed_helper_scripts() {
     fi
 }
 
-bump_all_commits_without_rebuild() {
+bump_overall_commit() {
     local remote_sha=$1
-    mkdir -p "$BIN_DIR/.hashes"
-    for comp in ut-hub ut-node ut ut-app; do
-        if [ -x "$BIN_DIR/$comp" ]; then
-            printf '%s\n' "$remote_sha" > "$BIN_DIR/.hashes/${comp}.commit"
-        fi
-    done
+    mkdir -p "$BIN_DIR"
     printf '%s\n' "$remote_sha" > "$BIN_DIR/COMMIT"
 }
 
@@ -667,7 +670,7 @@ run_sync() {
                 sync_installed_helper_scripts "$BUILD_WT"
             fi
         fi
-        bump_all_commits_without_rebuild "$REMOTE_SHA"
+        bump_overall_commit "$REMOTE_SHA"
         eval "$(inspect_updates "$repo")"
         write_state \
             "phase=up_to_date" \
@@ -769,7 +772,7 @@ run_sync() {
     active=$(count_active_runs)
 
     if [ "$pending_json" = "[]" ]; then
-        bump_all_commits_without_rebuild "$REMOTE_SHA"
+        bump_overall_commit "$REMOTE_SHA"
         eval "$(inspect_updates "$repo")"
         local extra=()
         [ -n "$auto_installed_arg" ] && extra+=("$auto_installed_arg")
@@ -879,7 +882,7 @@ run_apply() {
     fi
 
     if [ -z "$affected_csv" ] && [ "$FORCE" -eq 0 ]; then
-        bump_all_commits_without_rebuild "$REMOTE_SHA"
+        bump_overall_commit "$REMOTE_SHA"
         eval "$(inspect_updates "$repo")"
         write_state \
             "phase=up_to_date" \
@@ -989,7 +992,7 @@ run_apply() {
     fi
 
     if [ "$deferred_backend_json" = "[]" ]; then
-        bump_all_commits_without_rebuild "$REMOTE_SHA"
+        bump_overall_commit "$REMOTE_SHA"
         eval "$(inspect_updates "$repo")"
         write_state \
             "phase=up_to_date" \
