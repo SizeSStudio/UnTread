@@ -5680,6 +5680,94 @@
       ],
       "type": "object"
     },
+    "GroupAgentSpec": {
+      "additionalProperties": false,
+      "description": "群内无人值守协作者声明（Issue #507）：放在 `ut-project.yaml` 中，agent 可代写，\n但主在未收到 owner 的一次性 `glance` 确认前不会激活；修改群名/白名单/触发模式/渠道后须重审。",
+      "properties": {
+        "allowed_senders": {
+          "description": "允许唤醒干活的发言人显示名白名单（必填非空；不写 `ou_` 内部 ID）。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "chat": {
+          "description": "绑定的飞书群显示名（不写 `oc_` 内部 ID）。",
+          "type": "string"
+        },
+        "cwd": {
+          "description": "可选：相对项目根的工作目录（空 = 项目根；禁止路径穿越）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "debounce_secs": {
+          "description": "短时连发合并防抖秒数（默认 8，上限 60）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "enabled": {
+          "default": true,
+          "description": "默认启用；设为 false 时暂停实时唤醒。",
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "max_runs_per_hour": {
+          "description": "单群每小时最多触发 run 次数（默认 12，上限 60）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "notes": {
+          "description": "给群协作者的附加工作守则与背景说明。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outbound": {
+          "$ref": "#/$defs/OutboundId",
+          "description": "绑定的机器人外发渠道 id（须为同群 `as: bot` 的 `outbound[].id`）。"
+        },
+        "trigger": {
+          "$ref": "#/$defs/GroupAgentTrigger",
+          "default": "on_mention",
+          "description": "触发模式：默认 `on_mention`。"
+        }
+      },
+      "required": [
+        "id",
+        "chat",
+        "allowed_senders",
+        "outbound"
+      ],
+      "type": "object"
+    },
+    "GroupAgentTrigger": {
+      "description": "群内无人值守协作者的触发方式（Issue #507）。",
+      "oneOf": [
+        {
+          "const": "on_mention",
+          "description": "仅当消息明确 `@机器人` 时触发（默认，最安静）。",
+          "type": "string"
+        },
+        {
+          "const": "all",
+          "description": "白名单成员在群内发言即触发（配防抖合并短时连发）。",
+          "type": "string"
+        }
+      ]
+    },
     "HandoffId": {
       "description": "席位交接记录。",
       "type": "string"
@@ -8176,6 +8264,45 @@
         }
       ]
     },
+    "OutboxAttachment": {
+      "additionalProperties": false,
+      "description": "发件箱附件描述（Issue #507）：落库前必须已解析为不可变内容寻址 `BlobRef` 并锁进 `content_hash`。",
+      "properties": {
+        "blob": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BlobRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "内容寻址 blob 引用（`blob:<64位小写hex sha256>`）；节点桥接上传后填入。"
+        },
+        "mime": {
+          "description": "可选 MIME 类型提示。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "展示文件名（含白名单扩展名，如 `Proposal_v2.1.docx`）。",
+          "type": "string"
+        },
+        "path": {
+          "description": "可选：相对项目工作目录的本地文件路径（仅由节点 MCP 桥校验并流式上传转为 `blob`，落库前必须清空）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
     "OutboxId": {
       "description": "发件箱一条外发。",
       "type": "string"
@@ -8183,6 +8310,13 @@
     "OutboxMeta": {
       "description": "外发的附加信息，和正文一起进 `content_hash`（`policy::outbox_preimage`）。",
       "properties": {
+        "attachments": {
+          "description": "发件箱附件（Issue #507，仅机器人飞书渠道使用；空时跳过序列化以保持既有哈希字节一致）。",
+          "items": {
+            "$ref": "#/$defs/OutboxAttachment"
+          },
+          "type": "array"
+        },
         "cc": {
           "default": [],
           "description": "抄送，显示名。",
@@ -9415,6 +9549,13 @@
             "string",
             "null"
           ]
+        },
+        "group_agents": {
+          "description": "群内无人值守协作者配置（Issue #507）：显式 opt-in，经 owner 一次性 `glance` 确认后才激活。",
+          "items": {
+            "$ref": "#/$defs/GroupAgentSpec"
+          },
+          "type": "array"
         },
         "name": {
           "type": "string"
@@ -11697,7 +11838,7 @@
       "type": "object"
     },
     "RoleName": {
-      "description": "角色名（12 §2.1）。`patrol` 是 S0 补的（README Q1）。",
+      "description": "角色名（12 §2.1）。`patrol` 是 S0 补的（README Q1）；`group_worker` 是 #507 补的（隔离群协作者）。",
       "enum": [
         "main",
         "fallback",
@@ -11708,7 +11849,8 @@
         "lens_read",
         "dream",
         "title",
-        "patrol"
+        "patrol",
+        "group_worker"
       ],
       "type": "string"
     },
@@ -11730,6 +11872,9 @@
               "$ref": "#/$defs/RoleBinding"
             },
             "fallback": {
+              "$ref": "#/$defs/RoleBinding"
+            },
+            "group_worker": {
               "$ref": "#/$defs/RoleBinding"
             },
             "lens_read": {
@@ -11803,6 +11948,9 @@
               "$ref": "#/$defs/RoleBinding"
             },
             "fallback": {
+              "$ref": "#/$defs/RoleBinding"
+            },
+            "group_worker": {
               "$ref": "#/$defs/RoleBinding"
             },
             "lens_read": {

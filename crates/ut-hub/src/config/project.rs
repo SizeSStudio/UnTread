@@ -186,10 +186,17 @@ pub fn validate_project(f: &ProjectFile) -> Result<Option<PatrolCadence>, Config
     }
 
     let mut outbound_ids = BTreeSet::new();
+    // Remember bot FeishuChat outbound destinations for cross-checking `group_agents[].outbound`.
+    let mut bot_feishu_chats: BTreeMap<&str, &str> = BTreeMap::new();
     for o in &f.outbound {
         let (id, refs) = match o {
             OutboundSpec::Owner { id, channel } => (id, channel_refs(channel)),
-            OutboundSpec::Bot { id, channel, .. } => (id, bot_channel_refs(channel)),
+            OutboundSpec::Bot { id, channel, .. } => {
+                if let BotChannelSpec::FeishuChat { chat } = channel {
+                    bot_feishu_chats.insert(id.0.as_str(), chat.trim());
+                }
+                (id, bot_channel_refs(channel))
+            }
         };
         if let Err(e) = crate::mcp::validate_safe_config_id("outbound id", &id.0) {
             issues.push(e);
@@ -284,11 +291,144 @@ pub fn validate_project(f: &ProjectFile) -> Result<Option<PatrolCadence>, Config
         }
     }
 
+    let mut group_agent_ids = BTreeSet::new();
+    let mut group_agent_chats = BTreeSet::new();
+    for ga in &f.group_agents {
+        if let Err(e) = crate::mcp::validate_safe_config_id("group_agent id", &ga.id) {
+            issues.push(e);
+        }
+        if !group_agent_ids.insert(ga.id.as_str()) {
+            issues.push(format!("group_agent id `{}` is used twice", ga.id));
+        }
+        let what = format!("group_agent `{}`", ga.id);
+        check_display(&mut issues, &what, &ga.chat);
+        let chat_key = ga.chat.trim().to_lowercase();
+        if !chat_key.is_empty() && !group_agent_chats.insert(chat_key) {
+            issues.push(format!(
+                "{what}: chat `{}` is already claimed by another group_agent",
+                ga.chat.trim()
+            ));
+        }
+        if ga.allowed_senders.is_empty() {
+            issues.push(format!(
+                "{what}: allowed_senders must list at least one sender display name"
+            ));
+        } else {
+            let mut seen_senders = BTreeSet::new();
+            for sender in &ga.allowed_senders {
+                check_display(&mut issues, &format!("{what}.allowed_senders"), sender);
+                let norm = sender.trim().to_lowercase();
+                if !norm.is_empty() && !seen_senders.insert(norm) {
+                    issues.push(format!(
+                        "{what}: sender `{}` is listed twice in allowed_senders",
+                        sender.trim()
+                    ));
+                }
+            }
+        }
+        match bot_feishu_chats.get(ga.outbound.0.as_str()) {
+            Some(outbound_chat) => {
+                if !ga.chat.trim().is_empty() && *outbound_chat != ga.chat.trim() {
+                    issues.push(format!(
+                        "{what}: outbound `{}` targets chat `{outbound_chat}`, expected `{}`",
+                        ga.outbound,
+                        ga.chat.trim()
+                    ));
+                }
+            }
+            None => {
+                issues.push(format!(
+                    "{what}: outbound `{}` must reference an `as: bot` feishu_chat outbound entry",
+                    ga.outbound
+                ));
+            }
+        }
+        if let Some(cwd) = ga.cwd.as_deref()
+            && let Err(e) = validate_group_agent_cwd(cwd)
+        {
+            issues.push(format!("{what}: {e}"));
+        }
+        if let Some(secs) = ga.debounce_secs
+            && secs > 60
+        {
+            issues.push(format!("{what}: debounce_secs must be <= 60 (got {secs})"));
+        }
+        if let Some(limit) = ga.max_runs_per_hour
+            && !(1..=60).contains(&limit)
+        {
+            issues.push(format!(
+                "{what}: max_runs_per_hour must be within 1..=60 (got {limit})"
+            ));
+        }
+    }
+
     if issues.is_empty() {
         Ok(patrol)
     } else {
         Err(ConfigError::Invalid(issues))
     }
+}
+
+/// Validates an optional relative `group_agents[].cwd` path (must stay strictly under project root).
+pub fn validate_group_agent_cwd(raw: &str) -> Result<(), String> {
+    let p = raw.trim();
+    if p.is_empty() {
+        return Err("cwd is empty".into());
+    }
+    if p.chars().any(char::is_control) || p.contains('\\') {
+        return Err("cwd contains forbidden characters".into());
+    }
+    if crate::feishu::internal_id::contains_internal_id(p) {
+        return Err("cwd looks like an internal id".into());
+    }
+    let path = std::path::Path::new(p);
+    if path.is_absolute() || p.starts_with('/') {
+        return Err("cwd must be relative to the project root".into());
+    }
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Normal(_) | std::path::Component::CurDir => {}
+            _ => return Err("cwd cannot climb out of the project root".into()),
+        }
+    }
+    Ok(())
+}
+
+/// Allowed extensions for bot outbox file attachments (Issue #507).
+pub const ALLOWED_ATTACHMENT_EXTS: &[&str] = &[
+    "docx", "doc", "pdf", "xlsx", "xls", "pptx", "ppt", "md", "txt", "csv", "png", "jpg", "jpeg",
+    "zip",
+];
+
+/// Validates a bot outbox attachment display filename (no path separators, control chars, or
+/// disallowed extensions).
+pub fn validate_attachment_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() || name.len() > 200 {
+        return Err("attachment name must be 1..=200 bytes".into());
+    }
+    if name.chars().any(char::is_control)
+        || name.contains('/')
+        || name.contains('\\')
+        || name == "."
+        || name == ".."
+    {
+        return Err("attachment name contains forbidden path or control characters".into());
+    }
+    let ext = std::path::Path::new(name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    if !ext
+        .as_deref()
+        .is_some_and(|e| ALLOWED_ATTACHMENT_EXTS.contains(&e))
+    {
+        return Err(format!(
+            "attachment `{name}` extension is not in the allowed list ({})",
+            ALLOWED_ATTACHMENT_EXTS.join(", ")
+        ));
+    }
+    Ok(name.to_owned())
 }
 
 /// Validates a relative `html_file` view path (forbids absolute paths, traversal, backslashes,
@@ -815,5 +955,53 @@ outbound:
                 "expected github repo `{bad_repo}` to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn group_agents_validation_enforces_allowlist_bot_outbound_and_sandbox() {
+        let valid = r#"
+version: 1
+name: 港口排班助手
+outbound:
+  - as: bot
+    id: team-bot
+    channel: { kind: feishu_chat, chat: 排班助手项目群 }
+    confirm: false
+group_agents:
+  - id: roster-helper
+    chat: 排班助手项目群
+    trigger: on_mention
+    allowed_senders: [Alice, Bob]
+    outbound: team-bot
+    cwd: docs
+    debounce_secs: 10
+    max_runs_per_hour: 15
+    notes: 仅在项目文档内协助审阅与改稿
+"#;
+        let parsed = parse_project(valid).expect("valid group_agents config should parse");
+        assert_eq!(parsed.file.group_agents.len(), 1);
+
+        // Empty allowed_senders rejected.
+        assert!(parse_project(&valid.replace("[Alice, Bob]", "[]")).is_err());
+        // Internal id in allowed_senders rejected.
+        assert!(parse_project(&valid.replace("Alice", "ou_0123456789abcdef")).is_err());
+        // Path traversal in cwd rejected.
+        assert!(parse_project(&valid.replace("cwd: docs", "cwd: ../secrets")).is_err());
+        // Debounce > 60s or max_runs_per_hour == 0 rejected.
+        assert!(parse_project(&valid.replace("debounce_secs: 10", "debounce_secs: 90")).is_err());
+        assert!(
+            parse_project(&valid.replace("max_runs_per_hour: 15", "max_runs_per_hour: 0")).is_err()
+        );
+        // Binding to an owner outbound or mismatched chat rejected.
+        let owner_outbound = valid.replace("as: bot", "as: owner").replace("confirm: false", "");
+        assert!(parse_project(&owner_outbound).is_err());
+        let wrong_chat = valid.replace("chat: 排班助手项目群\n    trigger:", "chat: 另一个群\n    trigger:");
+        assert!(parse_project(&wrong_chat).is_err());
+
+        // Attachment filename guard.
+        assert!(validate_attachment_name("Proposal_v2.1.docx").is_ok());
+        assert!(validate_attachment_name("report.pdf").is_ok());
+        assert!(validate_attachment_name("../escape.docx").is_err());
+        assert!(validate_attachment_name("payload.sh").is_err());
     }
 }

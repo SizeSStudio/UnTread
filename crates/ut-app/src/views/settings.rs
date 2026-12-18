@@ -1787,6 +1787,7 @@ const fn role_purpose(role: RoleName) -> &'static str {
         RoleName::Dream => "夜间整理与回顾",
         RoleName::Title => "给线程起标题",
         RoleName::Patrol => "只读巡检",
+        RoleName::GroupWorker => "群内隔离协作者",
     }
 }
 

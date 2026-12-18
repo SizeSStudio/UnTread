@@ -127,7 +127,7 @@ pub enum Domain {
     Personal,
 }
 
-/// 角色名（12 §2.1）。`patrol` 是 S0 补的（README Q1）。
+/// 角色名（12 §2.1）。`patrol` 是 S0 补的（README Q1）；`group_worker` 是 #507 补的（隔离群协作者）。
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
@@ -143,6 +143,7 @@ pub enum RoleName {
     Dream,
     Title,
     Patrol,
+    GroupWorker,
 }
 
 /// 一个具体的 agent（可附模型）。

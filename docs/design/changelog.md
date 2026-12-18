@@ -2,6 +2,13 @@
 
 从新到旧。设计变了，同一个 PR 里改对应文件、`../DESIGN.md` 的索引和这里。旧条目照当时写的留着，不改口吻和编号；v0.26 之前的纯数字号查 `renumber-v026.md`。
 
+### v0.30 群内无人值守协作者模式与 Bot 附件外发（2026-12-18，#507，用户拍板）
+更新 `tech/v030/ut-project.schema.json`、`ut-project.example.yaml`、`tech/v030/README.md` 与 `ut-protocol` 快照（纯加法）。
+- **缘由**：针对多人协作项目群，owner 希望在显式授权后允许机器人在群内实时接活、改项目内文档并直接免批回传文字与交付件，同时绝不泄露 `self/` 隐私或放松 `as: owner` 审批底线。
+- **配置与一次授权门禁**：`ut-project.yaml` 新增可选 `group_agents[]`（`chat`、`trigger: on_mention | all`、`allowed_senders` 白名单、`outbound` 绑定同群 `as: bot` 渠道、`cwd?`、`debounce_secs?`、`max_runs_per_hour?`）。Agent 可代写但默认未激活，须 owner 在 `glance` 确认卡上点一次批准后生效；改动群/白名单/触发模式/渠道自动使旧授权失效重审。
+- **隔离角色与实时唤醒**：新增 `RoleName::GroupWorker`（非席位 lane），`feishu/ingest.rs` 在实时非 backfill 群消息命中已授权配置、白名单发言人、`@bot`（或 `all`）与小时预算护栏时，幂等路由到 `feishu:chat:<chat_id>`，强制 `OriginKind::Other`（`SelfScope::None`，绝不读 `self/`）、忽略 `sender_kind == "bot"` 防自激循环，并通过 `not_before` 合并短时连发。
+- **Bot 附件外发闭环**：`OutboxMeta` 新增可选 `attachments`（`BlobRef` 内容寻址锁进 `outbox_preimage_v2` 哈希锁）；`ut-node` 校验相对路径不越出项目 `workdir`（含符号链接防逃逸与白名单扩展名/20 MiB 上限）后经既有 `BlobPut` 上传转 `BlobRef`；`ut-hub` `BotTransport` 经飞书 `im/v1/files` 与 `msg_type: "file"` 发送。
+
 ### v0.30 桌面端操作交互细节打磨（2026-12-18）
 - §触6.1 借鉴 Mira 工作台的细节交互并在 Direction A v8 单色克制框架内落地：
   - **会话待发队列与纠偏**：运行中线程支持 `排队` / `⌥↵` 加入按 lane 隔离的待发队列，当前轮正常结束后自动顺序发送；队列内支持立即 `插话`（Steer）、`停并运行`（Stop & Run）、`上移`、`撤回` 回输入框修改与 `×` 移除；本轮中断、手动 `停止` 或发送失败自动暂停队列防雪崩，并显示运行耗时与超过 25s 无输出的静默提示。

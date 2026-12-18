@@ -788,6 +788,7 @@ impl FakeHub {
             reply_to: None,
             feishu_card: None,
             mentions: Vec::new(),
+            attachments: Vec::new(),
         };
         let vendor_body = "您好，下周三 14:00 切换排班接口 v2 字段是否可行？请确认回执。";
         let vendor_hash = compute_outbox_hash(
@@ -4591,7 +4592,11 @@ impl FakeHub {
                 }
                 let session_role = matches!(
                     role,
-                    RoleName::Main | RoleName::Fallback | RoleName::Review | RoleName::Patrol
+                    RoleName::Main
+                    | RoleName::Fallback
+                    | RoleName::Review
+                    | RoleName::Patrol
+                    | RoleName::GroupWorker
                 );
                 if session_role && matches!(parsed_node, Some(NodeSel::Keyword(NodeKeyword::Hub))) {
                     return Err(api_err(

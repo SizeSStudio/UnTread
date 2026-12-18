@@ -14,6 +14,7 @@ pub mod cardkit;
 pub mod client;
 pub mod event;
 pub mod fragment;
+pub mod group_agent;
 pub mod hooks;
 pub mod ingest;
 pub mod internal_id;

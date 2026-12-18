@@ -181,7 +181,9 @@ impl FeishuOut {
             )));
             let owner: Arc<dyn Transport> = Arc::new(lark_cli);
             let bot: Arc<dyn Transport> = match app {
-                Some(a) => Arc::new(BotTransport::new(a.api.clone())),
+                Some(a) => Arc::new(
+                    BotTransport::new(a.api.clone()).with_blobs_dir(settings.ut_home.join("blobs")),
+                ),
                 None => Arc::new(NoBot),
             };
             let git_comment: Arc<dyn Transport> = Arc::new(GitCommentTransport::new(

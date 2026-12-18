@@ -123,6 +123,10 @@ pub struct IngestConfig {
     pub main_lane: String,
     /// Configured hub timezone (`hub.yaml tz`), used for owner DM `/rest` / `/normal` commands.
     pub tz: Option<String>,
+    /// Bot's own `open_id` (for matching `@bot` mentions in `group_agents`, Issue #507).
+    pub bot_open_id: Option<String>,
+    /// Bot's display name (fallback `@bot` mention matcher when `bot_open_id` is unset).
+    pub bot_name: Option<String>,
 }
 
 impl Default for IngestConfig {
@@ -132,6 +136,8 @@ impl Default for IngestConfig {
             owner_dm_chat: None,
             main_lane: MAIN_LANE.to_owned(),
             tz: None,
+            bot_open_id: None,
+            bot_name: None,
         }
     }
 }
@@ -150,7 +156,7 @@ pub struct Ingested {
 /// Stores messages and routes owner DMs. Shared by the live handler and backfill.
 pub struct Ingest {
     store: Store,
-    config: IngestConfig,
+    config: std::sync::RwLock<IngestConfig>,
 }
 
 impl Ingest {
@@ -158,16 +164,38 @@ impl Ingest {
         if config.owner_open_id.is_none() {
             warn!("feishu ingest has no owner open_id; DMs will not reach the main lane");
         }
-        Self { store, config }
+        Self {
+            store,
+            config: std::sync::RwLock::new(config),
+        }
+    }
+
+    /// Updates the bot's own `open_id` and display name after boot discovery (`/bot/v3/info`).
+    pub fn set_bot_identity(&self, bot_open_id: Option<String>, bot_name: Option<String>) {
+        if let Ok(mut cfg) = self.config.write() {
+            if bot_open_id.is_some() {
+                cfg.bot_open_id = bot_open_id;
+            }
+            if bot_name.is_some() {
+                cfg.bot_name = bot_name;
+            }
+        }
     }
 
     pub fn store(&self) -> &Store {
         &self.store
     }
 
+    fn snapshot_config(&self) -> IngestConfig {
+        self.config
+            .read()
+            .map(|c| c.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
     /// Stores a live `msg` (one transaction, the lane input included; the dispatcher wakes on commit).
     pub async fn ingest(&self, msg: IncomingMessage) -> Result<Ingested, IngestError> {
-        let cfg = self.config.clone();
+        let cfg = self.snapshot_config();
         self.store
             .write(move |tx| store_message(tx, &cfg, &msg, false))
             .await
@@ -175,7 +203,7 @@ impl Ingest {
 
     /// Stores a history/backfilled `msg` without triggering live-only short commands (`/rest`).
     pub async fn ingest_backfill(&self, msg: IncomingMessage) -> Result<Ingested, IngestError> {
-        let cfg = self.config.clone();
+        let cfg = self.snapshot_config();
         self.store
             .write(move |tx| store_message(tx, &cfg, &msg, true))
             .await
@@ -488,6 +516,16 @@ fn store_message(
             }
             Err(e) => return Err(e.into()),
         }
+    } else if !is_backfill && chat_type.as_deref() == Some("group") && kind != "bot" {
+        // Issue #507: live non-bot group messages may wake an owner-confirmed `group_agent` on its
+        // isolated `feishu:chat:<chat_id>` mirror lane (`OriginKind::Other` -> `SelfScope::None`).
+        match crate::feishu::group_agent::maybe_route_group_message(tx, cfg, msg, row, kind, &text) {
+            Ok(crate::feishu::group_agent::GroupRouteOutcome::Routed { lane: routed_lane }) => {
+                lane = Some(routed_lane);
+            }
+            Ok(_) => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     Ok(Ingested {
         row,
@@ -700,8 +738,8 @@ impl Backfiller {
             }
         }
         // The owner↔bot DM is not in the group list; on a fresh database there is no cursor for it either.
-        if let Some(dm) = &self.ingest.config.owner_dm_chat {
-            out.entry(dm.clone()).or_insert(None);
+        if let Some(dm) = self.ingest.snapshot_config().owner_dm_chat {
+            out.entry(dm).or_insert(None);
         }
         if !groups.is_empty() {
             let named: Vec<(String, String)> = groups

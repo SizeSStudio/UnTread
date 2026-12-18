@@ -328,6 +328,143 @@ impl OpenApi {
         }
     }
 
+    /// Queries `/open-apis/bot/v3/info` with the tenant token to discover the bot's own `open_id`
+    /// and display name (used to match `@bot` mentions in `group_agents`, Issue #507).
+    pub(crate) async fn bot_info(&self) -> Result<(Option<String>, Option<String>), FeishuError> {
+        let mut force = false;
+        loop {
+            let token = self.tenant_token(force).await?;
+            let resp = self
+                .inner
+                .http
+                .get(format!("{}/bot/v3/info", self.inner.base))
+                .bearer_auth(token.expose())
+                .send()
+                .await
+                .map_err(|e| self.api_err(&e.to_string()))?;
+            let raw: Value = resp
+                .json()
+                .await
+                .map_err(|e| self.api_err(&e.to_string()))?;
+            let code = raw.get("code").and_then(Value::as_i64).unwrap_or(-1);
+            if code == 0 {
+                let bot = raw.get("bot").unwrap_or(&Value::Null);
+                let open_id = bot
+                    .get("open_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let app_name = bot
+                    .get("app_name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                return Ok((open_id, app_name));
+            }
+            if !force && TOKEN_INVALID_CODES.contains(&code) {
+                force = true;
+                continue;
+            }
+            let msg = raw.get("msg").and_then(Value::as_str).unwrap_or_default();
+            return Err(self.api_err(&format!("/bot/v3/info code={code} msg={msg}")));
+        }
+    }
+
+    /// Uploads a binary file to Feishu IM (`POST /open-apis/im/v1/files`) as `multipart/form-data`
+    /// and returns its `file_key` (Issue #507).
+    pub(crate) async fn upload_file(
+        &self,
+        file_name: &str,
+        bytes: &[u8],
+    ) -> Result<String, ApiCallError> {
+        let file_type = feishu_file_type(file_name);
+        let safe_name = file_name.replace(['"', '\r', '\n'], "_");
+        let boundary = "----UnTreadFeishuUploadBoundary7e2f9a1c";
+        let mut payload = Vec::with_capacity(bytes.len() + 512);
+        payload.extend_from_slice(
+            format!(
+                "--{boundary}\r\n\
+                 Content-Disposition: form-data; name=\"file_type\"\r\n\r\n\
+                 {file_type}\r\n\
+                 --{boundary}\r\n\
+                 Content-Disposition: form-data; name=\"file_name\"\r\n\r\n\
+                 {safe_name}\r\n\
+                 --{boundary}\r\n\
+                 Content-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\n\
+                 Content-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        payload.extend_from_slice(bytes);
+        payload.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let url = format!("{}/im/v1/files", self.inner.base);
+        let content_type = format!("multipart/form-data; boundary={boundary}");
+        let mut force = false;
+        loop {
+            let token = self
+                .tenant_token(force)
+                .await
+                .map_err(|e| ApiCallError::NotSent(e.to_string()))?;
+            let resp = match self
+                .inner
+                .http
+                .post(&url)
+                .bearer_auth(token.expose())
+                .header(reqwest::header::CONTENT_TYPE, &content_type)
+                .body(payload.clone())
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) if e.is_connect() || e.is_builder() => {
+                    return Err(ApiCallError::NotSent(self.redact(&e.to_string())));
+                }
+                Err(e) => return Err(ApiCallError::Uncertain(self.redact(&e.to_string()))),
+            };
+            let status = resp.status();
+            let raw: Value = match resp.json().await {
+                Ok(v) => v,
+                Err(_) if status.as_u16() == 429 => {
+                    return Err(ApiCallError::Code {
+                        http: 429,
+                        code: -1,
+                        msg: "rate limited (non-JSON body)".into(),
+                    });
+                }
+                Err(e) => {
+                    return Err(ApiCallError::Uncertain(
+                        self.redact(&format!("http {status}: {e}")),
+                    ));
+                }
+            };
+            let code = raw.get("code").and_then(Value::as_i64).unwrap_or(-1);
+            if code == 0 {
+                let key = raw
+                    .pointer("/data/file_key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                return key.ok_or_else(|| {
+                    ApiCallError::Uncertain("im/v1/files answered without file_key".into())
+                });
+            }
+            if !force && TOKEN_INVALID_CODES.contains(&code) {
+                force = true;
+                continue;
+            }
+            let msg = raw.get("msg").and_then(Value::as_str).unwrap_or_default();
+            return Err(ApiCallError::Code {
+                http: status.as_u16(),
+                code,
+                msg: self.redact(msg),
+            });
+        }
+    }
+
     fn redact(&self, msg: &str) -> String {
         self.inner.redactor.redact(msg)
     }
@@ -374,6 +511,21 @@ impl MessageHistory for OpenApi {
             let d: ListData<ChatInfo> = self.get("/im/v1/chats", &q).await?;
             Ok(page(d))
         })
+    }
+}
+
+/// Maps a validated filename extension to Feishu `im/v1/files` `file_type`.
+fn feishu_file_type(file_name: &str) -> &'static str {
+    let ext = std::path::Path::new(file_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("pdf") => "pdf",
+        Some("doc" | "docx") => "doc",
+        Some("xls" | "xlsx") => "xls",
+        Some("ppt" | "pptx") => "ppt",
+        _ => "stream",
     }
 }
 

@@ -545,6 +545,26 @@ pub struct OutboxMeta {
     /// 飞书受控真 `@人` 提醒名单（仅放人类显示名，禁止内部 ID 与 `@all`；实发时由 `ut-hub` 安全映射为 `<at id="ou_xxx">`）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<String>,
+    /// 发件箱附件（Issue #507，仅机器人飞书渠道使用；空时跳过序列化以保持既有哈希字节一致）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<OutboxAttachment>,
+}
+
+/// 发件箱附件描述（Issue #507）：落库前必须已解析为不可变内容寻址 `BlobRef` 并锁进 `content_hash`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OutboxAttachment {
+    /// 内容寻址 blob 引用（`blob:<64位小写hex sha256>`）；节点桥接上传后填入。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob: Option<BlobRef>,
+    /// 可选：相对项目工作目录的本地文件路径（仅由节点 MCP 桥校验并流式上传转为 `blob`，落库前必须清空）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// 展示文件名（含白名单扩展名，如 `Proposal_v2.1.docx`）。
+    pub name: String,
+    /// 可选 MIME 类型提示。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
 }
 
 /// 发件箱历史修订版本快照（`outbox_revisions` 表，支持活页回看与一键恢复）。
