@@ -62,7 +62,7 @@ fn start_desktop() -> TestApp {
     TestApp { _dir: dir, app }
 }
 
-/// Demo threads (fake hub): one per project, both settled in `近期完成`.
+/// Demo threads (fake hub): one pending verdict, one settled thread.
 const HARBOR_THREAD: &str = "对接供应商字段变更";
 const HANDBOOK_THREAD: &str = "核对发布说明清单";
 
@@ -101,7 +101,9 @@ fn board_view_renders_five_columns_filters_and_navigates_to_card_target() -> Res
     // Demo threads from two projects show up as cards with their project pill; the outbox
     // drafts land in 待定夺.
     app.wait_for("id:board-col-decide >> text:/^外发草稿 → /")?;
-    app.wait_for(&format!("id:board-col-done >> text:{HARBOR_THREAD}"))?;
+    app.wait_for(&format!("id:board-col-review >> text:{HARBOR_THREAD}"))?;
+    assert!(!app.screen().matches(&format!("id:board-col-done >> text:{HARBOR_THREAD}"))?);
+    app.wait_for(&format!("id:board-col-done >> text:{HANDBOOK_THREAD}"))?;
     app.wait_for(&format!("id:board-columns >> text:{HARBOR_THREAD}"))?;
     app.wait_for(&format!("id:board-columns >> text:{HANDBOOK_THREAD}"))?;
     app.wait_for("id:board-columns >> text:巡检文档库")?;
@@ -157,6 +159,22 @@ fn board_view_renders_five_columns_filters_and_navigates_to_card_target() -> Res
     app.wait_for("id:thread-crumb-title")?;
     app.wait_for(&format!("id:thread-workbench >> text:{HANDBOOK_THREAD}"))?;
     assert!(!app.screen().matches("id:board-view")?);
+    Ok(())
+}
+
+#[test]
+fn board_opens_exact_ask_and_verdict_without_losing_the_board() -> Result<(), String> {
+    let mut app = start_desktop();
+    app.press("id:nav-more")?;
+    app.press("id:nav-board")?;
+    app.wait_for("id:board-card-waiting-approval-ap_ask_shift")?;
+    app.press("id:board-card-waiting-approval-ap_ask_shift")?;
+    app.wait_for("id:right-inspector >> id:appr-reply-input")?;
+    app.press("id:inspector-close-btn")?;
+    app.wait_for("id:board-card-review-rev_fallback_1")?;
+    app.press("id:board-card-review-rev_fallback_1")?;
+    app.wait_for("id:right-inspector >> id:review-findings-text")?;
+    app.wait_for("id:board-view")?;
     Ok(())
 }
 

@@ -32,7 +32,7 @@ pub(crate) fn waiting_notification_id(waiting_id: &str) -> String {
 
 /// Extracts the underlying waiting item ID from a pressed notification ID.
 pub(crate) fn parse_waiting_notification_id(notif_id: &str) -> Option<&str> {
-    notif_id.strip_prefix(WAITING_NOTIF_PREFIX)
+    notif_id.strip_prefix(WAITING_NOTIF_PREFIX).filter(|id| !id.is_empty())
 }
 
 /// Short human-readable title for a waiting kind.
@@ -218,18 +218,7 @@ pub(crate) fn install_desktop_notifications(store: AppStore) {
             };
             press_win.show();
             press_win.focus();
-            let target = store.read_untracked(|app| {
-                app.session
-                    .store
-                    .waiting_sorted()
-                    .into_iter()
-                    .find(|w| w.id == waiting_id)
-                    .cloned()
-            });
-            store.open_waiting();
-            if let Some(item) = target {
-                crate::views::today::open_waiting_in_inspector(store, &item);
-            }
+            store.open_waiting_item(waiting_id);
         }
     });
 
@@ -302,6 +291,8 @@ mod tests {
         let nid = waiting_notification_id("approval:ap_42");
         assert_eq!(parse_waiting_notification_id(&nid), Some("approval:ap_42"));
         assert_eq!(parse_waiting_notification_id("other:id"), None);
+        assert_eq!(parse_waiting_notification_id("ut-waiting:"), None);
+        assert_eq!(parse_waiting_notification_id("ut-waiting:approval:Ab:C"), Some("approval:Ab:C"));
     }
 
     #[test]

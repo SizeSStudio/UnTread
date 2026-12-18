@@ -250,6 +250,13 @@ impl DesktopAppState {
             | WriteOutcome::OutcomeUnknown { op_id, .. } => op_id.clone(),
         };
         let action = self.pending_actions.remove(&op_id);
+        if let Some(PendingWriteAction::OpenCreatedThread(request)) = &action
+            && !matches!(&outcome, WriteOutcome::Committed { ack, .. }
+                | WriteOutcome::AckedPendingStream { ack, .. }
+                if matches!(ack.result, WriteResult::ThreadCreated { .. }))
+        {
+            self.recover_thread_request(request);
+        }
         let refresh_pending_intents = matches!(
             action,
             Some(PendingWriteAction::PreflightOutbox {
@@ -261,21 +268,25 @@ impl DesktopAppState {
             })
         );
         match outcome {
-            WriteOutcome::Committed { ack, .. } | WriteOutcome::AckedPendingStream { ack, .. } => {
+            WriteOutcome::Committed { ack, command, .. }
+            | WriteOutcome::AckedPendingStream { ack, command, .. } => {
                 match (action, ack.result) {
                     (
-                        Some(PendingWriteAction::OpenCreatedThread),
+                        Some(PendingWriteAction::OpenCreatedThread(request)),
                         WriteResult::ThreadCreated { lane },
                     ) => {
-                        self.select_thread(lane);
-                        self.push_toast("已新建线程", ToastTone::Positive);
+                        self.created_threads.insert(lane, request);
                     }
                     (
                         Some(PendingWriteAction::OpenActionThread),
                         WriteResult::ActionStarted { lane },
                     ) => {
-                        self.select_thread(lane);
-                        self.push_toast("动作已运行，输出已打开", ToastTone::Positive);
+                        if matches!(self.inspector, Some(InspectorState::ProjectView { .. })) {
+                            self.push_toast("动作已启动", ToastTone::Positive);
+                        } else {
+                            self.select_thread(lane);
+                            self.push_toast("动作已运行，输出已打开", ToastTone::Positive);
+                        }
                     }
                     (
                         Some(PendingWriteAction::OpenAddedProject),
@@ -500,11 +511,7 @@ impl DesktopAppState {
                                         ToastTone::Danger,
                                     );
                                 } else {
-                                    self.decide_approval(
-                                        aid,
-                                        Decision::Approve { text: None },
-                                        Some(draft_version),
-                                    );
+                                    self.finish_outbox_preflight(outbox_id, aid, draft_version, &pf);
                                 }
                             } else {
                                 self.push_toast("预检通过，可批准发送", ToastTone::Positive);
@@ -536,11 +543,9 @@ impl DesktopAppState {
                         }),
                         _,
                     ) => {
-                        self.outbox_drafts.remove(&outbox_id);
-                        self.push_toast(
-                            format!("已恢复 v{restore_version} 为新版草稿，请核对后重新确认"),
-                            ToastTone::Positive,
-                        );
+                        if let Command::OutboxRestoreRevision { draft_version, .. } = command {
+                            self.apply_revised_outbox_sync(outbox_id, draft_version + 1, ack.seq, Some(restore_version));
+                        }
                     }
                     (
                         Some(PendingWriteAction::WaterLevelSet { rest }),
@@ -713,11 +718,19 @@ impl DesktopAppState {
                         result,
                     ) => {
                         self.outbox_ai_pending.remove(&outbox_id);
-                        let expected_version = match result {
-                            WriteResult::OutboxRevised { draft_version, .. } => draft_version,
-                            _ => base_version + 1,
-                        };
-                        self.apply_ai_revised_outbox_sync(outbox_id, expected_version, ack.seq);
+                        if let WriteResult::OutboxRevised { outbox, draft_version } = result
+                            && outbox == outbox_id && base_version.checked_add(1) == Some(draft_version)
+                        {
+                            if let Command::OutboxAiRevise { instruction, .. } = command
+                                && self.outbox_ai_instructions.get(&outbox_id)
+                                    .is_some_and(|s| s.trim() == instruction.trim())
+                            {
+                                self.outbox_ai_instructions.remove(&outbox_id);
+                            }
+                            self.apply_revised_outbox_sync(outbox_id, draft_version, ack.seq, None);
+                        } else {
+                            self.push_toast("改稿回执与草稿不符，请重新核对", ToastTone::Danger);
+                        }
                     }
                     (Some(PendingWriteAction::SetProjectGroup { group }), _) => {
                         let msg = match group {
@@ -1036,26 +1049,40 @@ impl DesktopAppState {
                         self.push_toast(msg, ToastTone::Danger);
                     }
                 }
-                Some(PendingWriteAction::PreflightOutbox { .. }) => {
+                Some(PendingWriteAction::PreflightOutbox {
+                    outbox_id, auto_approve_after_preflight, ..
+                }) => {
                     if error.code == ErrorCode::Conflict
                         && let Some(EntityView::Outbox(latest)) = error.latest
+                        && latest.id == outbox_id
                     {
-                        let ob_id = latest.id.clone();
-                        let existing = self.session.store.outbox.get(&ob_id);
-                        if should_apply_conflict_outbox(existing, &latest) {
-                            self.session.store.outbox.insert(ob_id.clone(), latest);
+                        if should_apply_conflict_outbox(self.session.store.outbox.get(&outbox_id), &latest) {
+                            self.session.store.outbox.insert(outbox_id.clone(), latest);
                         }
-                        let v = self
-                            .session
-                            .store
-                            .outbox
-                            .get(&ob_id)
-                            .map(|o| o.draft_version)
-                            .unwrap_or(0);
-                        self.push_toast(
-                            format!("预检失败：草稿已被外部更新至 v{v}，请先加载最新版"),
-                            ToastTone::Danger,
-                        );
+                        let ob = &self.session.store.outbox[&outbox_id];
+                        let version = ob.draft_version;
+                        if let Some(aid) = auto_approve_after_preflight
+                            && ob.approval_id.as_ref() == Some(&aid)
+                            && let Some(card) = self.session.store.approvals.get(&aid)
+                            && card.kind == ApprovalKind::Send && card.outbox_id.as_ref() == Some(&outbox_id)
+                        {
+                            if card.status != ApprovalStatus::Pending || ob.status != OutboxStatus::QueuedUnsent {
+                                self.notice = Some("这条审批已在别处处理".to_owned());
+                                self.session.write_queue.clear_failed_or_unknown_for_approval(&aid);
+                            } else {
+                                // Never manufacture a pending card from the outbox body: it lacks recipient metadata.
+                                let refresh = card.draft_version < version;
+                                self.conflict_notice = Some(ConflictNotice {
+                                    approval_id: aid.clone(),
+                                    server_version: version.max(card.draft_version),
+                                    server_text: if refresh { ob.text.clone() } else { card.detail.clone() },
+                                });
+                                if refresh {
+                                    let _ = self.session.query(ut_protocol::api::Query::ApprovalGet { approval: aid });
+                                }
+                            }
+                        }
+                        self.push_toast("草稿已变化，请核对最新版", ToastTone::Danger);
                     } else {
                         self.push_toast(format!("预检失败：{}", error.message), ToastTone::Danger);
                     }
@@ -1334,7 +1361,7 @@ impl DesktopAppState {
             if let Some(aid) = ob.approval_id
                 && let Some(appr) = self.session.store.approvals.get(&aid)
                 && appr.draft_version == expected_version
-                && appr.detail == submitted_text
+                && Self::send_detail_matches(&appr.detail, &submitted_text)
             {
                 self.viewed_approvals.insert(
                     aid,

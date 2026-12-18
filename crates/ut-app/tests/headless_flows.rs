@@ -981,7 +981,7 @@ fn html_artifact_opens_in_inspector_webview_with_browser_fallback() -> Result<()
     .expect("write temp html artifact");
 
     app.press("id:nav-main-chat")?;
-    app.press("id:inspector-close-btn")?;
+    assert!(!app.screen().matches("id:right-inspector")?);
     app.type_text(
         "id:composer-input",
         &format!("请预览报告 `{}`", html_file.display()),
@@ -1061,12 +1061,13 @@ fn command_palette_and_theme_toggle_work() -> Result<(), String> {
 // ============================================================================
 
 #[test]
-fn today_folio_renders_briefing_project_board_and_unassigned_events() -> Result<(), String> {
+fn today_shows_live_work_and_main_chat_reveals_briefing_without_losing_input() -> Result<(), String>
+{
     let mut app = start_desktop();
 
-    // Verify the rendered order, not just the presence of the four sections.
+    // Verify the rendered order, not just the presence of the live sections.
     let mut previous_y = f32::NEG_INFINITY;
-    for band in ["decisions", "projects", "briefing", "misc"] {
+    for band in ["decisions", "projects", "misc"] {
         let id = format!("id:today-band-{band}");
         app.wait_for(&id)?;
         let bounds = app.screen().layout(&id)?.ok_or(id)?.bounds;
@@ -1074,16 +1075,27 @@ fn today_folio_renders_briefing_project_board_and_unassigned_events() -> Result<
         previous_y = bounds.origin.y.0;
     }
     app.wait_for("待你定夺")?;
-    app.wait_for("早报")?;
     app.wait_for("未归项事件")?;
+    assert!(!app.screen().matches("text:早报")?);
+    assert!(!app.screen().matches("id:briefing-verdict")?);
 
-    // `早报`: verdict, must-reply badge, whisper, refresh.
-    app.wait_for("text:/排班接口字段变更仍卡在供应商确认/")?;
-    app.wait_for("需回复 2")?;
+    app.press("id:nav-main-chat")?;
+    app.wait_for("id:composer-input")?;
+    app.type_text("id:composer-input", "看完再写")?;
+    assert!(!app.screen().matches("id:briefing-verdict")?);
+    app.press("id:main-briefing-toggle")?;
+    app.wait_for("id:main-briefing >> text:/排班接口字段变更仍卡在供应商确认/")?;
     app.wait_for("text:/今日宜先回信/")?;
     app.press("id:briefing-refresh-btn")?;
     app.wait_for("早报已刷新")?;
-    app.wait_for("text:/6 件事等你定夺，\\d+ 个卡点未消解/")?;
+    app.wait_for(r"text:/6 件事等你定夺，\d+ 个卡点未消解/")?;
+    app.press("id:main-briefing-toggle")?;
+    app.wait_for_gone("id:briefing-verdict", std::time::Duration::from_secs(3))?;
+    assert_eq!(
+        app.screen().input_text("id:composer-input")?,
+        Some("看完再写")
+    );
+    app.press("id:nav-today")?;
 
     // `项目` board: four tabs with live counts and a 7-day activity strip per row.
     app.wait_for("text:/^需关注 \\d+$/")?;
@@ -1096,7 +1108,8 @@ fn today_folio_renders_briefing_project_board_and_unassigned_events() -> Result<
     app.wait_for("id:today-project-proj-harbor-roster")?;
     app.press("id:board-tab-all")?;
     app.wait_for("id:today-project-proj-ops-handbook")?;
-    app.wait_for("text:/运维手册与发布校对工作区/")?;
+    app.wait_for("id:today-project-proj-ops-handbook >> text:/1 份发布说明待校对/")?;
+    assert!(!app.screen().matches("text:/运维手册与发布校对工作区/")?);
     app.press("id:board-tab-grouped")?;
     app.wait_for("未分组")?;
     app.press("id:board-tab-attention")?;
@@ -2011,6 +2024,11 @@ fn slash_popover_filters_navigates_ime_safely_and_runs_session_controls() -> Res
     app.type_text("id:composer-input", "/comp")?;
     app.wait_for("id:slash-item-compact")?;
     app.submit("id:composer-input")?;
+    assert_eq!(
+        app.screen().input_text("id:composer-input")?,
+        Some("/compact")
+    );
+    app.submit("id:composer-input")?;
     app.wait_for("已压缩上下文")?;
     assert_eq!(app.screen().input_text("id:composer-input")?, Some(""));
 
@@ -2452,7 +2470,10 @@ fn android_os_launches_mobile_shell_and_opens_outbox_in_fullscreen_sheet() -> Re
     app.wait_for("id:mobile-inspector-overlay")?;
     app.wait_for("id:mobile-inspector-back-btn")?;
     app.press("id:mobile-inspector-back-btn")?;
-    app.wait_for_gone("id:mobile-inspector-overlay", std::time::Duration::from_secs(2))?;
+    app.wait_for_gone(
+        "id:mobile-inspector-overlay",
+        std::time::Duration::from_secs(2),
+    )?;
 
     // Switch to `连接` tab and confirm Android pairing/seat UI is accessible.
     app.press("id:mobile-tab-connect")?;

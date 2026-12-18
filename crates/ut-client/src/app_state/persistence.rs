@@ -38,11 +38,12 @@ impl DesktopAppState {
         true
     }
 
-    pub(crate) fn apply_ai_revised_outbox_sync(
+    pub(crate) fn apply_revised_outbox_sync(
         &mut self,
         outbox_id: OutboxId,
         expected_version: u32,
         ack_seq: Seq,
+        restored_from: Option<u32>,
     ) {
         let Some(ob) = self.session.store.outbox.get(&outbox_id).cloned() else {
             return;
@@ -50,11 +51,24 @@ impl DesktopAppState {
         if ob.draft_version == expected_version {
             self.pending_ai_revise_syncs.remove(&outbox_id);
             self.outbox_ai_hunks.remove(&outbox_id);
+            // Compare to the original base, not the server: AI itself just changed the latter.
+            if self.outbox_drafts.get(&outbox_id).is_some_and(|local| {
+                local.text != local.base_text
+                    || local.card != local.base_card
+                    || local.mentions != local.base_mentions
+            }) {
+                // Keep the old base too: saving must not overwrite an unseen AI revision.
+                let msg = format!("草稿已更新至 v{expected_version}，已保留手改。请先复制手改，再加载最新版核对。");
+                self.notice = Some(msg.clone());
+                self.push_toast(msg, ToastTone::Pending);
+                return;
+            }
             self.outbox_drafts
                 .insert(outbox_id.clone(), OutboxDraftBuffer::from_outbox(&ob));
-            self.outbox_ai_instructions.remove(&outbox_id);
             if let Some(aid) = ob.approval_id
                 && let Some(appr) = self.session.store.approvals.get(&aid)
+                && appr.kind == ApprovalKind::Send
+                && appr.outbox_id.as_ref() == Some(&outbox_id)
                 && appr.draft_version == expected_version
             {
                 self.viewed_approvals.insert(
@@ -67,18 +81,19 @@ impl DesktopAppState {
                 self.stale_approval_banners.remove(&aid);
             }
             self.push_toast(
-                format!("AI 已完成改稿（v{expected_version}），请核对后发出"),
+                match restored_from { Some(v) => format!("已恢复 v{v}，请核对后发送"), None => format!("AI 已完成改稿（v{expected_version}），请核对后发出") },
                 ToastTone::Positive,
             );
         } else if ob.draft_version < expected_version {
             self.pending_ai_revise_syncs.insert(
                 outbox_id,
                 PendingAiReviseSync {
+                    restored_from,
                     expected_version,
                     ack_seq,
                 },
             );
-            self.push_toast("AI 改稿已完成，等待状态同步…", ToastTone::Pending);
+            self.push_toast("正在同步新版草稿…", ToastTone::Pending);
         } else {
             self.pending_ai_revise_syncs.remove(&outbox_id);
             self.push_toast(
@@ -115,7 +130,7 @@ impl DesktopAppState {
         }
         for ob_id in ready_ids {
             if let Some(sync) = self.pending_ai_revise_syncs.remove(&ob_id) {
-                self.apply_ai_revised_outbox_sync(ob_id, sync.expected_version, sync.ack_seq);
+                self.apply_revised_outbox_sync(ob_id, sync.expected_version, sync.ack_seq, sync.restored_from);
             }
         }
         true
@@ -252,22 +267,8 @@ impl DesktopAppState {
                             &entry.command,
                             Command::OutboxPreflight { outbox, draft_version: command_version }
                                 if outbox == outbox_id && *command_version == draft_version
-                        ) && self
-                            .session
-                            .store
-                            .outbox
-                            .get(outbox_id)
-                            .is_some_and(|outbox| {
-                                outbox.draft_version == draft_version
-                                    && outbox.content_hash == *content_hash
-                                    && outbox.approval_id.as_ref() == Some(approval_id)
-                            })
-                            && self.session.store.approvals.get(approval_id).is_some_and(
-                                |approval| {
-                                    approval.status == ApprovalStatus::Pending
-                                        && approval.draft_version == draft_version
-                                },
-                            )
+                        ) && self.checked_send_draft(outbox_id, approval_id, draft_version)
+                            .is_ok_and(|ob| ob.content_hash == *content_hash)
                     }
                     PendingActionKind::AutoApprove {
                         ref approval_id,
@@ -278,17 +279,12 @@ impl DesktopAppState {
                             Command::ApprovalDecide {
                                 approval,
                                 draft_version: command_version,
-                                decision: Decision::Approve { .. },
+                                decision: Decision::Approve { text: None },
                             } if approval == approval_id && *command_version == draft_version
-                        ) && self
-                            .session
-                            .store
-                            .approvals
-                            .get(approval_id)
-                            .is_some_and(|approval| {
-                                approval.status == ApprovalStatus::Pending
-                                    && approval.draft_version == draft_version
-                            })
+                        ) && self.session.store.approvals.get(approval_id)
+                            .and_then(|card| card.outbox_id.as_ref())
+                            .and_then(|id| self.checked_send_draft(id, approval_id, draft_version).ok())
+                            .is_some_and(|ob| ob.preflight.as_ref().is_some_and(|pf| Self::preflight_matches(ob, pf)))
                     }
                 };
             if valid {
@@ -299,6 +295,7 @@ impl DesktopAppState {
                         approval_id,
                         ..
                     } => {
+                        self.session.write_queue.bind_preflight(&op_id, &approval_id);
                         self.pending_actions.insert(
                             op_id,
                             PendingWriteAction::PreflightOutbox {

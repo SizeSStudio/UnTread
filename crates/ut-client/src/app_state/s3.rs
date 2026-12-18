@@ -4,12 +4,17 @@
 use std::path::PathBuf;
 
 use ut_protocol::api::Command;
+use ut_protocol::api::types::{ApprovalId, LaneId, OutboxId, ProjectId};
 use ut_protocol::api::views::{
-    BrowserMcpStatusView, FiveRingsView, OwnerChartView, SelfPageContentView,
+    ApprovalStatus, BrowserMcpStatusView, EntityKind, FiveRingsView, OwnerChartView,
+    SelfPageContentView,
 };
 
-use super::board::BoardCardTarget;
-use super::{DesktopAppState, DesktopRoute, PendingWriteAction, ProjectMode, ToastTone};
+use super::board::{BoardCardTarget, actionable_outbox};
+use super::{
+    DesktopAppState, DesktopRoute, PendingWriteAction, ProjectMode, SeatModalTab, ToastTone,
+    WaitingFilter,
+};
 
 impl DesktopAppState {
     /// Opens the S3 cross-project 5-column Kanban board (`DesktopRoute::Board`).
@@ -63,31 +68,126 @@ impl DesktopAppState {
         self.terminal_open = false;
     }
 
-    /// Navigates from a card on the S3 cross-project Kanban board to its owning destination.
     pub fn open_board_target(&mut self, target: BoardCardTarget) {
         match target {
-            BoardCardTarget::Thread(lane) => self.select_thread(lane),
-            BoardCardTarget::Project(project_id) => {
-                self.open_project(project_id, ProjectMode::Dossier);
+            BoardCardTarget::Thread(lane) if self.session.store.threads.contains_key(&lane) => {
+                self.close_inspector();
+                self.select_thread(lane);
             }
-            BoardCardTarget::Outbox(outbox_id) => {
-                self.open_outbox_inspector(outbox_id);
+            BoardCardTarget::Project(id) if self.session.store.projects.contains_key(&id) => {
+                self.close_inspector();
+                self.open_project(id, ProjectMode::Dossier);
             }
+            BoardCardTarget::Thread(_) | BoardCardTarget::Project(_) => {
+                self.close_inspector();
+                self.push_toast("这条看板记录已不存在或尚未同步", ToastTone::Pending);
+            }
+            BoardCardTarget::Approval(id) => self.open_pending_approval(id),
+            BoardCardTarget::Outbox(id) => self.open_pending_outbox(id),
+            BoardCardTarget::WaitingItem(id) => self.open_waiting_item(&id),
             BoardCardTarget::Waiting => self.open_waiting(),
         }
+    }
+
+    /// Resolve only a current queue id, never a URL payload or selected_waiting's first-row fallback.
+    pub fn open_waiting_item(&mut self, id: &str) {
+        self.user_navigated_since_startup = true;
+        self.confirming_action = None;
+        self.close_inspector();
+        self.close_seat_modal();
+        // Includes locally projected failed/unknown deliveries as well as server rows.
+        let Some(item) = self
+            .waiting_items(WaitingFilter::All)
+            .into_iter()
+            .find(|w| w.id == id)
+        else {
+            return self.stale_waiting_item();
+        };
+
+        if self.waiting_filter != WaitingFilter::All
+            && !self.filtered_waiting().iter().any(|w| w.id == id)
+        {
+            self.waiting_filter = WaitingFilter::All;
+        }
+        self.selected_waiting_id = Some(item.id.clone());
+        match item.target.entity {
+            EntityKind::Approval => self.open_pending_approval(ApprovalId(item.target.id)),
+            EntityKind::Outbox => self.open_pending_outbox(OutboxId(item.target.id)),
+            EntityKind::Seat => self.open_seat_modal(SeatModalTab::Seat),
+            _ => {
+                let (lane, project) = match item.target.entity {
+                    EntityKind::Thread => (Some(LaneId(item.target.id)), None),
+                    EntityKind::Project => (None, Some(ProjectId(item.target.id))),
+                    _ => (item.lane, item.project_id),
+                };
+                if let Some(lane) = lane.filter(|l| self.session.store.threads.contains_key(l)) {
+                    self.select_thread(lane);
+                } else if let Some(pid) =
+                    project.filter(|p| self.session.store.projects.contains_key(p))
+                {
+                    self.open_project(pid, ProjectMode::Dossier);
+                } else {
+                    self.select_waiting_item(item.id);
+                    if matches!(item.target.entity, EntityKind::Thread | EntityKind::Project) {
+                        self.stale_waiting_item();
+                    }
+                }
+            }
+        }
+    }
+
+    fn open_pending_approval(&mut self, id: ApprovalId) {
+        let Some(approval) = self
+            .session
+            .store
+            .approvals
+            .get(&id)
+            .filter(|a| a.status == ApprovalStatus::Pending)
+        else {
+            return self.stale_waiting_item();
+        };
+        if let Some(outbox) = approval.outbox_id.clone() {
+            if approval.kind != ut_protocol::api::views::ApprovalKind::Send
+                || self.session.store.outbox.get(&outbox).and_then(|o| o.approval_id.as_ref()) != Some(&id)
+            {
+                return self.stale_waiting_item();
+            }
+            self.open_pending_outbox(outbox);
+        } else {
+            self.open_approval_inspector(id);
+        }
+    }
+
+    fn open_pending_outbox(&mut self, id: OutboxId) {
+        if self
+            .session
+            .store
+            .outbox
+            .get(&id)
+            .is_some_and(|o| actionable_outbox(o.status))
+        {
+            self.open_outbox_inspector(id);
+        } else {
+            self.stale_waiting_item();
+        }
+    }
+
+    fn stale_waiting_item(&mut self) {
+        self.close_inspector();
+        self.push_toast("这条事项已处理、过期或尚未同步", ToastTone::Pending);
     }
 
     /// Resolves the best working directory for the embedded PTY terminal from the active project
     /// (falling back to the current user's `$HOME` when outside a local project).
     pub fn active_terminal_cwd(&self) -> Option<PathBuf> {
+        if matches!(self.route, DesktopRoute::Project { mode: ProjectMode::Thread, .. } | DesktopRoute::MainChat)
+            && let Some(dir) = self.active_thread_local_workdir()
+        {
+            return Some(PathBuf::from(dir));
+        }
         let project_id = match &self.route {
             DesktopRoute::Project { project_id, .. } => Some(project_id.clone()),
-            _ => self
-                .session
-                .store
-                .threads
-                .get(&self.active_lane)
-                .and_then(|t| t.project_id.clone()),
+            _ => None,
         };
         if let Some(pid) = project_id
             && let Some(proj) = self.session.store.projects.get(&pid)
@@ -97,7 +197,7 @@ impl DesktopAppState {
                     return None;
                 }
                 let p = PathBuf::from(trimmed);
-                p.is_dir().then_some(p)
+                (p.is_absolute() && p.is_dir()).then_some(p)
             })
         {
             return Some(path);
@@ -232,5 +332,46 @@ impl DesktopAppState {
     pub(crate) fn apply_browser_mcp_status_reply(&mut self, status: BrowserMcpStatusView) {
         self.browser_mcp_status = Some(status);
         self.browser_mcp_loading = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_state::InspectorState;
+
+    #[test]
+    fn exact_waiting_navigation_includes_local_failures_and_rejects_stale_targets() {
+        let mut app = DesktopAppState::new_connected_demo();
+        app.open_today();
+        app.set_waiting_filter(WaitingFilter::ReviewsAndDeliveries);
+        app.open_waiting_item("approval:ap_ask_shift");
+        assert_eq!(app.route, DesktopRoute::Today);
+        assert_eq!(app.waiting_filter, WaitingFilter::All);
+        assert_eq!(
+            app.inspector,
+            Some(InspectorState::Approval(ApprovalId::from("ap_ask_shift")))
+        );
+        app.open_waiting_item("approval:ap_send_vendor");
+        assert_eq!(
+            app.inspector,
+            Some(InspectorState::Outbox(OutboxId::from("ob_harbor_vendor_2")))
+        );
+        app.open_waiting_item("outbox-failed:ob_harbor_unknown_4");
+        assert_eq!(
+            app.inspector,
+            Some(InspectorState::Outbox(OutboxId::from(
+                "ob_harbor_unknown_4"
+            )))
+        );
+        app.open_waiting_item("approval:NoSuchItem");
+        assert!(app.inspector.is_none());
+        let toast = app.toast.take().unwrap();
+        assert!(toast.text.contains("已处理"));
+        assert!(!toast.text.contains("NoSuchItem"));
+        let id = ApprovalId::from("ap_ask_shift");
+        app.session.store.approvals.get_mut(&id).unwrap().status = ApprovalStatus::Expired;
+        app.open_board_target(BoardCardTarget::Approval(id));
+        assert!(app.inspector.is_none() && app.toast.is_some());
     }
 }

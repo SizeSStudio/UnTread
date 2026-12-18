@@ -1,4 +1,8 @@
 use super::*;
+use ut_protocol::api::views::Preflight;
+
+#[cfg(test)]
+mod send_guards;
 
 /// Gentle error-prevention heuristic (Nielsen #5): detects when an outbox draft mentions an
 /// attachment ("附件", "见附", "attached", etc.) while ignoring explicit negations ("无附件",
@@ -16,86 +20,146 @@ pub fn outbox_mentions_attachment(text: &str) -> bool {
         .replace("no attachment", "")
         .replace("without attachment", "")
         .replace("not attached", "");
-    ["附件", "见附", "附上", "附后", "附送", "attached", "attachment"]
-        .iter()
-        .any(|kw| lower.contains(kw))
+    [
+        "附件",
+        "见附",
+        "附上",
+        "附后",
+        "附送",
+        "attached",
+        "attachment",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
 }
 
 impl DesktopAppState {
-    /// Direction A v8 one-click preflight + hash-lock check + approve/send flow (D26):
-    /// 1. Ensures the local draft buffer matches the server version with no unsaved manual edits
-    ///    (if unsaved manual edits exist, saves them via `OutboxEdit` first and prompts before send).
-    /// 2. Verifies `policy::outbox_preimage_v2` content hash integrity and fast local safety guards
-    ///    (non-empty body, no unresolved `ou_`/`oc_`/`om_` IDs, `feishu_card` only on Feishu).
-    /// 3. If the current draft version already passed preflight for this `content_hash`, sends
-    ///    `Command::ApprovalDecide(Approve)` directly.
-    /// 4. Otherwise runs `Command::OutboxPreflight` with `auto_approve_after_preflight` so a clean
-    ///    dry-run automatically chains into `ApprovalDecide(Approve)` on one user click, while any
-    ///    failed check blocks sending and surfaces the failing items via toast.
-    pub fn one_click_send_outbox(&mut self, outbox_id: OutboxId) -> bool {
+    pub fn outbox_rewrite_busy(&self, id: &OutboxId) -> bool {
+        self.outbox_ai_pending.contains(id) || self.pending_ai_revise_syncs.contains_key(id)
+    }
+
+    pub fn outbox_mutation_busy(&self, id: &OutboxId) -> bool {
+        self.outbox_rewrite_busy(id)
+            || self.pending_save_syncs.contains_key(id)
+            || self.is_outbox_discard_busy(id)
+            || self.is_outbox_retry_busy(id)
+            || self.session.write_queue.entries().iter().any(|entry| {
+                matches!(
+                    entry.status,
+                    QueuedWriteStatus::Pending
+                        | QueuedWriteStatus::InFlight { .. }
+                        | QueuedWriteStatus::AckedWaitingStream { .. }
+                ) && matches!(&entry.command, Command::OutboxEdit { outbox, .. }
+                        | Command::OutboxRestoreRevision { outbox, .. }
+                        | Command::OutboxAiRevise { outbox, .. } if outbox == id)
+            })
+    }
+
+    // Shared by the button, the preflight continuation and restored intents. Queue ownership
+    // is checked separately: a restored operation may itself already be in the queue.
+    pub(super) fn send_draft(
+        &self,
+        id: &OutboxId,
+        aid: &ApprovalId,
+        version: u32,
+    ) -> Result<&OutboxView, &'static str> {
         if self.is_unpaired() {
-            self.push_toast("本机已解除配对，请重新配对后再发送", ToastTone::Danger);
-            return false;
+            return Err("本机已解除配对，请重新配对后再发送");
         }
+        let ob = self
+            .session
+            .store
+            .outbox
+            .get(id)
+            .ok_or("找不到该发件箱草稿")?;
+        let card = self
+            .session
+            .store
+            .approvals
+            .get(aid)
+            .ok_or("找不到外发审批卡，请先刷新")?;
+        if card.kind != ApprovalKind::Send {
+            return Err("该审批不是外发确认，不能从发件箱发送");
+        }
+        if &ob.id != id
+            || &card.id != aid
+            || ob.approval_id.as_ref() != Some(aid)
+            || card.outbox_id.as_ref() != Some(id)
+            || card.identity != Some(ob.identity)
+            || card.origin_lane != ob.origin_lane
+        {
+            return Err("审批卡与发件箱草稿不匹配，已阻断发出");
+        }
+        if ob.status != OutboxStatus::QueuedUnsent || card.status != ApprovalStatus::Pending {
+            return Err("外发或审批已处理，请刷新状态");
+        }
+        if ob.draft_version != version
+            || card.draft_version != version
+            || self.approval_rendered_version(aid) != Some(version)
+            || self.outbox_rendered_version(id) != Some(version)
+            || self
+                .viewed_approvals
+                .get(aid)
+                .is_some_and(|v| v.detail != card.detail)
+            || self
+                .conflict_notice
+                .as_ref()
+                .is_some_and(|c| &c.approval_id == aid)
+        {
+            return Err("审批卡与发件箱不是同一草稿版本，请先刷新确认");
+        }
+        if self.outbox_mutation_busy(id) {
+            return Err("草稿正在修改或同步，请稍后再发出");
+        }
+        Ok(ob)
+    }
+
+    pub(super) fn send_detail_matches(detail: &str, body: &str) -> bool {
+        detail == body
+            || detail
+                .strip_suffix(body)
+                .is_some_and(|header| header.ends_with("\n\n"))
+    }
+
+    pub(super) fn checked_send_draft(
+        &self,
+        id: &OutboxId,
+        aid: &ApprovalId,
+        version: u32,
+    ) -> Result<&OutboxView, String> {
+        let ob = self.send_draft(id, aid, version)?;
+        if self.outbox_has_unsaved_edits(id) {
+            return Err("编辑框有未保存的改稿，请保存后再确认发送".to_owned());
+        }
+        self.validate_outbox_before_send(ob)?;
+        // The hub may prepend a metadata header to the exact body (subject, cc, card, etc.).
+        let detail = &self.session.store.approvals[aid].detail;
+        if !Self::send_detail_matches(detail, &ob.text) {
+            return Err("审批卡正文与发件箱草稿不一致，请先刷新核对".to_owned());
+        }
+        Ok(ob)
+    }
+
+    pub(super) fn preflight_matches(ob: &OutboxView, pf: &Preflight) -> bool {
+        pf.ok && pf.content_hash == ob.content_hash && pf.checks.iter().all(|c| c.ok)
+    }
+
+    /// The inspector can save edits, but never sends them before a second review.
+    pub fn one_click_send_outbox(&mut self, outbox_id: OutboxId) -> bool {
         let Some(ob) = self.session.store.outbox.get(&outbox_id).cloned() else {
             self.push_toast("找不到该发件箱草稿", ToastTone::Danger);
             return false;
         };
-        if ob.status != OutboxStatus::QueuedUnsent {
-            self.push_toast(
-                format!(
-                    "当前外发状态为「{}」，无法一键发送",
-                    format_outbox_status(ob.status)
-                ),
-                ToastTone::Danger,
-            );
-            return false;
-        }
-        if self.outbox_ai_pending.contains(&outbox_id) {
-            self.push_toast("AI 正在改稿中，请等改稿完成后再发出", ToastTone::Pending);
-            return false;
-        }
-        if self.pending_save_syncs.contains_key(&outbox_id)
-            || self.pending_ai_revise_syncs.contains_key(&outbox_id)
-        {
-            self.push_toast("草稿正在同步最新版本，请稍候再发出", ToastTone::Pending);
-            return false;
-        }
         let Some(approval_id) = ob.approval_id.clone() else {
-            self.push_toast(
-                "该外发草稿没有待决审批卡，无法直接批准发出",
-                ToastTone::Danger,
-            );
+            self.push_toast("该草稿没有待决审批卡", ToastTone::Danger);
             return false;
         };
-        if self.is_approval_busy(&approval_id) {
+        if self.is_one_click_send_busy(&outbox_id, &approval_id) {
             self.push_toast("该外发审批正在提交中，请勿重复点击", ToastTone::Pending);
             return false;
         }
-        if let Some(appr) = self.session.store.approvals.get(&approval_id) {
-            if appr.status != ApprovalStatus::Pending {
-                self.push_toast(
-                    format!(
-                        "该审批卡已处理（{}），无需重复发送",
-                        format_approval_status(appr.status)
-                    ),
-                    ToastTone::Neutral,
-                );
-                return false;
-            }
-            if self.approval_is_stale(&approval_id) {
-                self.push_toast(
-                    "审批草稿已被外部更新，请先确认最新版后再发出",
-                    ToastTone::Danger,
-                );
-                return false;
-            }
-        }
-        if self.outbox_is_stale(&outbox_id) {
-            self.push_toast(
-                "草稿已被外部更新，请先「加载最新版」核对后再发出",
-                ToastTone::Danger,
-            );
+        if let Err(reason) = self.send_draft(&outbox_id, &approval_id, ob.draft_version) {
+            self.push_toast(reason, ToastTone::Danger);
             return false;
         }
         // Step 1: unsaved local edits -> save via OutboxEdit first and prompt for confirmation.
@@ -125,7 +189,10 @@ impl DesktopAppState {
                     .iter()
                     .any(|m| crate::fake_hub::is_forbidden_broadcast_mention(m))
             {
-                self.push_toast("私聊不支持 @all / @所有人 全体提醒，已阻断保存与发出", ToastTone::Danger);
+                self.push_toast(
+                    "私聊不支持 @all / @所有人 全体提醒，已阻断保存与发出",
+                    ToastTone::Danger,
+                );
                 return false;
             }
             self.save_outbox_edit(outbox_id.clone());
@@ -136,49 +203,24 @@ impl DesktopAppState {
                     .outbox_rendered_version(&outbox_id)
                     .unwrap_or(ob.draft_version + 1);
                 self.push_toast(
-                    format!("已先保存手工改稿（v{ver}），请核对新哈希锁后再次点击发出"),
+                    format!("改稿已保存（v{ver}），请核对后再发送"),
                     ToastTone::Neutral,
                 );
             }
             return false;
         }
 
-        // Step 2: fast local defensive checks + policy::outbox_preimage_v2 hash lock check.
-        if let Err(reason) = self.validate_outbox_before_send(&ob) {
+        let rendered_version = ob.draft_version;
+        if let Err(reason) = self.checked_send_draft(&outbox_id, &approval_id, rendered_version) {
             self.push_toast(reason, ToastTone::Danger);
             return false;
         }
-
-        let rendered_version = self
-            .outbox_rendered_version(&outbox_id)
-            .unwrap_or(ob.draft_version);
-        if rendered_version != ob.draft_version {
-            self.push_toast(
-                "本地视图版本与服务端不一致，请先加载最新版后再发出",
-                ToastTone::Danger,
-            );
-            return false;
-        }
-
-        // Step 3: already preflighted and passed for this exact `content_hash` -> approve directly.
-        if ob
+        if let Some(pf) = ob
             .preflight
             .as_ref()
-            .is_some_and(|p| p.ok && p.content_hash == ob.content_hash)
+            .filter(|p| Self::preflight_matches(&ob, p))
         {
-            self.decide_approval(
-                approval_id.clone(),
-                Decision::Approve { text: None },
-                Some(rendered_version),
-            );
-            return self.conflict_notice.is_none()
-                && (self.is_approval_busy(&approval_id)
-                    || self
-                        .session
-                        .store
-                        .outbox
-                        .get(&outbox_id)
-                        .is_some_and(|o| o.status != OutboxStatus::QueuedUnsent));
+            return self.finish_outbox_preflight(outbox_id, approval_id, rendered_version, pf);
         }
 
         // Step 4: not preflighted yet -> run dry-run preflight and auto-chain ApprovalDecide on ok.
@@ -195,6 +237,7 @@ impl DesktopAppState {
             expires_at,
         ) {
             Ok(op_id) => {
+                self.session.write_queue.bind_preflight(&op_id, &approval_id);
                 self.pending_actions.insert(
                     op_id.clone(),
                     PendingWriteAction::PreflightOutbox {
@@ -206,13 +249,10 @@ impl DesktopAppState {
                 self.persist_pending_action_intents();
                 self.session.persist_cache();
                 if is_offline {
-                    self.push_toast(
-                        "当前离线，已排队预检与发送，待联网后校验发出（超时自动失效）",
-                        ToastTone::Pending,
-                    );
+                    self.notice = Some("已排队，待联网后发出。超时需重新确认。".to_owned());
                     true
                 } else {
-                    self.push_toast("正在执行发前预检与哈希锁校验…", ToastTone::Pending);
+                    self.push_toast("正在检查草稿…", ToastTone::Pending);
                     self.poll_events();
                     self.pending_actions.contains_key(&op_id)
                         || self.is_approval_busy(&approval_id)
@@ -230,6 +270,56 @@ impl DesktopAppState {
                 false
             }
         }
+    }
+
+    /// Use the successful ACK itself: the matching durable update may still be in transit.
+    pub(crate) fn finish_outbox_preflight(
+        &mut self,
+        outbox_id: OutboxId,
+        approval_id: ApprovalId,
+        draft_version: u32,
+        preflight: &Preflight,
+    ) -> bool {
+        if self
+            .session
+            .store
+            .approvals
+            .get(&approval_id)
+            .is_some_and(|card| card.status != ApprovalStatus::Pending)
+        {
+            let msg = "该审批卡已在别处处理，无需重复操作".to_owned();
+            if self.conflict_notice.as_ref().is_some_and(|c| c.approval_id == approval_id) { self.conflict_notice = None; }
+            self.notice = Some(msg.clone());
+            self.push_toast(msg, ToastTone::Danger);
+            self.session
+                .write_queue
+                .clear_failed_or_unknown_for_approval(&approval_id);
+            return false;
+        }
+        let valid = self
+            .checked_send_draft(&outbox_id, &approval_id, draft_version)
+            .is_ok_and(|ob| Self::preflight_matches(ob, preflight));
+        if !valid || self.is_one_click_send_busy(&outbox_id, &approval_id) {
+            self.push_toast(
+                "预检或草稿已变化，已阻断发出，请重新核对",
+                ToastTone::Danger,
+            );
+            return false;
+        }
+        self.decide_approval_command(
+            approval_id.clone(),
+            Decision::Approve { text: None },
+            draft_version,
+        );
+        self.is_approval_busy(&approval_id)
+            || self
+                .session
+                .store
+                .approvals
+                .get(&approval_id)
+                .is_some_and(|a| {
+                    a.status == ApprovalStatus::Approved && a.draft_version == draft_version
+                })
     }
 
     pub(crate) fn validate_outbox_before_send(&self, ob: &OutboxView) -> Result<(), String> {
@@ -288,34 +378,28 @@ impl DesktopAppState {
 
     /// Approves an outbox card using the EXACT version displayed in its editor buffer.
     pub fn approve_outbox(&mut self, outbox_id: &OutboxId) -> bool {
-        if self.outbox_has_unsaved_edits(outbox_id) && !self.outbox_is_stale(outbox_id) {
+        let Some(ob) = self.session.store.outbox.get(outbox_id) else {
+            return false;
+        };
+        let Some(aid) = ob.approval_id.as_ref() else {
+            return false;
+        };
+        if self.approval_is_stale(aid)
+            && let Some(card) = self.session.store.approvals.get(aid)
+            && card.kind == ApprovalKind::Send
+            && card.outbox_id.as_ref() == Some(outbox_id)
+        {
+            self.conflict_notice = Some(ConflictNotice {
+                approval_id: aid.clone(),
+                server_version: card.draft_version,
+                server_text: card.detail.clone(),
+            });
+        }
+        if self.outbox_has_unsaved_edits(outbox_id) {
             self.notice = Some("当前编辑框有未保存的改稿，请先「保存改稿」后再批准发送".to_owned());
             return false;
         }
-        let Some(aid) = self
-            .session
-            .store
-            .outbox
-            .get(outbox_id)
-            .and_then(|o| o.approval_id.clone())
-        else {
-            return false;
-        };
-        let Some(rendered_version) = self.outbox_rendered_version(outbox_id) else {
-            return false;
-        };
-        self.decide_approval(
-            aid,
-            Decision::Approve { text: None },
-            Some(rendered_version),
-        );
-        self.conflict_notice.is_none()
-            && self
-                .session
-                .store
-                .outbox
-                .get(outbox_id)
-                .is_some_and(|o| o.status != OutboxStatus::QueuedUnsent)
+        self.one_click_send_outbox(outbox_id.clone())
     }
 
     /// Retries sending an outbox item whose status satisfies [`ut_protocol::api::policy::outbox_retryable`]

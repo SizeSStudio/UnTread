@@ -685,7 +685,7 @@ pub struct ViewedApprovalSnapshot {
 /// Follow-up UI transition triggered asynchronously when a write command's reply arrives.
 #[derive(Debug, Clone)]
 enum PendingWriteAction {
-    OpenCreatedThread,
+    OpenCreatedThread(Box<assist::ThreadRequest>),
     OpenActionThread,
     OpenAddedProject,
     PatrolProject {
@@ -836,6 +836,7 @@ struct PendingSaveSync {
 /// Tracks an acknowledged `OutboxAiRevise` whose `Durable` event has not arrived yet (split batch).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingAiReviseSync {
+    restored_from: Option<u32>,
     expected_version: u32,
     ack_seq: Seq,
 }
@@ -1034,6 +1035,7 @@ pub struct DesktopAppState {
     next_optimistic_id: u64,
     next_toast_id: u64,
     pending_actions: HashMap<ClientOpId, PendingWriteAction>,
+    created_threads: BTreeMap<LaneId, Box<assist::ThreadRequest>>,
     pending_save_syncs: BTreeMap<OutboxId, PendingSaveSync>,
     pending_ai_revise_syncs: BTreeMap<OutboxId, PendingAiReviseSync>,
     active_uploads: Vec<PendingMessageUpload>,

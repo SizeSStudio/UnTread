@@ -145,6 +145,7 @@ impl DesktopAppState {
             next_optimistic_id: 1,
             next_toast_id: 1,
             pending_actions: HashMap::new(),
+            created_threads: BTreeMap::new(),
             pending_save_syncs: BTreeMap::new(),
             pending_ai_revise_syncs: BTreeMap::new(),
             active_uploads: Vec::new(),
@@ -716,6 +717,9 @@ impl DesktopAppState {
         for outcome in outcomes {
             self.handle_write_outcome(outcome);
         }
+        if !self.created_threads.is_empty() && self.dispatch_created_threads() {
+            progressed = true;
+        }
         if self.resolve_pending_save_syncs() {
             progressed = true;
         }
@@ -769,17 +773,21 @@ impl DesktopAppState {
 
     /// Opens the global `今日` decision & cross-project overview board (no bottom chat composer).
     pub fn open_today(&mut self) {
+        self.close_inspector();
+        self.artifact_browser = Default::default();
         self.save_active_draft();
         self.confirming_action = None;
         self.route = DesktopRoute::Today;
+        self.user_navigated_since_startup = true;
         if self.session.connection.state().is_connected() {
-            self.user_navigated_since_startup = true;
             self.session.set_cached_active_location(None, None);
         }
     }
 
     /// Switches to the global `主对话` lane (`console:main`).
     pub fn open_main_chat(&mut self) {
+        self.close_inspector();
+        self.artifact_browser = Default::default();
         self.save_active_draft();
         self.confirming_action = None;
         self.route = DesktopRoute::MainChat;
@@ -987,7 +995,6 @@ impl DesktopAppState {
     pub fn close_command_palette(&mut self) {
         self.command_palette_open = false;
         self.command_palette_query.clear();
-        self.create_project_modal = CreateProjectModalState::default();
         self.command_palette_selected = 0;
         self.clear_kb_search();
     }
@@ -1080,7 +1087,7 @@ impl DesktopAppState {
         [
             ("needs-you", "需要我决定", self.waiting_count()),
             ("running", "正在运行", running),
-            ("done", "已完成", done),
+            ("done", "已处理的外发", done),
         ]
         .into_iter()
         .filter(|(_, _, count)| *count > 0)
@@ -2012,6 +2019,12 @@ impl DesktopAppState {
         self.save_active_draft();
         self.confirming_action = None;
         self.user_navigated_since_startup = true;
+        if !matches!(&self.route, DesktopRoute::Project { project_id: id, mode: m }
+            if id == &project_id && *m == mode)
+        {
+            self.close_inspector();
+            self.artifact_browser = Default::default();
+        }
         match mode {
             ProjectMode::Thread => {
                 let belongs = self
@@ -2077,6 +2090,14 @@ impl DesktopAppState {
         self.save_active_draft();
         self.confirming_action = None;
         self.user_navigated_since_startup = true;
+        if self.currently_viewed_lane().as_ref() != Some(&lane) {
+            // Progress follows sibling switches, but a file or diff belongs to its original lane.
+            let follows = matches!(self.inspector, Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Progress)))
+                && matches!(&self.route, DesktopRoute::Project { project_id, mode: ProjectMode::Thread }
+                    if thread.project_id.as_ref() == Some(project_id));
+            if !follows { self.close_inspector(); }
+            self.artifact_browser = Default::default();
+        }
         let cached_project = thread.project_id.clone();
         if let Some(pid) = thread.project_id {
             // As in the prototype's `jumpToThread`: reveal the thread in its project's tree.
@@ -2096,6 +2117,8 @@ impl DesktopAppState {
 
     /// Opens the global `等你 N` route.
     pub fn open_waiting(&mut self) {
+        self.close_inspector();
+        self.user_navigated_since_startup = true;
         self.save_active_draft();
         self.confirming_action = None;
         self.route = DesktopRoute::Waiting;
@@ -2229,6 +2252,8 @@ impl DesktopAppState {
 
     /// Opens the global seat status route.
     pub fn open_seat(&mut self) {
+        self.close_inspector();
+        self.user_navigated_since_startup = true;
         self.save_active_draft();
         self.confirming_action = None;
         self.route = DesktopRoute::Seat;
@@ -2236,6 +2261,8 @@ impl DesktopAppState {
 
     /// Opens the Pairing, Keystore & Devices route.
     pub fn open_pairing(&mut self) {
+        self.close_inspector();
+        self.user_navigated_since_startup = true;
         self.save_active_draft();
         self.confirming_action = None;
         self.route = DesktopRoute::Pairing;
@@ -2558,6 +2585,7 @@ impl DesktopAppState {
         self.generated_invite_link = None;
         self.confirming_action = None;
         self.pending_actions.clear();
+        self.created_threads.clear();
         self.pending_save_syncs.clear();
         self.pending_ai_revise_syncs.clear();
         self.active_uploads.clear();
