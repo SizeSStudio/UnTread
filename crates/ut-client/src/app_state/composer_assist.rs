@@ -77,7 +77,8 @@ pub fn builtin_slash_commands() -> Vec<SlashCandidate> {
 /// `Some(query)` while the draft is a bare `/word` being typed (no whitespace yet).
 pub fn slash_query(draft: &str) -> Option<&str> {
     let rest = draft.strip_prefix('/')?;
-    (!rest.chars().any(char::is_whitespace)).then_some(rest)
+    // A slash command token is a single bare word. Paths and URLs stay ordinary draft text.
+    (!rest.contains(['/', '\\', ':']) && !rest.chars().any(char::is_whitespace)).then_some(rest)
 }
 
 /// Short badge for a skill row.
@@ -656,6 +657,9 @@ mod tests {
         assert_eq!(slash_query("/"), Some(""));
         assert_eq!(slash_query("/com"), Some("com"));
         assert_eq!(slash_query("/compact now"), None);
+        assert_eq!(slash_query("/tmp/报告.txt"), None);
+        assert_eq!(slash_query("//example.invalid"), None);
+        assert_eq!(slash_query(r"/C:\demo"), None);
         assert_eq!(slash_query("hi /com"), None);
         assert_eq!(slash_query(""), None);
     }

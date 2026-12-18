@@ -34,6 +34,14 @@ struct DossierDraft {
     mode: DossierComposerMode,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct ThreadRequest {
+    project: ProjectId,
+    origin: DesktopRoute,
+    lane: LaneId,
+    opening: Option<DossierDraft>,
+}
+
 /// Composer-assist state. In memory only, reset with the rest of the per-hub UI state.
 #[derive(Debug, Clone, Default)]
 pub struct ComposerAssistState {
@@ -65,6 +73,7 @@ pub struct ComposerAssistState {
     /// The dossier composer's draft and IME state.
     dossier_owner: Option<ProjectId>,
     dossier_drafts: BTreeMap<ProjectId, DossierDraft>,
+    failed_dispatches: BTreeMap<ProjectId, Vec<DossierDraft>>,
     pub dossier_draft: String,
     pub dossier_composing: bool,
     /// `独立 worktree` and the branch picked for the next thread spawned from the dossier.
@@ -190,9 +199,8 @@ impl DesktopAppState {
         {
             self.assist.mention_dismissed = None;
         }
-        if slash_query(&draft).is_some() {
-            self.assist.slash_forced = false;
-        }
+        // A menu opened over prose must not keep intercepting submits after editing.
+        self.assist.slash_forced = false;
         if let Some((_, q)) = mention_query(&draft) {
             let q = q.to_owned();
             self.ensure_workspace_scanned();
@@ -250,6 +258,23 @@ impl DesktopAppState {
         self.assist.slash_selected.min(n.saturating_sub(1))
     }
 
+    /// A visible empty list is informational: it must not steal the configured send key.
+    pub fn assist_submit_label(&self) -> Option<&'static str> {
+        if self.slash_popover_open() {
+            let rows = self.slash_popover_candidates();
+            let index = self.assist.slash_selected.min(rows.len().saturating_sub(1));
+            let row = rows.get(index)?;
+            return Some(match slash_query(self.assist_draft()) {
+                _ if matches!(row.action, SlashAction::Insert(_)) => "插入",
+                None | Some("") => "收起",
+                Some(q) if q == row.name => "执行",
+                Some(_) => "补全",
+            });
+        }
+        (self.mention_popover_open() && !self.mention_popover_candidates().is_empty())
+            .then_some("引用")
+    }
+
     /// `↑` / `↓` in the `/` popover; ignored mid-IME.
     pub fn move_slash_selection(&mut self, delta: isize) -> bool {
         if self.assist_composing() || !self.slash_popover_open() {
@@ -266,10 +291,25 @@ impl DesktopAppState {
             return false;
         }
         let cands = self.slash_popover_candidates();
-        let Some(c) = cands.get(self.slash_selected_index()).cloned() else {
+        let index = self.assist.slash_selected.min(cands.len().saturating_sub(1));
+        let Some(c) = cands.get(index) else {
             return false;
         };
-        self.apply_slash_candidate(&c);
+        // A default highlight is not consent to run a session control or replace prose.
+        if !matches!(c.action, SlashAction::Insert(_)) {
+            match slash_query(self.assist_draft()) {
+                None | Some("") => {
+                    self.dismiss_slash_popover();
+                    return true;
+                }
+                Some(q) if q != c.name => {
+                    self.set_assist_draft(format!("/{}", c.name));
+                    return true;
+                }
+                Some(_) => {}
+            }
+        }
+        self.apply_slash_candidate(c);
         true
     }
 
@@ -918,22 +958,122 @@ impl DesktopAppState {
         branch: Option<String>,
         worktree: bool,
     ) -> Option<LaneId> {
-        let project_id = self.active_project_id()?;
-        let prev_lane = self.active_lane.clone();
-        if let Ok(op_id) = self.session.send_command(Command::ThreadCreate {
-            project: Some(project_id),
-            title,
-            role: None,
-            agent: None,
-            workdir: None,
-            branch,
-            worktree,
-        }) {
-            self.pending_actions
-                .insert(op_id, PendingWriteAction::OpenCreatedThread);
-            self.poll_events();
+        self.start_thread_request(title, branch, worktree, None)
+    }
+
+    pub fn dispatch_project_thread(&mut self, prompt: String, branch: Option<String>, worktree: bool) {
+        let text = prompt.trim().to_owned();
+        if text.is_empty() {
+            return;
         }
-        (self.active_lane != prev_lane).then(|| self.active_lane.clone())
+        let title = thread_title_from_prompt(&text);
+        let opening = DossierDraft {
+            text,
+            branch: branch.clone(),
+            worktree,
+            mode: DossierComposerMode::SpawnThread,
+            ..Default::default()
+        };
+        self.start_thread_request(Some(title), branch, worktree, Some(opening));
+    }
+
+    fn start_thread_request(
+        &mut self,
+        title: Option<String>,
+        branch: Option<String>,
+        worktree: bool,
+        opening: Option<DossierDraft>,
+    ) -> Option<LaneId> {
+        let project = self.active_project_id()?;
+        let previous = self.active_lane.clone();
+        let request = Box::new(ThreadRequest {
+            project: project.clone(),
+            origin: self.route.clone(),
+            lane: previous.clone(),
+            opening,
+        });
+        let result = self.session.send_command(Command::ThreadCreate {
+            project: Some(project), title, role: None, agent: None, workdir: None, branch, worktree,
+        });
+        let Ok(op_id) = result else {
+            self.recover_thread_request(&request);
+            return None;
+        };
+        self.pending_actions.insert(op_id.clone(), PendingWriteAction::OpenCreatedThread(request));
+        self.poll_events();
+        if self.pending_actions.contains_key(&op_id) {
+            self.push_toast("正在新建线程…", ToastTone::Pending);
+        }
+        (self.active_lane != previous).then(|| self.active_lane.clone())
+    }
+
+    // A receipt can precede the thread snapshot. Never infer the destination from selection.
+    pub(super) fn dispatch_created_threads(&mut self) -> bool {
+        let ready: Vec<_> = self.created_threads.keys()
+            .filter(|id| self.session.store.threads.contains_key(*id)).cloned().collect();
+        let changed = !ready.is_empty();
+        for lane in ready {
+            // Sending may pump receipts recursively, so claim each request exactly once.
+            let Some(request) = self.created_threads.remove(&lane) else { continue };
+            if self.session.store.threads.get(&lane).and_then(|t| t.project_id.as_ref()) != Some(&request.project)
+                || self.is_unpaired() || !self.session.store.can_send_to_lane(&lane)
+            {
+                self.recover_thread_request(&request);
+                continue;
+            }
+            if self.route == request.origin && self.active_lane == request.lane
+                && self.inspector.is_none() && self.assist.dossier_draft.is_empty()
+                && !self.assist.dossier_composing && self.assist.dossier_mentions.is_empty()
+            {
+                self.select_thread(lane.clone());
+            }
+            if let Some(opening) = request.opening {
+                self.send_thread_message(lane, opening.text, Vec::new(), Vec::new(), 0);
+            } else {
+                self.push_toast("已新建线程", ToastTone::Positive);
+            }
+        }
+        changed
+    }
+
+    pub(super) fn recover_thread_request(&mut self, request: &ThreadRequest) {
+        if let Some(draft) = &request.opening {
+            self.assist.failed_dispatches.entry(request.project.clone()).or_default().push(draft.clone());
+        }
+        self.push_toast("未能确认新线程，请回项目核对", ToastTone::Danger);
+    }
+
+    pub fn has_failed_dispatch(&self) -> bool {
+        self.active_project_id().is_some_and(|id| self.assist.failed_dispatches.get(&id).is_some_and(|v| !v.is_empty()))
+    }
+
+    pub fn recover_dispatch_draft(&mut self) {
+        let Some(id) = self.active_project_id() else { return };
+        if self.assist.dossier_owner.as_ref() != Some(&id) || self.assist.dossier_composing
+            || !self.assist.dossier_draft.is_empty() || !self.assist.dossier_mentions.is_empty()
+            || self.assist.dossier_worktree || self.assist.dossier_branch.is_some()
+        {
+            self.push_toast("请先处理当前草稿", ToastTone::Neutral);
+            return;
+        }
+        if let Some(draft) = self.assist.failed_dispatches.get_mut(&id).and_then(Vec::pop) {
+            self.dossier_composer_mode = draft.mode;
+            self.assist.dossier_draft = draft.text;
+            self.assist.dossier_branch = draft.branch;
+            self.assist.dossier_worktree = draft.worktree;
+        }
+    }
+
+    pub fn prepare_event_follow_up(&mut self, prompt: String) {
+        if self.route != DesktopRoute::MainChat { return; }
+        if self.composer.draft.is_empty() && self.composer.attachments.is_empty()
+            && self.assist.mentions.is_empty() && !self.composer.composing
+        {
+            self.set_composer_draft(prompt);
+        } else {
+            self.record_failed_unsent(self.active_lane.clone(), prompt, Vec::new(), "主对话已有草稿，跟进内容已单独保留".to_owned());
+            self.push_toast("已保留当前草稿，跟进内容在未发送列表中", ToastTone::Neutral);
+        }
     }
 
     /// The dossier's pending `(branch, worktree)` for the next spawned thread, reset once used.

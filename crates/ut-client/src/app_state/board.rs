@@ -4,14 +4,15 @@
 //! waiting items, outbox drafts, reviews) — zero extra network round-trips and instant real-time
 //! updates.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use ut_protocol::api::types::{LaneId, OutboxId, ProjectId, TsMs};
+use ut_protocol::api::types::{ApprovalId, LaneId, OutboxId, ProjectId, TsMs};
 use ut_protocol::api::views::{
-    OutboxStatus, ReviewStatus, RunStatus, ThreadKind, ThreadStatus, WaitingKind,
+    ApprovalStatus, EntityKind, OutboxStatus, ReviewStatus, RunStatus, RunView, ThreadKind,
+    ThreadStatus, WaitingKind,
 };
 
-use super::DesktopAppState;
+use super::{DesktopAppState, format_review_verdict};
 
 /// The five canonical workflow columns of the cross-project board.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,6 +65,9 @@ pub enum BoardCardTarget {
     Thread(LaneId),
     Project(ProjectId),
     Outbox(OutboxId),
+    Approval(ApprovalId),
+    /// Exact waiting item reference. The item may disappear before the click is handled.
+    WaitingItem(String),
     Waiting,
 }
 
@@ -88,8 +92,18 @@ pub struct BoardColumn {
     pub cards: Vec<BoardCard>,
 }
 
+pub(super) fn actionable_outbox(status: OutboxStatus) -> bool {
+    matches!(
+        status,
+        OutboxStatus::QueuedUnsent
+            | OutboxStatus::AwaitingAuth
+            | OutboxStatus::Failed
+            | OutboxStatus::Unknown
+    )
+}
+
 impl DesktopAppState {
-    /// Projects live state into the 5-column cross-project Kanban board, optionally filtered by
+    /// Projects live state into the 5-column cross-project board, optionally filtered by
     /// `project_filter` and case-insensitive substring `query`.
     pub fn board_columns(
         &self,
@@ -123,15 +137,36 @@ impl DesktopAppState {
         // filtering never causes a claimed lane to reappear in a lower-priority column.
         let mut claimed_lanes: HashSet<LaneId> = HashSet::new();
 
+        // Deduplicate by entity, not by kind or lane. A verdict may arrive before ReviewView.
+        let mut review_targets = HashMap::new();
+        let mut claimed_approvals = HashSet::new();
+        for rev in store.reviews.values() {
+            let pending = rev
+                .approval_id
+                .as_ref()
+                .and_then(|id| store.approvals.get(id))
+                .filter(|a| a.status == ApprovalStatus::Pending)
+                .or_else(|| {
+                    store.approvals.values().find(|a| {
+                        a.status == ApprovalStatus::Pending && a.review_id.as_ref() == Some(&rev.id)
+                    })
+                });
+            if let Some(a) = pending
+                && claimed_approvals.insert(a.id.clone())
+            {
+                let target = store
+                    .waiting
+                    .values()
+                    .find(|w| w.target.entity == EntityKind::Approval && w.target.id == a.id.0)
+                    .map(|w| BoardCardTarget::WaitingItem(w.id.clone()))
+                    .unwrap_or_else(|| BoardCardTarget::Approval(a.id.clone()));
+                review_targets.insert(&rev.id, target);
+            }
+        }
+
         // 1. Decide: pending outbox drafts
         for ob in store.outbox.values() {
-            if !matches!(
-                ob.status,
-                OutboxStatus::QueuedUnsent
-                    | OutboxStatus::AwaitingAuth
-                    | OutboxStatus::Failed
-                    | OutboxStatus::Unknown
-            ) {
+            if !actionable_outbox(ob.status) {
                 continue;
             }
             let pname = project_name_of(ob.project_id.as_ref());
@@ -167,12 +202,16 @@ impl DesktopAppState {
             });
         }
 
-        // 2. Decide: waiting items (skip kinds already projected from `outbox` or `reviews`).
+        // 2. Keep unmatched verdicts even when a review snapshot is missing.
         for w in store.waiting.values() {
-            if matches!(
-                w.kind,
-                WaitingKind::OutboxConfirm | WaitingKind::AwaitingAuth | WaitingKind::ReviewVerdict
-            ) {
+            if self.waiting_outbox_id(w).is_some_and(|id| {
+                store
+                    .outbox
+                    .get(&id)
+                    .is_some_and(|o| actionable_outbox(o.status))
+            }) || (w.target.entity == EntityKind::Approval
+                && claimed_approvals.contains(&ApprovalId(w.target.id.clone())))
+            {
                 continue;
             }
             if let Some(lane) = &w.lane {
@@ -186,24 +225,22 @@ impl DesktopAppState {
             });
             let pname = project_name_of(pid.as_ref());
             let title = w.title.clone();
-            let subtitle = pname
-                .clone()
-                .unwrap_or_else(|| "全局待定夺事项".to_owned());
+            let subtitle = pname.clone().unwrap_or_else(|| "全局待定夺事项".to_owned());
             if !matches_filters(pid.as_ref(), &title, &subtitle, pname.as_deref()) {
                 continue;
             }
-            let target = w
-                .lane
-                .clone()
-                .map(BoardCardTarget::Thread)
-                .or_else(|| pid.clone().map(BoardCardTarget::Project))
-                .unwrap_or(BoardCardTarget::Waiting);
-            buckets[0].push(BoardCard {
+            let target = BoardCardTarget::WaitingItem(w.id.clone());
+            let (index, column, badge) = if w.kind == WaitingKind::ReviewVerdict {
+                (3, BoardColumnKind::Review, "复核结论")
+            } else {
+                (0, BoardColumnKind::Decide, "等你定夺")
+            };
+            buckets[index].push(BoardCard {
                 id: format!("waiting:{}", w.id),
-                column: BoardColumnKind::Decide,
+                column,
                 title,
                 subtitle,
-                badge: "等你定夺".into(),
+                badge: badge.into(),
                 project_id: pid,
                 project_name: pname,
                 updated_at: w.since,
@@ -211,12 +248,16 @@ impl DesktopAppState {
             });
         }
 
-        // 3. Review: active / pending reviews
+        // 3. Review: active / pending reviews, including verdict approvals whose ReviewView has
+        // already reached Done. A review approval remains one card and owns the exact target.
         for rev in store.reviews.values() {
-            if !matches!(
-                rev.status,
-                ReviewStatus::Pending | ReviewStatus::Running | ReviewStatus::Paused
-            ) {
+            let waiting_target = review_targets.remove(&rev.id);
+            if waiting_target.is_none()
+                && !matches!(
+                    rev.status,
+                    ReviewStatus::Pending | ReviewStatus::Running | ReviewStatus::Paused
+                )
+            {
                 continue;
             }
             claimed_lanes.insert(rev.lane.clone());
@@ -230,13 +271,15 @@ impl DesktopAppState {
                 .get(&rev.lane)
                 .and_then(|t| t.title.clone())
                 .unwrap_or_else(|| "待复核改动".into());
+            let verdict = format_review_verdict(rev.verdict);
             let subtitle = rev
                 .findings
                 .as_deref()
                 .and_then(|f| f.lines().next())
-                .map(|s| s.trim().chars().take(72).collect::<String>())
+                .map(|s| s.trim().chars().take(60).collect::<String>())
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "等待复核确认".into());
+                .map(|finding| format!("{verdict} · {finding}"))
+                .unwrap_or_else(|| verdict.to_owned());
             if !matches_filters(pid.as_ref(), &title, &subtitle, pname.as_deref()) {
                 continue;
             }
@@ -245,15 +288,34 @@ impl DesktopAppState {
                 column: BoardColumnKind::Review,
                 title,
                 subtitle,
-                badge: "待复核".into(),
+                badge: if waiting_target.is_some() {
+                    "复核结论"
+                } else {
+                    "待复核"
+                }
+                .into(),
                 project_id: pid,
                 project_name: pname,
                 updated_at: rev.created_at,
-                target: BoardCardTarget::Thread(rev.lane.clone()),
+                target: waiting_target.unwrap_or_else(|| BoardCardTarget::Thread(rev.lane.clone())),
             });
         }
 
         // 4. Threads across Running / Waiting / Done
+        // Index once: a stopped run remains resumable even if the thread is already Idle.
+        let mut latest: HashMap<&LaneId, &RunView> = HashMap::new();
+        let mut active = HashMap::new();
+        for run in store.runs.values() {
+            if latest
+                .get(&run.lane)
+                .is_none_or(|prev| prev.started_at <= run.started_at)
+            {
+                latest.insert(&run.lane, run);
+            }
+            if matches!(run.status, RunStatus::Starting | RunStatus::Running) {
+                active.insert(&run.lane, run);
+            }
+        }
         for th in store.threads.values() {
             if th.status == ThreadStatus::Archived
                 || matches!(th.kind, ThreadKind::Main | ThreadKind::Feishu)
@@ -263,11 +325,19 @@ impl DesktopAppState {
             if claimed_lanes.contains(&th.id) {
                 continue;
             }
-            let active_run = store.runs.values().find(|r| {
-                r.lane == th.id && matches!(r.status, RunStatus::Starting | RunStatus::Running)
-            });
-            // Never-run empty Idle threads should not clutter "近期完成".
-            if active_run.is_none()
+            let active_run = active.get(&th.id);
+            let running = active_run.is_some()
+                || matches!(th.status, ThreadStatus::Running | ThreadStatus::Queued)
+                || (th.current_run.is_some() && th.status == ThreadStatus::Idle);
+            let last_status = latest.get(&th.id).map(|run| run.status);
+            let resumable = th.status == ThreadStatus::Interrupted
+                || (th.current_run.is_none()
+                    && matches!(
+                        last_status,
+                        Some(RunStatus::Stopped | RunStatus::Interrupted)
+                    ));
+            if !running
+                && !resumable
                 && th.status == ThreadStatus::Idle
                 && th.last_item_at.is_none()
             {
@@ -298,20 +368,14 @@ impl DesktopAppState {
                 continue;
             }
 
-            let (col_idx, col_kind, badge) = if active_run.is_some()
-                || matches!(th.status, ThreadStatus::Running | ThreadStatus::Queued)
-            {
+            let (col_idx, col_kind, badge) = if running {
                 (1, BoardColumnKind::Running, "运行中")
-            } else if matches!(th.status, ThreadStatus::Waiting | ThreadStatus::Interrupted) {
-                (
-                    2,
-                    BoardColumnKind::Waiting,
-                    if th.status == ThreadStatus::Interrupted {
-                        "已中断"
-                    } else {
-                        "等待中"
-                    },
-                )
+            } else if resumable {
+                (2, BoardColumnKind::Waiting, "可继续")
+            } else if th.status == ThreadStatus::Waiting {
+                (2, BoardColumnKind::Waiting, "等待中")
+            } else if matches!(last_status, Some(RunStatus::Failed | RunStatus::Fenced)) {
+                (2, BoardColumnKind::Waiting, "需关注")
             } else {
                 (4, BoardColumnKind::Done, "已完成")
             };
@@ -358,7 +422,11 @@ impl DesktopAppState {
 
         // Sort newest-first within each column and cap Done to keep board scannable.
         for (i, bucket) in buckets.iter_mut().enumerate() {
-            bucket.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+            bucket.sort_by(|a, b| {
+                b.updated_at
+                    .cmp(&a.updated_at)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
             if i == 4 && bucket.len() > 24 {
                 bucket.truncate(24);
             }
@@ -369,5 +437,128 @@ impl DesktopAppState {
             .zip(buckets)
             .map(|(kind, cards)| BoardColumn { kind, cards })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_state::InspectorState;
+    use ut_protocol::api::types::{Origin, OriginKind, RunId};
+
+    #[test]
+    fn verdict_uses_exact_pending_approval_even_without_reverse_link_or_review() {
+        let mut app = DesktopAppState::new_connected_demo();
+        let aid = ApprovalId::from("ap_review_fallback");
+        let target = BoardCardTarget::WaitingItem("approval:ap_review_fallback".into());
+        let cols = app.board_columns(None, "");
+        assert_eq!(cols[3].cards.len(), 1);
+        assert_eq!(cols[3].cards[0].target, target);
+        assert!(cols[3].cards[0].subtitle.contains("发现问题"));
+        assert!(!cols[4].cards.iter().any(|c| c.id == "thread:th_harbor_api"));
+        app.open_board_target(cols[3].cards[0].target.clone());
+        assert_eq!(app.inspector, Some(InspectorState::Approval(aid.clone())));
+        let store = &mut app.session.store;
+        let review_id = store
+            .approvals
+            .get_mut(&aid)
+            .unwrap()
+            .review_id
+            .take()
+            .unwrap();
+        store.reviews.get_mut(&review_id).unwrap().approval_id = Some(aid.clone());
+        assert_eq!(app.board_columns(None, "")[3].cards[0].target, target);
+        app.session
+            .store
+            .waiting
+            .remove("approval:ap_review_fallback");
+        assert_eq!(
+            app.board_columns(None, "")[3].cards[0].target,
+            BoardCardTarget::Approval(aid)
+        );
+
+        let mut app = DesktopAppState::new_connected_demo();
+        app.session.store.reviews.clear();
+        let cols = app.board_columns(None, "");
+        assert_eq!(cols[3].cards.len(), 1);
+        assert_eq!(cols[3].cards[0].target, target);
+    }
+
+    #[test]
+    fn linked_outbox_is_not_repeated_under_another_waiting_kind() {
+        let mut app = DesktopAppState::new_connected_demo();
+        app.session
+            .store
+            .waiting
+            .get_mut("approval:ap_send_vendor")
+            .unwrap()
+            .kind = WaitingKind::NeedsYou;
+        let cols = app.board_columns(None, "");
+        assert!(
+            cols[0]
+                .cards
+                .iter()
+                .any(|c| c.id == "outbox:ob_harbor_vendor_2")
+        );
+        assert!(
+            !cols[0]
+                .cards
+                .iter()
+                .any(|c| c.id == "waiting:approval:ap_send_vendor")
+        );
+    }
+
+    #[test]
+    fn stopped_empty_idle_lane_is_resumable_until_a_newer_run_finishes() {
+        let mut app = DesktopAppState::new_connected_demo();
+        let lane = LaneId::from("th_handbook_sync");
+        app.session
+            .store
+            .threads
+            .get_mut(&lane)
+            .unwrap()
+            .last_item_at = None;
+        let mut run = RunView {
+            id: RunId::from("stopped"),
+            lane: lane.clone(),
+            status: RunStatus::Stopped,
+            origin: Origin {
+                kind: OriginKind::Owner,
+                label: "demo".into(),
+            },
+            agent: app.session.store.seat.as_ref().unwrap().agent.clone(),
+            node: None,
+            epoch: None,
+            attempt: 1,
+            started_at: 1,
+            ended_at: Some(2),
+            stop_reason: None,
+            native_tools_unrestricted: false,
+        };
+        app.session.store.runs.insert(run.id.clone(), run.clone());
+        let cols = app.board_columns(None, "");
+        assert!(
+            cols[2]
+                .cards
+                .iter()
+                .any(|c| c.id == "thread:th_handbook_sync" && c.badge == "可继续")
+        );
+        run.id = RunId::from("done");
+        run.started_at = 3;
+        run.ended_at = Some(4);
+        run.status = RunStatus::Done;
+        app.session.store.runs.insert(run.id.clone(), run);
+        app.session
+            .store
+            .threads
+            .get_mut(&lane)
+            .unwrap()
+            .last_item_at = Some(4);
+        assert!(
+            app.board_columns(None, "")[4]
+                .cards
+                .iter()
+                .any(|c| c.id == "thread:th_handbook_sync")
+        );
     }
 }

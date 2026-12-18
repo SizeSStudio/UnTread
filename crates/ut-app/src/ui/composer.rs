@@ -110,8 +110,7 @@ where
         store.is_some_and(|s| {
             s.read(|app| {
                 app.preferences.send_shortcut == SendShortcut::CmdEnter
-                    && !app.slash_popover_open()
-                    && !app.mention_popover_open()
+                    && app.assist_submit_label().is_none()
             })
         })
     });
@@ -247,12 +246,15 @@ pub fn glass_capsule(
     )
 }
 
-/// Pasted screenshots and files become attachment chips; text pastes go into the field as is.
-fn forward_paste<FPaste>(event: &PasteEvent, on_paste_file: FPaste)
-where
-    FPaste: Fn(String, String, u64, Vec<u8>),
-{
+/// A clipboard URI is not permission to read a path. Only attach complete byte payloads.
+fn forward_paste(event: &PasteEvent, on_paste_file: impl Fn(String, String, u64, Vec<u8>)) -> usize {
+    let mut skipped = event.uris.len() + event.too_large.len();
     for file in &event.files {
+        let size = file.data.len() as u64;
+        if size == 0 || (file.len != 0 && file.len != size) {
+            skipped += 1;
+            continue;
+        }
         let name = if file.name.is_empty() {
             "screenshot.png".to_owned()
         } else {
@@ -263,17 +265,9 @@ where
         } else {
             file.mime.clone()
         };
-        on_paste_file(name, mime, file.len, file.data.clone());
+        on_paste_file(name, mime, size, file.data.clone());
     }
-    for uri in &event.uris {
-        let name = uri
-            .rsplit('/')
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("pasted-file")
-            .to_owned();
-        on_paste_file(name, "application/octet-stream".to_owned(), 0, Vec::new());
-    }
+    skipped
 }
 
 /// Thread composer: attachment chips (plus the caller's `extra_chips`, e.g. `@` mentions), the
@@ -299,6 +293,7 @@ where
     FPaste: Fn(String, String, u64, Vec<u8>) + Copy + 'static,
     FRemove: Fn(u64) + Copy + 'static,
 {
+    let store = use_context::<crate::store::AppStore>();
     let attachments_memo = computed(attachments);
 
     let chips = view()
@@ -364,7 +359,19 @@ where
                 (cb.on_submit)();
             }
         },
-        move |event: &PasteEvent| forward_paste(event, cb.on_paste_file),
+        move |event: &PasteEvent| {
+            if input_disabled() {
+                return;
+            }
+            let skipped = forward_paste(event, cb.on_paste_file);
+            if skipped > 0 && let Some(store) = store {
+                store.mutate(|app| {
+                    app.notice = Some(format!(
+                        "剪贴板中有 {skipped} 项缺少完整文件内容，未添加。请用「添加文件」选择附件。"
+                    ));
+                });
+            }
+        },
     );
 
     let is_mobile = tokens::is_touch();
@@ -391,4 +398,27 @@ where
             left_bar,
             right_bar,
         ))
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+    use nsh_core::PastedFile;
+
+    #[test]
+    fn only_complete_clipboard_files_become_attachments() {
+        let mut event = PasteEvent::default();
+        event.uris.push("file:///example/notes.txt".into());
+        let mut missing = PastedFile::new("empty.png", "image/png", vec![]);
+        missing.len = 42;
+        event.too_large.push(missing.clone());
+        event.files.push(missing);
+        event.files.push(PastedFile::new("ok.png", "image/png", vec![1, 2]));
+        let files = RefCell::new(Vec::new());
+        let skipped = forward_paste(&event, |name, _, size, bytes| {
+            files.borrow_mut().push((name, size, bytes));
+        });
+        assert_eq!(skipped, 3);
+        assert_eq!(files.into_inner(), vec![("ok.png".to_owned(), 2, vec![1, 2])]);
+    }
 }

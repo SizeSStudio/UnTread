@@ -85,7 +85,10 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
     let is_stale = computed(move || store.read(|app| app.outbox_is_stale(&id_stale)));
     let has_unsaved = computed(move || store.read(|app| app.outbox_has_unsaved_edits(&id_dirty)));
     let ai_pending =
-        computed(move || store.read(|app| app.outbox_ai_pending.contains(&id_ai_pending)));
+        computed(move || store.read(|app| app.outbox_rewrite_busy(&id_ai_pending)));
+    let can_send = computed(move || {
+        ob_memo.with(|o| o.as_ref().is_some_and(|ob| store.read(|app| app.can_approve_outbox(&ob.id))))
+    });
     let is_queued_offline = computed(move || {
         store.read(|app| {
             app.is_outbox_retry_queued_offline(&id_offline)
@@ -855,7 +858,7 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                 true,
                                                 move || {
                                                     is_busy.get() || is_stale.get() || ai_pending.get()
-                                                        || store.read(|app| app.is_unpaired())
+                                                        || !can_send.get() || store.read(|app| app.is_unpaired())
                                                 },
                                                 move || store.one_click_send_outbox(isnd.clone()),
                                             ))

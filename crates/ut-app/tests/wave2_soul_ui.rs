@@ -73,7 +73,7 @@ fn open_general_settings(app: &mut TestApp) -> Result<(), String> {
 #[test]
 fn today_water_level_toggles_between_rest_and_normal() -> Result<(), String> {
     let mut app = start_desktop();
-    app.wait_for("id:today-band-briefing")?;
+    app.wait_for("id:today-soul-strip")?;
 
     // Normal: a quiet `切至省心`, no rest badge; last night's buffer shows as a soft pill.
     app.wait_for("id:today-water-level-toggle >> text:切至省心")?;

@@ -1366,6 +1366,9 @@
             let appr_id = ApprovalId::from("ap_send_vendor");
             let ob_id = OutboxId::from("ob_harbor_vendor_2");
 
+            // This race exercises ApprovalDecide itself, after the dry run has succeeded.
+            app.run_outbox_preflight(ob_id.clone());
+            flush_split_events(&mut app);
             // 1. In-flight approval marks busy and rejects duplicate click.
             app.session.transport.expect_fake().set_deferred(true);
             app.decide_approval(appr_id.clone(), Decision::Approve { text: None }, Some(1));
@@ -1461,6 +1464,8 @@
             //    TTL expires -> marked "结果不明" and NOT resent on reconnect.
             let appr2 = ApprovalId::from("ap_send_team");
             let ob2 = OutboxId::from("ob_harbor_team_1");
+            app.run_outbox_preflight(ob2.clone());
+            flush_split_events(&mut app);
             app.offline_approval_ttl_ms = 5_000;
             app.session.transport.expect_fake().set_deferred(true);
             app.decide_approval(appr2.clone(), Decision::Approve { text: None }, Some(1));
@@ -2468,6 +2473,29 @@
                 )) if e.contains("符号链接") || e.contains("敏感")
             ));
         }
+    }
+
+    #[test]
+    fn today_status_prefers_latest_patrol_verdict_over_project_definition() {
+        let app = DesktopAppState::new_connected_demo();
+        let project = app
+            .session
+            .store
+            .projects
+            .get(&ProjectId::from("proj-harbor-roster"))
+            .expect("demo project");
+
+        assert_eq!(
+            app.project_status_line(project),
+            "2 个阻塞项待拍板；3 条催办草稿已入发件箱"
+        );
+
+        let mut project = project.clone();
+        project.patrol.summary = None;
+        assert_eq!(
+            app.project_status_line(&project),
+            "排班助手的工作背景与当前边界。"
+        );
     }
 
     #[test]

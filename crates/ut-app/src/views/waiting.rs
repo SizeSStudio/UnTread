@@ -356,6 +356,7 @@ pub(crate) fn approval_detail_card(store: AppStore, approval_id: ApprovalId) -> 
             move || matches!(kind.get(), Some(ApprovalKind::Send | ApprovalKind::Plan)),
             move || {
                 let id_approve = approval_id.clone();
+                let guard_id = approval_id.clone();
                 let id_reject = approval_id.clone();
                 let id_rej_val = approval_id.clone();
                 let id_rej_chg = approval_id.clone();
@@ -383,13 +384,19 @@ pub(crate) fn approval_detail_card(store: AppStore, approval_id: ApprovalId) -> 
                             .gap_2()
                             .child(action_button(
                                 "appr-approve-btn",
-                                "批准发送",
+                                move || SharedString::from(if kind.get() == Some(ApprovalKind::Plan) {
+                                    "批准计划"
+                                } else {
+                                    "批准发送"
+                                }),
                                 true,
                                 move || {
                                     has_conflict.get()
                                         || is_stale.get()
                                         || is_busy.get()
                                         || !is_pending.get()
+                                        || (kind.get() == Some(ApprovalKind::Send)
+                                            && !store.read(|app| app.can_approve_send_card(&guard_id)))
                                 },
                                 move || {
                                     let ver = store.read_untracked(|app| {

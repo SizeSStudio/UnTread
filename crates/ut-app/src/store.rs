@@ -13,7 +13,7 @@ use ut_client::app_state::{
     AssistTarget, DesktopAppState, DesktopRoute, DossierComposerMode, HtmlViewport, InspectorState,
     InspectorWidthPreset, PaletteTarget, ProjectMode, ProjectTimelineFilter, SeatModalTab,
     SettingsSection, ThreadArtifactTab, ToastTone, TodayProjectTab, WaitingFilter,
-    event_follow_up_prompt, thread_title_from_prompt,
+    event_follow_up_prompt,
 };
 use ut_client::preferences::{FontScale, NotificationMode, SendShortcut, ThemeMode};
 use ut_client::blob_spool::UploadWakeup;
@@ -51,19 +51,11 @@ impl Future for YieldOnce {
 /// The settings section hosting the soul groups (水位、学到的、夜间记忆沉淀).
 pub(crate) const SOUL_SETTINGS_SECTION: SettingsSection = SettingsSection::General;
 
-/// Pending "dispatch prompt into newly created project thread" payload for async live hubs.
-struct PendingProjectDispatch {
-    project_id: ProjectId,
-    prev_lane: LaneId,
-    prompt: String,
-}
-
 /// Reactive handle to [`DesktopAppState`] (`Copy` so event closures capture it freely).
 #[derive(Clone, Copy)]
 pub(crate) struct AppStore {
     pub owner: Owner,
     inner: Stored<DesktopAppState>,
-    pending_dispatch: Stored<Option<PendingProjectDispatch>>,
     rev: Signal<u64>,
     /// Set when something asks for the dossier composer's focus (`+ 新线程`, the sidebar `+`);
     /// the composer takes it as it renders and clears it.
@@ -90,7 +82,7 @@ impl AppStore {
         if state.is_unpaired() && !state.is_demo_mode {
             state.open_pairing();
         } else {
-            state.open_today();
+            state.route = DesktopRoute::Today;
         }
         // A pinned Light / Dark choice from `preferences.json` paints the very first frame; `System`
         // is already what the surface starts in.
@@ -101,7 +93,6 @@ impl AppStore {
         Self {
             owner: Owner::current(),
             inner: stored(state),
-            pending_dispatch: stored(None),
             rev: signal(0),
             dossier_focus_request: signal(false),
             composer_focus_tick: signal(0),
@@ -117,7 +108,6 @@ impl AppStore {
         Self {
             owner: Owner::current(),
             inner: stored(state),
-            pending_dispatch: stored(None),
             rev: signal(0),
             dossier_focus_request: signal(false),
             composer_focus_tick: signal(0),
@@ -150,34 +140,9 @@ impl AppStore {
     /// subscribers only when something changed, so an idle pump doesn't re-render.
     pub(crate) fn poll_events(self) {
         let changed = self.inner.with(DesktopAppState::poll_events);
-        let dispatch_wakeup = if changed {
-            self.try_complete_pending_dispatch()
-        } else {
-            None
-        };
         if changed {
             self.rev.update(|v| *v = v.wrapping_add(1));
         }
-        if dispatch_wakeup.is_some() {
-            self.drive_upload_pump(dispatch_wakeup);
-        }
-    }
-
-    fn try_complete_pending_dispatch(self) -> Option<UploadWakeup> {
-        let ready = self.pending_dispatch.with(|slot| {
-            let pending = slot.as_ref()?;
-            let matched = self.inner.with(|app| {
-                app.active_project_id().as_ref() == Some(&pending.project_id)
-                    && app.active_lane != pending.prev_lane
-            });
-            if matched { slot.take() } else { None }
-        });
-        let pending = ready?;
-        self.inner.with(|app| {
-            app.composer.set_draft(pending.prompt);
-            let _ = app.submit_composer();
-            app.active_upload_wakeup()
-        })
     }
 
     // ---------------------------------------------------------------- Routes & theme
@@ -188,6 +153,10 @@ impl AppStore {
 
     pub(crate) fn open_main_chat(self) {
         self.mutate(DesktopAppState::open_main_chat);
+    }
+
+    pub(crate) fn open_waiting_item(self, id: String) {
+        self.mutate(|app| app.open_waiting_item(&id));
     }
 
     pub(crate) fn open_waiting(self) {
@@ -470,7 +439,7 @@ impl AppStore {
             self.mutate(|app| {
                 app.close_inspector();
                 app.open_main_chat();
-                app.composer.set_draft(event_follow_up_prompt(&event));
+                app.prepare_event_follow_up(event_follow_up_prompt(&event));
             });
             return;
         };
@@ -1214,33 +1183,7 @@ impl AppStore {
         branch: Option<String>,
         worktree: bool,
     ) {
-        let trimmed = prompt.trim().to_owned();
-        if trimmed.is_empty() {
-            return;
-        }
-        let title = thread_title_from_prompt(&trimmed);
-        let wakeup = self.mutate(|app| {
-            let project_id = app.active_project_id()?;
-            let prev_lane = app.active_lane.clone();
-            if app
-                .create_thread_in_active_project_with(Some(title), branch, worktree)
-                .is_some()
-            {
-                app.composer.set_draft(trimmed.clone());
-                let _ = app.submit_composer();
-                return app.active_upload_wakeup();
-            }
-            // Async live hub: queue prompt so `poll_events` submits once `ThreadCreated` arrives.
-            self.pending_dispatch.with(|slot| {
-                *slot = Some(PendingProjectDispatch {
-                    project_id,
-                    prev_lane,
-                    prompt: trimmed.clone(),
-                });
-            });
-            None
-        });
-        self.drive_upload_pump(wakeup);
+        self.mutate(|app| app.dispatch_project_thread(prompt, branch, worktree));
     }
 
     fn drive_upload_pump(self, initial_wakeup: Option<UploadWakeup>) {
@@ -1277,12 +1220,21 @@ impl AppStore {
         });
     }
 
-    /// `Enter` in the thread composer: picks the open popover's row, else sends.
+    /// Both the thread button and submit key honor the action shown on the button.
     pub(crate) fn submit_or_confirm(self) {
-        if self.confirm_assist_popover() {
-            return;
+        let confirm = self.read_untracked(|app| {
+            if app.assist_target() != AssistTarget::Lane || app.composer.composing || app.is_unpaired() {
+                return None;
+            }
+            Some(app.assist_submit_label().is_some())
+        });
+        match confirm {
+            Some(true) => {
+                self.confirm_assist_popover();
+            }
+            Some(false) => self.submit_composer(),
+            None => {}
         }
-        self.submit_composer();
     }
 
     pub(crate) fn submit_composer(self) {

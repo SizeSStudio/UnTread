@@ -2243,6 +2243,11 @@ fn dossier_composer(store: AppStore) -> impl IntoElement {
         .style_when(is_mobile, |s| s.px_3().pb_2().pt_1().gap_1())
         .style_when(!is_mobile, |s| s.px_6().pb_3().pt_1p5().gap_1p5())
         .items_center()
+        .child(when(
+            move || store.read(|app| app.has_failed_dispatch()),
+            move || quiet_button("recover-dispatch", "找回未派出的任务", || false, || false,
+                move || store.mutate(|app| app.recover_dispatch_draft())),
+        ))
         .child(assist_popovers(store))
         .child(glass_capsule(
             "dossier-composer",

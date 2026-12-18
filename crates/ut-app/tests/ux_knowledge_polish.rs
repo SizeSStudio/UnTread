@@ -68,10 +68,11 @@ fn knowledge_filters_keep_the_query_and_open_the_matching_excerpt() -> Result<()
 }
 
 #[test]
-fn today_shortcut_and_no_results_reset() -> Result<(), String> {
+fn knowledge_from_sidebar_and_no_results_reset() -> Result<(), String> {
     let (_dir, mut app) = desktop();
     app.press("id:nav-today")?;
-    app.press("id:today-open-knowledge")?;
+    assert!(!app.screen().matches("id:today-open-knowledge")?);
+    app.press("id:nav-knowledge")?;
     app.type_text("id:knowledge-search-input", "不存在的词条")?;
     app.wait_for("id:kb-no-results")?;
     app.press("id:kb-clear-filters")?;
@@ -157,10 +158,10 @@ fn attachment_hint_tracks_unsaved_text_without_blocking_confirmation() -> Result
     assert!(!app.screen().matches(reminder)?);
     app.type_text(editor, "，细节见附件。")?;
     app.wait_for(reminder)?;
-    assert!(app.screen().enabled(send)?);
-    app.press(send)?;
+    assert!(!app.screen().enabled(send)?);
+    app.press("id:inspector-outbox-save-btn")?;
     app.wait_for("v2")?;
-    // The first click only saves the edit. The second approves this exact version.
+    // Only a saved draft can be approved.
     app.wait_for(reminder)?;
     assert!(app.screen().enabled(send)?);
     app.press(send)?;

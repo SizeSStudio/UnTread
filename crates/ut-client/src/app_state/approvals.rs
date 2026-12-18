@@ -96,6 +96,7 @@ impl DesktopAppState {
         {
             self.waiting_filter = WaitingFilter::All;
         }
+        self.user_navigated_since_startup = true;
         self.selected_waiting_id = Some(id);
         self.conflict_notice = None;
     }
@@ -438,20 +439,22 @@ impl DesktopAppState {
     /// matches the server's version (blocks Case A unsaved edits, Case B stale versions, pending
     /// save syncs, and in-flight/queued approvals).
     pub fn can_approve_outbox(&self, id: &OutboxId) -> bool {
-        if self.is_unpaired() {
-            return false;
-        }
         let Some(ob) = self.session.store.outbox.get(id) else {
             return false;
         };
-        let Some(aid) = &ob.approval_id else {
-            return false;
-        };
-        matches!(ob.status, OutboxStatus::QueuedUnsent)
-            && !self.outbox_has_unsaved_edits(id)
-            && !self.outbox_is_stale(id)
-            && !self.pending_save_syncs.contains_key(id)
-            && !self.is_approval_busy(aid)
+        ob.approval_id.as_ref().is_some_and(|aid| {
+            !self.is_one_click_send_busy(id, aid)
+                && self.checked_send_draft(id, aid, ob.draft_version).is_ok()
+        })
+    }
+
+    pub fn can_approve_send_card(&self, aid: &ApprovalId) -> bool {
+        self.session.store.approvals.get(aid).is_some_and(|card| {
+            card.outbox_id.as_ref().is_some_and(|id| {
+                !self.is_one_click_send_busy(id, aid)
+                    && self.checked_send_draft(id, aid, card.draft_version).is_ok()
+            })
+        })
     }
 
     /// True only when retrying `id` is safe (N3 + Round 3 #3 + `policy::outbox_retryable`):
@@ -524,6 +527,10 @@ impl DesktopAppState {
     /// Saves an edited outbox draft (`Command::OutboxEdit`) using the buffer's `base_version`
     /// so external edits are NEVER silently overwritten.
     pub fn save_outbox_edit(&mut self, outbox_id: OutboxId) {
+        if self.outbox_mutation_busy(&outbox_id) {
+            self.push_toast("草稿正在处理，请稍候再保存", ToastTone::Pending);
+            return;
+        }
         let Some(base_version) = self.outbox_rendered_version(&outbox_id) else {
             return;
         };
@@ -622,14 +629,17 @@ impl DesktopAppState {
             self.push_toast("本机已解除配对，请重新配对后再操作", ToastTone::Danger);
             return false;
         }
+        if self.outbox_mutation_busy(&id) || self.session.store.outbox.get(&id)
+            .and_then(|o| o.approval_id.as_ref())
+            .is_some_and(|aid| self.is_one_click_send_busy(&id, aid))
+        {
+            self.push_toast("草稿正在处理，请稍候再改稿", ToastTone::Pending);
+            return false;
+        }
         let trimmed = instruction.trim().to_owned();
         self.outbox_ai_instructions.insert(id.clone(), instruction);
         if trimmed.is_empty() {
             self.push_toast("请输入 AI 改稿指令", ToastTone::Danger);
-            return false;
-        }
-        if self.outbox_ai_pending.contains(&id) {
-            self.push_toast("AI 正在改稿中，请稍候", ToastTone::Pending);
             return false;
         }
         let Some(ob) = self.session.store.outbox.get(&id).cloned() else {
@@ -709,6 +719,10 @@ impl DesktopAppState {
     pub fn restore_outbox_revision(&mut self, id: OutboxId, restore_version: u32) -> bool {
         if self.is_unpaired() {
             self.push_toast("本机已解除配对，请重新配对后再操作", ToastTone::Danger);
+            return false;
+        }
+        if self.outbox_mutation_busy(&id) || self.outbox_has_unsaved_edits(&id) || self.outbox_is_stale(&id) {
+            self.push_toast("请先同步并保存手改，再恢复历史版本", ToastTone::Pending);
             return false;
         }
         let Some(ob) = self.session.store.outbox.get(&id) else {
@@ -830,11 +844,56 @@ impl DesktopAppState {
         }
     }
 
+    /// Routes approvals through the operation that owns their semantics.
+    /// Send approvals linked to an outbox must use the D26 preflight/hash-lock path. Plan
+    /// approvals remain ordinary approvals and never touch the outbox.
     pub fn decide_approval(
         &mut self,
         approval_id: ApprovalId,
         decision: Decision,
         rendered_version: Option<u32>,
+    ) {
+        let Some(version) = rendered_version.or_else(|| self.approval_rendered_version(&approval_id)) else {
+            self.push_toast("找不到审批卡，请刷新后重试", ToastTone::Danger);
+            return;
+        };
+        let card = self.session.store.approvals.get(&approval_id);
+        if let Some(send) = card.filter(|a| a.kind == ApprovalKind::Send)
+            && !matches!(decision, Decision::Reject { .. })
+        {
+            if matches!(decision, Decision::Approve { text: None })
+                && self.approval_rendered_version(&approval_id) == Some(version)
+                && let Some(id) = send.outbox_id.clone()
+                && self.session.store.outbox.get(&id).and_then(|o| o.approval_id.as_ref()) == Some(&approval_id)
+            {
+                self.approve_outbox(&id);
+            } else {
+                let msg = "请在发件箱核对当前已保存的草稿和版本后再批准发送";
+                self.notice = Some(msg.to_owned());
+                self.push_toast(msg, ToastTone::Danger);
+            }
+            return;
+        }
+        if matches!(decision, Decision::Approve { .. })
+            && card.is_none_or(|a| {
+                a.kind != ApprovalKind::Plan || a.outbox_id.is_some()
+                    || a.status != ApprovalStatus::Pending || a.draft_version != version
+                    || self.approval_rendered_version(&approval_id) != Some(version)
+                    || self.conflict_notice.as_ref().is_some_and(|c| c.approval_id == approval_id)
+            })
+        {
+            self.push_toast("计划审批信息不一致，请刷新后重试", ToastTone::Danger);
+            return;
+        }
+        self.decide_approval_command(approval_id, decision, version);
+    }
+
+    /// Send approvals reach this queue only after a matching dry-run.
+    pub(super) fn decide_approval_command(
+        &mut self,
+        approval_id: ApprovalId,
+        decision: Decision,
+        version: u32,
     ) {
         if self.is_approval_busy(&approval_id) {
             let msg = "该审批正在提交中，请勿重复点击".to_owned();
@@ -842,18 +901,9 @@ impl DesktopAppState {
             self.push_toast(msg, ToastTone::Pending);
             return;
         }
-        let Some(version) =
-            rendered_version.or_else(|| self.approval_rendered_version(&approval_id))
-        else {
-            return;
-        };
         let is_send_approve = matches!(decision, Decision::Approve { .. })
-            && self
-                .session
-                .store
-                .approvals
-                .get(&approval_id)
-                .is_some_and(|a| a.outbox_id.is_some());
+            && self.session.store.approvals.get(&approval_id)
+                .is_some_and(|a| a.kind == ApprovalKind::Send);
         let is_offline = !self.session.connection.state().is_connected();
         self.session
             .write_queue
@@ -980,9 +1030,14 @@ impl DesktopAppState {
             },
         );
         self.stale_approval_banners.remove(approval_id);
-        if let Some(ob_id) = appr.outbox_id
+        if appr.kind == ApprovalKind::Send
+            && let Some(ob_id) = appr.outbox_id
             && let Some(ob) = self.session.store.outbox.get(&ob_id)
+            && ob.approval_id.as_ref() == Some(approval_id)
             && ob.draft_version == appr.draft_version
+            && !self.outbox_drafts.get(&ob_id).is_some_and(|b| {
+                b.text != b.base_text || b.card != b.base_card || b.mentions != b.base_mentions
+            })
         {
             self.pending_save_syncs.remove(&ob_id);
             self.outbox_drafts

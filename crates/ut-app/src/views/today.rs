@@ -1,17 +1,14 @@
-//! `今日` editorial folio, faithful to Direction A v8 (`renderTodayHome`): one 840pt column with
-//! a hero header and four bands — `待你定夺` (the three-group approval queue, failed items first),
-//! `早报`, the `项目` board (`需关注 | 今日有动静 | 全部项目 | 按分组`, 7-day activity), and
-//! `未归项事件` with inline `归入项目`. Intentionally no chat composer; items open in the `活页`.
+//! `今日` shows live decisions and project activity, not the morning snapshot.
 
 use nsh_core::{platform::Os, prelude::*};
 use ut_client::app_state::{
-    ApprovalQueueGroup, DesktopAppState, InspectorState, ProjectMode, ProjectSignal, SeatModalTab,
+    ApprovalQueueGroup, DesktopAppState, InspectorState, ProjectMode, ProjectSignal,
     TodayProjectTab, UNGROUPED_PROJECT_LABEL, civil_from_days, event_distinct_summary,
     event_headline, event_kind_label, format_channel, format_clock, format_component_state,
-    format_day_label, format_deadline_countdown, format_kb_freshness, format_outbox_status,
-    format_thread_status, local_day,
+    format_day_label, format_deadline_countdown, format_outbox_status, format_thread_status,
+    local_day,
 };
-use ut_protocol::api::types::{ApprovalId, OutboxId, ProjectId};
+use ut_protocol::api::types::ProjectId;
 use ut_protocol::api::views::{
     ComponentState, DreamFileDiffSummary, DreamRunView, EntityKind, LearnedItemView,
     LearnedStatusView, OutboxStatus, OutboxView, ProjectEventView, ProjectView, ThreadStatus,
@@ -22,11 +19,10 @@ use crate::store::AppStore;
 use crate::ui::{
     self,
     controls::{
-        ButtonTone, MenuOption, accent_row, action_button, activity_strip, clickable_row,
-        danger_button, disclosure, more_actions, eyebrow_text, filter_pill, icon_label_button, menu_select, quiet_button,
+        MenuOption, accent_row, activity_strip, clickable_row, danger_button, disclosure,
+        eyebrow_text, filter_pill, menu_select, more_actions, quiet_button,
         quiet_button_with_tooltip, section_heading, status_dot,
     },
-    icons::Icon,
 };
 
 const FOLIO_MAX_W: f32 = 840.0;
@@ -38,24 +34,6 @@ fn cn_day_label(day: i64) -> String {
     format!("{m} 月 {d} 日 · {}", WEEKDAYS[day.rem_euclid(7) as usize])
 }
 
-/// Briefing eyebrow date; older hubs stored an internal `day-<n>` token instead of words.
-fn briefing_date_label(app: &DesktopAppState) -> String {
-    match &app.today_briefing {
-        Some(b) if !b.date_label.trim().is_empty() && !b.date_label.starts_with("day-") => {
-            b.date_label.clone()
-        }
-        Some(b) => cn_day_label(local_day(b.generated_at, app.timeline_utc_offset_minutes)),
-        None => cn_day_label(app.timeline_today()),
-    }
-}
-
-/// Briefing source in words; older hubs sent `hub live state`.
-fn briefing_source_label(raw: &str) -> &str {
-    match raw.trim() {
-        "hub live state" | "" => "实时汇总",
-        other => other,
-    }
-}
 fn sanitize_id(raw: &str) -> String {
     raw.chars()
         .map(|c| {
@@ -92,33 +70,14 @@ fn current_epoch_ms() -> i64 {
 }
 
 pub(crate) fn open_waiting_in_inspector(store: AppStore, w: &WaitingView) {
-    if w.kind == WaitingKind::MailDeadline {
-        if let Some(lane) = &w.lane {
-            store.select_thread(lane.clone());
-            return;
+    let mobile = cfg!(target_os = "android") || os() == Os::Android;
+    store.mutate(|app| {
+        app.open_waiting_item(&w.id);
+        if mobile && app.seat_modal_open {
+            app.close_seat_modal();
+            app.open_seat();
         }
-        if let Some(pid) = &w.project_id {
-            store.open_project(pid.clone(), ProjectMode::Dossier);
-            return;
-        }
-    }
-    let resolved_outbox = store.read_untracked(|app| app.waiting_outbox_id(w));
-    if let Some(ob_id) = resolved_outbox {
-        store.open_outbox_inspector(ob_id);
-        return;
-    }
-    match w.target.entity {
-        EntityKind::Approval => store.open_approval_inspector(ApprovalId(w.target.id.clone())),
-        EntityKind::Outbox => store.open_outbox_inspector(OutboxId(w.target.id.clone())),
-        EntityKind::Seat => store.open_seat_modal(SeatModalTab::Seat),
-        _ => {
-            if let Some(pid) = &w.project_id {
-                store.open_project(pid.clone(), ProjectMode::Dossier);
-            } else {
-                store.select_waiting_item(w.id.clone());
-            }
-        }
-    }
+    });
 }
 
 fn band(test_id: &str, head: impl IntoElement, body: impl IntoElement) -> impl IntoElement {
@@ -202,9 +161,11 @@ fn hero(store: AppStore) -> impl IntoElement {
                         .text_color(ui::fg),
                 )
                 .child(
-                    text(move || store.read(|app| SharedString::from(briefing_date_label(app))))
-                        .text_sm()
-                        .text_color(ui::muted_fg),
+                    text(move || {
+                        store.read(|app| SharedString::from(cn_day_label(app.timeline_today())))
+                    })
+                    .text_sm()
+                    .text_color(ui::muted_fg),
                 ),
         )
         .child(
@@ -644,11 +605,7 @@ fn decision_band(store: AppStore) -> impl IntoElement {
     band("today-band-decisions", head, body)
 }
 
-// ---------------------------------------------------------------- Band 2 · 项目
-
-fn briefing_band(store: AppStore) -> impl IntoElement {
-    let has_briefing = computed(move || store.read(|app| app.today_briefing.is_some()));
-    let refreshing = computed(move || store.read(|app| app.briefing_refreshing));
+fn daily_controls(store: AppStore) -> impl IntoElement {
     let has_context = computed(move || {
         store.read(|app| {
             pending_dream_diff(app).is_some()
@@ -659,202 +616,32 @@ fn briefing_band(store: AppStore) -> impl IntoElement {
                 })
         })
     });
-    let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
-    let head = band_head(
-        "早报",
-        None,
-        view()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .max_w(relative(1.0))
-            .min_w(px(0.0))
-            .style_when(is_mobile, |s| s.w_full())
-            .child(eyebrow_text(move || {
-                store.read(|app| {
-                    SharedString::from(
-                        app.today_briefing
-                            .as_ref()
-                            .map(|b| {
-                                format!(
-                                    "{} 生成 · {}",
-                                    format_clock(b.generated_at, app.timeline_utc_offset_minutes),
-                                    briefing_source_label(&b.source_label)
-                                )
-                            })
-                            .unwrap_or_default(),
-                    )
-                })
-            }))
-            .child(when(
-                move || {
-                    store.read(|app| {
-                        app.today_briefing
-                            .as_ref()
-                            .is_some_and(|b| b.must_reply_count > 0)
-                    })
-                },
-                move || {
-                    view()
-                        .test_id("briefing-must-reply")
-                        .px_2()
-                        .py_0p5()
-                        .rounded_full()
-                        .bg(ui::status_pending_soft)
-                        .child(
-                            text(move || {
-                                store.read(|app| {
-                                    SharedString::from(format!(
-                                        "需回复 {}",
-                                        app.today_briefing
-                                            .as_ref()
-                                            .map_or(0, |b| b.must_reply_count)
-                                    ))
-                                })
-                            })
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .tabular_nums()
-                            .text_color(ui::status_pending_color),
-                        )
-                },
-            ))
-            .child(when(
-                move || has_briefing.get(),
-                move || {
-                    icon_label_button(
-                        "briefing-refresh-btn",
-                        Icon::Refresh,
-                        move || {
-                            SharedString::from(if refreshing.get() {
-                                "刷新中…"
-                            } else {
-                                "刷新早报"
-                            })
-                        },
-                        "",
-                        ButtonTone::Quiet,
-                        || false,
-                        move || refreshing.get() || store.read(|app| app.is_unpaired()),
-                        move || store.refresh_briefing(),
-                    )
-                },
-            )),
-    );
-
-    let body = view()
-        .gap_2()
-        .child(water_level_strip(store))
-        .child(when(
-            move || has_briefing.get(),
-            move || {
+    view().gap_2().child(water_level_strip(store)).child(when(
+        move || has_context.get(),
+        move || {
+            ui::controls::disclosure_row(
+                "today-memory-toggle",
+                "近期记忆变化",
                 view()
+                    .pt_2()
                     .gap_2()
-                    .child(
-                        text(move || {
-                            store.read(|app| {
-                                SharedString::from(
-                                    app.today_briefing
-                                        .as_ref()
-                                        .map(|b| b.verdict.clone())
-                                        .unwrap_or_default(),
-                                )
-                            })
-                        })
-                        .test_id("briefing-verdict")
-                        .text_base()
-                        .line_height(px(26.0))
-                        .text_color(ui::fg),
-                    )
-                    .child(when(
-                        move || {
-                            store.read(|app| {
-                                app.today_briefing
-                                    .as_ref()
-                                    .and_then(|b| b.whisper.as_deref())
-                                    .is_some_and(|w| !w.trim().is_empty())
-                            })
-                        },
-                        move || {
-                            text(move || {
-                                store.read(|app| {
-                                    SharedString::from(
-                                        app.today_briefing
-                                            .as_ref()
-                                            .and_then(|b| b.whisper.clone())
-                                            .unwrap_or_default(),
-                                    )
-                                })
-                            })
-                            .test_id("briefing-whisper")
-                            .text_sm()
-                            .italic()
-                            .text_color(ui::muted_fg)
-                        },
-                    ))
-            },
-        ))
-        .child(when(
-            move || !has_briefing.get(),
-            move || {
-                view()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        text("还没有早报")
-                            .test_id("briefing-empty")
-                            .flex_1()
-                            .min_w(px(180.0))
-                            .text_sm()
-                            .text_color(ui::muted_fg),
-                    )
-                    .child(action_button(
-                        "briefing-generate-btn",
-                        move || {
-                            SharedString::from(if refreshing.get() {
-                                "生成中…"
-                            } else {
-                                "生成早报"
-                            })
-                        },
-                        false,
-                        move || refreshing.get() || store.read(|app| app.is_unpaired()),
-                        move || store.refresh_briefing(),
-                    ))
-            },
-        ))
-        .child(when(
-            move || has_context.get(),
-            move || {
-                ui::controls::disclosure_row(
-                    "today-memory-toggle",
-                    "近期记忆变化",
-                    view()
-                        .pt_2()
-                        .gap_2()
-                        .child(dream_diff_card(store))
-                        .child(learned_strip(store)),
-                )
-            },
-        ));
-
-    band("today-band-briefing", head, body)
+                    .child(dream_diff_card(store))
+                    .child(learned_strip(store)),
+            )
+        },
+    ))
 }
-
-// ---------------------------------------------------------------- 早报 · 魂层（水位、昨晚记忆、学到的）
 
 /// Water level as the hub last reported it: the soul status if loaded, else the briefing's copy.
 fn current_water_level(app: &DesktopAppState) -> Option<WaterLevelView> {
     app.soul_status
         .as_ref()
         .map(|s| s.water_level.clone())
-        .or_else(|| app.today_briefing.as_ref().and_then(|b| b.water_level.clone()))
+        .or_else(|| {
+            app.today_briefing
+                .as_ref()
+                .and_then(|b| b.water_level.clone())
+        })
 }
 
 /// Last night's `dream` diff, unless it has been rolled back (by any copy the client holds).
@@ -863,7 +650,11 @@ fn pending_dream_diff(app: &DesktopAppState) -> Option<DreamRunView> {
         .today_briefing
         .as_ref()
         .and_then(|b| b.dream_diff.clone())
-        .or_else(|| app.soul_status.as_ref().and_then(|s| s.latest_dream.clone()))?;
+        .or_else(|| {
+            app.soul_status
+                .as_ref()
+                .and_then(|s| s.latest_dream.clone())
+        })?;
     let rolled_back = run.rolled_back_at.is_some()
         || app
             .dream_history
@@ -891,9 +682,14 @@ fn soft_pill(test_id: &str, label: impl IntoReactive<SharedString>) -> impl Into
 /// `省心中 · 第 N 天` / `夜里暂存 N 条` pills and the quiet `切至省心` ⇄ `恢复常态` switch.
 fn water_level_strip(store: AppStore) -> impl IntoElement {
     let level = computed(move || store.read(current_water_level));
-    let is_rest = move || level.with(|l| l.as_ref().is_some_and(|l| l.mode == WaterLevelMode::Rest));
+    let is_rest =
+        move || level.with(|l| l.as_ref().is_some_and(|l| l.mode == WaterLevelMode::Rest));
     let buffered = computed(move || {
-        store.read(|app| app.today_briefing.as_ref().map_or(0, |b| b.buffered_night_count))
+        store.read(|app| {
+            app.today_briefing
+                .as_ref()
+                .map_or(0, |b| b.buffered_night_count)
+        })
     });
     when(
         move || level.with(Option::is_some) || buffered.get() > 0,
@@ -928,7 +724,13 @@ fn water_level_strip(store: AppStore) -> impl IntoElement {
                     move || {
                         quiet_button_with_tooltip(
                             "today-water-level-toggle",
-                            move || SharedString::from(if is_rest() { "恢复常态" } else { "切至省心" }),
+                            move || {
+                                SharedString::from(if is_rest() {
+                                    "恢复常态"
+                                } else {
+                                    "切至省心"
+                                })
+                            },
                             move || {
                                 SharedString::from(if is_rest() {
                                     "恢复平常的推送节奏"
@@ -946,7 +748,10 @@ fn water_level_strip(store: AppStore) -> impl IntoElement {
     )
 }
 
-fn dream_file_row(file: ReadSignal<DreamFileDiffSummary>, expanded: Signal<bool>) -> impl IntoElement {
+fn dream_file_row(
+    file: ReadSignal<DreamFileDiffSummary>,
+    expanded: Signal<bool>,
+) -> impl IntoElement {
     view()
         .gap_1()
         .child(
@@ -1048,9 +853,9 @@ fn dream_diff_card(store: AppStore) -> impl IntoElement {
                                     || false,
                                     move || store.read(DesktopAppState::is_unpaired),
                                     move || {
-                                        if let Some(id) =
-                                            run.with_untracked(|r| r.as_ref().map(|r| r.run_id.clone()))
-                                        {
+                                        if let Some(id) = run.with_untracked(|r| {
+                                            r.as_ref().map(|r| r.run_id.clone())
+                                        }) {
                                             store.rollback_dream_run(id);
                                         }
                                     },
@@ -1061,7 +866,9 @@ fn dream_diff_card(store: AppStore) -> impl IntoElement {
                     text(move || {
                         run.with(|r| {
                             SharedString::from(
-                                r.as_ref().map(|r| r.summary_line.clone()).unwrap_or_default(),
+                                r.as_ref()
+                                    .map(|r| r.summary_line.clone())
+                                    .unwrap_or_default(),
                             )
                         })
                     })
@@ -1134,7 +941,7 @@ fn learned_strip(store: AppStore) -> impl IntoElement {
     )
 }
 
-// ---------------------------------------------------------------- Band 3 · 早报
+// ---------------------------------------------------------------- 项目
 
 /// Only projects with something to say get a dot: red failure, amber waiting on me, green running.
 fn project_dot(app: &DesktopAppState, p: &ProjectView) -> Option<AdaptiveColor> {
@@ -1605,7 +1412,7 @@ fn project_band(store: AppStore) -> impl IntoElement {
     band("today-band-projects", head, body)
 }
 
-// ---------------------------------------------------------------- Band 4 · 未归项事件
+// ---------------------------------------------------------------- 未归项事件
 
 /// `归入项目…`: a fixed-width dropdown grouped by project group (v8 `renderMiscSelects`). The list
 /// pops over the page, so the row never grows however many projects there are; one choice files it.
@@ -1637,21 +1444,8 @@ fn assign_menu(store: AppStore, event_id: String) -> impl IntoElement {
 fn misc_band(store: AppStore) -> impl IntoElement {
     let events = computed(move || store.read(|app| app.unassigned_events.clone()));
     let count = computed(move || events.with(Vec::len));
-    let head = band_head(
-        "未归项事件",
-        Some(count),
-        view(),
-    );
+    let head = band_head("未归项事件", Some(count), view());
     let body = view()
-        .child(when(
-            move || events.with(Vec::is_empty),
-            move || {
-                text("没有待归类的事件")
-                .test_id("misc-empty")
-                .text_sm()
-                .text_color(ui::muted_fg)
-            },
-        ))
         .child(each(
             events,
             |e: &ProjectEventView| e.id.clone(),
@@ -1766,45 +1560,14 @@ pub(crate) fn today_view(store: AppStore) -> impl IntoElement {
                         .max_w(px(FOLIO_MAX_W))
                         .style_when(is_mobile, |s| s.gap_7())
                         .style_when(!is_mobile, |s| s.gap_10())
-                    .child(hero(store))
-                    .child(decision_band(store))
-                    .child(project_band(store))
-                    .child(briefing_band(store))
-                    .child(misc_band(store))
-                    .child(when(
-                        move || store.read(|app| app.kb_overview.is_some()),
-                        move || {
-                            let mobile = cfg!(target_os = "android") || os() == Os::Android;
-                            view()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_3()
-                                .child(eyebrow_text(move || {
-                                    store.read(|app| {
-                                        app.kb_overview
-                                            .as_ref()
-                                            .map(|o| {
-                                                SharedString::from(format!(
-                                                    "知识库 · {} 篇文档 · {}",
-                                                    o.documents,
-                                                    format_kb_freshness(&o.freshness)
-                                                ))
-                                            })
-                                            .unwrap_or_default()
-                                    })
-                                }))
-                                .when(!mobile, |v| {
-                                    v.child(action_button(
-                                        "today-open-knowledge",
-                                        "搜索知识库",
-                                        false,
-                                        || false,
-                                        move || store.open_knowledge(),
-                                    ))
-                                })
-                        },
-                    )),
-            ),
+                        .child(hero(store))
+                        .child(decision_band(store))
+                        .child(project_band(store))
+                        .child(when(
+                            move || store.read(|app| !app.unassigned_events.is_empty()),
+                            move || misc_band(store),
+                        ))
+                        .child(daily_controls(store)),
+                ),
         )
 }

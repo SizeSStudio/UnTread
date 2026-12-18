@@ -381,6 +381,29 @@ fn message_artifact_chips(app: &DesktopAppState, body: &str) -> Vec<(String, Str
         .collect()
 }
 
+// `User` means an input, not necessarily one authored by the owner.
+fn owner_input(item: &TimelineItem) -> bool {
+    item.kind == ItemKind::User && item.origin.as_ref().is_some_and(|o| o.kind == OriginKind::Owner)
+}
+
+fn input_source(item: &TimelineItem) -> String {
+    let Some(origin) = &item.origin else {
+        return "来源未知".to_owned();
+    };
+    let kind = match origin.kind {
+        OriginKind::Owner => return "我".to_owned(),
+        OriginKind::Job => "定时任务",
+        OriginKind::System => "系统",
+        OriginKind::Other => "他人",
+    };
+    let label = origin.label.trim();
+    if label.is_empty() {
+        kind.to_owned()
+    } else {
+        format!("{kind} · {label}")
+    }
+}
+
 /// Renders one timeline item in Direction A v8 quiet editorial styling.
 pub(crate) fn timeline_item_card(
     store: AppStore,
@@ -392,7 +415,7 @@ pub(crate) fn timeline_item_card(
 
     let header_label = move || {
         item.with(|i| match i.kind {
-            ItemKind::User => SharedString::from("我"),
+            ItemKind::User => SharedString::from(input_source(i)),
             ItemKind::Assistant => {
                 if let Some(author) = &i.author {
                     SharedString::from(format!("助手 · {}", author.agent))
@@ -415,29 +438,25 @@ pub(crate) fn timeline_item_card(
     };
 
     if kind == ItemKind::User {
-        // The owner's own message: right-aligned, warm tint, hairline border, clock under it.
-        // Never dropped; an optimistic one (not yet on the hub) says `发送中`.
-        let msg_id = format!("user-msg-{}", item.get_untracked().id.0);
-        let user_file_prefix = format!("user-file-{}", item.get_untracked().id.0);
+        let mine = item.with_untracked(owner_input);
+        let prefix = if mine { "user-msg" } else { "source-msg" };
+        let msg_id = format!("{prefix}-{}", item.get_untracked().id.0);
+        let file_prefix = if mine { "user-file" } else { "source-file" };
+        let user_file_prefix = format!("{file_prefix}-{}", item.get_untracked().id.0);
         let user_files = computed(move || {
             let body = item.with(|i| i.text.clone().unwrap_or_default());
             store.read(|app| message_artifact_chips(app, &body))
         });
-        let sending = move || item.with(|i| i.id.0.starts_with(OPTIMISTIC_ITEM_PREFIX));
+        let sending = move || mine && item.with(|i| i.id.0.starts_with(OPTIMISTIC_ITEM_PREFIX));
         let failed = move || item.with(|i| i.status == ItemStatus::Failed);
         let clock = move || {
             let offset = store.read(|app| app.timeline_utc_offset_minutes);
-            item.with(|i| {
-                let t = format_clock(i.ts, offset);
-                SharedString::from(match i.origin.as_ref() {
-                    Some(o) if o.kind != OriginKind::Owner => format!("{t} · {}", o.label),
-                    _ => t,
-                })
-            })
+            item.with(|i| SharedString::from(format_clock(i.ts, offset)))
         };
         return view()
             .w_full()
-            .items_end()
+            .style_when(mine, |s| s.items_end())
+            .style_when(!mine, |s| s.items_start())
             .gap_1()
             .child(
                 view()
@@ -449,7 +468,16 @@ pub(crate) fn timeline_item_card(
                     .rounded(px(12.0))
                     .border_1()
                     .border_color(ui::border_color)
-                    .bg(ui::status_pending_soft)
+                    .bg(if mine { ui::status_pending_soft } else { ui::card_bg })
+                    .child(when(
+                        move || !mine,
+                        move || {
+                            text(header_label)
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ui::muted_fg)
+                        },
+                    ))
                     .child(when(
                         move || item.with(|i| i.text.as_ref().is_some_and(|t| !t.is_empty())),
                         move || {
@@ -1194,12 +1222,15 @@ fn composer_right_bar(store: AppStore, is_running: Memo<bool>) -> impl IntoEleme
         .child(icon_label_button(
             "composer-send",
             Icon::Send,
-            move || SharedString::from(if is_running.get() { "插话" } else { "发送" }),
+            move || {
+                let send = if is_running.get() { "插话" } else { "发送" };
+                SharedString::from(store.read(DesktopAppState::assist_submit_label).unwrap_or(send))
+            },
             store.read_untracked(|app| app.preferences.send_shortcut.hint()),
             ButtonTone::Primary,
             || false,
             move || !store.read(|app| app.can_send_active_lane() && app.composer_can_submit()),
-            move || store.submit_composer(),
+            move || store.submit_or_confirm(),
         ))
 }
 
@@ -1320,7 +1351,8 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                     ))
                     .child(each(
                         items,
-                        |it: &TimelineItem| it.id.0.clone(),
+                        // An authoritative item can replace a preview with the same id.
+                        |it: &TimelineItem| (it.id.0.clone(), owner_input(it)),
                         move |it, _| timeline_item_card(store, it),
                     ))
                     .child(each(
@@ -1553,7 +1585,96 @@ pub(crate) fn thread_workspace_view(store: AppStore) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use super::tidy_paths;
+    use super::*;
+    use nsh_engine::{EngineConfig, Points, Root, Size};
+    use nsh_testing::Headless;
+    use ut_protocol::api::types::{BlobRef, ItemId, Origin};
+
+    #[component]
+    fn ConversationTestApp() -> impl IntoElement {
+        let mut state = DesktopAppState::new_connected_demo();
+        state.open_main_chat();
+        let lane = state.active_lane.clone();
+        let inputs = [
+            ("owner", Some(OriginKind::Owner)),
+            ("job", Some(OriginKind::Job)),
+            ("system", Some(OriginKind::System)),
+            ("other", Some(OriginKind::Other)),
+            ("unknown", None),
+        ]
+        .into_iter()
+        .map(|(id, kind)| TimelineItem {
+            id: ItemId::from(id),
+            lane: lane.clone(),
+            run_id: None,
+            kind: ItemKind::User,
+            status: ItemStatus::Done,
+            ts: 1,
+            ended_at: None,
+            author: None,
+            text: None,
+            truncated: false,
+            tool: None,
+            origin: kind.map(|kind| Origin { kind, label: "示例".into() }),
+            input: None,
+            attachments: vec![BlobRef::from("blob:example")],
+        })
+        .collect();
+        state.session.store.items_by_lane.insert(lane, inputs);
+        let store = AppStore::from_state(state);
+        provide_context(store);
+        lane_conversation_view(store)
+    }
+
+    fn conversation() -> Headless {
+        Headless::start(EngineConfig {
+            viewport: Size::new(Points(960.0), Points(900.0)),
+            ..EngineConfig::new(Root::of::<ConversationTestApp>())
+        })
+        .expect("conversation fixture")
+    }
+
+    #[test]
+    fn only_owner_inputs_get_owner_bubbles_and_all_keep_attachments() -> Result<(), String> {
+        let mut app = conversation();
+        app.wait_for("id:user-msg-owner >> text:附件 1 个")?;
+        for (id, source) in [
+            ("job", "定时任务 · 示例"),
+            ("system", "系统 · 示例"),
+            ("other", "他人 · 示例"),
+            ("unknown", "来源未知"),
+        ] {
+            assert!(!app.screen().matches(&format!("id:user-msg-{id}"))?);
+            app.wait_for(&format!("id:source-msg-{id} >> text:{source}"))?;
+            app.wait_for(&format!("id:source-msg-{id} >> text:附件 1 个"))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn button_and_key_complete_before_executing_and_send_unmatched_text() -> Result<(), String> {
+        let mut app = conversation();
+        app.wait_for("id:composer-input")?;
+        for button in [false, true] {
+            app.type_text("id:composer-input", "/comp")?;
+            app.wait_for("id:composer-send >> text:补全")?;
+            if button {
+                app.press("id:composer-send")?;
+            } else {
+                app.submit("id:composer-input")?;
+            }
+            assert_eq!(app.screen().input_text("id:composer-input")?, Some("/compact"));
+            app.wait_for("id:composer-send >> text:执行")?;
+            app.clear("id:composer-input")?;
+        }
+        for draft in ["/zzzz-no-match", "示例 @zzzz-no-match"] {
+            app.type_text("id:composer-input", draft)?;
+            app.submit("id:composer-input")?;
+            assert_eq!(app.screen().input_text("id:composer-input")?, Some(""));
+            assert!(app.screen().shows(draft));
+        }
+        Ok(())
+    }
 
     #[test]
     fn tool_paths_drop_relative_climbs_and_home_prefixes() {

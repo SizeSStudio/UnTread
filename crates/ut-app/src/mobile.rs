@@ -12,7 +12,7 @@ use ut_client::app_state::{
     format_seat_badge, format_thread_status,
 };
 use ut_client::preferences::{SendShortcut, ThemeMode};
-use ut_protocol::api::types::{AgentSlot, ApprovalId, LaneId, OutboxId, ProjectId};
+use ut_protocol::api::types::{AgentSlot, ApprovalId, LaneId, ProjectId};
 use ut_protocol::api::views::{
     EntityKind, LearningDomainView, OutboxStatus, PatrolStatus, ProjectView, SeatPhase,
     ThreadStatus, ThreadView, WaitingView,
@@ -205,10 +205,25 @@ fn handle_mobile_deep_link(
         store.open_today();
         return true;
     }
-    if lower == "waiting" || lower.starts_with("item/") {
+    if lower == "waiting" {
         store.close_inspector();
         active_tab.set(MobileTab::Waiting);
         store.open_waiting();
+        return true;
+    }
+    if lower.starts_with("item/") {
+        let raw_id = &path["item/".len()..];
+        let id = raw_id
+            .replace("%3A", ":")
+            .replace("%3a", ":")
+            .replace("%2F", "/")
+            .replace("%2f", "/");
+        if store.read_untracked(|app| app.is_unpaired() && !app.is_demo_mode) {
+            store.close_inspector();
+            store.mutate(|app| app.open_pairing());
+        } else {
+            open_mobile_waiting_item(store, &id);
+        }
         return true;
     }
     if matches!(lower.as_str(), "main" | "chat" | "main-chat") {
@@ -1107,8 +1122,21 @@ fn mobile_connect_view(store: AppStore, sub: Signal<ConnectSubTab>) -> impl Into
         ))
 }
 
-/// Single-column touch-friendly mobile `等你 N` inbox (approvals, outbox, asks, 3-tier snooze).
-fn mobile_waiting_view(store: AppStore, active_tab: Signal<MobileTab>) -> impl IntoElement {
+fn open_mobile_waiting_item(store: AppStore, id: &str) {
+    // The route effect also selects the matching bottom tab for thread and seat destinations.
+    store.mutate(|app| {
+        if app.route != DesktopRoute::Waiting {
+            app.open_waiting();
+        }
+        app.open_waiting_item(id);
+        if app.seat_modal_open {
+            app.close_seat_modal();
+            app.open_seat();
+        }
+    });
+}
+
+fn mobile_waiting_view(store: AppStore) -> impl IntoElement {
     let filter = computed(move || store.read(|app| app.waiting_filter));
     let items = computed(move || store.read(|app| app.filtered_waiting()));
 
@@ -1176,40 +1204,7 @@ fn mobile_waiting_view(store: AppStore, active_tab: Signal<MobileTab>) -> impl I
                                     (x.target.entity == EntityKind::Approval)
                                         .then(|| ApprovalId(x.target.id.clone()))
                                 });
-                                let w_open = w;
-                                let open_item = move || {
-                                    let snap = w_open.get_untracked();
-                                    store.select_waiting_item(snap.id.clone());
-                                    match snap.target.entity {
-                                        EntityKind::Outbox => {
-                                            store.open_outbox_inspector(OutboxId(snap.target.id));
-                                        }
-                                        EntityKind::Approval => {
-                                            let aid = ApprovalId(snap.target.id);
-                                            let linked_outbox = store.read_untracked(|app| {
-                                                app.session
-                                                    .store
-                                                    .approvals
-                                                    .get(&aid)
-                                                    .and_then(|a| a.outbox_id.clone())
-                                            });
-                                            if let Some(ob) = linked_outbox {
-                                                store.open_outbox_inspector(ob);
-                                            } else {
-                                                store.open_approval_inspector(aid);
-                                            }
-                                        }
-                                        EntityKind::Seat => {
-                                            active_tab.set(MobileTab::Connect);
-                                            store.open_seat();
-                                        }
-                                        _ => {
-                                            if let Some(lane) = snap.lane {
-                                                store.select_thread(lane);
-                                            }
-                                        }
-                                    }
-                                };
+                                let open_item = move || open_mobile_waiting_item(store, &w_id);
 
                                 view()
                                     .test_id(&card_tid)
@@ -2050,7 +2045,7 @@ pub(crate) fn mobile_shell_with_store(store: AppStore) -> impl IntoElement {
                 ))
                 .child(when(
                     move || !in_project_route.get() && active_tab.get() == MobileTab::Waiting,
-                    move || mobile_waiting_view(store, active_tab),
+                    move || mobile_waiting_view(store),
                 ))
                 .child(when(
                     move || !in_project_route.get() && active_tab.get() == MobileTab::Projects,
@@ -2331,7 +2326,11 @@ mod tests {
         app.press("id:mobile-theme-toggle")?;
         app.wait_for("label:切换夜间模式")?;
 
-        // 2. `今日` empty briefing button & project filter pills fit inside 360pt viewport.
+        // 2. The chat briefing and Today filters fit inside 360pt.
+        assert!(!app.screen().matches("id:briefing-generate-btn")?);
+        app.press("id:mobile-tab-main-chat")?;
+        app.press("id:main-briefing-toggle")?;
+        app.wait_for("id:briefing-generate-btn")?;
         let gen_bounds = app
             .screen()
             .layout("id:briefing-generate-btn")?
@@ -2342,6 +2341,7 @@ mod tests {
             "briefing-generate-btn overflows 360pt viewport: {:?}",
             gen_bounds
         );
+        app.press("id:mobile-tab-today")?;
         let grouped_bounds = app
             .screen()
             .layout("id:board-tab-grouped")?
@@ -2441,7 +2441,7 @@ mod tests {
         app.wait_for("id:mobile-waiting-view")?;
 
         app.open_with_url("untread://main")?;
-        app.wait_for("与飞书私聊同步 · 跨项目对话")?;
+        app.wait_for("id:main-briefing-toggle")?;
 
         app.open_with_url("untread://seat")?;
         app.wait_for("id:mobile-connect-view")?;
@@ -2450,6 +2450,13 @@ mod tests {
         app.open_with_url("untread://project/proj-harbor-roster")?;
         app.wait_for("id:mobile-back-to-projects")?;
 
+        app.open_with_url("untread://item/approval%3Aap_ask_shift?ignored=1")?;
+        app.wait_for("id:mobile-inspector-overlay")?;
+        app.wait_for("id:appr-reply-input")?;
+        app.open_with_url("untread://item/approval:AP_ASK_SHIFT")?;
+        app.wait_for("id:toast-banner >> text:/已处理/")?;
+        assert!(!app.screen().matches("id:mobile-inspector-overlay")?);
+        app.wait_for("id:mobile-waiting-view")?;
         app.open_with_url("untread://item/personal")?;
         app.wait_for("id:today-scroll")?;
 

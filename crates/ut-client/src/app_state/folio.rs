@@ -904,11 +904,8 @@ impl DesktopAppState {
         list
     }
 
-    /// One-line board status: the project definition (`summary`), else the latest patrol verdict.
+    /// One-line board status: the latest patrol verdict, else the project's durable definition.
     pub fn project_status_line(&self, project: &ProjectView) -> String {
-        if let Some(def) = project.summary.as_deref().filter(|s| !s.trim().is_empty()) {
-            return def.to_owned();
-        }
         if let Some(sum) = project
             .patrol
             .summary
@@ -916,6 +913,9 @@ impl DesktopAppState {
             .filter(|s| !s.trim().is_empty())
         {
             return sum.to_owned();
+        }
+        if let Some(def) = project.summary.as_deref().filter(|s| !s.trim().is_empty()) {
+            return def.to_owned();
         }
         format!("巡检{}", format_patrol_status(project.patrol.status))
     }

@@ -44,6 +44,9 @@ pub struct QueuedWrite {
     pub op_id: ClientOpId,
     pub command: Command,
     pub queued_at: TsMs,
+    // Only a send initiated on a card owns its dry run. A standalone check never does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preflight_for: Option<ApprovalId>,
     /// Optional deadline (ms since epoch) after which an unsent write expires instead of replaying.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<TsMs>,
@@ -51,6 +54,17 @@ pub struct QueuedWrite {
     #[serde(default)]
     pub sent_once: bool,
     pub status: QueuedWriteStatus,
+}
+
+impl QueuedWrite {
+    pub(crate) fn approval_id(&self) -> Option<&ApprovalId> {
+        match &self.command {
+            Command::ApprovalDecide { approval, .. } => Some(approval),
+            // Once the dry run replies, the decision owns the remaining busy interval.
+            Command::OutboxPreflight { .. } if !matches!(self.status, QueuedWriteStatus::AckedWaitingStream { .. }) => self.preflight_for.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 /// Outcome returned when a `HubFrame::Reply` matches a queued write or a deadline expires.
@@ -109,6 +123,14 @@ impl WriteQueue {
 
     pub fn hub_id(&self) -> &HubId {
         &self.hub_id
+    }
+
+    pub(crate) fn bind_preflight(&mut self, op: &ClientOpId, approval: &ApprovalId) {
+        if let Some(entry) = self.entries.iter_mut().find(|w| &w.op_id == op)
+            && matches!(entry.command, Command::OutboxPreflight { .. })
+        {
+            entry.preflight_for = Some(approval.clone());
+        }
     }
 
     pub fn entries(&self) -> &[QueuedWrite] {
@@ -296,6 +318,7 @@ impl WriteQueue {
             op_id: op_id.clone(),
             command,
             queued_at: now,
+            preflight_for: None,
             expires_at,
             sent_once: false,
             status: QueuedWriteStatus::Pending,
@@ -324,9 +347,11 @@ impl WriteQueue {
                         }
                         _ => (None, None),
                     };
-                    let message =
+                    let message = if matches!(entry.command, Command::OutboxPreflight { .. }) {
+                        "预检结果不明，未继续发送。请重新核对。"
+                    } else {
                         "操作已发出但回执丢失且已超过时效，结果不明，请先核实状态（未自动重发）"
-                            .to_owned();
+                    }.to_owned();
                     entry.status = QueuedWriteStatus::OutcomeUnknown {
                         message: message.clone(),
                         req_id,
@@ -548,36 +573,36 @@ impl WriteQueue {
             .collect()
     }
 
-    /// Returns `true` if there is an unsent/pending `ApprovalDecide` for `approval_id` queued offline.
+    /// Returns `true` if there is an unsent/pending approval action for `approval_id` queued offline.
     pub fn has_pending_approval(&self, approval_id: &ApprovalId) -> bool {
         self.entries.iter().any(|e| {
             matches!(e.status, QueuedWriteStatus::Pending)
-                && matches!(&e.command, Command::ApprovalDecide { approval, .. } if approval == approval_id)
+                && e.approval_id() == Some(approval_id)
         })
     }
 
-    /// Returns `true` if there is an in-flight or stream-awaiting `ApprovalDecide` for `approval_id`.
+    /// Returns `true` if there is an in-flight or stream-awaiting approval action for `approval_id`.
     pub fn has_in_flight_approval(&self, approval_id: &ApprovalId) -> bool {
         self.entries.iter().any(|e| {
             matches!(
                 e.status,
                 QueuedWriteStatus::InFlight { .. } | QueuedWriteStatus::AckedWaitingStream { .. }
-            ) && matches!(&e.command, Command::ApprovalDecide { approval, .. } if approval == approval_id)
+            ) && e.approval_id() == Some(approval_id)
         })
     }
 
-    /// Returns `true` if any `ApprovalDecide` for `approval_id` is currently active
+    /// Returns `true` if any approval action for `approval_id` is currently active
     /// (`Pending`, `InFlight`, or `AckedWaitingStream`) so duplicate clicks are disabled.
     pub fn has_active_approval(&self, approval_id: &ApprovalId) -> bool {
         self.has_pending_approval(approval_id) || self.has_in_flight_approval(approval_id)
     }
 
-    /// Returns `true` if an `ApprovalDecide` for `approval_id` was sent once, lost its reply,
+    /// Returns `true` if an approval action for `approval_id` was sent once, lost its reply,
     /// and expired with unknown outcome.
     pub fn has_unknown_approval(&self, approval_id: &ApprovalId) -> bool {
         self.entries.iter().any(|e| {
             matches!(e.status, QueuedWriteStatus::OutcomeUnknown { .. })
-                && matches!(&e.command, Command::ApprovalDecide { approval, .. } if approval == approval_id)
+                && e.approval_id() == Some(approval_id)
         })
     }
 
@@ -636,7 +661,7 @@ impl WriteQueue {
             matches!(
                 e.status,
                 QueuedWriteStatus::Failed { .. } | QueuedWriteStatus::OutcomeUnknown { .. }
-            ) && matches!(&e.command, Command::ApprovalDecide { approval, .. } if approval == approval_id)
+            ) && e.approval_id() == Some(approval_id)
         })
     }
 
@@ -670,7 +695,7 @@ impl WriteQueue {
             !(matches!(
                 e.status,
                 QueuedWriteStatus::Failed { .. } | QueuedWriteStatus::OutcomeUnknown { .. }
-            ) && matches!(&e.command, Command::ApprovalDecide { approval, .. } if approval == approval_id))
+            ) && e.approval_id() == Some(approval_id))
         });
         before - self.entries.len()
     }

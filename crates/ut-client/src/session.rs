@@ -1145,18 +1145,9 @@ impl<T: HubTransport> ClientSession<T> {
             .write_queue
             .entries()
             .iter()
-            .filter_map(|e| match &e.command {
-                Command::ApprovalDecide { approval, .. }
-                    if self
-                        .store
-                        .approvals
-                        .get(approval)
-                        .is_none_or(|a| a.status != ApprovalStatus::Pending) =>
-                {
-                    Some(approval.clone())
-                }
-                _ => None,
-            })
+            .filter_map(|entry| entry.approval_id())
+            .filter(|id| self.store.approvals.get(*id).is_none_or(|a| a.status != ApprovalStatus::Pending))
+            .cloned()
             .collect();
         for aid in terminal_approvals {
             self.write_queue.clear_failed_or_unknown_for_approval(&aid);
