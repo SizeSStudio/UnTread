@@ -483,6 +483,10 @@ impl LocalUpdaterClient {
             cmd.arg("--repo").arg(repo);
         }
         cmd.env("UT_LOCAL_UPDATE_STATE", &self.state_path);
+        // Never pass inherited detach sentinels to the updater script; otherwise `--detached`
+        // skips `nohup` reparenting and macOS `pkill` refuses to kill its own ancestor `UnTread`.
+        cmd.env_remove("UT_LOCAL_UPDATER_DETACHED");
+        cmd.env_remove("UT_LOCAL_DEPLOY_DETACHED");
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -586,5 +590,42 @@ mod tests {
     #[test]
     fn default_live_is_blocked_in_test_builds() {
         assert!(LocalUpdaterClient::default_live().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trigger_invokes_script_without_leaking_detach_sentinel() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let state = dir.path().join("local-update.json");
+        let out = dir.path().join("captured.txt");
+        let script = dir.path().join("fake-updater.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/usr/bin/env bash\nprintf 'ARGS=%s\\nDETACHED=%s\\nDEPLOY=%s\\n' \"$*\" \"${{UT_LOCAL_UPDATER_DETACHED:-unset}}\" \"${{UT_LOCAL_DEPLOY_DETACHED:-unset}}\" > '{}'\n",
+                out.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let mut client = LocalUpdaterClient::new_for_paths(state, Some(script), "1111aaaa");
+        client
+            .trigger(LocalUpdateAction::ApplyAppOnly, None)
+            .expect("trigger succeeds");
+        for _ in 0..50 {
+            if out.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let body = std::fs::read_to_string(&out).expect("script output written");
+        assert!(body.contains("ARGS=--apply --app-only --detached"), "{body}");
+        assert!(body.contains("DETACHED=unset"), "{body}");
+        assert!(body.contains("DEPLOY=unset"), "{body}");
     }
 }

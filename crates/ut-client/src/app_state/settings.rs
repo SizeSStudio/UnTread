@@ -603,11 +603,9 @@ impl DesktopAppState {
     pub fn apply_local_update(&mut self, force: bool, app_only: bool) -> bool {
         self.dismissed_update_sha = None;
         let running = self.running_desktop_commit().to_owned();
-        let disk_only_restart = self
-            .local_update
-            .as_ref()
-            .is_some_and(|s| s.phase == crate::local_updater::LocalUpdatePhase::UpToDate
-                && s.running_app_lags_installed(&running));
+        let disk_only_restart = self.local_update.as_ref().is_some_and(|s| {
+            s.pending_components.is_empty() && s.running_app_lags_installed(&running)
+        });
         let action = if app_only || disk_only_restart {
             crate::local_updater::LocalUpdateAction::ApplyAppOnly
         } else if force {

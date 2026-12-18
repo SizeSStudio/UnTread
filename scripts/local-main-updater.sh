@@ -134,17 +134,22 @@ PY
 }
 
 # Re-exec detached so GUI buttons return immediately and survive UnTread.app restart.
-if [ "$DETACHED" -eq 1 ] && [ "${UT_LOCAL_UPDATER_DETACHED:-}" != 1 ]; then
+# Because `args` omits `--detached`, the background child never re-enters this block — no leaked
+# sentinel env var is needed (a leaked sentinel caused relaunched `UnTread.app` to inherit it,
+# skipping detachment on the next click and hitting macOS `pkill`'s ancestor exclusion!).
+if [ "$DETACHED" -eq 1 ]; then
     mkdir -p "$(dirname "$LOG_FILE")"
     args=("$0" "--${MODE}")
     [ -n "$REPO_DIR" ] && args+=(--repo "$REPO_DIR")
     [ -n "$MODE_OVERRIDE" ] && args+=(--mode "$MODE_OVERRIDE")
     [ "$FORCE" -eq 1 ] && args+=(--force)
     [ "$APP_ONLY" -eq 1 ] && args+=(--app-only)
-    nohup env UT_LOCAL_UPDATER_DETACHED=1 /usr/bin/env bash "${args[@]}" >>"$LOG_FILE" 2>&1 </dev/null &
+    nohup env -u UT_LOCAL_UPDATER_DETACHED -u UT_LOCAL_DEPLOY_DETACHED \
+        /usr/bin/env bash "${args[@]}" >>"$LOG_FILE" 2>&1 </dev/null &
     printf 'local updater detached (%s), log: %s\n' "$MODE" "$LOG_FILE"
     exit 0
 fi
+unset UT_LOCAL_UPDATER_DETACHED UT_LOCAL_DEPLOY_DETACHED
 
 # Atomic mkdir lock with stale-PID recovery.
 LOCK_ACQUIRED=0
@@ -168,6 +173,42 @@ acquire_lock() {
         return 0
     fi
     return 1
+}
+
+# Wait briefly for a concurrent background `--tick` (e.g. a 2-3s `git fetch`) so an explicit user
+# click on `--apply` / `--sync` / `--check` is not silently dropped.
+acquire_lock_wait() {
+    local max_secs=${1:-15}
+    local waited=0
+    while ! acquire_lock; do
+        if [ "$waited" -ge "$max_secs" ]; then
+            return 1
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    return 0
+}
+
+restart_app_bundle() {
+    pkill -x UnTread 2>/dev/null || true
+    # Wait for the previous GUI process to exit before `open -a`, otherwise LaunchServices
+    # simply activates the dying/existing instance instead of launching the new binary.
+    if command -v pgrep >/dev/null 2>&1; then
+        local _wait=0
+        while [ "$_wait" -lt 25 ] && pgrep -x UnTread >/dev/null 2>&1; do
+            sleep 0.2
+            _wait=$((_wait + 1))
+        done
+        if pgrep -x UnTread >/dev/null 2>&1; then
+            pkill -9 -x UnTread 2>/dev/null || true
+            sleep 0.3
+        fi
+    else
+        sleep 1
+    fi
+    env -u UT_LOCAL_UPDATER_DETACHED -u UT_LOCAL_DEPLOY_DETACHED -u UT_LOCAL_UPDATE_STATE \
+        open -a "$APP_BUNDLE" >/dev/null 2>&1 || true
 }
 
 release_lock() {
@@ -857,13 +898,12 @@ run_apply() {
     affected_csv=$(json_list_to_csv "$AFFECTED_JSON")
 
     # If user explicitly clicked apply when everything is already installed on disk (e.g. running app
-    # lags on-disk UnTread.app), still allow restarting UnTread.app cleanly!
+    # lags on-disk UnTread.app), still restart UnTread.app cleanly!
     if [ -z "$affected_csv" ] && [ "$BEHIND_COUNT" = "0" ] && [ "$FORCE" -eq 0 ]; then
-        if [ "$APP_ONLY" -eq 1 ] && [ -d "$APP_BUNDLE" ]; then
+        if [ -d "$APP_BUNDLE" ]; then
             write_state "phase=applying" "message=正在重启 UnTread…" "error=__NULL__"
-            pkill -x UnTread 2>/dev/null || true
-            sleep 1
-            open -a "$APP_BUNDLE" >/dev/null 2>&1 || true
+            printf '[%s] [UPDATER] restarting UnTread.app (already installed at %s)\n' "$(ts)" "${REMOTE_SHA:0:8}"
+            restart_app_bundle
         fi
         write_state \
             "phase=up_to_date" \
@@ -1131,17 +1171,17 @@ case "$MODE" in
         ;;
     check)
         REPO=$(resolve_repo_dir) || { printf 'error: cannot resolve git repo dir\n' >&2; exit 2; }
-        acquire_lock || exit 0
+        acquire_lock_wait 15 || exit 0
         run_check_only "$REPO"
         ;;
     sync)
         REPO=$(resolve_repo_dir) || { printf 'error: cannot resolve git repo dir\n' >&2; exit 2; }
-        acquire_lock || exit 0
+        acquire_lock_wait 15 || exit 0
         run_sync "$REPO"
         ;;
     apply)
         REPO=$(resolve_repo_dir) || { printf 'error: cannot resolve git repo dir\n' >&2; exit 2; }
-        acquire_lock || exit 0
+        acquire_lock_wait 15 || exit 0
         run_apply "$REPO"
         ;;
     tick)

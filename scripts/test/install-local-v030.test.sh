@@ -54,9 +54,15 @@ echo "pkill $*" >> "$TEST_LOG_DIR/app.log"
 EOF
 chmod +x "$STUB_BIN/pkill"
 
+cat > "$STUB_BIN/pgrep" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+chmod +x "$STUB_BIN/pgrep"
+
 cat > "$STUB_BIN/open" <<'EOF'
 #!/usr/bin/env bash
-echo "open $*" >> "$TEST_LOG_DIR/app.log"
+echo "open $* detached=${UT_LOCAL_UPDATER_DETACHED:-unset} deploy=${UT_LOCAL_DEPLOY_DETACHED:-unset} state=${UT_LOCAL_UPDATE_STATE:-unset}" >> "$TEST_LOG_DIR/app.log"
 EOF
 chmod +x "$STUB_BIN/open"
 
@@ -212,5 +218,14 @@ assert_contains "$(cat "$BIN_DIR/.hashes/ut-app.commit")" "66666666" "per-compon
 assert_contains "$(cat "$BIN_DIR/COMMIT")" "44444444" "--no-commit-bump preserves overall COMMIT"
 lctl=$(cat "$LOG_DIR/launchctl.log")
 assert_not_contains "$lctl" "kickstart" "selective --only ut-app never touches launchctl"
+
+# 9. Regression: relaunching UnTread.app strips updater/deploy detach env vars so the new GUI process
+#    never inherits UT_LOCAL_UPDATER_DETACHED=1.
+make_bin ut-app "app-v4-clean-env"
+reset_logs
+UT_LOCAL_UPDATER_DETACHED=1 UT_LOCAL_DEPLOY_DETACHED=1 UT_LOCAL_UPDATE_STATE="/tmp/fake.json" \
+    run_install --sha 77777777 --only ut-app --no-commit-bump --restart-app >/dev/null
+assert_contains "$(cat "$LOG_DIR/app.log")" "open -a $APP_BUNDLE detached=unset deploy=unset state=unset" \
+    "relaunch strips updater/deploy env vars"
 
 echo "install-local-v030 tests: all passed"
