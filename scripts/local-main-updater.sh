@@ -252,7 +252,7 @@ PY
 inspect_updates() {
     local repo=$1
     python3 - "$repo" "$BASE_BRANCH" "$BIN_DIR" "$APP_BUNDLE" <<'PY'
-import json, os, shlex, subprocess, sys
+import json, os, plistlib, shlex, subprocess, sys
 
 repo, branch, bin_dir, app_bundle = sys.argv[1:5]
 COMPONENTS = ("ut-hub", "ut-node", "ut", "ut-app")
@@ -278,13 +278,14 @@ hash_dir = os.path.join(bin_dir, ".hashes")
 app_plist_sha = ""
 plist = os.path.join(app_bundle, "Contents", "Info.plist")
 if os.path.isfile(plist):
-    p = subprocess.run(
-        ["/usr/libexec/PlistBuddy", "-c", "Print :CFBundleVersion", plist],
-        capture_output=True, text=True
-    )
-    cand = p.stdout.strip()
-    if p.returncode == 0 and len(cand) >= 7 and all(c in "0123456789abcdefABCDEF" for c in cand):
-        app_plist_sha = cand
+    try:
+        with open(plist, "rb") as pf:
+            pl = plistlib.load(pf)
+        cand = str(pl.get("CFBundleVersion") or "").strip()
+        if len(cand) >= 7 and all(c in "0123456789abcdefABCDEF" for c in cand):
+            app_plist_sha = cand
+    except Exception:
+        pass
 
 installed_map = {}
 for comp in COMPONENTS:
