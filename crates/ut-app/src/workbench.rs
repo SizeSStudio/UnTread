@@ -1330,8 +1330,8 @@ fn toast_overlay(store: AppStore) -> impl IntoElement {
 /// Toast offset from the window top: just below the 48 pt top bar.
 pub(crate) const TOAST_TOP: f32 = 56.0;
 
-/// How often the UI drains the hub link.
-const EVENT_PUMP_PERIOD: std::time::Duration = std::time::Duration::from_millis(50);
+/// How often the UI drains the hub link (60 Hz frame cadence; idle polls do no disk I/O or redraw).
+const EVENT_PUMP_PERIOD: std::time::Duration = std::time::Duration::from_millis(16);
 
 /// How often the workbench checks whether a presence heartbeat is due.
 const PRESENCE_CHECK_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
@@ -1547,10 +1547,18 @@ fn shortcuts_sheet_overlay(store: AppStore) -> impl IntoElement {
 pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
     let store = AppStore::startup(show_demo_controls);
     provide_context(store);
+    let ctl = stored(crate::ui::ctl::CtlServer::start_if_configured());
     // The event pump (#356): inbound frames and write receipts, plus drops and redials on a live link.
     // Each run only drains channels, so it never blocks the UI thread. nsh tasks are detached: this
     // runs until the workbench (its owner) goes away.
-    set_interval(EVENT_PUMP_PERIOD, move || store.poll_events());
+    set_interval(EVENT_PUMP_PERIOD, move || {
+        store.poll_events();
+        ctl.with(|srv| {
+            if let Some(s) = srv {
+                s.poll(store);
+            }
+        });
+    });
     install_presence_heartbeat(store);
 
     // Global workbench keyboard shortcuts (`⌘K` / `Ctrl+K` command palette, `Esc` dismiss).

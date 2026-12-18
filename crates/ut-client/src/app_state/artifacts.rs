@@ -564,27 +564,97 @@ pub fn extract_path_mentions(text: &str) -> Vec<String> {
     out
 }
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy)]
+enum CachedEntryKind {
+    Missing,
+    File,
+    Dir,
+}
+
+const STAT_CACHE_TTL: Duration = Duration::from_secs(2);
+const STAT_CACHE_MAX_ENTRIES: usize = 2_048;
+
+fn stat_cache() -> &'static Mutex<HashMap<PathBuf, (Instant, CachedEntryKind)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, CachedEntryKind)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Clears the bounded local-path stat cache (called after tool completions, lane switches, or
+/// manual workspace refreshes so newly created files resolve immediately).
+pub(super) fn invalidate_artifact_stat_cache() {
+    if let Ok(mut map) = stat_cache().lock() {
+        map.clear();
+    }
+}
+
+fn cached_entry_kind(path: &Path) -> CachedEntryKind {
+    // Keep unit tests deterministic when creating/removing temp paths under the same name.
+    if cfg!(test) {
+        return if path.is_dir() {
+            CachedEntryKind::Dir
+        } else if path.is_file() {
+            CachedEntryKind::File
+        } else {
+            CachedEntryKind::Missing
+        };
+    }
+    let now = Instant::now();
+    if let Ok(map) = stat_cache().lock()
+        && let Some((ts, kind)) = map.get(path)
+        && now.saturating_duration_since(*ts) <= STAT_CACHE_TTL
+    {
+        return *kind;
+    }
+    let kind = match std::fs::metadata(path) {
+        Ok(m) if m.is_dir() => CachedEntryKind::Dir,
+        Ok(m) if m.is_file() => CachedEntryKind::File,
+        _ => CachedEntryKind::Missing,
+    };
+    if let Ok(mut map) = stat_cache().lock() {
+        if map.len() >= STAT_CACHE_MAX_ENTRIES {
+            map.clear();
+        }
+        map.insert(path.to_path_buf(), (now, kind));
+    }
+    kind
+}
+
 /// Resolves `raw` against `bases` to an existing local filesystem entry (file or directory).
 /// Handles `file://` URLs, `#L10-L20` fragments, `%XX` escapes, `~/…`, and relative paths.
 /// `..` is never followed.
-fn resolve_local_entry(raw: &str, bases: &[PathBuf]) -> Option<PathBuf> {
+fn resolve_local_entry(raw: &str, bases: &[PathBuf]) -> Option<(PathBuf, CachedEntryKind)> {
     let norm = normalize_file_target(raw)?;
     let p = Path::new(&norm);
     if p.is_absolute() {
-        return p.exists().then(|| p.to_path_buf());
+        let kind = cached_entry_kind(p);
+        return (!matches!(kind, CachedEntryKind::Missing)).then(|| (p.to_path_buf(), kind));
     }
     if let Some(rest) = norm.strip_prefix("~/") {
         let home = std::env::var_os("HOME").map(PathBuf::from)?;
         let full = home.join(rest);
-        return full.exists().then_some(full);
+        let kind = cached_entry_kind(&full);
+        return (!matches!(kind, CachedEntryKind::Missing)).then_some((full, kind));
     }
-    bases.iter().map(|b| b.join(p)).find(|f| f.exists())
+    for b in bases {
+        let f = b.join(p);
+        let kind = cached_entry_kind(&f);
+        if !matches!(kind, CachedEntryKind::Missing) {
+            return Some((f, kind));
+        }
+    }
+    None
 }
 
 /// `raw` as an existing local file: absolute as is, `~/…` under home, else under the first `bases`
 /// entry that has it. `..` is never followed.
 pub fn resolve_mention(raw: &str, bases: &[PathBuf]) -> Option<PathBuf> {
-    resolve_local_entry(raw, bases).filter(|p| p.is_file())
+    resolve_local_entry(raw, bases)
+        .filter(|(_, kind)| matches!(kind, CachedEntryKind::File))
+        .map(|(p, _)| p)
 }
 
 impl DesktopAppState {
@@ -599,7 +669,7 @@ impl DesktopAppState {
         });
         let mut push = |raw: &str| {
             if let Ok(p) = safe_path(raw)
-                && p.is_dir()
+                && matches!(cached_entry_kind(&p), CachedEntryKind::Dir)
                 && !out.contains(&p)
             {
                 out.push(p);
@@ -945,9 +1015,9 @@ impl DesktopAppState {
             }
         }
 
-        if let Some(resolved) = resolve_local_entry(trimmed, &bases) {
+        if let Some((resolved, kind)) = resolve_local_entry(trimmed, &bases) {
             let abs = resolved.to_string_lossy().into_owned();
-            if resolved.is_dir() {
+            if matches!(kind, CachedEntryKind::Dir) {
                 self.open_files_inspector();
                 self.browse_root(abs);
             } else {

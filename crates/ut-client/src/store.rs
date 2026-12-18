@@ -231,6 +231,160 @@ impl HubCacheStore {
     }
 }
 
+/// Latest-wins background writer for [`HubCacheStore`] that coalesces bursts off the UI thread
+/// so `sync_all()` (`fsync`) never stalls frame rendering, while supporting immediate synchronous
+/// flush (`flush_now`) and cancellation (`cancel_and_stop`) on unpair/shutdown.
+pub struct AsyncCacheWriter {
+    shared: std::sync::Arc<(std::sync::Mutex<CacheWriterState>, std::sync::Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+struct CacheWriterState {
+    pending: Option<HubCacheSnapshot>,
+    pending_version: u64,
+    flushed_version: u64,
+    immediate: bool,
+    stopped: bool,
+    last_error: Option<String>,
+}
+
+const CACHE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+impl AsyncCacheWriter {
+    /// Spawns a single background persistence thread bound to `store`.
+    pub fn new(store: HubCacheStore) -> Self {
+        let shared = std::sync::Arc::new((
+            std::sync::Mutex::new(CacheWriterState {
+                pending: None,
+                pending_version: 0,
+                flushed_version: 0,
+                immediate: false,
+                stopped: false,
+                last_error: None,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let worker_shared = std::sync::Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name("ut-cache-writer".to_owned())
+            .spawn(move || {
+                let (lock, cv) = &*worker_shared;
+                loop {
+                    let (snap, target_ver) = {
+                        let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        while st.pending.is_none() && !st.stopped {
+                            st = cv.wait(st).unwrap_or_else(|p| p.into_inner());
+                        }
+                        if st.pending.is_none() && st.stopped {
+                            break;
+                        }
+                        // Coalesce bursty incoming frames unless an immediate flush or shutdown was requested.
+                        if !st.immediate && !st.stopped {
+                            let deadline = std::time::Instant::now() + CACHE_DEBOUNCE;
+                            while !st.immediate && !st.stopped {
+                                let now = std::time::Instant::now();
+                                if now >= deadline {
+                                    break;
+                                }
+                                let (guard, _) = cv
+                                    .wait_timeout(st, deadline.saturating_duration_since(now))
+                                    .unwrap_or_else(|p| p.into_inner());
+                                st = guard;
+                            }
+                        }
+                        let Some(snap) = st.pending.take() else {
+                            if st.stopped {
+                                break;
+                            }
+                            continue;
+                        };
+                        st.immediate = false;
+                        (snap, st.pending_version)
+                    };
+                    let err = store.save(&snap).err().map(|e| e.to_string());
+                    let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+                    st.flushed_version = st.flushed_version.max(target_ver);
+                    st.last_error = err;
+                    cv.notify_all();
+                    if st.stopped && st.pending.is_none() {
+                        break;
+                    }
+                }
+            })
+            .ok();
+        Self { shared, handle }
+    }
+
+    /// Enqueues `snapshot` for debounced background persistence without blocking the caller.
+    pub fn schedule(&self, snapshot: HubCacheSnapshot) {
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if st.stopped {
+            return;
+        }
+        st.pending_version = st.pending_version.wrapping_add(1);
+        st.pending = Some(snapshot);
+        cv.notify_all();
+    }
+
+    /// Persists `snapshot` immediately on the background thread and waits for completion.
+    pub fn flush_now(&self, snapshot: HubCacheSnapshot) -> Option<String> {
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if st.stopped {
+            return st.last_error.clone();
+        }
+        st.pending_version = st.pending_version.wrapping_add(1);
+        let target = st.pending_version;
+        st.pending = Some(snapshot);
+        st.immediate = true;
+        cv.notify_all();
+        while st.flushed_version < target && !st.stopped {
+            st = cv.wait(st).unwrap_or_else(|p| p.into_inner());
+        }
+        st.last_error.clone()
+    }
+
+    /// Drops any unsaved snapshot and stops the writer thread so a directory wipe cannot race it.
+    pub fn cancel_and_stop(&mut self) {
+        {
+            let (lock, cv) = &*self.shared;
+            let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+            st.pending = None;
+            st.stopped = true;
+            st.immediate = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+
+    /// Returns the most recent background persistence error, if any.
+    pub fn last_error(&self) -> Option<String> {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last_error
+            .clone()
+    }
+}
+
+impl Drop for AsyncCacheWriter {
+    fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.shared;
+            let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+            st.stopped = true;
+            st.immediate = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Complete UI-independent `/api/v1` client state synchronized with one `hub_id`.
 #[derive(Debug, Clone)]
 pub struct ClientStore {
@@ -915,18 +1069,31 @@ impl ClientStore {
         let lane = item.lane.clone();
         let list = self.items_by_lane.entry(lane).or_default();
         if let Some(existing) = list.iter_mut().find(|x| x.id == item.id) {
-            // Preserve locally accumulated streaming text if a status-only update arrives empty.
-            if item.text.is_none()
-                && existing.text.is_some()
-                && item.status == ItemStatus::Streaming
-            {
-                let prev_text = existing.text.clone();
-                *existing = item;
-                existing.text = prev_text;
+            // Preserve locally accumulated streaming text if a status-only update arrives empty,
+            // or if a periodic SQLite flush `Durable` trails ahead-of-flush live `Delta` chunks.
+            if item.status == ItemStatus::Streaming && existing.status == ItemStatus::Streaming {
+                let keep_existing = match (existing.text.as_deref(), item.text.as_deref()) {
+                    (Some(_), None) => true,
+                    (Some(cur), Some(inc)) => cur.len() > inc.len() && cur.starts_with(inc),
+                    _ => false,
+                };
+                if keep_existing {
+                    let prev_text = existing.text.clone();
+                    *existing = item;
+                    existing.text = prev_text;
+                } else {
+                    *existing = item;
+                }
             } else {
+                if item.status != ItemStatus::Streaming {
+                    self.stream_chunk_seq.remove(&item.id);
+                }
                 *existing = item;
             }
         } else {
+            if item.status != ItemStatus::Streaming {
+                self.stream_chunk_seq.remove(&item.id);
+            }
             list.push(item);
             list.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
         }
@@ -1756,5 +1923,137 @@ mod tests {
         let archived = store.archived_threads_for_project(&pid);
         assert_eq!(archived.len(), 1);
         assert_eq!(archived[0].id.0, "th_archived");
+    }
+
+    #[test]
+    fn streaming_durable_flush_never_rewinds_ahead_of_flush_deltas() {
+        let mut store = ClientStore::new(HubId::from("hub-stream"));
+        let lane = LaneId::from("console:main");
+        let run = RunId::from("r_1");
+        let item_id = ItemId::from("99");
+
+        // Chunk 1 arrives via Durable(Item) with Streaming status.
+        store.apply_durable(Durable {
+            seq: 1,
+            ts: 100,
+            change: Change::Upsert {
+                data: Box::new(EntityView::Item(TimelineItem {
+                    id: item_id.clone(),
+                    lane: lane.clone(),
+                    run_id: Some(run.clone()),
+                    kind: ItemKind::Assistant,
+                    status: ItemStatus::Streaming,
+                    ts: 100,
+                    ended_at: None,
+                    author: None,
+                    text: Some("hello ".into()),
+                    truncated: false,
+                    tool: None,
+                    origin: None,
+                    input: None,
+                    attachments: Vec::new(),
+                })),
+            },
+        });
+
+        // Chunks 2 and 3 arrive live via Delta before the 1.5s SQLite flush.
+        assert_eq!(
+            store.apply_delta(Delta {
+                run: run.clone(),
+                item: item_id.clone(),
+                chunk_seq: 1,
+                text: "world".into(),
+            }),
+            DeltaApplyOutcome::Applied
+        );
+        assert_eq!(
+            store.apply_delta(Delta {
+                run: run.clone(),
+                item: item_id.clone(),
+                chunk_seq: 2,
+                text: "!".into(),
+            }),
+            DeltaApplyOutcome::Applied
+        );
+
+        // Now an older SQLite flush Durable arrives carrying only "hello world" (trailing chunk 3).
+        store.apply_durable(Durable {
+            seq: 2,
+            ts: 200,
+            change: Change::Upsert {
+                data: Box::new(EntityView::Item(TimelineItem {
+                    id: item_id.clone(),
+                    lane: lane.clone(),
+                    run_id: Some(run.clone()),
+                    kind: ItemKind::Assistant,
+                    status: ItemStatus::Streaming,
+                    ts: 100,
+                    ended_at: None,
+                    author: None,
+                    text: Some("hello world".into()),
+                    truncated: false,
+                    tool: None,
+                    origin: None,
+                    input: None,
+                    attachments: Vec::new(),
+                })),
+            },
+        });
+        assert_eq!(
+            store.items_for_lane(&lane)[0].text.as_deref(),
+            Some("hello world!"),
+            "older flush Durable must not rewind ahead-of-flush live Delta text"
+        );
+
+        // Final Done Durable always wins authoritatively.
+        store.apply_durable(Durable {
+            seq: 3,
+            ts: 300,
+            change: Change::Upsert {
+                data: Box::new(EntityView::Item(TimelineItem {
+                    id: item_id.clone(),
+                    lane: lane.clone(),
+                    run_id: Some(run),
+                    kind: ItemKind::Assistant,
+                    status: ItemStatus::Done,
+                    ts: 100,
+                    ended_at: Some(300),
+                    author: None,
+                    text: Some("hello world (final)".into()),
+                    truncated: false,
+                    tool: None,
+                    origin: None,
+                    input: None,
+                    attachments: Vec::new(),
+                })),
+            },
+        });
+        assert_eq!(
+            store.items_for_lane(&lane)[0].text.as_deref(),
+            Some("hello world (final)")
+        );
+    }
+
+    #[test]
+    fn async_cache_writer_flushes_and_cancels_cleanly() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store = HubCacheStore::new(dir.path());
+        let hub_id = HubId::from("0123456789abcdef0123456789abcdef");
+        let mut writer = AsyncCacheWriter::new(store.clone());
+
+        let mut snap = ClientStore::new(hub_id.clone()).export_cache(
+            None,
+            None,
+            WriteQueue::new(hub_id.clone()),
+        );
+        snap.last_seq = 77;
+        assert_eq!(writer.flush_now(snap), None);
+
+        let loaded = store.load(&hub_id).expect("load").expect("present");
+        assert_eq!(loaded.last_seq, 77);
+
+        writer.cancel_and_stop();
+        store.remove(&hub_id).expect("remove");
+        assert!(store.load(&hub_id).expect("load after remove").is_none());
     }
 }

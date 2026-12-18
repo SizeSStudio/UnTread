@@ -423,7 +423,8 @@ async fn client(
     let mut beat = tokio::time::interval_at(Instant::now() + api.opts().beat, api.opts().beat);
     // Cursor: newest seq this connection has been sent (None until it subscribes).
     let mut cursor: Option<Seq> = None;
-    let mut expanded: HashSet<String> = HashSet::new();
+    // Subscribed clients receive live `Delta`s by default unless they explicitly collapse an item.
+    let mut collapsed: HashSet<String> = HashSet::new();
 
     loop {
         tokio::select! {
@@ -475,7 +476,7 @@ async fn client(
                         }
                     }
                     ClientFrame::Expand { item, expanded: on } => {
-                        if on { expanded.insert(item.0); } else { expanded.remove(&item.0); }
+                        if on { collapsed.remove(&item.0); } else { collapsed.insert(item.0); }
                         true
                     }
                     ClientFrame::Hello(_) | ClientFrame::Auth(_) | ClientFrame::Pair(_) => true,
@@ -493,7 +494,14 @@ async fn client(
             }
             d = deltas.recv() => {
                 match d {
-                    Ok(d) if expanded.contains(&d.item.0) => {
+                    Ok(d) if cursor.is_some() && !collapsed.contains(&d.item.0) => {
+                        // Ensure the initial durable `Item` upsert hits the wire before chunk 1's Delta.
+                        if let Some(c) = cursor {
+                            match pump(&api, &mut conn, c).await {
+                                Some(next) => cursor = Some(next),
+                                None => return,
+                            }
+                        }
                         if !conn.send(&HubFrame::Delta(d)).await { return; }
                     }
                     // A lagging receiver loses increments; the client heals from the next snapshot.
@@ -565,12 +573,20 @@ async fn subscribe(api: &Api, conn: &mut Conn, after: Option<Seq>) -> Result<Opt
         let Some(run) = it.run_id.clone() else {
             continue;
         };
+        let mut text = it.text.clone().unwrap_or_default();
+        let mut chunk_seq = 0;
+        if let Some((live_seq, pending)) = api.nodes().stream_snapshot_state(&run, &it.id.0) {
+            chunk_seq = live_seq;
+            if !pending.is_empty() {
+                text.push_str(&pending);
+            }
+        }
         let snap = Snapshot {
             run,
             item: it.id.clone(),
-            text: it.text.clone().unwrap_or_default(),
+            text,
             tool: it.tool.as_ref().map(|t| t.title.clone()),
-            chunk_seq: 0,
+            chunk_seq,
         };
         if !conn.send(&HubFrame::Snapshot(snap)).await {
             return Err(());

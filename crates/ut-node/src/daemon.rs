@@ -188,7 +188,7 @@ struct ManagedLane {
     child_pid: Arc<AtomicU32>,
     fence: Arc<StdMutex<Fence>>,
     mode: SessionMode,
-    model: Option<String>,
+    agent_spec: Arc<StdMutex<ut_protocol::api::types::AgentSpec>>,
     agent_id: AgentId,
     base_injection: ut_protocol::node::Injection,
     spec: SessionSpec,
@@ -249,6 +249,13 @@ impl ManagedLane {
 
     fn current_fence(&self) -> Fence {
         self.fence.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn current_agent(&self) -> ut_protocol::api::types::AgentSpec {
+        self.agent_spec
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     fn stop_bridge(&self) {
@@ -797,14 +804,17 @@ impl RuntimeInner {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .live_sessions();
-        let lanes: Vec<Arc<ManagedLane>> = self
+        let lanes: HashMap<LaneId, Arc<ManagedLane>> = self
             .lanes
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .values()
-            .cloned()
-            .collect();
-        for ml in lanes {
+            .clone();
+        for s in &mut sessions {
+            if let Some(ml) = lanes.get(&s.fence.lane) {
+                s.agent = Some(ml.current_agent());
+            }
+        }
+        for ml in lanes.into_values() {
             let fence = ml.current_fence();
             if fence.epoch.is_some() || sessions.iter().any(|s| s.fence.lane == fence.lane) {
                 continue;
@@ -814,6 +824,7 @@ impl RuntimeInner {
                 busy: ml.turn_running.load(Ordering::SeqCst),
                 waiting: false,
                 warm: ml.warm.load(Ordering::SeqCst),
+                agent: Some(ml.current_agent()),
                 fence,
             });
         }
@@ -1247,7 +1258,11 @@ impl RuntimeInner {
                     input,
                     interject,
                     bridge,
-                } => self.cmd_prompt(fence, input, interject, bridge).await,
+                    agent,
+                } => {
+                    self.cmd_prompt(fence, input, interject, bridge, agent.map(|b| *b))
+                        .await
+                }
                 NodeCmd::Compact {
                     fence,
                     instructions,
@@ -1842,7 +1857,7 @@ impl RuntimeInner {
             child_pid: Arc::new(AtomicU32::new(child_pid)),
             fence: Arc::new(StdMutex::new(start.fence.clone())),
             mode: start.mode,
-            model: start.agent.model.clone(),
+            agent_spec: Arc::new(StdMutex::new(start.agent.clone())),
             agent_id: start.agent.agent.clone(),
             base_injection: start.injection,
             spec,
@@ -1969,6 +1984,7 @@ impl RuntimeInner {
             prompt_text,
             blocks,
             None,
+            None,
             redactor,
             received,
         );
@@ -1984,6 +2000,7 @@ impl RuntimeInner {
         input: ut_protocol::node::TurnInput,
         interject: bool,
         bridge: Option<ut_protocol::node::BridgeGrant>,
+        agent: Option<ut_protocol::api::types::AgentSpec>,
     ) -> CommandOutcome {
         let received = Instant::now();
         // Taken first, so every refusal below also drops this turn's streamed blobs.
@@ -2050,6 +2067,17 @@ impl RuntimeInner {
             };
         }
 
+        if let Some(ref spec) = agent
+            && spec.agent != ml.agent_id
+        {
+            return CommandOutcome::Rejected {
+                reason: format!(
+                    "agent mismatch on live session: live={}, requested={}",
+                    ml.agent_id.0, spec.agent.0
+                ),
+            };
+        }
+
         // S: Strict run boundary — refuse a non-interject Prompt while another run is active!
         if ml.turn_running.swap(true, Ordering::SeqCst) {
             return CommandOutcome::Rejected {
@@ -2113,6 +2141,7 @@ impl RuntimeInner {
             prompt_text,
             blocks,
             pending_token,
+            agent,
             redactor,
             received,
         );
@@ -2182,12 +2211,13 @@ impl RuntimeInner {
         let ml_hook = ml.clone();
         let lane_id = fence.lane.clone();
         let fence_hook = fence.clone();
+        let active_model = ml.current_agent().model;
         let res = rollover_or_compact_with_hook(
             lane,
             &ml.base_injection,
             &ml.spec,
             ml.mode,
-            ml.model.as_deref(),
+            active_model.as_deref(),
             rules_text.as_deref(),
             prog.as_ref(),
             self.config.rollover,
@@ -2476,6 +2506,7 @@ impl RuntimeInner {
         prompt_text: String,
         prompt_blocks: Vec<ContentBlock>,
         pending_bridge_token: Option<SecretToken>,
+        pending_agent: Option<ut_protocol::api::types::AgentSpec>,
         redactor: Redactor,
         received: Instant,
     ) {
@@ -2557,6 +2588,18 @@ impl RuntimeInner {
             }
 
             let outcome = if let Some(lane) = lane_guard.as_mut() {
+                // Apply model / thinking updates requested on a reused warm session before prompting.
+                if let Some(spec) = pending_agent {
+                    let prev = ml.current_agent();
+                    if prev.model != spec.model {
+                        let _ = lane.apply_model(spec.model.as_deref()).await;
+                    }
+                    if prev.thinking != spec.thinking {
+                        let _ = lane.apply_thinking(spec.thinking.as_deref()).await;
+                    }
+                    *ml.agent_spec.lock().unwrap_or_else(|p| p.into_inner()) = spec;
+                }
+                let active_model = ml.current_agent().model;
                 // What the session already knows (from `session/new` or a compaction between turns)
                 // goes up first; changes during the turn follow from the translator.
                 if lane.context_used.is_some() || lane.context_size.is_some() {
@@ -2599,7 +2642,7 @@ impl RuntimeInner {
                             lane,
                             &ml.spec,
                             ml.mode,
-                            ml.model.as_deref(),
+                            active_model.as_deref(),
                             &prompt_text,
                             prompt_blocks,
                             fresh_ctx.as_deref(),
@@ -2803,12 +2846,13 @@ impl RuntimeInner {
                 let ml_hook = ml.clone();
                 let lane_id_hook = lane_id.clone();
                 let fence_hook = fence.clone();
+                let active_model = ml.current_agent().model;
                 let _ = rollover_or_compact_with_hook(
                     lane,
                     &ml.base_injection,
                     &ml.spec,
                     ml.mode,
-                    ml.model.as_deref(),
+                    active_model.as_deref(),
                     rules_text.as_deref(),
                     prog.as_ref(),
                     me.config.rollover,

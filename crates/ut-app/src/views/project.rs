@@ -2039,7 +2039,7 @@ fn dossier_composer(store: AppStore) -> impl IntoElement {
             }
             .to_owned()
         },
-        move || store.read(|app| app.assist.dossier_draft.clone()),
+        move || store.read_composer(|app| app.assist.dossier_draft.clone()),
         move || store.read(|app| app.is_unpaired()),
         input_ref,
         move |v: &str| store.set_dossier_draft(v.to_owned()),
@@ -2230,7 +2230,7 @@ fn dossier_composer(store: AppStore) -> impl IntoElement {
         ButtonTone::Primary,
         || false,
         move || {
-            store.read(|app| {
+            store.read_composer(|app| {
                 app.is_unpaired()
                     || (app.assist.dossier_draft.trim().is_empty()
                         && app.assist.dossier_mentions.is_empty())

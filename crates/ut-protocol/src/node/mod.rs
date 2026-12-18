@@ -154,6 +154,9 @@ pub struct LiveSession {
     /// 预热的会话（[`NodeCmd::WarmSession`]）：开好了、还没有 run 绑上来。第一轮 `Prompt` 绑上后清掉。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub warm: bool,
+    /// 该会话当前加载的 agent/model/thinking，用于主判断是否可直接复用或需原地切换模型/思考深度。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentSpec>,
 }
 
 /// 写入防线：节点上来的每一条都带。
@@ -198,6 +201,9 @@ pub enum NodeCmd {
         interject: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bridge: Option<BridgeGrant>,
+        /// 复用活会话时下发的最新 `AgentSpec`（同 agent 换 model / thinking 时由节点原地切换）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<Box<AgentSpec>>,
     },
     Cancel {
         fence: Fence,

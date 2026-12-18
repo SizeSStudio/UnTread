@@ -112,6 +112,73 @@ pub(crate) async fn query(api: &Api, q: Query) -> Reply {
             }
         };
     }
+    if let Query::Diff { lane } = q {
+        type DiffLookup = (
+            Option<ut_protocol::api::views::WorkdirView>,
+            Option<DeviceId>,
+            ut_protocol::api::views::DiffPayload,
+        );
+        let lane_id = lane.0.clone();
+        let meta = api
+            .store()
+            .read(move |c| -> Result<Option<DiffLookup>, QErr> {
+                if views::lane_kind(c, &lane_id)?.is_none() {
+                    return Ok(None);
+                }
+                let workdir: Option<ut_protocol::api::views::WorkdirView> = c
+                    .prepare_cached("SELECT workdir_json FROM lanes WHERE id = ?1")?
+                    .query_row([&lane_id], |r| r.get::<_, Option<String>>(0))
+                    .optional()?
+                    .flatten()
+                    .and_then(|raw| serde_json::from_str(&raw).ok());
+                let last_node: Option<DeviceId> = c
+                    .prepare_cached(
+                        "SELECT node_id FROM runs WHERE lane = ?1 AND node_id IS NOT NULL
+                         ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                    )?
+                    .query_row([&lane_id], |r| r.get::<_, Option<String>>(0))
+                    .optional()?
+                    .flatten()
+                    .map(DeviceId);
+                let tool_diff = views::lane_tool_diff(c, &lane_id)?;
+                Ok(Some((workdir, last_node, tool_diff)))
+            })
+            .await;
+        let (workdir, last_node, tool_diff) = match meta {
+            Ok(Some(v)) => v,
+            Ok(None) => return Reply::Error(not_found("thread")),
+            Err(QErr::Api(e)) => return Reply::Error(*e),
+            Err(QErr::Store(e)) => return Reply::Error(internal(e)),
+        };
+        if let Some(wd) = workdir
+            && !wd.path.trim().is_empty()
+        {
+            let target_node = wd.node.or(last_node);
+            if let Some(live_diff) = api
+                .nodes()
+                .git_diff(
+                    target_node,
+                    ut_protocol::node::DiffRequest {
+                        path: wd.path,
+                        base: None,
+                        head: None,
+                        max_inline_bytes: Some(128 * 1024),
+                    },
+                    Duration::from_secs(5),
+                )
+                .await
+                && (!live_diff.files.is_empty()
+                    || live_diff.unified.as_deref().is_some_and(|u| !u.is_empty()))
+            {
+                return Reply::Ok {
+                    result: QueryResult::Diff(live_diff),
+                };
+            }
+        }
+        return Reply::Ok {
+            result: QueryResult::Diff(tool_diff),
+        };
+    }
     if matches!(q, Query::SourcesStatus) {
         return Reply::Ok {
             result: QueryResult::SourcesStatus(sources_status_reply(api).await),
@@ -854,8 +921,6 @@ fn run(
             views::outbox(c, &outbox.0)?
                 .ok_or_else(|| QErr::Api(Box::new(not_found("outbox entry"))))?,
         ),
-        // The live workdir diff needs the node (`NodeCmd::GitDiff`); until that is wired, answer with
-        // the tool-edit diffs the hub recorded, so the `活页 · Diff` is never a hard error.
         Query::Diff { lane } => {
             if views::lane_kind(c, &lane.0)?.is_none() {
                 return Err(QErr::Api(Box::new(not_found("thread"))));

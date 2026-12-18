@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use tokio::sync::oneshot;
 use ut_protocol::api::types::{AgentSpec, DeviceId, RoleName};
-use ut_protocol::node::{CommandOutcome, NodeCmd, OneShot};
+use ut_protocol::api::views::DiffPayload;
+use ut_protocol::node::{CommandOutcome, DiffRequest, NodeCmd, OneShot};
 
 use super::{NodeHub, Pending, lock};
 use crate::store::now_ms;
@@ -119,6 +120,44 @@ impl NodeHub {
     pub(super) fn one_shot_answered(&self, call_id: &str, outcome: CommandOutcome) {
         if let Some(tx) = lock(&self.inner.one_shots).remove(call_id) {
             let _ = tx.send(outcome);
+        }
+    }
+
+    /// Sends a single request/response `NodeCmd` to `node` and awaits its `CommandOutcome`.
+    pub(crate) async fn rpc_node_cmd(
+        &self,
+        node: &DeviceId,
+        cmd: NodeCmd,
+        timeout: Duration,
+    ) -> Option<CommandOutcome> {
+        let call_id = format!("rpc_{}_{:08x}", now_ms(), fastrand::u32(..));
+        let (tx, rx) = oneshot::channel();
+        lock(&self.inner.one_shots).insert(call_id.clone(), tx);
+        let _forget = Forget {
+            hub: self,
+            call_id: call_id.clone(),
+        };
+        let deadline = now_ms() + i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX / 2);
+        if !self.send_cmd(node, cmd, Pending::OneShot { call_id, deadline }) {
+            return None;
+        }
+        tokio::time::timeout(timeout, rx).await.ok().and_then(Result::ok)
+    }
+
+    /// Queries a live working-directory git diff on `preferred_node` (or the seat holder / first online node).
+    pub async fn git_diff(
+        &self,
+        preferred_node: Option<DeviceId>,
+        req: DiffRequest,
+        timeout: Duration,
+    ) -> Option<DiffPayload> {
+        let target = preferred_node
+            .filter(|n| self.online(n))
+            .or_else(|| lock(&self.inner.holder).clone().filter(|h| self.online(h)))
+            .or_else(|| lock(&self.inner.links).keys().next().cloned())?;
+        match self.rpc_node_cmd(&target, NodeCmd::GitDiff(req), timeout).await {
+            Some(CommandOutcome::Diff(diff)) => Some(diff),
+            _ => None,
         }
     }
 }

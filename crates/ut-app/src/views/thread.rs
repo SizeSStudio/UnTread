@@ -619,7 +619,21 @@ pub(crate) fn timeline_item_card(
                         move || !open.get(),
                         || icon(Icon::ChevronRight, 11.0, ui::muted_fg),
                     ))
-                    .child(text("思考过程").text_xs().text_color(ui::muted_fg)),
+                    .child(when(
+                        move || item.with(|i| i.status == ItemStatus::Streaming),
+                        || status_dot(ui::status_online_color),
+                    ))
+                    .child(
+                        text(move || {
+                            if item.with(|i| i.status == ItemStatus::Streaming) {
+                                SharedString::from("思考中…")
+                            } else {
+                                SharedString::from("思考过程")
+                            }
+                        })
+                        .text_xs()
+                        .text_color(ui::muted_fg),
+                    ),
             )
             .child(when(
                 move || open.get(),
@@ -1244,7 +1258,7 @@ fn composer_left_bar(
 /// Bottom bar, right: `停止` + `排队` + `插话` while a turn runs, else `发送`.
 fn composer_right_bar(store: AppStore, is_running: Memo<bool>) -> impl IntoElement {
     let can_submit = computed(move || {
-        store.read(|app| app.can_send_active_lane() && app.composer_can_submit())
+        store.read_composer(|app| app.can_send_active_lane() && app.composer_can_submit())
     });
     view()
         .flex_row()
@@ -1266,7 +1280,9 @@ fn composer_right_bar(store: AppStore, is_running: Memo<bool>) -> impl IntoEleme
             },
         ))
         .child(when(
-            move || is_running.get() && store.read(|app| app.assist_submit_label().is_none()),
+            move || {
+                is_running.get() && store.read_composer(|app| app.assist_submit_label().is_none())
+            },
             move || {
                 quiet_button(
                     "composer-queue-btn",
@@ -1282,7 +1298,11 @@ fn composer_right_bar(store: AppStore, is_running: Memo<bool>) -> impl IntoEleme
             Icon::Send,
             move || {
                 let send = if is_running.get() { "插话" } else { "发送" };
-                SharedString::from(store.read(DesktopAppState::assist_submit_label).unwrap_or(send))
+                SharedString::from(
+                    store
+                        .read_composer(DesktopAppState::assist_submit_label)
+                        .unwrap_or(send),
+                )
             },
             store.read_untracked(|app| app.preferences.send_shortcut.hint()),
             ButtonTone::Primary,
@@ -1818,10 +1838,10 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
     );
 
     let can_recall_up = computed(move || {
-        store.composer_focused.get() && store.read(|app| app.can_step_prompt_history(-1))
+        store.composer_focused.get() && store.read_composer(|app| app.can_step_prompt_history(-1))
     });
     let can_recall_down = computed(move || {
-        store.composer_focused.get() && store.read(|app| app.can_step_prompt_history(1))
+        store.composer_focused.get() && store.read_composer(|app| app.can_step_prompt_history(1))
     });
 
     // ---- Auto-scroll: open at the bottom, follow while near it.
@@ -1876,7 +1896,7 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
         on_change: move |text: &str| store.set_composer_draft(text.to_owned()),
         on_composition: move |composing: bool, text: &str| {
             let owned = text.to_owned();
-            store.mutate(|app| {
+            store.mutate_composer(|app| {
                 if !app.is_unpaired() {
                     app.composer.set_composition(composing, owned);
                 }
@@ -2159,8 +2179,8 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                     move || composer_compact_options_tray(store, options_open),
                 )),
             mention_chips(store),
-            move || store.read(|app| app.composer.draft.clone()),
-            move || store.read(|app| app.composer.composing),
+            move || store.read_composer(|app| app.composer.draft.clone()),
+            move || store.read_composer(|app| app.composer.composing),
             move || store.read(|app| app.is_unpaired()),
             move || store.read(|app| app.composer.attachments.clone()),
             move || {

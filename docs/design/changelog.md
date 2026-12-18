@@ -2,6 +2,12 @@
 
 从新到旧。设计变了，同一个 PR 里改对应文件、`../DESIGN.md` 的索引和这里。旧条目照当时写的留着，不改口吻和编号；v0.26 之前的纯数字号查 `renumber-v026.md`。
 
+### v0.30 Wave A 底座流式、会话复用、活页 Diff 与客户端响应性能修复（2026-12-19）
+- **实时流式 `Delta` 修复（含 `ThoughtChunk`）**：`ut-hub` 订阅连接改为默认推送实时 `Delta`（仅在客户端显式发送 `Expand { expanded: false }` 时折叠抑制），发送 `Delta` 前确保初始 `Durable(Item)` 先入线，断线 `Snapshot` 带上实时的未刷盘文本与 `chunk_seq`；`ThoughtChunk` 同步走实时 `Delta` 并显示思考流式指示；`ut-client` 防止周期性 SQLite 刷盘 `Durable` 倒卷超前的本地 `Delta`。
+- **移除 UI 线程同步 `fsync` 与全窗口按键重算风暴**：`ut-client` 新增后台防抖合并写盘器 `AsyncCacheWriter`（`Beat` 心跳不再写盘，`unpair` 前先取消并排空后台写盘防竞态）；`ut-app` 拆分 `composer_rev` 信号使输入框按键不再触发侧栏与全量历史消息气泡重算，本地路径 `stat()` 加 2 s 缓存，工作区 `@` 文件扫描移入后台线程，事件泵提速至 16 ms。
+- **暖会话切换模型/思考深度与非席位线程复用**：`/node/v1` 纯加法扩展 `LiveSession.agent` 与 `NodeCmd::Prompt.agent`；同 agent 切换 model/thinking 时原地复用暖会话并下发更新，换 agent 二进制时自动重开新会话；`ThreadKind::General` 非席位工作线程（如 `coder` / `research`）同步开启跨轮会话复用。
+- **修复实时工具 Diff 与新增可选本机自检 IPC**：`ut-hub` `ToolUpdate` 保留 ≤ 16 KiB 内联 unified diff，`Query::Diff` 优先调用节点 `NodeCmd::GitDiff` 并在无在线节点或无改动时回退记录的工具 Diff；`ut-app` 新增默认关闭的可选本机 `0600` Unix 套接字控制口（`--ctl-socket` / `UT_CTL_SOCKET`）供端到端实机验证。
+
 ### v0.30 显式委派 lineage 与子任务汇总（2026-12-18）
 
 新增 `thread_launch(delegate=true)`、lane/task parent lineage、服务端 `children_summary` 投影和 materialized task 状态，以及客户端父子导航。首条委派输入使用系统任务来源和窄权限，停止与中断可续接，取消不可恢复。客户端在主对话和项目线程中提供直接子项折叠、状态与已知 agent、进入子线程和返回父线程，项目折叠不会把隐藏父项的子项漏出。第一波不递归停止和不自动完成回告。

@@ -3718,3 +3718,68 @@ async fn wave4_device_push_token_lifecycle_and_secret_hygiene() {
         "DeviceRemove must clear devices.push_token_ref"
     );
 }
+
+#[tokio::test]
+async fn wave_a_subscribed_client_receives_live_deltas_by_default_and_respects_collapse() {
+    let h = hub().await;
+    let (mut c, _, _) = ready(&h).await;
+
+    // Subscribe without sending `ClientFrame::Expand`: live Deltas must stream by default.
+    c.send(&ClientFrame::Subscribe { after: None }).await;
+    let _ = c.query(Query::Bootstrap).await;
+
+    h.api.publish_delta(ut_protocol::api::stream::Delta {
+        run: RunId("r_stream".into()),
+        item: ItemId("42".into()),
+        chunk_seq: 1,
+        text: "hello ".into(),
+    });
+    let frame = loop {
+        match c.recv().await.expect("open") {
+            HubFrame::Beat(_) => continue,
+            f => break f,
+        }
+    };
+    match frame {
+        HubFrame::Delta(d) => {
+            assert_eq!(d.item.0, "42");
+            assert_eq!(d.chunk_seq, 1);
+            assert_eq!(d.text, "hello ");
+        }
+        other => panic!("expected live Delta by default, got {other:?}"),
+    }
+
+    // Explicitly collapsing item "42" suppresses its Deltas while keeping other items streaming.
+    c.send(&ClientFrame::Expand {
+        item: ItemId("42".into()),
+        expanded: false,
+    })
+    .await;
+    let _ = c.query(Query::Bootstrap).await;
+
+    h.api.publish_delta(ut_protocol::api::stream::Delta {
+        run: RunId("r_stream".into()),
+        item: ItemId("42".into()),
+        chunk_seq: 2,
+        text: "suppressed".into(),
+    });
+    h.api.publish_delta(ut_protocol::api::stream::Delta {
+        run: RunId("r_stream".into()),
+        item: ItemId("43".into()),
+        chunk_seq: 1,
+        text: "visible".into(),
+    });
+    let frame2 = loop {
+        match c.recv().await.expect("open") {
+            HubFrame::Beat(_) => continue,
+            f => break f,
+        }
+    };
+    match frame2 {
+        HubFrame::Delta(d) => {
+            assert_eq!(d.item.0, "43");
+            assert_eq!(d.text, "visible");
+        }
+        other => panic!("expected Delta for uncollapsed item 43, got {other:?}"),
+    }
+}

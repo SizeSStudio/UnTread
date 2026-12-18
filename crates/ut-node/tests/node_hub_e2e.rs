@@ -745,6 +745,7 @@ async fn node_v1_full_lifecycle_over_noise_relay_with_fake_acp() {
                 },
                 interject: false,
                 bridge: None,
+                agent: None,
             },
         }))
         .await;
@@ -770,6 +771,7 @@ async fn node_v1_full_lifecycle_over_noise_relay_with_fake_acp() {
                     token: SecretToken("ut1.run2.secret".into()),
                     expires_at: 9_999_999_999_000,
                 }),
+                agent: None,
             },
         }))
         .await;
@@ -1236,6 +1238,7 @@ async fn daemon_heartbeat_lease_fence_reconnect_and_epoch_revocation() {
                             token: SecretToken("ut1.lease2.secret".into()),
                             expires_at: 9_999_999_999_000,
                         }),
+                        agent: None,
                     },
                 }))
                 .await;
@@ -1460,6 +1463,7 @@ async fn daemon_mid_turn_interject_overlapping_prompt_rejection_and_cancel() {
                     token: SecretToken("ut1.overlap.secret".into()),
                     expires_at: 9_999_999_999_000,
                 }),
+                agent: None,
             },
         }))
         .await;
@@ -1483,6 +1487,7 @@ async fn daemon_mid_turn_interject_overlapping_prompt_rejection_and_cancel() {
                 },
                 interject: true,
                 bridge: None,
+                agent: None,
             },
         }))
         .await;
@@ -1563,6 +1568,7 @@ async fn daemon_mid_turn_interject_overlapping_prompt_rejection_and_cancel() {
                     token: SecretToken("ut1.cancel.secret".into()),
                     expires_at: 9_999_999_999_000,
                 }),
+                agent: None,
             },
         }))
         .await;
@@ -2345,6 +2351,7 @@ async fn delayed_heartbeat_ack_beyond_lease_unfences_without_disconnect() {
                             token: SecretToken("ut1.late2.secret".into()),
                             expires_at: 9_999_999_999_000,
                         }),
+                        agent: None,
                     },
                 }))
                 .await;
@@ -2591,6 +2598,7 @@ async fn reconnect_welcome_same_epoch_and_new_epoch_paths() {
                         token: SecretToken("ut1.r2.secret".into()),
                         expires_at: 9_999_999_999_000,
                     }),
+                    agent: None,
                 },
             }))
             .await;
@@ -2897,6 +2905,7 @@ async fn daemon_supervisor_backoff_cancel_fence_and_lane_swap_handles() {
                             token: SecretToken("ut1.sup2.secret".into()),
                             expires_at: 9_999_999_999_000,
                         }),
+                        agent: None,
                     },
                 }))
                 .await;
@@ -3139,6 +3148,7 @@ async fn daemon_supervisor_backoff_cancel_fence_and_lane_swap_handles() {
                         },
                         interject: true,
                         bridge: None,
+                        agent: None,
                     },
                 }))
                 .await;
@@ -5590,6 +5600,7 @@ async fn scratch_lane_still_rolls_over_with_progress_injected() {
                             inputs: vec![],
                         },
                         interject: false,
+                        agent: None,
                     },
                 }))
                 .await;
@@ -6282,6 +6293,7 @@ async fn turn_attachments_reach_the_agent_as_files_and_acp_blocks() {
                             token: SecretToken("ut1.run-a2.secret".into()),
                             expires_at: 9_999_999_999_000,
                         }),
+                        agent: None,
                     },
                 }))
                 .await;

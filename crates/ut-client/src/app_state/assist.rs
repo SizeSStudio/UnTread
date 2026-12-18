@@ -13,6 +13,46 @@ use super::*;
 use ut_protocol::api::Query;
 use ut_protocol::api::views::{SkillsListReply, WorkdirView};
 
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
+
+struct WorkspaceScanHub {
+    in_flight: HashSet<PathBuf>,
+    ready: HashMap<PathBuf, Vec<String>>,
+}
+
+fn workspace_scan_hub() -> &'static Mutex<WorkspaceScanHub> {
+    static HUB: OnceLock<Mutex<WorkspaceScanHub>> = OnceLock::new();
+    HUB.get_or_init(|| {
+        Mutex::new(WorkspaceScanHub {
+            in_flight: HashSet::new(),
+            ready: HashMap::new(),
+        })
+    })
+}
+
+fn kick_background_workspace_scan(root: PathBuf) {
+    let should_spawn = {
+        let mut hub = workspace_scan_hub()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        !hub.ready.contains_key(&root) && hub.in_flight.insert(root.clone())
+    };
+    if !should_spawn {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("ut-workspace-scan".to_owned())
+        .spawn(move || {
+            let files = scan_workspace_files(&root, WORKSPACE_SCAN_LIMIT);
+            let mut hub = workspace_scan_hub()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            hub.in_flight.remove(&root);
+            hub.ready.insert(root, files);
+        });
+}
+
 /// Which composer the `/` and `@` popovers act on: the route's one visible composer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssistTarget {
@@ -403,18 +443,56 @@ impl DesktopAppState {
     }
 
     fn ensure_workspace_scanned(&mut self) {
-        if let Some(root) = self.workspace_root()
-            && !self.assist.workspace_files.contains_key(&root)
-        {
+        let Some(root) = self.workspace_root() else {
+            return;
+        };
+        if self.assist.workspace_files.contains_key(&root) {
+            return;
+        }
+        if cfg!(test) {
             let files = scan_workspace_files(&root, WORKSPACE_SCAN_LIMIT);
             self.assist.workspace_files.insert(root, files);
+            return;
         }
+        let cached = {
+            let mut hub = workspace_scan_hub()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            hub.ready.remove(&root)
+        };
+        if let Some(files) = cached {
+            self.assist.workspace_files.insert(root, files);
+        } else {
+            kick_background_workspace_scan(root);
+        }
+    }
+
+    /// Drains any completed background workspace file scans into `assist.workspace_files`.
+    pub(crate) fn poll_workspace_scans(&mut self) -> bool {
+        let ready: Vec<(PathBuf, Vec<String>)> = {
+            let mut hub = workspace_scan_hub()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if hub.ready.is_empty() {
+                return false;
+            }
+            hub.ready.drain().collect()
+        };
+        for (root, files) in ready {
+            self.assist.workspace_files.insert(root, files);
+        }
+        true
     }
 
     /// Re-scans the workspace (files the agent just wrote).
     pub fn refresh_workspace_files(&mut self) {
+        crate::app_state::artifacts::invalidate_artifact_stat_cache();
         if let Some(root) = self.workspace_root() {
             self.assist.workspace_files.remove(&root);
+            let mut hub = workspace_scan_hub()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            hub.ready.remove(&root);
         }
         self.ensure_workspace_scanned();
     }
