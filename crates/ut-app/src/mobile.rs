@@ -2254,8 +2254,12 @@ mod tests {
         // Fable P1-2 regression check: editing the ingested share payload must NOT be overwritten
         // by subsequent `rev` bumps or hub frames.
         app.type_text("id:mobile-quick-note-input", "（已核对）")?;
+        app.wait_for("Android 分享测试：排班规则链接 https://example.test/doc（已核对）")?;
         app.press("id:mobile-share-to-main-btn")?;
-        assert!(!app.screen().matches("id:mobile-quick-note-sheet")?);
+        app.wait_for_gone(
+            "id:mobile-quick-note-sheet",
+            std::time::Duration::from_secs(2),
+        )?;
         app.wait_for("主对话")?;
         app.wait_for("Android 分享测试：排班规则链接 https://example.test/doc（已核对）")?;
 
