@@ -42,6 +42,9 @@ pub fn post_in_tx(tx: &WriteTx<'_>, ev: &LaneEvent) -> Result<Posted, LaneError>
     if ev.source == GROUP_SOURCE && !is_group_mirror(&ev.lane, &lane_kind) {
         return Err(LaneError::GroupInputOffMirror(ev.lane.clone()));
     }
+    if !ev.payload.passive && lane_kind == "task" && cancelled_delegate(tx, &ev.lane.0)? {
+        return Err(LaneError::TaskCancelled(ev.lane.clone()));
+    }
     let payload = serde_json::to_string(&ev.payload)?;
     tx.prepare_cached(
         "INSERT INTO inputs(lane, kind, source, source_msg_id, origin_kind, origin_label, device_id,
@@ -73,6 +76,15 @@ pub fn post_in_tx(tx: &WriteTx<'_>, ev: &LaneEvent) -> Result<Posted, LaneError>
 /// Timeline id of an input row (`views::item` resolves the `in:` prefix against `inputs`).
 pub(crate) fn input_item_id(input: &InputId) -> String {
     format!("in:{}", input.0)
+}
+
+pub(super) fn cancelled_delegate(c: &Connection, lane: &str) -> rusqlite::Result<bool> {
+    c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM lanes l JOIN tasks t ON t.id = l.task_id AND t.lane = l.id
+                       WHERE l.id = ?1 AND l.relationship = 'delegate' AND t.review_id IS NULL
+                         AND t.status = 'cancelled')",
+    )?
+    .query_row([lane], |r| r.get(0))
 }
 
 /// A Feishu group mirror lane: kind `feishu`, id `feishu:chat:*` (its venue is `Group`).

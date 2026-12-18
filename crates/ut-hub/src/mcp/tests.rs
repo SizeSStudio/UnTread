@@ -4413,6 +4413,9 @@ async fn delegate_launch_replays_creation_and_projects_real_runs() {
         let before = fx.count(REFRESH).await;
         let mut ticked = fx.store.write(|tx| tick(tx, tx.now(), &RoleTable::defaults(), &|_| true)).await.unwrap();
         let Action::Start(start) = ticked.actions.pop().unwrap() else { panic!("expected start") };
+        assert_eq!(start.origin.kind, OriginKind::System);
+        assert_eq!(start.origin.label, "system@task");
+        assert_eq!(ut_protocol::api::policy::self_scope(start.origin.kind, start.venue), SelfScope::Item);
         assert!(fx.count(REFRESH).await > before);
         let parent = fx.call(&retry, "thread_read", json!({"lane":PARENT})).await;
         assert_eq!(parent.result["thread"]["children_summary"]["running"], 1);
@@ -4422,10 +4425,14 @@ async fn delegate_launch_replays_creation_and_projects_real_runs() {
             let waiting = fx.call(&retry, "thread_read", json!({"lane":PARENT})).await;
             assert_eq!(waiting.result["thread"]["children_summary"]["waiting"], 1);
         }
+        if i == 0 {
+            assert_eq!(fx.call(&retry, "thread_launch", args.clone()).await.result["status"], "waiting");
+        }
         let before = fx.count(REFRESH).await;
         fx.store.write(move |tx| end_run(tx, &start.run, &RunEnd::new(status))).await.unwrap();
         assert!(fx.count(REFRESH).await > before);
     }
+    assert_eq!(fx.call(&retry, "thread_launch", args).await.result["status"], "failed");
     fx.store.read(|c| {
         let (rows, _) = views::threads(c, None, None, None, 20)?;
         let parent = rows.iter().find(|t| t.id.0 == PARENT).unwrap();
@@ -4435,7 +4442,20 @@ async fn delegate_launch_replays_creation_and_projects_real_runs() {
         let first = rows.iter().find(|t| t.id.0 == "task:t1").unwrap();
         assert_eq!(first.status, ThreadStatus::Idle);
         assert_eq!(first.last_run_status, Some(RunStatus::Failed));
-        assert_eq!(views::task(c, "t1", &RoleTable::defaults())?.unwrap().status, TaskStatus::Queued);
+        let roles = RoleTable::defaults();
+        let failed = views::task(c, "t1", &roles)?.unwrap();
+        assert_eq!(failed.status, TaskStatus::Failed);
+        assert!(failed.ended_at.is_some());
+        assert_eq!(first.delegate_status, Some(failed.status));
+        for (status, id) in [(TaskStatus::Failed,"t1"),(TaskStatus::NeedsYou,"t2"),(TaskStatus::Done,"t3")] {
+            let (tasks, _) = views::tasks(c, &roles, Some(status), false, None, 20)?;
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].id.0, id);
+            assert_eq!(tasks[0].status, status);
+        }
+        let (open, _) = views::tasks(c, &roles, None, true, None, 20)?;
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id.0, "t2");
         Ok::<_, StoreError>(())
     }).await.unwrap();
 }

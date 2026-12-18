@@ -4,7 +4,7 @@
 
 ### v0.30 显式委派 lineage 与子任务汇总（2026-12-18）
 
-新增 `thread_launch(delegate=true)`、lane/task parent lineage、服务端 `children_summary` 投影，以及客户端关系标记。第一波不递归停止和不自动完成回告。
+新增 `thread_launch(delegate=true)`、lane/task parent lineage、服务端 `children_summary` 投影和 materialized task 状态，以及客户端父子导航。首条委派输入使用系统任务来源和窄权限，停止与中断可续接，取消不可恢复。客户端在主对话和项目线程中提供直接子项折叠、状态与已知 agent、进入子线程和返回父线程，项目折叠不会把隐藏父项的子项漏出。第一波不递归停止和不自动完成回告。
 
 ### v0.30 桌面端操作交互细节打磨（2026-12-18）
 - §触6.1 借鉴 Mira 工作台的细节交互并在 Direction A v8 单色克制框架内落地。

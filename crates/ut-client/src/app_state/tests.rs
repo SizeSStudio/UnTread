@@ -2619,6 +2619,8 @@
                         parent_run: None,
                         children_summary: None,
                         last_run_status: None,
+                        delegate_status: None,
+                        delegate_agent: None,
                         id: lid,
                         kind: ThreadKind::General,
                         domain: Domain::Work,

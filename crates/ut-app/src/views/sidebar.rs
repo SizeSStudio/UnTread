@@ -36,32 +36,34 @@ const THREAD_FOLD_LIMIT: usize = 4;
 // Fold only ordinary threads. Keep the list flat even for nested delegates, and don't lose
 // children when filtering, paging, or archiving hides their parent.
 fn project_rows(app: &DesktopAppState, source: Vec<&ThreadView>, expanded: bool) -> Vec<ThreadView> {
-    let (mut roots, children): (Vec<_>, Vec<_>) = source.into_iter().partition(|t| t.relation.is_none());
+    let (mut roots, children): (Vec<_>, Vec<_>) =
+        source.into_iter().partition(|t| t.relation.is_none());
     if !expanded && roots.len() > THREAD_FOLD_LIMIT {
         roots.sort_by_key(|t| {
             let selected = t.id == app.active_lane
-                || children.iter().any(|c| c.id == app.active_lane && c.parent_lane.as_ref() == Some(&t.id));
-            let important = app.is_thread_unread(&t.id) || t.pinned || t.current_run.is_some()
-                || t.status == ThreadStatus::Running || t.children_summary.is_some_and(|s| s.active() > 0);
+                || children.iter().any(|c| {
+                    c.id == app.active_lane && c.parent_lane.as_ref() == Some(&t.id)
+                });
+            let important = app.is_thread_unread(&t.id)
+                || t.pinned
+                || t.current_run.is_some()
+                || t.status == ThreadStatus::Running
+                || t.children_summary.is_some_and(|s| s.active() > 0);
             (!selected, !important)
         });
         roots.truncate(THREAD_FOLD_LIMIT);
     }
-    let mut rows = Vec::new();
-    let mut remaining = children;
-    for root in roots {
-        rows.push(root.clone());
-        remaining.retain(|child| {
-            if child.parent_lane.as_ref() == Some(&root.id) {
-                rows.push((*child).clone());
-                false
-            } else {
-                true
-            }
-        });
-    }
-    rows.extend(remaining.into_iter().cloned());
-    rows
+
+    // Determine orphans against the store, not the four rows that survived folding.
+    let query = app.sidebar_filter.trim().to_lowercase();
+    let exceptions = children.into_iter().filter(|child| {
+        child.id == app.active_lane
+            || (!query.is_empty() && child.title.as_ref().is_some_and(|title| title.to_lowercase().contains(&query)))
+            || child.parent_lane.as_ref()
+                .and_then(|id| app.session.store.threads.get(id))
+                .is_none_or(|parent| parent.status == ThreadStatus::Archived || parent.project_id != child.project_id)
+    });
+    roots.into_iter().chain(exceptions).cloned().collect()
 }
 
 fn project_status_dot_color(
@@ -1048,6 +1050,11 @@ fn project_tree_item(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                                         }),
                                     )
                                     .child(when(
+                                        move || th.with(|t| t.children_summary.is_some()),
+                                        move || text(move || th.with(|t| SharedString::from(format!("子 {}", t.children_summary.unwrap_or_default().total))))
+                                            .text_xs().text_color(ui::muted_fg),
+                                    ))
+                                    .child(when(
                                         move || is_unread.get(),
                                         move || {
                                             let utid = unread_tid.clone();
@@ -1100,8 +1107,13 @@ fn project_tree_item(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                                 &mbid,
                                 move || {
                                     store.read(|app| {
-                                        let total =
-                                            app.session.store.threads_for_project(&pl).len();
+                                        let total = app
+                                            .session
+                                            .store
+                                            .threads_for_project(&pl)
+                                            .into_iter()
+                                            .filter(|t| t.relation.is_none())
+                                            .count();
                                         if app.show_all_threads.contains(&pl) {
                                             SharedString::from("收起线程")
                                         } else {
@@ -1323,7 +1335,10 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                                         .gap_2()
                                         .child(icon(Icon::Chat, 15.0, ui::muted_fg))
                                         .child(
-                                            text("主对话")
+                                            text(move || store.read(|app| {
+                                                let summary = app.session.store.main_thread().and_then(|t| t.children_summary);
+                                                SharedString::from(summary.map_or_else(|| "主对话".to_owned(), |s| format!("主对话 · 子 {}", s.total)))
+                                            }))
                                                 .text_sm()
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .style_when(
@@ -1776,19 +1791,29 @@ mod delegate_tests {
 
     #[test]
     fn delegate_does_not_take_a_root_slot_or_disappear_in_search() {
-        let app = DesktopAppState::new_connected_demo();
-        let template = app.session.store.threads.values().next().unwrap();
+        let mut app = DesktopAppState::new_connected_demo();
+        let template = app.session.store.main_thread().unwrap().clone();
         let roots: Vec<_> = (0..5).map(|i| ThreadView {
             id: LaneId(format!("th_{i}")), ..template.clone()
         }).collect();
+        for root in &roots {
+            app.session.store.threads.insert(root.id.clone(), root.clone());
+        }
         let child = ThreadView {
             id: LaneId::from("task:t1"), relation: Some(ThreadRelation::Delegate),
-            parent_lane: Some(roots[0].id.clone()), ..template.clone()
+            title: Some("检查样例".into()), parent_lane: Some(roots[4].id.clone()), ..template
         };
-        let source = std::iter::once(&child).chain(&roots).collect();
-        let rows = project_rows(&app, source, false);
-        assert_eq!(rows.len(), 5);
-        assert_eq!(rows[1].id, child.id);
-        assert_eq!(project_rows(&app, vec![&child], true), vec![child]);
+        let source = || std::iter::once(&child).chain(&roots).collect();
+        assert_eq!(project_rows(&app, source(), false), roots[..4]);
+        assert_eq!(project_rows(&app, source(), true), roots);
+        app.sidebar_filter = "样例".into();
+        assert_eq!(project_rows(&app, vec![&child], true), std::slice::from_ref(&child));
+        app.sidebar_filter.clear();
+        app.active_lane = child.id.clone();
+        let selected = project_rows(&app, source(), false);
+        assert!(selected.contains(&child) && selected.contains(&roots[4]));
+        app.active_lane = roots[0].id.clone();
+        app.session.store.threads.remove(&roots[4].id);
+        assert!(project_rows(&app, source(), false).contains(&child));
     }
 }

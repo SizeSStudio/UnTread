@@ -1916,6 +1916,12 @@
     "ChildrenSummary": {
       "description": "Direct children only. An idle lane with no known outcome is not a success.",
       "properties": {
+        "cancelled": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "done": {
           "default": 0,
           "format": "uint32",
@@ -13460,6 +13466,28 @@
               "type": "null"
             }
           ]
+        },
+        "delegate_agent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Agent recorded on the most recent delegated run, not the current role default."
+        },
+        "delegate_status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Bootstrap omits terminal tasks, so the thread also carries their actual outcome."
         },
         "domain": {
           "$ref": "#/$defs/Domain"

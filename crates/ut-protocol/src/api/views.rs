@@ -107,6 +107,7 @@ pub struct ChildrenSummary {
     pub done: u32,
     pub failed: u32,
     pub stopped: u32,
+    pub cancelled: u32,
     pub idle: u32,
 }
 
@@ -142,6 +143,12 @@ pub struct ThreadView {
     pub children_summary: Option<ChildrenSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_status: Option<RunStatus>,
+    /// Bootstrap omits terminal tasks, so the thread also carries their actual outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate_status: Option<TaskStatus>,
+    /// Agent recorded on the most recent delegated run, not the current role default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate_agent: Option<AgentSpec>,
     pub id: LaneId,
     pub kind: ThreadKind,
     pub domain: Domain,

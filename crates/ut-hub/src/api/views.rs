@@ -46,7 +46,11 @@ const THREAD_COLS: &str =
     (SELECT COUNT(*) FROM inputs i WHERE i.lane = l.id AND i.status = 'interrupted'),
     l.context_used, l.context_size, l.available_commands_json,
     l.relationship, l.parent_lane, l.parent_run,
-    (SELECT status FROM runs WHERE lane = l.id ORDER BY started_at DESC, rowid DESC LIMIT 1)";
+    CASE WHEN l.relationship = 'delegate'
+         THEN (SELECT status FROM runs WHERE lane = l.id ORDER BY rowid DESC LIMIT 1)
+         ELSE (SELECT status FROM runs WHERE lane = l.id ORDER BY started_at DESC, rowid DESC LIMIT 1) END,
+    (SELECT status FROM tasks WHERE lane = l.id AND l.relationship = 'delegate'),
+    (SELECT agent_json FROM runs WHERE lane = l.id AND l.relationship = 'delegate' ORDER BY rowid DESC LIMIT 1)";
 
 fn children_summary(c: &Connection, parent: &str) -> rusqlite::Result<Option<ChildrenSummary>> {
     let mut summary = ChildrenSummary::default();
@@ -65,6 +69,7 @@ fn children_summary(c: &Connection, parent: &str) -> rusqlite::Result<Option<Chi
             "done" => summary.done += n,
             "failed" => summary.failed += n,
             "stopped" => summary.stopped += n,
+            "cancelled" => summary.cancelled += n,
             _ => summary.idle += n,
         }
     }
@@ -84,12 +89,17 @@ fn thread_row(c: &Connection, r: &Row<'_>) -> rusqlite::Result<ThreadView> {
     let parent_run = r.get::<_, Option<String>>(22)?.map(RunId);
     let last_run_status = r.get::<_, Option<String>>(23)?.and_then(|s| wire_parse(&s));
     let children_summary = children_summary(c, &id.0)?;
+    let delegate_status = r.get::<_, Option<String>>(24)?.and_then(|s| wire_parse(&s));
     let status = if archived {
         ThreadStatus::Archived
-    } else if current_run.is_some() && waits > 0 {
+    } else if delegate_status == Some(TaskStatus::Cancelled) {
+        ThreadStatus::Idle
+    } else if delegate_status == Some(TaskStatus::Waiting) || (current_run.is_some() && waits > 0) {
         ThreadStatus::Waiting
     } else if current_run.is_some() {
         ThreadStatus::Running
+    } else if delegate_status == Some(TaskStatus::Queued) {
+        ThreadStatus::Queued
     } else if interrupted > 0 {
         ThreadStatus::Interrupted
     } else if queued > 0 {
@@ -103,6 +113,8 @@ fn thread_row(c: &Connection, r: &Row<'_>) -> rusqlite::Result<ThreadView> {
         parent_run,
         children_summary,
         last_run_status,
+        delegate_status,
+        delegate_agent: json(r.get(25)?),
         id,
         kind,
         domain: wire_parse(&r.get::<_, String>(2)?).unwrap_or(Domain::Work),

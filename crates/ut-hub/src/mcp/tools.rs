@@ -1311,12 +1311,13 @@ pub(crate) async fn exec_thread_launch(
                     tx,
                     &LaneEvent {
                         lane: lane_id.clone(),
-                        kind: InputKind::User,
+                        kind: if args.delegate { InputKind::System } else { InputKind::User },
                         source: if args.delegate { "mcp_delegate" } else { "mcp_thread_launch" }.into(),
                         source_msg_id: delegate_key.unwrap_or_else(|| format!("{caller_lane}:{dedup_token}")),
-                        origin: Origin {
-                            kind: OriginKind::Owner,
-                            label: format!("thread_launch:{caller_lane}"),
+                        origin: if args.delegate {
+                            Origin { kind: OriginKind::System, label: "system@task".into() }
+                        } else {
+                            Origin { kind: OriginKind::Owner, label: format!("thread_launch:{caller_lane}") }
                         },
                         device: None,
                         payload: InputPayload {
@@ -1413,6 +1414,8 @@ pub(crate) async fn exec_thread_list(
                     "parent_lane": t.parent_lane,
                     "parent_run": t.parent_run,
                     "last_run_status": t.last_run_status,
+                    "delegate_status": t.delegate_status,
+                    "delegate_agent": t.delegate_agent,
                     "children_summary": t.children_summary,
                     "queued_inputs": t.queued_inputs,
                     "last_item_at": t.last_item_at,
@@ -1486,6 +1489,8 @@ pub(crate) async fn exec_thread_read(
                     "parent_lane": thread.parent_lane,
                     "parent_run": thread.parent_run,
                     "last_run_status": thread.last_run_status,
+                    "delegate_status": thread.delegate_status,
+                    "delegate_agent": thread.delegate_agent,
                     "children_summary": thread.children_summary,
                     "queued_inputs": thread.queued_inputs,
                     "last_item_at": thread.last_item_at,

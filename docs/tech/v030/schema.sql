@@ -1269,3 +1269,100 @@ WHEN EXISTS (SELECT 1 FROM lanes WHERE id = NEW.lane AND relationship = 'delegat
     SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER), 'thread', parent_lane, 'upsert'
     FROM lanes WHERE id = NEW.lane AND parent_lane IS NOT NULL;
 END;
+
+-- @migration 18：materialize the delegate projection into the existing task row for every reader.
+PRAGMA user_version = 18;
+DROP TRIGGER delegate_inputs_i;
+DROP TRIGGER delegate_inputs_u;
+DROP TRIGGER delegate_runs_i;
+DROP TRIGGER delegate_runs_u;
+DROP TRIGGER delegate_approvals_i;
+DROP TRIGGER delegate_approvals_u;
+DROP TRIGGER delegate_tasks_u;
+DROP VIEW delegate_states;
+
+-- A run's insertion order survives wall-clock corrections. Only cancellation is irreversible.
+CREATE INDEX runs_by_lane ON runs(lane);
+CREATE VIEW delegate_states AS
+SELECT l.id AS lane, l.parent_lane, last.started_at, last.ended_at,
+       CASE
+         WHEN t.status = 'cancelled' THEN 'cancelled'
+         WHEN EXISTS (SELECT 1 FROM approvals a WHERE a.origin_lane = l.id
+                      AND a.kind IN ('ask','glance') AND a.status = 'pending') THEN 'waiting'
+         WHEN last.status IN ('starting','running') THEN 'running'
+         WHEN EXISTS (SELECT 1 FROM inputs i WHERE i.lane = l.id AND i.status = 'received'
+                      AND CASE WHEN json_valid(i.payload_json) THEN json_extract(i.payload_json, '$.passive') END IS NOT 1) THEN 'queued'
+         WHEN last.status IN ('done','failed','stopped','interrupted') THEN last.status
+         WHEN last.status = 'fenced' THEN 'interrupted'
+         WHEN EXISTS (SELECT 1 FROM inputs i WHERE i.lane = l.id AND i.status = 'failed') THEN 'failed'
+         ELSE 'idle'
+       END AS state
+FROM lanes l JOIN tasks t ON t.id = l.task_id AND t.lane = l.id
+LEFT JOIN runs last ON last.rowid = (SELECT r.rowid FROM runs r WHERE r.lane = l.id ORDER BY r.rowid DESC LIMIT 1)
+WHERE l.relationship = 'delegate' AND t.review_id IS NULL;
+
+-- Only source tables request projection. A task UPDATE emits events, never another projection.
+CREATE TRIGGER delegate_refresh INSTEAD OF UPDATE ON delegate_states BEGIN
+  UPDATE tasks SET
+    status = CASE OLD.state WHEN 'stopped' THEN 'needs_you' WHEN 'interrupted' THEN 'needs_you'
+                            WHEN 'idle' THEN 'needs_you' ELSE OLD.state END,
+    started_at = COALESCE(started_at, OLD.started_at),
+    ended_at = CASE WHEN OLD.state IN ('done','failed') THEN COALESCE(OLD.ended_at, ended_at,
+                        CAST(unixepoch('subsec') * 1000 AS INTEGER)) END
+  WHERE lane = OLD.lane AND status <> 'cancelled';
+END;
+CREATE TRIGGER delegate_tasks_u AFTER UPDATE OF status ON tasks
+WHEN EXISTS (SELECT 1 FROM lanes WHERE id = NEW.lane AND relationship = 'delegate') BEGIN
+  INSERT INTO change_log(ts, entity, ref, op)
+    SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER), 'thread', id, 'upsert'
+    FROM lanes WHERE id = NEW.lane OR id = (SELECT parent_lane FROM lanes WHERE id = NEW.lane);
+  INSERT INTO change_log(ts, entity, ref, op)
+    SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER), 'task', task_id, 'upsert'
+    FROM lanes WHERE id = (SELECT parent_lane FROM lanes WHERE id = NEW.lane) AND task_id IS NOT NULL;
+  INSERT INTO change_log(ts, entity, ref, op)
+    SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER), 'waiting', 'task:' || NEW.id,
+           CASE WHEN NEW.status = 'needs_you' THEN 'upsert' ELSE 'delete' END
+    WHERE OLD.status <> NEW.status AND 'needs_you' IN (OLD.status, NEW.status);
+END;
+-- Settle the inbox before a late stop/retry can requeue outstanding work. The input
+-- triggers cannot write a cancelled task, including with recursive_triggers enabled.
+CREATE TRIGGER delegate_cancel AFTER UPDATE OF status ON tasks
+WHEN NEW.status = 'cancelled' AND NEW.review_id IS NULL AND EXISTS (
+  SELECT 1 FROM lanes WHERE id = NEW.lane AND relationship = 'delegate'
+) BEGIN
+  INSERT INTO change_log(ts, entity, ref, op)
+    SELECT DISTINCT CAST(unixepoch('subsec') * 1000 AS INTEGER), 'waiting', 'run:' || run_id, 'delete'
+    FROM inputs WHERE lane = NEW.lane AND status = 'interrupted' AND run_id IS NOT NULL;
+  UPDATE inputs SET status = 'dropped' WHERE lane = NEW.lane
+    AND status IN ('received','interrupted','processing');
+END;
+CREATE TRIGGER delegate_inputs_i AFTER INSERT ON inputs
+WHEN EXISTS (SELECT 1 FROM lanes WHERE id = NEW.lane AND relationship = 'delegate') BEGIN
+  UPDATE delegate_states SET state = state WHERE lane = NEW.lane;
+END;
+CREATE TRIGGER delegate_inputs_u AFTER UPDATE OF status ON inputs
+WHEN EXISTS (SELECT 1 FROM lanes WHERE id = NEW.lane AND relationship = 'delegate') BEGIN
+  UPDATE delegate_states SET state = state WHERE lane = NEW.lane;
+END;
+CREATE TRIGGER delegate_runs_i AFTER INSERT ON runs
+WHEN EXISTS (SELECT 1 FROM lanes WHERE id = NEW.lane AND relationship = 'delegate') BEGIN
+  UPDATE delegate_states SET state = state WHERE lane = NEW.lane;
+END;
+CREATE TRIGGER delegate_runs_u AFTER UPDATE OF status ON runs
+WHEN EXISTS (SELECT 1 FROM lanes WHERE id = NEW.lane AND relationship = 'delegate') BEGIN
+  UPDATE delegate_states SET state = state WHERE lane = NEW.lane;
+END;
+CREATE TRIGGER delegate_approvals_i AFTER INSERT ON approvals
+WHEN EXISTS (SELECT 1 FROM lanes WHERE id = NEW.origin_lane AND relationship = 'delegate') BEGIN
+  UPDATE delegate_states SET state = state WHERE lane = NEW.origin_lane;
+END;
+CREATE TRIGGER delegate_approvals_u AFTER UPDATE OF status ON approvals
+WHEN EXISTS (SELECT 1 FROM lanes WHERE id = NEW.origin_lane AND relationship = 'delegate') BEGIN
+  UPDATE delegate_states SET state = state WHERE lane = NEW.origin_lane;
+END;
+-- Upgrade queued v17 requests before they can be claimed, without changing a live run's origin.
+UPDATE inputs SET kind = 'system', origin_kind = 'system', origin_label = 'system@task'
+WHERE source = 'mcp_delegate' AND status IN ('received','interrupted','processing');
+UPDATE tasks SET status = 'cancelled' WHERE status = 'cancelled' AND lane IN
+  (SELECT lane FROM delegate_states);
+UPDATE delegate_states SET state = state;

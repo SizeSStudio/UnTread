@@ -1212,6 +1212,11 @@ impl ClientStore {
     /// Returns `false` if sending to `lane` is currently disallowed because the seat is `Blocked`
     /// and `lane` is a seat lane (`seat-state-machine.md` S12).
     pub fn can_send_to_lane(&self, lane: &LaneId) -> bool {
+        if self.threads.get(lane).is_some_and(|t| {
+            t.delegate_status == Some(ut_protocol::api::views::TaskStatus::Cancelled)
+        }) {
+            return false;
+        }
         if !self.is_seat_blocked() {
             return true;
         }
@@ -1629,6 +1634,8 @@ mod tests {
                 parent_run: None,
                 children_summary: None,
                 last_run_status: None,
+                delegate_status: None,
+                delegate_agent: None,
                 id: lane.clone(),
                 kind: ThreadKind::General,
                 domain: ut_protocol::api::types::Domain::Work,
@@ -1701,6 +1708,8 @@ mod tests {
             parent_run: None,
             children_summary: None,
             last_run_status: None,
+            delegate_status: None,
+            delegate_agent: None,
             id: LaneId::from(id),
             kind: ThreadKind::General,
             domain: ut_protocol::api::types::Domain::Work,
