@@ -131,6 +131,7 @@ impl DesktopAppState {
 
     /// The lane composer's draft changed (typing): keeps the popovers in step.
     pub fn set_composer_draft(&mut self, text: String) {
+        self.reset_composer_history();
         self.composer.set_draft(text);
         if self.assist_target() == AssistTarget::Lane {
             self.on_assist_draft_changed();

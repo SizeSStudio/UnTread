@@ -248,17 +248,45 @@ pub const DESKTOP_SHORTCUTS: &[ShortcutItem] = &[
     },
     ShortcutItem {
         category: "导航",
+        action: "快捷键速查浮层",
+        keys_mac: "⌘ /",
+        keys_other: "Ctrl /",
+        note: "随时查看全部快捷键，再按一次或 Esc 关闭",
+    },
+    ShortcutItem {
+        category: "导航",
         action: "逐层关闭浮层或退出设置",
         keys_mac: "Esc",
         keys_other: "Esc",
-        note: "按浮层层级依次关闭：命令面板 → 弹窗 → 活页 / 设置",
+        note: "按浮层层级依次关闭：速查 / 命令面板 → 弹窗 → 查找 → 活页 / 设置",
     },
     ShortcutItem {
         category: "对话与输入",
-        action: "发送消息",
+        action: "发送或实时插话",
         keys_mac: "Enter / ⌘ ↵",
         keys_other: "Enter / Ctrl ↵",
-        note: "可在「对话与输入」中切换 Enter 或 ⌘Enter 发送",
+        note: "运行中直接发送即实时插话；可在「对话与输入」中切换 Enter 或 ⌘Enter",
+    },
+    ShortcutItem {
+        category: "对话与输入",
+        action: "运行中加入待发队列",
+        keys_mac: "⌥ ↵",
+        keys_other: "Alt ↵",
+        note: "当前轮结束后自动顺序发送；支持队列内插话、停并运行、撤回与上移",
+    },
+    ShortcutItem {
+        category: "对话与输入",
+        action: "召回已发历史提示词",
+        keys_mac: "↑ / ↓",
+        keys_other: "↑ / ↓",
+        note: "空输入框按 ↑ 依次回填本线程已发消息，按 ↓ 退回最新草稿",
+    },
+    ShortcutItem {
+        category: "对话与输入",
+        action: "对话内查找",
+        keys_mac: "⌘ F",
+        keys_other: "Ctrl F",
+        note: "在当前线程正文与工具记录中查找、跳转并可筛选仅看匹配",
     },
     ShortcutItem {
         category: "对话与输入",
@@ -280,6 +308,27 @@ pub const DESKTOP_SHORTCUTS: &[ShortcutItem] = &[
         keys_mac: "⌘ V",
         keys_other: "Ctrl V",
         note: "直接将剪贴板图片作为附件加入当前输入框",
+    },
+    ShortcutItem {
+        category: "待定夺批卡",
+        action: "上一张 / 下一张卡片",
+        keys_mac: "K / J",
+        keys_other: "K / J",
+        note: "在「等你 N」页面非编辑态下快速切换待定夺卡片",
+    },
+    ShortcutItem {
+        category: "待定夺批卡",
+        action: "批准当前卡片",
+        keys_mac: "A",
+        keys_other: "A",
+        note: "一卡一批，走完整版本与哈希预检；批完自动落焦下一张",
+    },
+    ShortcutItem {
+        category: "待定夺批卡",
+        action: "填写拒绝理由并回车拒绝",
+        keys_mac: "R",
+        keys_other: "R",
+        note: "聚焦当前卡片拒绝理由输入框，写完原因按 Enter 确认拒绝",
     },
     ShortcutItem {
         category: "系统",
@@ -306,6 +355,8 @@ impl DesktopAppState {
     /// Opens the dedicated T3-Code-style Settings workspace at `section`.
     pub fn open_settings(&mut self, section: SettingsSection) {
         self.close_inspector();
+        self.close_transcript_find();
+        self.shortcuts_sheet_open = false;
         self.save_active_draft();
         self.confirming_action = None;
         self.seat_modal_open = false;

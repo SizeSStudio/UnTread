@@ -540,6 +540,11 @@ pub enum PaletteTarget {
     Project(ProjectId),
     Thread(LaneId),
     WaitingItem(String),
+    /// A locally loaded thread message hit from `⌘K` (opens the thread and highlights in `⌘F`).
+    ThreadMessage {
+        lane: LaneId,
+        query: String,
+    },
     /// A live `ut-kb` search hit, opened read-only in the `活页`.
     KbHit(KbHitView),
 }
@@ -1141,6 +1146,22 @@ pub struct DesktopAppState {
     /// Target commit SHA deferred via "稍后" in the sidebar update popover (resurfaces on newer SHA).
     pub dismissed_update_sha: Option<String>,
     local_updater: Option<crate::local_updater::LocalUpdaterClient>,
+    /// Per-lane follow-up prompt queues (steer / stop-and-run / recall / auto-pause, pure in-memory).
+    pub prompt_queues: BTreeMap<LaneId, LanePromptQueue>,
+    next_queued_prompt_id: u64,
+    last_observed_lane_running: BTreeMap<LaneId, bool>,
+    run_started_at: BTreeMap<LaneId, TsMs>,
+    run_last_activity: BTreeMap<LaneId, (usize, usize, TsMs)>,
+    /// Empty-composer `↑`/`↓` sent-prompt history cursor (0 = latest sent prompt).
+    pub composer_history_cursor: Option<usize>,
+    composer_history_saved_draft: Option<String>,
+    /// In-thread transcript search bar (`⌘F`, pure in-memory).
+    pub transcript_find_open: bool,
+    pub transcript_find_query: String,
+    pub transcript_find_index: usize,
+    pub transcript_find_only_matches: bool,
+    /// Centered keyboard shortcuts reference overlay (`⌘/`).
+    pub shortcuts_sheet_open: bool,
 }
 
 struct PendingKeyLoad {
@@ -1198,6 +1219,11 @@ pub use folio::{
     event_headline, event_kind_label, format_clock, format_day_label, format_event_category,
     format_event_source, format_kb_engine, format_kb_freshness, format_kb_updated_at,
     format_role_binding, format_role_name, local_day,
+};
+mod interactions;
+pub use interactions::{
+    LanePromptQueue, QueuedPromptItem, RUN_QUIET_STALL_SECS, RunActivitySnapshot,
+    TranscriptFindHit, format_duration_short,
 };
 mod artifacts;
 pub use artifacts::{

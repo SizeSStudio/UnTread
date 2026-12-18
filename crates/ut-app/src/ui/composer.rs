@@ -124,6 +124,9 @@ where
             let mut slot = slot.borrow_mut();
             if slot.as_ref().is_some_and(|f| f.token == token) {
                 *slot = None;
+                if let Some(s) = store {
+                    s.composer_focused.set(false);
+                }
             }
         });
     };
@@ -150,6 +153,9 @@ where
                 }
             });
             FOCUSED_SUBMIT.with(|slot| *slot.borrow_mut() = Some(FocusedSubmit { token, submit }));
+            if let Some(s) = store {
+                s.composer_focused.set(true);
+            }
         })
         .on_blur(release_focus)
         .paste_behavior(PasteBehavior::Insert)
