@@ -10,8 +10,10 @@
 //!    ledger entries keyed by period (silent, idempotent, zero tokens).
 //! 3. **Morning Briefing (`morning_briefing` / `morning`)**: synthesizes live waiting/approval
 //!    facts, drains overnight `push_queue` (`buffered_morning`), surfaces last night's `dream_runs`
-//!    diff, active week/month outlooks, and today's `lens_day` notice, persists a `briefings` row,
-//!    gates through [`crate::soul::evaluate_and_record_push_in_tx`], and posts to `console:main`.
+//!    diff and active week/month outlooks, persists a `briefings` row, gates through
+//!    [`crate::soul::evaluate_and_record_push_in_tx`], posts the briefing to `console:main`, and
+//!    (outside `WaterLevel::Rest`) posts today's `lens_day` reading as a second standalone
+//!    `console:main` message (`定时·每日六爻`).
 //! 4. **Dialogue-First Reviews (`evening_wrap` / `daily_review` / `weekly_review` / `monthly_review`)**:
 //!    respects `WaterLevel::Rest` (daily stays silent, never marked `not_discussed`; weekly/monthly
 //!    stay light), skips quiet days for daily review, opens a real `personal_reviews` row
@@ -350,14 +352,13 @@ pub fn run_morning_briefing_job_in_tx(
     if let Some(ol) = week_outlook {
         prompt.push(format!("- 本周前瞻落点：{ol}"));
     }
-    if let Some(lens) = today_lens
-        && !wl.is_rest()
-    {
-        prompt.push(format!("- 今日例行六爻参考：{}", truncate_chars(&lens, 160)));
-    }
-    prompt.push("请用安静克制的口吻给主人整理今早简报，不堆砌清单，今日留意最多 1 条。".into());
+    prompt.push(
+        "请用安静克制的口吻给主人整理今早简报，不堆砌清单（例行六爻会作为独立一条另发，无需并入早报）。"
+            .into(),
+    );
 
     ensure_main_lane(tx).map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+    let liuyao_msg_id = format!("{source_msg_id}:liuyao");
     let ev = LaneEvent {
         lane: LaneId(MAIN_LANE.to_owned()),
         kind: InputKind::Timer,
@@ -381,6 +382,39 @@ pub fn run_morning_briefing_job_in_tx(
         not_before: None,
     };
     post_in_tx(tx, &ev).map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+
+    if let Some(lens) = today_lens
+        && !wl.is_rest()
+    {
+        let liuyao_text = format!(
+            "【今日例行六爻 · {date_label}】\n\
+             - 卦象记录：{lens}\n\
+             请作为独立一条发给主人，按先秦观象系辞（liuyao-guanxiang）稍微展开讲清楚今日节奏与留意：保留本卦/之卦/动爻原辞，依次点出观象与变象、贞动悔与层位、互卦或大象校正，落到一句明确断语和 1–2 个今天可对照的现实迹象；不套五行/纳甲/六亲/世应，口吻克制平实。"
+        );
+        let liuyao_ev = LaneEvent {
+            lane: LaneId(MAIN_LANE.to_owned()),
+            kind: InputKind::Timer,
+            source: "timer".into(),
+            source_msg_id: liuyao_msg_id,
+            origin: Origin {
+                kind: OriginKind::Job,
+                label: "定时·每日六爻".into(),
+            },
+            device: None,
+            payload: InputPayload {
+                text: liuyao_text,
+                data: json!({
+                    "do": "daily_liuyao",
+                    "date": date_label,
+                }),
+                ..InputPayload::default()
+            },
+            not_before: None,
+        };
+        post_in_tx(tx, &liuyao_ev)
+            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+    }
+
     Ok(SyncJobOutcome::BriefingPosted {
         date_label,
         buffered_drained: buffered.len(),
@@ -1109,23 +1143,88 @@ mod tests {
             "{out:?}"
         );
 
-        let (briefings, buffered_left, inputs): (i64, u32, i64) = store
+        let (briefings, buffered_left, inputs): (i64, u32, Vec<(String, String, String)>) = store
             .read(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT source_msg_id, origin_label, payload_json
+                     FROM inputs WHERE lane = 'console:main' ORDER BY id ASC",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok::<_, StoreError>((
                     c.query_row("SELECT count(*) FROM briefings", [], |r| r.get(0))?,
                     crate::soul::buffered_morning_count(c),
-                    c.query_row(
-                        "SELECT count(*) FROM inputs WHERE lane = 'console:main'",
-                        [],
-                        |r| r.get(0),
-                    )?,
+                    rows,
                 ))
             })
             .await
             .unwrap();
         assert_eq!(briefings, 1);
         assert_eq!(buffered_left, 0);
-        assert_eq!(inputs, 1);
+        assert_eq!(inputs.len(), 2, "expected briefing + standalone daily liuyao");
+
+        assert_eq!(inputs[0].0, "job:morning:test");
+        assert_eq!(inputs[0].1, "定时·早报");
+        let morning_payload: serde_json::Value = serde_json::from_str(&inputs[0].2).unwrap();
+        let morning_text = morning_payload["text"].as_str().unwrap();
+        assert!(
+            !morning_text.contains("今日例行六爻参考"),
+            "morning briefing must not inline routine liuyao: {morning_text}"
+        );
+        assert!(
+            morning_text.contains("例行六爻会作为独立一条另发"),
+            "{morning_text}"
+        );
+
+        assert_eq!(inputs[1].0, "job:morning:test:liuyao");
+        assert_eq!(inputs[1].1, "定时·每日六爻");
+        let liuyao_payload: serde_json::Value = serde_json::from_str(&inputs[1].2).unwrap();
+        assert_eq!(liuyao_payload["data"]["do"], "daily_liuyao");
+        let liuyao_text = liuyao_payload["text"].as_str().unwrap();
+        assert!(liuyao_text.contains("【今日例行六爻 ·"), "{liuyao_text}");
+        assert!(liuyao_text.contains("liuyao-guanxiang"), "{liuyao_text}");
+        assert!(liuyao_text.contains("- 卦象记录："), "{liuyao_text}");
+    }
+
+    #[tokio::test]
+    async fn morning_briefing_in_rest_mode_omits_standalone_daily_liuyao() {
+        let (_dir, store) = make_store();
+        let t = tz();
+        store
+            .write(move |tx| {
+                let _ = run_routine_lens_job_in_tx(tx, OutlookHorizonView::Day, &t)?;
+                crate::soul::set_water_level_in_tx(tx, true, &t)?;
+                Ok::<_, StoreError>(())
+            })
+            .await
+            .unwrap();
+
+        let t2 = tz();
+        let out = store
+            .write(move |tx| {
+                run_morning_briefing_job_in_tx(tx, &t2, "job:morning:rest".into(), false)
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(out, SyncJobOutcome::BriefingPosted { .. }),
+            "{out:?}"
+        );
+
+        let labels: Vec<String> = store
+            .read(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT origin_label FROM inputs WHERE lane = 'console:main' ORDER BY id ASC",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok::<_, StoreError>(rows)
+            })
+            .await
+            .unwrap();
+        assert_eq!(labels, vec!["定时·早报"]);
     }
 
     #[tokio::test]
