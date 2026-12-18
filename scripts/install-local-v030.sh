@@ -106,7 +106,7 @@ case "$SHA" in
     *[!0-9a-fA-F]*) printf '%s\n' '--sha must be hexadecimal' >&2; exit 2 ;;
 esac
 
-if [ "$DETACHED" -eq 1 ] && [ "${UT_LOCAL_DEPLOY_DETACHED:-}" != 1 ]; then
+if [ "$DETACHED" -eq 1 ]; then
     log_file=${UT_HOME}/logs/install-local-v030.log
     mkdir -p "$(dirname "$log_file")"
     set -- "$SCRIPT_PATH" --target-dir "$TARGET_DIR" --bin-dir "$BIN_DIR" \
@@ -115,10 +115,11 @@ if [ "$DETACHED" -eq 1 ] && [ "${UT_LOCAL_DEPLOY_DETACHED:-}" != 1 ]; then
     if [ "$NO_COMMIT_BUMP" -eq 1 ]; then set -- "$@" --no-commit-bump; fi
     if [ "$RESTART_APP" -eq 1 ]; then set -- "$@" --restart-app; fi
     if [ "$FORCE_RESTART" -eq 1 ]; then set -- "$@" --force-restart; fi
-    nohup env UT_LOCAL_DEPLOY_DETACHED=1 "$@" >"$log_file" 2>&1 </dev/null &
+    nohup env -u UT_LOCAL_DEPLOY_DETACHED -u UT_LOCAL_UPDATER_DETACHED "$@" >"$log_file" 2>&1 </dev/null &
     printf 'local deploy detached, log: %s\n' "$log_file"
     exit 0
 fi
+unset UT_LOCAL_DEPLOY_DETACHED UT_LOCAL_UPDATER_DETACHED
 
 mkdir -p "$BIN_DIR" "$UT_HOME/logs"
 PREV_DIR=${BIN_DIR}/.prev
@@ -358,8 +359,21 @@ fi
 finish_app_and_report() {
     if [ "$DO_RESTART_APP" -eq 1 ]; then
         pkill -x UnTread 2>/dev/null || true
-        sleep 1
-        open -a "$APP_BUNDLE" >/dev/null 2>&1 || true
+        if command -v pgrep >/dev/null 2>&1; then
+            _wait=0
+            while [ "$_wait" -lt 25 ] && pgrep -x UnTread >/dev/null 2>&1; do
+                sleep 0.2
+                _wait=$((_wait + 1))
+            done
+            if pgrep -x UnTread >/dev/null 2>&1; then
+                pkill -9 -x UnTread 2>/dev/null || true
+                sleep 0.3
+            fi
+        else
+            sleep 1
+        fi
+        env -u UT_LOCAL_UPDATER_DETACHED -u UT_LOCAL_DEPLOY_DETACHED -u UT_LOCAL_UPDATE_STATE \
+            open -a "$APP_BUNDLE" >/dev/null 2>&1 || true
         RESTARTED=$(append_csv "$RESTARTED" "app")
     elif want_component ut-app && [ "$RESTART_APP" -eq 1 ]; then
         SKIPPED=$(append_csv "$SKIPPED" "app")

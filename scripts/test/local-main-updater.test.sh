@@ -74,9 +74,13 @@ cat > "$STUB_BIN/pkill" <<'EOF'
 #!/usr/bin/env bash
 echo "pkill $*" >> "$TEST_LOG_DIR/app.log"
 EOF
+cat > "$STUB_BIN/pgrep" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
 cat > "$STUB_BIN/open" <<'EOF'
 #!/usr/bin/env bash
-echo "open $*" >> "$TEST_LOG_DIR/app.log"
+echo "open $* detached=${UT_LOCAL_UPDATER_DETACHED:-unset} deploy=${UT_LOCAL_DEPLOY_DETACHED:-unset} state=${UT_LOCAL_UPDATE_STATE:-unset}" >> "$TEST_LOG_DIR/app.log"
 EOF
 cat > "$STUB_BIN/sqlite3" <<'EOF'
 #!/usr/bin/env bash
@@ -252,5 +256,30 @@ reset_logs
 run_updater --tick >/dev/null
 assert_eq "$(json_field phase)" "available" "off mode leaves previous state untouched"
 assert_eq "$(wc -l < "$LOG_DIR/cargo.log" | tr -d ' ')" "0" "off mode runs zero builds"
+
+# 7. Regression: even if caller leaked UT_LOCAL_UPDATER_DETACHED=1 (e.g. older UnTread.app),
+#    `--apply --app-only --detached` STILL detaches via nohup, logs to updater.log, restarts app,
+#    and never leaks UT_LOCAL_UPDATER_DETACHED / UT_LOCAL_DEPLOY_DETACHED / UT_LOCAL_UPDATE_STATE
+#    into the relaunched app's environment.
+printf '{"local_update_mode":"auto"}\n' > "$PREFS_FILE"
+run_updater --apply >/dev/null
+reset_logs
+rm -f "$LOG_DIR/updater.log"
+UT_LOCAL_UPDATER_DETACHED=1 UT_LOCAL_DEPLOY_DETACHED=1 run_updater --apply --app-only --detached >/dev/null
+for _ in $(seq 1 50); do
+    if grep -qF -- "open -a $APP_BUNDLE" "$LOG_DIR/app.log" 2>/dev/null; then
+        break
+    fi
+    sleep 0.1
+done
+grep -qF -- "pkill -x UnTread" "$LOG_DIR/app.log" || { echo "FAIL: detached app-only apply did not run pkill" >&2; exit 1; }
+grep -qF -- "open -a $APP_BUNDLE detached=unset deploy=unset state=unset" "$LOG_DIR/app.log" || {
+    echo "FAIL: relaunched app inherited updater env vars: $(cat "$LOG_DIR/app.log")" >&2
+    exit 1
+}
+grep -qF -- "restarting UnTread.app" "$LOG_DIR/updater.log" || {
+    echo "FAIL: detached apply did not write to updater.log (skipped nohup?)" >&2
+    exit 1
+}
 
 echo "local-main-updater tests: all passed"
