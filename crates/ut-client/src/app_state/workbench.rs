@@ -330,6 +330,7 @@ impl DesktopAppState {
                 hub_id: profile.hub_id,
                 device,
                 rx,
+                started_at: Instant::now(),
             })
         };
         self.cache_store = cache;
@@ -337,7 +338,10 @@ impl DesktopAppState {
         self.stale_saved_hub_id = None;
         self.hub_endpoints.clear();
         self.attach_live(session, rec);
-        self.pending_key_load = async_load;
+        self.pending_key_load = async_load.map(|mut pending| {
+            pending.started_at = Instant::now();
+            pending
+        });
         Ok(())
     }
 
@@ -348,7 +352,11 @@ impl DesktopAppState {
         };
         let outcome = match pending.rx.try_recv() {
             Ok(res) => res,
-            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Empty)
+                if pending.started_at.elapsed() < KEYCHAIN_LOAD_TIMEOUT => return false,
+            Err(mpsc::TryRecvError::Empty) => Err(
+                "系统钥匙串读取超时，请检查钥匙串权限后重新配对".to_owned(),
+            ),
             Err(mpsc::TryRecvError::Disconnected) => {
                 Err("钥匙串后台读取意外中止，请重新配对".to_owned())
             }

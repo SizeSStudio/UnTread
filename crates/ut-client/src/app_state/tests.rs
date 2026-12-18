@@ -2223,6 +2223,59 @@
     // ---------------------------------------------------------------- Direction A v8 state machine tests
 
     #[test]
+    fn blocked_keychain_load_falls_back_after_timeout() {
+        let mut app = DesktopAppState::new_connected_demo();
+        let (_tx, rx) = mpsc::channel();
+        app.pending_key_load = Some(PendingKeyLoad {
+            hub_id: HubId::from("hub-test"),
+            device: DeviceId::from("device-test"),
+            rx,
+            started_at: Instant::now() - KEYCHAIN_LOAD_TIMEOUT,
+        });
+
+        assert!(app.poll_events());
+        assert!(app.is_demo_mode);
+        assert!(app.reconnector.is_none());
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("已保存的主无法使用：系统钥匙串读取超时，请检查钥匙串权限后重新配对")
+        );
+        assert!(app.has_pending_unpair_cleanup());
+    }
+
+    #[test]
+    fn global_routes_close_thread_inspector_without_losing_draft() {
+        let mut app = DesktopAppState::new_connected_demo();
+        app.open_diff_inspector(None);
+        app.composer.set_draft("留在当前线程的草稿".to_owned());
+
+        app.open_board();
+        assert_eq!(app.route, DesktopRoute::Board);
+        assert!(app.inspector.is_none());
+        assert_eq!(app.composer.draft, "留在当前线程的草稿");
+
+        app.open_progress_inspector();
+        app.open_knowledge();
+        assert_eq!(app.route, DesktopRoute::Knowledge);
+        assert!(app.inspector.is_none());
+
+        app.open_files_inspector();
+        app.open_five_rings();
+        assert_eq!(app.route, DesktopRoute::FiveRings);
+        assert!(app.inspector.is_none());
+
+        app.open_files_inspector();
+        app.open_chart();
+        assert_eq!(app.route, DesktopRoute::Chart);
+        assert!(app.inspector.is_none());
+
+        app.open_files_inspector();
+        app.open_settings(SettingsSection::General);
+        assert!(matches!(app.route, DesktopRoute::Settings(SettingsSection::General)));
+        assert!(app.inspector.is_none());
+    }
+
+    #[test]
     fn today_route_and_inspector_lifecycle_syncs_buffers_and_widths() {
         let mut app = DesktopAppState::new_connected_demo();
         assert_eq!(app.route, DesktopRoute::MainChat);

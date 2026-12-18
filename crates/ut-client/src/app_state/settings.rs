@@ -305,6 +305,7 @@ pub const KB_DOMAIN_FILTERS: &[(&str, Option<&str>)] = &[
 impl DesktopAppState {
     /// Opens the dedicated T3-Code-style Settings workspace at `section`.
     pub fn open_settings(&mut self, section: SettingsSection) {
+        self.close_inspector();
         self.save_active_draft();
         self.confirming_action = None;
         self.seat_modal_open = false;
@@ -791,6 +792,7 @@ impl DesktopAppState {
 
     /// Opens the dedicated S3 Knowledge Base Explorer route (`DesktopRoute::Knowledge`).
     pub fn open_knowledge(&mut self) {
+        self.close_inspector();
         self.save_active_draft();
         self.confirming_action = None;
         self.route = DesktopRoute::Knowledge;
