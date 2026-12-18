@@ -469,7 +469,7 @@ run_install_launchagent() {
     <string>${REPO_DIR}</string>
   </array>
   <key>EnvironmentVariables</key><dict>
-    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>PATH</key><string>${HOME}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     <key>UT_HOME</key><string>${UT_HOME}</string>
   </dict>
   <key>WorkingDirectory</key><string>${REPO_DIR}</string>

@@ -1134,6 +1134,13 @@ pub struct DesktopAppState {
     pub shared_ingress_draft: Option<String>,
     /// Set once the user navigates explicitly after startup so late Bootstrap does not jump them.
     pub(crate) user_navigated_since_startup: bool,
+    /// T3 Code-style local `main`-tracking auto-updater snapshot (`$UT_HOME/run/local-update.json`).
+    pub local_update: Option<crate::local_updater::LocalUpdateSnapshot>,
+    /// True when this host has a local updater state file or script installed.
+    pub local_update_available: bool,
+    /// Target commit SHA deferred via "稍后" in the sidebar update popover (resurfaces on newer SHA).
+    pub dismissed_update_sha: Option<String>,
+    local_updater: Option<crate::local_updater::LocalUpdaterClient>,
 }
 
 struct PendingKeyLoad {

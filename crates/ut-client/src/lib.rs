@@ -14,6 +14,7 @@ mod ffi;
 pub mod git_local;
 pub mod hub_link;
 pub mod keystore;
+pub mod local_updater;
 pub mod markdown_stream;
 pub mod pairing;
 pub mod platform;

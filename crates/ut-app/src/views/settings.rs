@@ -8,7 +8,12 @@ use ut_client::app_state::{
     THINKING_DEFAULT, agent_spec_from_value, format_clock, format_day_label, format_kb_engine,
     format_role_binding, format_role_name, local_day, thinking_label, thinking_levels_for,
 };
-use ut_client::preferences::{FontScale, NotificationMode, SendShortcut, ThemeMode};
+use ut_client::local_updater::{
+    LocalUpdateCommit, LocalUpdatePhase, component_label, is_concrete_sha, short_sha,
+};
+use ut_client::preferences::{
+    FontScale, LocalUpdateMode, NotificationMode, SendShortcut, ThemeMode,
+};
 use ut_protocol::api::project::{NodeKeyword, NodeSel};
 use ut_protocol::api::roles::{AgentChoice, RoleBinding};
 use ut_protocol::api::types::{LaneId, ProjectId, RoleName};
@@ -80,7 +85,20 @@ const SOUL_SEARCH_TERMS: [&str; 12] = [
     "每日复盘",
 ];
 
-/// [`SettingsSection::search`] plus the browser words (技能与 MCP) and the soul words (通用).
+/// Extra search words for Diagnostics & Local Auto-Update (`SettingsSection::Diagnostics`).
+const UPDATE_SEARCH_TERMS: [&str; 9] = [
+    "更新",
+    "自动更新",
+    "update",
+    "main",
+    "版本",
+    "升级",
+    "commit",
+    "重启",
+    "检查更新",
+];
+
+/// [`SettingsSection::search`] plus the browser words (技能与 MCP), soul words (通用), and update words (诊断).
 fn settings_matches(query: &str) -> Vec<SettingsSection> {
     let mut found = SettingsSection::search(query);
     let q = query.trim().to_lowercase();
@@ -90,6 +108,7 @@ fn settings_matches(query: &str) -> Vec<SettingsSection> {
     let extra = [
         (SettingsSection::Skills, &BROWSER_SEARCH_TERMS[..]),
         (SOUL_SETTINGS_SECTION, &SOUL_SEARCH_TERMS[..]),
+        (SettingsSection::Diagnostics, &UPDATE_SEARCH_TERMS[..]),
     ];
     for (section, terms) in extra {
         if !found.contains(&section) && terms.iter().any(|t| t.to_lowercase().contains(&q)) {
@@ -4959,9 +4978,274 @@ fn diagnostics_rows(app: &ut_client::app_state::DesktopAppState) -> Vec<(&'stati
     rows
 }
 
+fn local_update_card(store: AppStore) -> impl IntoElement {
+    let commits = computed(move || {
+        store.read(|app| {
+            app.local_update
+                .as_ref()
+                .map(|u| u.commits.iter().take(6).cloned().collect::<Vec<_>>())
+                .unwrap_or_default()
+        })
+    });
+    let phase_memo = computed(move || {
+        store.read(|app| {
+            let running = app.running_desktop_commit();
+            app.local_update
+                .as_ref()
+                .map(|u| u.effective_phase(running))
+                .unwrap_or(LocalUpdatePhase::UpToDate)
+        })
+    });
+    let comp_summary = computed(move || {
+        store.read(|app| {
+            let running = app.running_desktop_commit();
+            let Some(u) = &app.local_update else {
+                return String::new();
+            };
+            let order = ["ut-app", "ut-hub", "ut-node", "ut"];
+            let mut parts = Vec::new();
+            for key in order {
+                let sha = if key == "ut-app" && is_concrete_sha(running) {
+                    Some(running)
+                } else {
+                    u.installed_components.get(key).map(String::as_str)
+                };
+                if let Some(s) = sha.filter(|s| !s.trim().is_empty()) {
+                    let pending_mark = if u.pending_components.iter().any(|p| p == key)
+                        || (key == "ut-app" && u.running_app_lags_installed(running))
+                    {
+                        " (待更新)"
+                    } else {
+                        ""
+                    };
+                    parts.push(format!("{} {}{}", component_label(key), short_sha(s), pending_mark));
+                }
+            }
+            parts.join(" · ")
+        })
+    });
+
+    view()
+        .test_id("settings-local-update-card")
+        .gap_3()
+        .px_4()
+        .py_4()
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(ui::border_color)
+        .bg(ui::card_bg)
+        // Header + Check / Apply buttons
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap_0p5()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(status_dot(move || match phase_memo.get() {
+                                    LocalUpdatePhase::Ready | LocalUpdatePhase::UpToDate => {
+                                        ui::status_online_color()
+                                    }
+                                    LocalUpdatePhase::Failed => ui::status_danger_color(),
+                                    _ => ui::status_pending_color(),
+                                }))
+                                .child(
+                                    text("基于 main 自动更新")
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ui::fg),
+                                ),
+                        )
+                        .child(
+                            text(move || {
+                                store.read(|app| {
+                                    if !app.local_update_available {
+                                        return SharedString::from(
+                                            "当前设备未配置本机源码自动更新（可运行 scripts/local-main-updater.sh --install-launchagent 启用）",
+                                        );
+                                    }
+                                    let running = app.running_desktop_commit();
+                                    SharedString::from(
+                                        app.local_update
+                                            .as_ref()
+                                            .map(|u| {
+                                                let headline = u.sidebar_headline(running);
+                                                let sub = u.sidebar_subline(running);
+                                                if sub.is_empty() {
+                                                    headline
+                                                } else {
+                                                    format!("{headline} · {sub}")
+                                                }
+                                            })
+                                            .unwrap_or_else(|| "已接入本机更新器，点「检查更新」同步 origin/main".to_owned()),
+                                    )
+                                })
+                            })
+                            .test_id("settings-update-status")
+                            .text_xs()
+                            .text_color(ui::muted_fg),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(quiet_button(
+                            "settings-update-check-btn",
+                            "检查更新",
+                            || false,
+                            move || {
+                                store.read(|app| !app.local_update_available)
+                                    || phase_memo.get().is_busy()
+                            },
+                            move || store.check_local_updates(),
+                        ))
+                        .child(when(
+                            move || {
+                                store.read(|app| app.local_update_available)
+                                    && matches!(
+                                        phase_memo.get(),
+                                        LocalUpdatePhase::Available
+                                            | LocalUpdatePhase::Ready
+                                            | LocalUpdatePhase::WaitingIdle
+                                            | LocalUpdatePhase::Failed
+                                    )
+                            },
+                            move || {
+                                action_button(
+                                    "settings-update-apply-btn",
+                                    move || {
+                                        SharedString::from(match phase_memo.get() {
+                                            LocalUpdatePhase::Ready => "重启以应用更新",
+                                            LocalUpdatePhase::WaitingIdle => "强制立即更新",
+                                            LocalUpdatePhase::Failed => "重试更新",
+                                            _ => "立即更新",
+                                        })
+                                    },
+                                    true,
+                                    move || phase_memo.get().is_busy(),
+                                    move || match phase_memo.get_untracked() {
+                                        LocalUpdatePhase::Ready => {
+                                            store.apply_local_update(false, false);
+                                        }
+                                        LocalUpdatePhase::WaitingIdle => {
+                                            store.apply_local_update(true, false);
+                                        }
+                                        _ => store.sync_local_updates(),
+                                    },
+                                )
+                            },
+                        )),
+                ),
+        )
+        // Per-component commit summary
+        .child(when(
+            move || comp_summary.with(|s| !s.is_empty()),
+            move || {
+                text(move || comp_summary.with(|s| SharedString::from(s.clone())))
+                    .test_id("settings-update-components")
+                    .text_xs()
+                    .tabular_nums()
+                    .text_color(ui::muted_fg)
+            },
+        ))
+        // Commit changelog when behind
+        .child(when(
+            move || commits.with(|c| !c.is_empty()),
+            move || {
+                view()
+                    .test_id("settings-update-commits")
+                    .gap_1()
+                    .p_2p5()
+                    .rounded(px(ui::tokens::CORNER_ITEM))
+                    .bg(ui::surface_bg)
+                    .border_1()
+                    .border_color(ui::border_color)
+                    .child(each(
+                        commits,
+                        |c: &LocalUpdateCommit| c.sha.clone(),
+                        |c, _| {
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    text(move || {
+                                        c.with(|item| SharedString::from(item.short_sha.clone()))
+                                    })
+                                    .text_xs()
+                                    .tabular_nums()
+                                    .text_color(ui::muted_fg),
+                                )
+                                .child(
+                                    text(move || {
+                                        c.with(|item| SharedString::from(item.subject.clone()))
+                                    })
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_xs()
+                                    .number_of_lines(1)
+                                    .text_color(ui::fg),
+                                )
+                        },
+                    ))
+            },
+        ))
+        // Update policy selector (T3 Code-style track / maintenance toggle)
+        .child(
+            view()
+                .pt_2p5()
+                .border_t_1()
+                .border_color(ui::border_color)
+                .child(settings_row(
+                    "settings-row-local-update-mode",
+                    "更新策略",
+                    move || {
+                        SharedString::from(
+                            store
+                                .read(|app| app.preferences.local_update_mode.description())
+                                .to_owned(),
+                        )
+                    },
+                    segmented_control(
+                        "settings-local-update-mode",
+                        LocalUpdateMode::ALL
+                            .iter()
+                            .map(|m| (m.id(), m.label()))
+                            .collect(),
+                        move || store.read(|app| app.preferences.local_update_mode.id()),
+                        move |id| {
+                            if let Some(m) =
+                                LocalUpdateMode::ALL.into_iter().find(|m| m.id() == id)
+                            {
+                                store.set_local_update_mode(m);
+                            }
+                        },
+                    ),
+                )),
+        )
+}
+
 fn diagnostics_section(store: AppStore) -> impl IntoElement {
     let rows = computed(move || store.read(diagnostics_rows));
-    let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let version = store.read_untracked(|app| {
+        let commit = app.running_desktop_commit();
+        if is_concrete_sha(commit) {
+            format!("v{} · {}", env!("CARGO_PKG_VERSION"), short_sha(commit))
+        } else {
+            format!("v{}", env!("CARGO_PKG_VERSION"))
+        }
+    });
     let version_copy = version.clone();
     view()
         .test_id("settings-diagnostics")
@@ -5028,6 +5312,8 @@ fn diagnostics_section(store: AppStore) -> impl IntoElement {
                         )),
                 ),
         )
+        // T3 Code-style local `main` auto-update card
+        .child(local_update_card(store))
         // Stat strip
         .child(when(
             move || store.read(|app| app.hub_diagnostics.is_some()),
@@ -5167,6 +5453,8 @@ mod tests {
             );
         }
         assert!(!settings_matches("深色").contains(&SettingsSection::Skills));
+        assert!(settings_matches("自动更新").contains(&SettingsSection::Diagnostics));
+        assert!(settings_matches("main").contains(&SettingsSection::Diagnostics));
         assert_eq!(settings_matches(""), SettingsSection::ALL.to_vec());
     }
 

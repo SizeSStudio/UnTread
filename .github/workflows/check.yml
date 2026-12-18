@@ -59,6 +59,8 @@ jobs:
           sudo bash deploy/core/test/sbot-deploy.test.sh
       - name: install-local-v030 (per-binary hash skip-restart & rollback; stubbed launchctl/codesign)
         run: bash scripts/test/install-local-v030.test.sh
+      - name: local-main-updater (incremental main tracking, waiting_idle, notify_only/off modes)
+        run: bash scripts/test/local-main-updater.test.sh
 
   rust:
     # v0.30 full-stack Rust workspace gate (docs/tech/12-rust-migration.md).

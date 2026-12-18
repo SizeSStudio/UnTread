@@ -453,6 +453,159 @@ impl DesktopAppState {
         }
     }
 
+    /// Sets the local `main`-tracking auto-update mode (`Auto` / `NotifyOnly` / `Off`).
+    pub fn set_local_update_mode(&mut self, mode: crate::preferences::LocalUpdateMode) {
+        self.update_preferences(|p| p.local_update_mode = mode);
+    }
+
+    // ---------------------------------------------------------------- Local `main` Auto-Updater
+
+    /// Running desktop build commit SHA (or test-injected override).
+    pub fn running_desktop_commit(&self) -> &str {
+        self.local_updater
+            .as_ref()
+            .map(crate::local_updater::LocalUpdaterClient::running_commit)
+            .unwrap_or(crate::local_updater::DESKTOP_BUILD_COMMIT)
+    }
+
+    /// Injects an isolated [`LocalUpdaterClient`] for unit and Headless UI tests.
+    pub fn set_local_updater_for_tests(
+        &mut self,
+        client: crate::local_updater::LocalUpdaterClient,
+    ) {
+        self.local_updater = Some(client);
+        self.local_update_available = true;
+        let _ = self.poll_local_update(true);
+    }
+
+    /// Polls `$UT_HOME/run/local-update.json` (throttled unless `force` is true).
+    pub fn poll_local_update(&mut self, force: bool) -> bool {
+        let current_phase = self.local_update.as_ref().map(|s| s.phase);
+        let Some(client) = &mut self.local_updater else {
+            return false;
+        };
+        let Some(outcome) = client.poll(current_phase, force) else {
+            return false;
+        };
+        if let Some(sha) = outcome.newly_auto_installed_sha {
+            self.push_toast(
+                format!(
+                    "主端已自动更新至 {}",
+                    crate::local_updater::short_sha(&sha)
+                ),
+                ToastTone::Positive,
+            );
+        }
+        // Clear any prior "稍后" deferral if a newer target SHA landed on main.
+        if let (Some(dismissed), Some(target)) = (
+            self.dismissed_update_sha.as_deref(),
+            outcome.snapshot.target_sha(),
+        ) && !crate::local_updater::commits_match(dismissed, target)
+        {
+            self.dismissed_update_sha = None;
+        }
+        self.local_update = Some(outcome.snapshot);
+        true
+    }
+
+    /// Whether the quiet T3 Code-style sidebar update banner should be displayed right now.
+    pub fn should_show_local_update_banner(&self) -> bool {
+        let running = self.running_desktop_commit();
+        self.local_update.as_ref().is_some_and(|snap| {
+            snap.should_show_sidebar_banner(running, self.dismissed_update_sha.as_deref())
+        })
+    }
+
+    /// Defers the sidebar update banner for the current target commit ("稍后").
+    pub fn dismiss_local_update_banner(&mut self) {
+        if let Some(sha) = self
+            .local_update
+            .as_ref()
+            .and_then(|s| s.target_sha().map(ToOwned::to_owned))
+        {
+            self.dismissed_update_sha = Some(sha);
+        }
+    }
+
+    /// Triggers a detached `origin/main` update check (`local-main-updater.sh --check --detached`).
+    pub fn check_local_updates(&mut self) -> bool {
+        self.trigger_local_update_action(
+            crate::local_updater::LocalUpdateAction::Check,
+            crate::local_updater::LocalUpdatePhase::Checking,
+            "正在检查 main 更新…",
+            Some("正在检查 origin/main 更新…"),
+        )
+    }
+
+    /// Triggers a detached background build & idle backend hot-swap (`--sync --detached`).
+    pub fn sync_local_updates(&mut self) -> bool {
+        self.dismissed_update_sha = None;
+        self.trigger_local_update_action(
+            crate::local_updater::LocalUpdateAction::Sync,
+            crate::local_updater::LocalUpdatePhase::Building,
+            "正在后台拉取并构建更新…",
+            Some("已开始后台构建新版本，完成后会提示重启"),
+        )
+    }
+
+    /// Applies staged updates and restarts `UnTread.app` (`--apply --detached`).
+    pub fn apply_local_update(&mut self, force: bool, app_only: bool) -> bool {
+        self.dismissed_update_sha = None;
+        let running = self.running_desktop_commit().to_owned();
+        let disk_only_restart = self
+            .local_update
+            .as_ref()
+            .is_some_and(|s| s.phase == crate::local_updater::LocalUpdatePhase::UpToDate
+                && s.running_app_lags_installed(&running));
+        let action = if app_only || disk_only_restart {
+            crate::local_updater::LocalUpdateAction::ApplyAppOnly
+        } else if force {
+            crate::local_updater::LocalUpdateAction::ApplyForce
+        } else {
+            crate::local_updater::LocalUpdateAction::Apply
+        };
+        self.trigger_local_update_action(
+            action,
+            crate::local_updater::LocalUpdatePhase::Applying,
+            "正在应用更新并重启…",
+            Some("正在应用更新并重启 UnTread…"),
+        )
+    }
+
+    fn trigger_local_update_action(
+        &mut self,
+        action: crate::local_updater::LocalUpdateAction,
+        optimistic_phase: crate::local_updater::LocalUpdatePhase,
+        optimistic_msg: &str,
+        toast: Option<&str>,
+    ) -> bool {
+        let Some(client) = &mut self.local_updater else {
+            self.push_toast("当前设备未启用本机 main 自动更新", ToastTone::Pending);
+            return false;
+        };
+        let snap_ref = self.local_update.as_ref();
+        match client.trigger(action, snap_ref) {
+            Ok(()) => {
+                let snap = self.local_update.get_or_insert_with(Default::default);
+                snap.phase = optimistic_phase;
+                snap.message = Some(optimistic_msg.to_owned());
+                snap.error = None;
+                if let Some(t) = toast {
+                    self.push_toast(t, ToastTone::Pending);
+                }
+                true
+            }
+            Err(err) => {
+                if let Some(snap) = self.local_update.as_mut() {
+                    snap.phase = crate::local_updater::LocalUpdatePhase::Failed;
+                    snap.error = Some(err.clone());
+                }
+                self.push_toast(err, ToastTone::Danger);
+                false
+            }
+        }
+    }
+
     /// Restores every device preference to its factory default (T3 Code "Restore device defaults").
     pub fn restore_default_preferences(&mut self) {
         if self.preferences.is_default() {
@@ -756,8 +909,18 @@ impl DesktopAppState {
 
     /// Formats a plain-text, secret-free diagnostic summary suitable for clipboard copy.
     pub fn format_diagnostics_summary(&self) -> String {
+        let commit = self.running_desktop_commit();
+        let desktop_ver = if crate::local_updater::is_concrete_sha(commit) {
+            format!(
+                "UnTread Desktop v{} ({})",
+                env!("CARGO_PKG_VERSION"),
+                crate::local_updater::short_sha(commit)
+            )
+        } else {
+            format!("UnTread Desktop v{}", env!("CARGO_PKG_VERSION"))
+        };
         let mut lines = vec![
-            format!("UnTread Desktop v{}", env!("CARGO_PKG_VERSION")),
+            desktop_ver,
             format!("连接状态: {}", self.connection_status_label()),
             format!(
                 "外观与输入: 主题={} / 密度={} / 发送键={}",
@@ -766,6 +929,13 @@ impl DesktopAppState {
                 self.preferences.send_shortcut.label(),
             ),
         ];
+        if let Some(u) = &self.local_update {
+            lines.push(format!(
+                "本地 main 更新: {} (模式={})",
+                u.sidebar_headline(commit),
+                self.preferences.local_update_mode.label()
+            ));
+        }
         if let Some(d) = &self.hub_diagnostics {
             lines.push(format!(
                 "Hub: v{} (protocol v{}, schema v{}, uptime {}s, tz={})",

@@ -5,6 +5,8 @@
 //!   what is configured and how each last ran, or one immediate sync pass. Never prints an env value.
 //! - `ut pair-link [--node]`: asks the running hub for a pairing link; says which 0600 file it is in and
 //!   never prints the link (stdout ends up in logs and scrollback).
+//! - `ut update [--status|--check|--sync|--apply|--tick|--install-launchagent|--uninstall-launchagent]`:
+//!   delegates to the local `main`-tracking updater (`local-main-updater.sh`), T3 Code `t3 update` style.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -27,13 +29,14 @@ fn main() -> ExitCode {
         Some("kb") => kb_command(&args[1..]),
         Some("sources") => sources_command(&args[1..]),
         Some("pair-link") => pair_link(args.get(1).map(String::as_str)),
+        Some("update") => update_command(&args[1..]),
         Some("--version" | "-V") => {
             ut_hub::print_bootstrap_banner("ut");
             ExitCode::SUCCESS
         }
         _ => {
             eprintln!(
-                "usage: ut status | ut kb status|import|ingest|parity|ontology ... | ut sources status|sync [--only mail|git|plugins] | ut pair-link [--node] | ut --version"
+                "usage: ut status | ut kb status|import|ingest|parity|ontology ... | ut sources status|sync [--only mail|git|plugins] | ut pair-link [--node] | ut update [--status|--check|--sync|--apply|--install-launchagent|--uninstall-launchagent] | ut --version"
             );
             ExitCode::from(2)
         }
@@ -1217,5 +1220,55 @@ fn sources_sync(
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+fn update_command(args: &[String]) -> ExitCode {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = std::env::var_os("UT_LOCAL_UPDATER_SCRIPT") {
+        candidates.push(PathBuf::from(p));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("local-main-updater.sh"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join(".local/share/ut-rs/bin/local-main-updater.sh"));
+    }
+    let Some(script) = candidates.into_iter().find(|p| p.is_file()) else {
+        eprintln!(
+            "ut update: 未找到 local-main-updater.sh（请在仓库里运行 bash scripts/local-main-updater.sh --install-launchagent）"
+        );
+        return ExitCode::FAILURE;
+    };
+
+    let has_mode = args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--status"
+                | "--check"
+                | "--sync"
+                | "--apply"
+                | "--tick"
+                | "--install-launchagent"
+                | "--uninstall-launchagent"
+                | "-h"
+                | "--help"
+        )
+    });
+    let mut cmd = std::process::Command::new("/usr/bin/env");
+    cmd.arg("bash").arg(&script);
+    if !has_mode {
+        cmd.arg("--sync");
+    }
+    cmd.args(args);
+    match cmd.status() {
+        Ok(s) if s.success() => ExitCode::SUCCESS,
+        Ok(s) => ExitCode::from(s.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1)),
+        Err(e) => {
+            eprintln!("ut update: 执行 {} 失败: {e}", script.display());
+            ExitCode::FAILURE
+        }
     }
 }

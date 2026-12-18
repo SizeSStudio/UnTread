@@ -15,7 +15,7 @@ use ut_client::app_state::{
     SettingsSection, ThreadArtifactTab, ToastTone, TodayProjectTab, WaitingFilter,
     event_follow_up_prompt,
 };
-use ut_client::preferences::{FontScale, NotificationMode, SendShortcut, ThemeMode};
+use ut_client::preferences::{FontScale, LocalUpdateMode, NotificationMode, SendShortcut, ThemeMode};
 use ut_client::blob_spool::UploadWakeup;
 use ut_protocol::api::Decision;
 use ut_protocol::api::types::{
@@ -1787,5 +1787,33 @@ impl AppStore {
 
     pub(crate) fn simulate_wrong_hub_refusal(self) {
         self.mutate(DesktopAppState::simulate_wrong_hub_refusal);
+    }
+
+    // ---------------------------------------------------------------- Local `main` Auto-Updater
+
+    pub(crate) fn set_local_update_mode(self, mode: LocalUpdateMode) {
+        self.mutate(|app| app.set_local_update_mode(mode));
+    }
+
+    pub(crate) fn check_local_updates(self) {
+        self.mutate(|app| {
+            let _ = app.check_local_updates();
+        });
+    }
+
+    pub(crate) fn sync_local_updates(self) {
+        self.mutate(|app| {
+            let _ = app.sync_local_updates();
+        });
+    }
+
+    pub(crate) fn apply_local_update(self, force: bool, app_only: bool) {
+        self.mutate(|app| {
+            let _ = app.apply_local_update(force, app_only);
+        });
+    }
+
+    pub(crate) fn dismiss_local_update_banner(self) {
+        self.mutate(DesktopAppState::dismiss_local_update_banner);
     }
 }

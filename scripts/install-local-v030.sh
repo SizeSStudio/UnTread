@@ -12,13 +12,15 @@ APP_BUNDLE="${HOME}/Applications/UnTread.app"
 UT_HOME="${HOME}/.local/share/ut-rs/home"
 SHA=""
 SIGN_IDENTITY="${UT_MAC_SIGN_IDENTITY:-}"
+ONLY_COMPONENTS=""
+NO_COMMIT_BUMP=0
 DETACHED=0
 RESTART_APP=0
 FORCE_RESTART=0
 SCRIPT_PATH=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 
 usage() {
-    printf '%s\n' "usage: $0 [--target-dir DIR] [--bin-dir DIR] [--app-bundle APP] [--home DIR] [--sha SHA] [--sign-identity ID] [--restart-app] [--force-restart] [--detached]"
+    printf '%s\n' "usage: $0 [--target-dir DIR] [--bin-dir DIR] [--app-bundle APP] [--home DIR] [--sha SHA] [--sign-identity ID] [--only CSV] [--no-commit-bump] [--restart-app] [--force-restart] [--detached]"
 }
 
 while [ "$#" -gt 0 ]; do
@@ -29,6 +31,8 @@ while [ "$#" -gt 0 ]; do
         --home) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; UT_HOME=$2; shift 2 ;;
         --sha) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; SHA=$2; shift 2 ;;
         --sign-identity) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; SIGN_IDENTITY=$2; shift 2 ;;
+        --only) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; ONLY_COMPONENTS=$2; shift 2 ;;
+        --no-commit-bump) NO_COMMIT_BUMP=1; shift ;;
         --restart-app) RESTART_APP=1; shift ;;
         --force-restart) FORCE_RESTART=1; shift ;;
         --detached) DETACHED=1; shift ;;
@@ -36,6 +40,17 @@ while [ "$#" -gt 0 ]; do
         *) printf 'unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
     esac
 done
+
+want_component() {
+    name=$1
+    if [ -z "$ONLY_COMPONENTS" ]; then
+        return 0
+    fi
+    case ",$ONLY_COMPONENTS," in
+        *",$name,"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 
 # Pick a stable macOS signing identity so Keychain ACLs survive rebuilds without password prompts.
 # Priority matches clients/scripts/sign-mac.ts:
@@ -96,6 +111,8 @@ if [ "$DETACHED" -eq 1 ] && [ "${UT_LOCAL_DEPLOY_DETACHED:-}" != 1 ]; then
     mkdir -p "$(dirname "$log_file")"
     set -- "$SCRIPT_PATH" --target-dir "$TARGET_DIR" --bin-dir "$BIN_DIR" \
         --app-bundle "$APP_BUNDLE" --home "$UT_HOME" --sha "$SHA" --sign-identity "$SIGN_IDENTITY"
+    if [ -n "$ONLY_COMPONENTS" ]; then set -- "$@" --only "$ONLY_COMPONENTS"; fi
+    if [ "$NO_COMMIT_BUMP" -eq 1 ]; then set -- "$@" --no-commit-bump; fi
     if [ "$RESTART_APP" -eq 1 ]; then set -- "$@" --restart-app; fi
     if [ "$FORCE_RESTART" -eq 1 ]; then set -- "$@" --force-restart; fi
     nohup env UT_LOCAL_DEPLOY_DETACHED=1 "$@" >"$log_file" 2>&1 </dev/null &
@@ -113,12 +130,19 @@ trap cleanup EXIT HUP INT TERM
 
 # Check required source binaries up front before mutating anything.
 for name in ut-hub ut-node ut; do
-    [ -x "${TARGET_DIR}/${name}" ] || { printf 'missing executable: %s\n' "${TARGET_DIR}/${name}" >&2; exit 1; }
+    if want_component "$name"; then
+        [ -x "${TARGET_DIR}/${name}" ] || { printf 'missing executable: %s\n' "${TARGET_DIR}/${name}" >&2; exit 1; }
+    fi
 done
 
 HAS_APP=0
-if [ -x "${TARGET_DIR}/ut-app" ]; then
-    HAS_APP=1
+if want_component ut-app; then
+    if [ -x "${TARGET_DIR}/ut-app" ]; then
+        HAS_APP=1
+    elif [ -n "$ONLY_COMPONENTS" ]; then
+        printf 'missing executable: %s\n' "${TARGET_DIR}/ut-app" >&2
+        exit 1
+    fi
 fi
 
 PREV_SIGN=""
@@ -156,9 +180,9 @@ binary_changed() {
     return 0
 }
 
-HUB_CHANGED=0; binary_changed ut-hub && HUB_CHANGED=1 || true
-NODE_CHANGED=0; binary_changed ut-node && NODE_CHANGED=1 || true
-CLI_CHANGED=0; binary_changed ut && CLI_CHANGED=1 || true
+HUB_CHANGED=0; want_component ut-hub && binary_changed ut-hub && HUB_CHANGED=1 || true
+NODE_CHANGED=0; want_component ut-node && binary_changed ut-node && NODE_CHANGED=1 || true
+CLI_CHANGED=0; want_component ut && binary_changed ut && CLI_CHANGED=1 || true
 APP_CHANGED=0
 if [ "$HAS_APP" -eq 1 ]; then
     binary_changed ut-app && APP_CHANGED=1 || true
@@ -198,12 +222,17 @@ for name in ut-hub ut-node ut; do
         mv "$STAGE_DIR/$name" "$BIN_DIR/$name"
         mv "$STAGE_DIR/${name}.src.sha256" "$HASH_DIR/${name}.src.sha256"
         mv "$STAGE_DIR/${name}.installed.sha256" "$HASH_DIR/${name}.installed.sha256"
+        printf '%s\n' "$SHA" > "$HASH_DIR/${name}.commit"
         UPDATED=$(append_csv "$UPDATED" "$name")
+    elif want_component "$name" && [ -x "$BIN_DIR/$name" ]; then
+        printf '%s\n' "$SHA" > "$HASH_DIR/${name}.commit"
     fi
 done
 
-printf '%s\n' "$SHA" > "$STAGE_DIR/COMMIT"
-mv "$STAGE_DIR/COMMIT" "$BIN_DIR/COMMIT"
+if [ "$NO_COMMIT_BUMP" -eq 0 ]; then
+    printf '%s\n' "$SHA" > "$STAGE_DIR/COMMIT"
+    mv "$STAGE_DIR/COMMIT" "$BIN_DIR/COMMIT"
+fi
 
 PLIST=""
 APP_BIN=""
@@ -237,7 +266,10 @@ if [ "$APP_CHANGED" -eq 1 ]; then
     fi
     mv "$STAGE_DIR/ut-app.src.sha256" "$HASH_DIR/ut-app.src.sha256"
     mv "$STAGE_DIR/ut-app.installed.sha256" "$HASH_DIR/ut-app.installed.sha256"
+    printf '%s\n' "$SHA" > "$HASH_DIR/ut-app.commit"
     UPDATED=$(append_csv "$UPDATED" "ut-app")
+elif [ "$HAS_APP" -eq 1 ] && [ -x "$BIN_DIR/ut-app" ]; then
+    printf '%s\n' "$SHA" > "$HASH_DIR/ut-app.commit"
 fi
 
 printf '%s\n' "$SIGN_IDENTITY" > "$HASH_DIR/sign-identity"
@@ -259,19 +291,23 @@ healthy() {
 }
 
 RESTART_HUB=0
-if [ "$HUB_CHANGED" -eq 1 ] || [ "$FORCE_RESTART" -eq 1 ]; then
-    RESTART_HUB=1
-elif ! healthy; then
-    RESTART_HUB=1
+if want_component ut-hub; then
+    if [ "$HUB_CHANGED" -eq 1 ] || [ "$FORCE_RESTART" -eq 1 ]; then
+        RESTART_HUB=1
+    elif ! healthy; then
+        RESTART_HUB=1
+    fi
 fi
 
 RESTART_NODE=0
-if [ "$NODE_CHANGED" -eq 1 ] || [ "$FORCE_RESTART" -eq 1 ]; then
-    RESTART_NODE=1
+if want_component ut-node; then
+    if [ "$NODE_CHANGED" -eq 1 ] || [ "$FORCE_RESTART" -eq 1 ]; then
+        RESTART_NODE=1
+    fi
 fi
 
 DO_RESTART_APP=0
-if [ "$RESTART_APP" -eq 1 ] && [ -d "$APP_BUNDLE" ]; then
+if want_component ut-app && [ "$RESTART_APP" -eq 1 ] && [ -d "$APP_BUNDLE" ]; then
     if [ "$APP_CHANGED" -eq 1 ] || [ "$FORCE_RESTART" -eq 1 ]; then
         DO_RESTART_APP=1
     fi
@@ -293,7 +329,9 @@ rollback() {
     if [ -n "$APP_BIN" ] && [ -d "$APP_BUNDLE/Contents" ] && command -v codesign >/dev/null 2>&1; then
         codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE" >/dev/null 2>&1 || true
     fi
-    restart_service com.untread.rs.hub
+    if [ "$RESTART_HUB" -eq 1 ]; then
+        restart_service com.untread.rs.hub
+    fi
     if [ "$RESTART_NODE" -eq 1 ]; then
         restart_service com.untread.rs.node
     fi
@@ -305,32 +343,40 @@ SKIPPED=""
 if [ "$RESTART_HUB" -eq 1 ]; then
     restart_service com.untread.rs.hub
     RESTARTED=$(append_csv "$RESTARTED" "hub")
-else
+elif want_component ut-hub; then
     SKIPPED=$(append_csv "$SKIPPED" "hub")
 fi
 
 if [ "$RESTART_NODE" -eq 1 ]; then
     restart_service com.untread.rs.node
     RESTARTED=$(append_csv "$RESTARTED" "node")
-else
+elif want_component ut-node; then
     ensure_service_running com.untread.rs.node
     SKIPPED=$(append_csv "$SKIPPED" "node")
+fi
+
+finish_app_and_report() {
+    if [ "$DO_RESTART_APP" -eq 1 ]; then
+        pkill -x UnTread 2>/dev/null || true
+        sleep 1
+        open -a "$APP_BUNDLE" >/dev/null 2>&1 || true
+        RESTARTED=$(append_csv "$RESTARTED" "app")
+    elif want_component ut-app && [ "$RESTART_APP" -eq 1 ]; then
+        SKIPPED=$(append_csv "$SKIPPED" "app")
+    fi
+    printf 'local deploy healthy: %s (sign: %s; updated: %s; restarted: %s; skipped: %s)\n' \
+        "$SHA" "$SIGN_IDENTITY" "${UPDATED:-none}" "${RESTARTED:-none}" "${SKIPPED:-none}"
+    exit 0
+}
+
+if ! want_component ut-hub && [ "$RESTART_HUB" -eq 0 ]; then
+    finish_app_and_report
 fi
 
 n=0
 while [ "$n" -lt 20 ]; do
     if healthy; then
-        if [ "$DO_RESTART_APP" -eq 1 ]; then
-            pkill -x UnTread 2>/dev/null || true
-            sleep 1
-            open -a "$APP_BUNDLE" >/dev/null 2>&1 || true
-            RESTARTED=$(append_csv "$RESTARTED" "app")
-        elif [ "$RESTART_APP" -eq 1 ]; then
-            SKIPPED=$(append_csv "$SKIPPED" "app")
-        fi
-        printf 'local deploy healthy: %s (sign: %s; updated: %s; restarted: %s; skipped: %s)\n' \
-            "$SHA" "$SIGN_IDENTITY" "${UPDATED:-none}" "${RESTARTED:-none}" "${SKIPPED:-none}"
-        exit 0
+        finish_app_and_report
     fi
     n=$((n + 1))
     sleep 1

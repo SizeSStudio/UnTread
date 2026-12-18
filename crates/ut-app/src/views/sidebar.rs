@@ -12,9 +12,10 @@
 
 use nsh_core::prelude::*;
 use ut_client::app_state::{
-    DesktopRoute, PINNED_PROJECT_LABEL, ProjectMode, SeatModalTab, SettingsSection,
-    format_seat_badge,
+    DesktopAppState, DesktopRoute, PINNED_PROJECT_LABEL, ProjectMode, SeatModalTab,
+    SettingsSection, format_seat_badge,
 };
+use ut_client::local_updater::{LocalUpdateCommit, LocalUpdatePhase, short_sha};
 use ut_protocol::api::types::AgentSlot;
 use ut_protocol::api::views::{
     OutboxStatus, PatrolStatus, ProjectView, SeatPhase, ThreadStatus, ThreadView,
@@ -24,8 +25,8 @@ use crate::store::AppStore;
 use crate::ui::{
     self,
     controls::{
-        clickable_row, hint_tooltip, icon_button, ime_input_field, pill_badge, quiet_button,
-        quiet_button_with_tooltip, status_dot,
+        action_button, clickable_row, hint_tooltip, icon_button, ime_input_field, pill_badge,
+        quiet_button, quiet_button_with_tooltip, status_dot,
     },
     icons::{Icon, icon, logo},
 };
@@ -73,6 +74,372 @@ fn project_status_dot_color(
         return Some(ui::status_online_color());
     }
     None
+}
+
+fn update_dot_color(phase: LocalUpdatePhase) -> AdaptiveColor {
+    match phase {
+        LocalUpdatePhase::Ready | LocalUpdatePhase::UpToDate => ui::status_online_color(),
+        LocalUpdatePhase::Failed => ui::status_danger_color(),
+        LocalUpdatePhase::Available
+        | LocalUpdatePhase::Checking
+        | LocalUpdatePhase::Building
+        | LocalUpdatePhase::WaitingIdle
+        | LocalUpdatePhase::Applying => ui::status_pending_color(),
+    }
+}
+
+/// T3 Code-style quiet sidebar bottom update banner + click-to-preview popover (`main` tracking).
+fn sidebar_update_banner(store: AppStore) -> impl IntoElement {
+    let open = signal(false);
+    let commits = computed(move || {
+        store.read(|app| {
+            app.local_update
+                .as_ref()
+                .map(|u| u.commits.iter().take(5).cloned().collect::<Vec<_>>())
+                .unwrap_or_default()
+        })
+    });
+    let phase_memo = computed(move || {
+        store.read(|app| {
+            let running = app.running_desktop_commit();
+            app.local_update
+                .as_ref()
+                .map(|u| u.effective_phase(running))
+                .unwrap_or(LocalUpdatePhase::UpToDate)
+        })
+    });
+
+    ui::controls::anchored_panel(
+        move || open.get(),
+        move |next| open.set(next),
+        view()
+            .test_id("sidebar-update-banner")
+            .role(AccessibilityRole::Button)
+            .focusable(true)
+            .label("本地 main 更新状态")
+            .accessibility_state(move || AccessibilityState {
+                expanded: Some(open.get()),
+                ..Default::default()
+            })
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1p5()
+            .rounded(px(ui::tokens::CORNER_ITEM))
+            .border_1()
+            .border_color(ui::border_color)
+            .bg(ui::card_bg)
+            .hover(|s| s.bg(ui::accent_bg))
+            .active(|s| s.opacity(0.85))
+            .focus_visible(|s| {
+                s.outline(px(2.0))
+                    .outline_color(move || nsh_base::theme().ring)
+            })
+            .child(status_dot(move || update_dot_color(phase_memo.get())))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        text(move || {
+                            store.read(|app| {
+                                let running = app.running_desktop_commit();
+                                SharedString::from(
+                                    app.local_update
+                                        .as_ref()
+                                        .map(|u| u.sidebar_headline(running))
+                                        .unwrap_or_default(),
+                                )
+                            })
+                        })
+                        .test_id("sidebar-update-title")
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .number_of_lines(1)
+                        .text_color(ui::fg),
+                    )
+                    .child(
+                        text(move || {
+                            store.read(|app| {
+                                let running = app.running_desktop_commit();
+                                SharedString::from(
+                                    app.local_update
+                                        .as_ref()
+                                        .map(|u| u.sidebar_subline(running))
+                                        .unwrap_or_default(),
+                                )
+                            })
+                        })
+                        .test_id("sidebar-update-subline")
+                        .text_xs()
+                        .number_of_lines(1)
+                        .text_color(ui::muted_fg),
+                    ),
+            )
+            .child(when(
+                move || {
+                    store.read(|app| {
+                        let running = app.running_desktop_commit();
+                        app.local_update
+                            .as_ref()
+                            .and_then(|u| u.primary_action_label(running))
+                            .is_some()
+                    })
+                },
+                move || {
+                    view()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(6.0))
+                        .bg(ui::accent_bg)
+                        .child(
+                            text(move || {
+                                store.read(|app| {
+                                    let running = app.running_desktop_commit();
+                                    SharedString::from(
+                                        app.local_update
+                                            .as_ref()
+                                            .and_then(|u| u.primary_action_label(running))
+                                            .unwrap_or(""),
+                                    )
+                                })
+                            })
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ui::fg),
+                        )
+                },
+            )),
+        view()
+            .test_id("sidebar-update-popover")
+            .w(px(296.0))
+            .p_3()
+            .gap_2p5()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(status_dot(move || update_dot_color(phase_memo.get())))
+                            .child(
+                                text(move || {
+                                    store.read(|app| {
+                                        let running = app.running_desktop_commit();
+                                        SharedString::from(
+                                            app.local_update
+                                                .as_ref()
+                                                .map(|u| u.sidebar_headline(running))
+                                                .unwrap_or_else(|| "本地 main 更新".to_owned()),
+                                        )
+                                    })
+                                })
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ui::fg),
+                            ),
+                    )
+                    .child(
+                        text(move || {
+                            store.read(|app| {
+                                let cur = short_sha(app.running_desktop_commit());
+                                let rem = app
+                                    .local_update
+                                    .as_ref()
+                                    .and_then(|u| u.target_sha())
+                                    .map(short_sha)
+                                    .unwrap_or("main");
+                                SharedString::from(format!("{cur} → {rem}"))
+                            })
+                        })
+                        .text_xs()
+                        .tabular_nums()
+                        .text_color(ui::muted_fg),
+                    ),
+            )
+            // Component breakdown & live-session reassurance
+            .child(
+                text(move || {
+                    store.read(|app| {
+                        let running = app.running_desktop_commit();
+                        let Some(u) = &app.local_update else {
+                            return SharedString::from("");
+                        };
+                        let pending = u.pending_component_labels(running);
+                        let mut parts = Vec::new();
+                        if !pending.is_empty() {
+                            parts.push(format!("将更新：{}", pending.join("、")));
+                        }
+                        if u.node_stays_untouched() {
+                            parts.push("节点未改动，不会中断活会话".to_owned());
+                        }
+                        if u.active_runs > 0
+                            && u.pending_components.iter().any(|c| c != "ut-app")
+                        {
+                            parts.push(format!(
+                                "当前有 {} 个进行中任务，后端将等空闲自动热更",
+                                u.active_runs
+                            ));
+                        }
+                        if let Some(err) = u.error.as_deref().filter(|s| !s.is_empty()) {
+                            parts.push(format!("错误：{err}"));
+                        }
+                        SharedString::from(parts.join(" · "))
+                    })
+                })
+                .text_xs()
+                .text_color(ui::muted_fg),
+            )
+            // Commit preview list
+            .child(when(
+                move || commits.with(|c| !c.is_empty()),
+                move || {
+                    view()
+                        .gap_1()
+                        .p_2()
+                        .rounded(px(ui::tokens::CORNER_ITEM))
+                        .bg(ui::surface_bg)
+                        .border_1()
+                        .border_color(ui::border_color)
+                        .child(each(
+                            commits,
+                            |c: &LocalUpdateCommit| c.sha.clone(),
+                            |c, _| {
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        text(move || {
+                                            c.with(|item| SharedString::from(item.short_sha.clone()))
+                                        })
+                                        .text_xs()
+                                        .tabular_nums()
+                                        .text_color(ui::muted_fg),
+                                    )
+                                    .child(
+                                        text(move || {
+                                            c.with(|item| SharedString::from(item.subject.clone()))
+                                        })
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_xs()
+                                        .number_of_lines(1)
+                                        .text_color(ui::fg),
+                                    )
+                            },
+                        ))
+                },
+            ))
+            // Primary & secondary actions (T3 Code "Update / Restart" + "Later")
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_1p5()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(action_button(
+                                "sidebar-update-primary-btn",
+                                move || {
+                                    SharedString::from(match phase_memo.get() {
+                                        LocalUpdatePhase::Available => "拉取并更新",
+                                        LocalUpdatePhase::Ready => "立即重启更新",
+                                        LocalUpdatePhase::WaitingIdle => "强制立即更新",
+                                        LocalUpdatePhase::Failed => "重试更新",
+                                        LocalUpdatePhase::Building => "后台构建中…",
+                                        LocalUpdatePhase::Checking => "检查中…",
+                                        LocalUpdatePhase::Applying => "正在重启…",
+                                        LocalUpdatePhase::UpToDate => "检查更新",
+                                    })
+                                },
+                                true,
+                                move || phase_memo.get().is_busy(),
+                                move || {
+                                    open.set(false);
+                                    match phase_memo.get_untracked() {
+                                        LocalUpdatePhase::Available | LocalUpdatePhase::Failed => {
+                                            store.sync_local_updates();
+                                        }
+                                        LocalUpdatePhase::Ready => {
+                                            store.apply_local_update(false, false);
+                                        }
+                                        LocalUpdatePhase::WaitingIdle => {
+                                            store.apply_local_update(true, false);
+                                        }
+                                        _ => store.check_local_updates(),
+                                    }
+                                },
+                            ))
+                            .child(when(
+                                move || {
+                                    store.read(|app| {
+                                        let running = app.running_desktop_commit();
+                                        app.local_update.as_ref().is_some_and(|u| {
+                                            u.effective_phase(running) == LocalUpdatePhase::Ready
+                                                && u.active_runs > 0
+                                                && u.pending_components.iter().any(|c| c == "ut-app")
+                                                && u.pending_components.iter().any(|c| c != "ut-app")
+                                        })
+                                    })
+                                },
+                                move || {
+                                    quiet_button(
+                                        "sidebar-update-app-only-btn",
+                                        "仅重启桌面",
+                                        || false,
+                                        || false,
+                                        move || {
+                                            open.set(false);
+                                            store.apply_local_update(false, true);
+                                        },
+                                    )
+                                },
+                            )),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(when(
+                                move || !phase_memo.get().is_busy(),
+                                move || {
+                                    quiet_button(
+                                        "sidebar-update-later-btn",
+                                        "稍后",
+                                        || false,
+                                        || false,
+                                        move || {
+                                            open.set(false);
+                                            store.dismiss_local_update_banner();
+                                        },
+                                    )
+                                },
+                            ))
+                            .child(quiet_button(
+                                "sidebar-update-settings-btn",
+                                "设置",
+                                || false,
+                                || false,
+                                move || {
+                                    open.set(false);
+                                    store.open_settings(SettingsSection::Diagnostics);
+                                },
+                            )),
+                    ),
+            ),
+    )
 }
 
 fn seat_dot_color(app: &ut_client::app_state::DesktopAppState) -> AdaptiveColor {
@@ -1295,13 +1662,17 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                 ),
             ),
         )
-        // 7. Bottom persistent Seat & Connection capsule
+        // 7. Bottom persistent Update banner (T3 Code-style) + Seat & Connection capsule
         .child(
             view()
                 .p_2p5()
                 .border_t_1()
                 .border_color(ui::border_color)
                 .gap_1()
+                .child(when(
+                    move || store.read(DesktopAppState::should_show_local_update_banner),
+                    move || sidebar_update_banner(store),
+                ))
                 .child(
                     view().min_w(px(0.0)).child(clickable_row(
                         "nav-seat",

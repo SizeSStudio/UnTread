@@ -201,4 +201,16 @@ assert_contains "$(cat "$BIN_DIR/COMMIT")" "44444444" "rollback restores previou
 lctl=$(cat "$LOG_DIR/launchctl.log")
 assert_not_contains "$lctl" "kickstart -k gui/$(id -u)/com.untread.rs.node" "hub rollback does NOT kill untouched node"
 
+# 8. Selective --only ut-app installs and restarts ONLY UnTread.app without requiring or restarting hub/node.
+make_bin ut-app "app-v3-only"
+rm -f "$TARGET_DIR/ut-hub" "$TARGET_DIR/ut-node" "$TARGET_DIR/ut"
+reset_logs
+out=$(run_install --sha 66666666 --only ut-app --no-commit-bump --restart-app)
+assert_contains "$out" "updated: ut-app" "selective --only ut-app updates ut-app"
+assert_contains "$out" "restarted: app" "selective --only ut-app restarts app"
+assert_contains "$(cat "$BIN_DIR/.hashes/ut-app.commit")" "66666666" "per-component ut-app commit recorded"
+assert_contains "$(cat "$BIN_DIR/COMMIT")" "44444444" "--no-commit-bump preserves overall COMMIT"
+lctl=$(cat "$LOG_DIR/launchctl.log")
+assert_not_contains "$lctl" "kickstart" "selective --only ut-app never touches launchctl"
+
 echo "install-local-v030 tests: all passed"
