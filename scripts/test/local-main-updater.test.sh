@@ -92,7 +92,7 @@ chmod +x "$STUB_BIN"/*
 git init --bare -b main "$ORIGIN_REPO" >/dev/null 2>&1
 git clone "$ORIGIN_REPO" "$WORK_REPO" >/dev/null 2>&1
 git -C "$WORK_REPO" config user.name "Test Author"
-git -C "$WORK_REPO" config user.email "test@example.com"
+git -C "$WORK_REPO" config user.email "ut@localhost"
 
 mkdir -p "$WORK_REPO/scripts" "$WORK_REPO/crates/ut-app/src" "$WORK_REPO/crates/ut-hub/src" "$WORK_REPO/crates/ut-node/src" "$WORK_REPO/docs"
 cp "$INSTALLER" "$WORK_REPO/scripts/install-local-v030.sh"
