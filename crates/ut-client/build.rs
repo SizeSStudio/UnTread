@@ -24,6 +24,7 @@ fn main() {
                 .filter(|s| !s.trim().is_empty())
         })
         .or_else(|| {
+            watch_git_head();
             Command::new("git")
                 .args(["rev-parse", "HEAD"])
                 .output()
@@ -48,4 +49,39 @@ fn main() {
                 .unwrap_or_else(|_| "0".to_string())
         });
     println!("cargo:rustc-env=UT_BUILT_AT={built_at}");
+}
+
+fn watch_git_head() {
+    let Ok(out) = Command::new("git")
+        .args(["rev-parse", "--git-path", "HEAD"])
+        .output()
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let head = std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    if !head.exists() {
+        return;
+    }
+    println!("cargo:rerun-if-changed={}", head.display());
+    if let Ok(contents) = std::fs::read_to_string(&head)
+        && let Some(ref_name) = contents.trim().strip_prefix("ref:")
+    {
+        let ref_name = ref_name.trim();
+        for git_arg in [ref_name, "packed-refs"] {
+            if !git_arg.is_empty()
+                && let Ok(ref_out) = Command::new("git")
+                    .args(["rev-parse", "--git-path", git_arg])
+                    .output()
+                && ref_out.status.success()
+            {
+                let p = std::path::PathBuf::from(String::from_utf8_lossy(&ref_out.stdout).trim());
+                if p.exists() {
+                    println!("cargo:rerun-if-changed={}", p.display());
+                }
+            }
+        }
+    }
 }

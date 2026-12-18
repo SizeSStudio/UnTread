@@ -19,12 +19,15 @@ use nsh_core::{
 const TRAY_SVG: &str = include_str!("../../assets/tray.svg");
 
 /// Installs reactive tray state and cleanup on the current window owner.
+#[allow(clippy::too_many_arguments)]
 pub fn install_tray(
     waiting_count: impl Fn() -> usize + Copy + 'static,
     seat_summary: impl Fn() -> String + Copy + 'static,
+    update_action_label: impl Fn() -> Option<String> + Copy + 'static,
     on_open_waiting: impl Fn() + Copy + 'static,
     on_open_main_chat: impl Fn() + Copy + 'static,
     on_open_settings: impl Fn() + Copy + 'static,
+    on_trigger_update: impl Fn() + Copy + 'static,
 ) {
     let win = current_window();
     let win_state = win.clone();
@@ -34,6 +37,7 @@ pub fn install_tray(
     effect(move || {
         let count = waiting_count();
         let seat = seat_summary();
+        let update_label = update_action_label();
         let is_visible = shown.get();
         let waiting_label = if count > 0 {
             format!("等你 {count}")
@@ -54,41 +58,53 @@ pub fn install_tray(
         let win_wait = win.clone();
         let win_chat = win.clone();
         let win_settings = win.clone();
+        let win_update = win.clone();
         let win_menu = win.clone();
+
+        let mut menu = vec![
+            MenuItem::new(format!("打开{waiting_label}")).on_select(move || {
+                on_open_waiting();
+                win_wait.show();
+                win_wait.focus();
+            }),
+            MenuItem::new("打开主对话").on_select(move || {
+                on_open_main_chat();
+                win_chat.show();
+                win_chat.focus();
+            }),
+            MenuItem::separator(),
+        ];
+        if let Some(label) = update_label {
+            menu.push(MenuItem::new(label).on_select(move || {
+                on_trigger_update();
+                win_update.show();
+                win_update.focus();
+            }));
+        }
+        menu.extend([
+            MenuItem::new("设置…").on_select(move || {
+                on_open_settings();
+                win_settings.show();
+                win_settings.focus();
+            }),
+            MenuItem::new(format!("席位：{seat}")).disabled(true),
+            MenuItem::separator(),
+            MenuItem::new(toggle_label).on_select(move || {
+                if is_visible {
+                    win_menu.hide();
+                } else {
+                    win_menu.show();
+                    win_menu.focus();
+                }
+            }),
+            MenuItem::separator(),
+            MenuItem::role(MenuRole::Quit).label("退出 UnTread"),
+        ]);
 
         let mut item = tray()
             .icon(ImageSrc::svg_markup(TRAY_SVG))
             .tooltip(tooltip)
-            .menu([
-                MenuItem::new(format!("打开{waiting_label}")).on_select(move || {
-                    on_open_waiting();
-                    win_wait.show();
-                    win_wait.focus();
-                }),
-                MenuItem::new("打开主对话").on_select(move || {
-                    on_open_main_chat();
-                    win_chat.show();
-                    win_chat.focus();
-                }),
-                MenuItem::separator(),
-                MenuItem::new("设置…").on_select(move || {
-                    on_open_settings();
-                    win_settings.show();
-                    win_settings.focus();
-                }),
-                MenuItem::new(format!("席位：{seat}")).disabled(true),
-                MenuItem::separator(),
-                MenuItem::new(toggle_label).on_select(move || {
-                    if is_visible {
-                        win_menu.hide();
-                    } else {
-                        win_menu.show();
-                        win_menu.focus();
-                    }
-                }),
-                MenuItem::separator(),
-                MenuItem::role(MenuRole::Quit).label("退出 UnTread"),
-            ]);
+            .menu(menu);
         // Quiet menu bar: only draw a title next to the icon when items wait on the user.
         if count > 0 {
             item = item.title([TrayTitleRun::new(format!(" 等你 {count}"))]);

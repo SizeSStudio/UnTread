@@ -9,6 +9,8 @@ use nsh_core::{
     element::desktop::{MenuItem, set_application_menu},
     prelude::*,
 };
+use ut_client::app_state::SettingsSection;
+use ut_client::local_updater::LocalUpdatePhase;
 use ut_client::preferences::ThemeMode;
 
 use crate::store::AppStore;
@@ -21,6 +23,8 @@ pub(crate) struct AppMenuState {
     pub terminal_open: bool,
     pub waiting_count: usize,
     pub theme_mode: ThemeMode,
+    pub local_update_available: bool,
+    pub local_update_phase: Option<LocalUpdatePhase>,
 }
 
 /// Builds the full macOS/desktop application menu tree for the given [`AppMenuState`].
@@ -46,11 +50,27 @@ pub(crate) fn build_app_menu(state: AppMenuState, store: AppStore) -> Vec<MenuIt
         "等你".to_owned()
     };
 
+    let update_menu_item = match (state.local_update_available, state.local_update_phase) {
+        (true, Some(LocalUpdatePhase::Ready)) => MenuItem::new("重启以更新 UnTread")
+            .on_select(move || store.apply_local_update(false, false)),
+        (true, Some(LocalUpdatePhase::Available)) => MenuItem::new("更新 UnTread（基于 main）")
+            .on_select(move || store.sync_local_updates()),
+        (true, Some(LocalUpdatePhase::Building | LocalUpdatePhase::Checking | LocalUpdatePhase::Applying)) => {
+            MenuItem::new("正在更新 UnTread…")
+                .on_select(move || store.open_settings(SettingsSection::Diagnostics))
+        }
+        (true, _) => MenuItem::new("检查 main 更新…")
+            .on_select(move || store.check_local_updates()),
+        (false, _) => MenuItem::new("版本与诊断…")
+            .on_select(move || store.open_settings(SettingsSection::Diagnostics)),
+    };
+
     vec![
         MenuItem::submenu(
             "UnTread",
             [
                 MenuItem::role(MenuRole::About).label("关于 UnTread"),
+                update_menu_item,
                 MenuItem::separator(),
                 MenuItem::new("设置…")
                     .shortcut("mod+,")
@@ -142,12 +162,20 @@ pub(crate) fn build_app_menu(state: AppMenuState, store: AppStore) -> Vec<MenuIt
 /// Installs the reactive desktop application menu on the current workbench owner.
 pub(crate) fn install_app_menu(store: AppStore) {
     let state = computed(move || {
-        store.read(|app| AppMenuState {
-            sidebar_collapsed: app.sidebar_collapsed,
-            inspector_open: app.inspector.is_some(),
-            terminal_open: app.terminal_open,
-            waiting_count: app.waiting_count(),
-            theme_mode: app.preferences.theme_mode,
+        store.read(|app| {
+            let running = app.running_desktop_commit();
+            AppMenuState {
+                sidebar_collapsed: app.sidebar_collapsed,
+                inspector_open: app.inspector.is_some(),
+                terminal_open: app.terminal_open,
+                waiting_count: app.waiting_count(),
+                theme_mode: app.preferences.theme_mode,
+                local_update_available: app.local_update_available,
+                local_update_phase: app
+                    .local_update
+                    .as_ref()
+                    .map(|s| s.effective_phase(running)),
+            }
         })
     });
 

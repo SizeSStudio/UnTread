@@ -148,6 +148,48 @@ impl NotificationMode {
     }
 }
 
+/// Local `main`-tracking auto-update mode (T3 Code-style background pre-build + restart prompt).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalUpdateMode {
+    /// Periodically fetch `origin/main`, pre-build changed binaries in background, hot-swap idle
+    /// backend services, and prompt in the sidebar to restart `UnTread.app`.
+    #[default]
+    Auto,
+    /// Only check `origin/main` and show the sidebar update banner; build/install when clicked.
+    NotifyOnly,
+    /// Disable background checks (manual "检查更新" in Settings remains available).
+    Off,
+}
+
+impl LocalUpdateMode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::NotifyOnly, Self::Off];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::NotifyOnly => "notify_only",
+            Self::Off => "off",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动准备更新",
+            Self::NotifyOnly => "仅提示",
+            Self::Off => "关闭",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Auto => "后台每 5 分钟同步 main 增量构建；后端空闲自动热更，桌面端就绪后在侧栏提示重启",
+            Self::NotifyOnly => "定时检查 main 新提交并在侧栏提示，等你点击后再开始编译和更新",
+            Self::Off => "暂停后台检查，仍可在设置里随时手动点「检查更新」",
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -181,6 +223,9 @@ pub struct UserPreferences {
     /// Mobile FCM push notification opt-in (strictly default OFF per DESIGN §底线 & 12 §5.2).
     #[serde(default)]
     pub mobile_push_enabled: bool,
+    /// Local `main`-tracking auto-update policy for self-built desktop/hub installations.
+    #[serde(default)]
+    pub local_update_mode: LocalUpdateMode,
 }
 
 impl Default for UserPreferences {
@@ -197,6 +242,7 @@ impl Default for UserPreferences {
             default_thinking: None,
             timeline_utc_offset_minutes: None,
             mobile_push_enabled: false,
+            local_update_mode: LocalUpdateMode::Auto,
         }
     }
 }
@@ -221,6 +267,7 @@ impl UserPreferences {
             + usize::from(self.default_thinking != d.default_thinking)
             + usize::from(self.timeline_utc_offset_minutes != d.timeline_utc_offset_minutes)
             + usize::from(self.mobile_push_enabled != d.mobile_push_enabled)
+            + usize::from(self.local_update_mode != d.local_update_mode)
     }
 
     /// Effective calendar day-bucketing offset in minutes (clamped to valid UTC offsets).

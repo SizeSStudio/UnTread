@@ -16,18 +16,86 @@ use nsh_core::{
     notifications::{Notification, NotificationPermission},
     prelude::*,
 };
-use ut_client::preferences::NotificationMode;
+use ut_client::app_state::SettingsSection;
+use ut_client::local_updater::{LocalUpdatePhase, LocalUpdateSnapshot, short_sha};
+use ut_client::preferences::{LocalUpdateMode, NotificationMode};
 use ut_protocol::api::types::Domain;
 use ut_protocol::api::views::{WaitingKind, WaitingView};
 
 use crate::store::AppStore;
 
 const WAITING_NOTIF_PREFIX: &str = "ut-waiting:";
+const LOCAL_UPDATE_NOTIF_PREFIX: &str = "ut-local-update:";
 const MAX_BODY_CHARS: usize = 120;
 
 /// Stable notification ID for a waiting item.
 pub(crate) fn waiting_notification_id(waiting_id: &str) -> String {
     format!("{WAITING_NOTIF_PREFIX}{waiting_id}")
+}
+
+/// Stable notification ID for a local `main` update notification.
+pub(crate) fn local_update_notification_id(target_sha: &str) -> String {
+    format!("{LOCAL_UPDATE_NOTIF_PREFIX}{}", short_sha(target_sha))
+}
+
+/// Returns `true` when `notif_id` belongs to a local `main` update notification.
+pub(crate) fn is_local_update_notification_id(notif_id: &str) -> bool {
+    notif_id
+        .strip_prefix(LOCAL_UPDATE_NOTIF_PREFIX)
+        .is_some_and(|s| !s.is_empty())
+}
+
+/// Formats a quiet local system notification when a new `main` update becomes ready (or available
+/// in `NotifyOnly` mode). Never fires when `notification_mode == Off`.
+pub(crate) fn format_local_update_notification(
+    snap: &LocalUpdateSnapshot,
+    running_commit: &str,
+    mode: NotificationMode,
+    update_mode: LocalUpdateMode,
+) -> Option<(String, Notification)> {
+    if mode == NotificationMode::Off {
+        return None;
+    }
+    let phase = snap.effective_phase(running_commit);
+    let should_notify = match phase {
+        LocalUpdatePhase::Ready => true,
+        LocalUpdatePhase::Available => update_mode == LocalUpdateMode::NotifyOnly,
+        _ => false,
+    };
+    if !should_notify {
+        return None;
+    }
+    let target = snap.target_sha()?;
+    let short = short_sha(target);
+    let title = if phase == LocalUpdatePhase::Ready {
+        "UnTread 新版本已就绪"
+    } else {
+        "UnTread 有新版本可更新"
+    };
+    let latest_subject = snap
+        .commits
+        .first()
+        .map(|c| c.subject.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let body = match (phase, latest_subject) {
+        (LocalUpdatePhase::Ready, Some(subj)) => {
+            truncate_body(&format!("{short} · {subj}（点侧栏「重启更新」生效）"))
+        }
+        (LocalUpdatePhase::Ready, None) => {
+            format!("main 新版 {short} 已构建完成，点侧栏「重启更新」生效")
+        }
+        (_, Some(subj)) => truncate_body(&format!(
+            "main 有 {} 个新提交：{short} · {subj}",
+            snap.behind_count.max(1)
+        )),
+        _ => format!("main 有 {} 个新提交（{short}），点侧栏更新", snap.behind_count.max(1)),
+    };
+    let notif_id = local_update_notification_id(target);
+    let silent = matches!(mode, NotificationMode::Banner);
+    Some((
+        notif_id.clone(),
+        Notification::new(notif_id, title, body).silent(silent),
+    ))
 }
 
 /// Extracts the underlying waiting item ID from a pressed notification ID.
@@ -208,11 +276,59 @@ pub(crate) fn install_desktop_notifications(store: AppStore) {
         });
     });
 
+    // Quiet notification when a new local `main` build becomes Ready (or Available in NotifyOnly).
+    let shown_update_notif = stored(Option::<String>::None);
+    effect(move || {
+        let (is_demo, mode, update_mode, running, snap) = store.read(|app| {
+            (
+                app.is_demo_mode,
+                app.preferences.notification_mode,
+                app.preferences.local_update_mode,
+                app.running_desktop_commit().to_owned(),
+                app.local_update.clone(),
+            )
+        });
+        if is_demo {
+            return;
+        }
+        let next = snap.as_ref().and_then(|s| {
+            format_local_update_notification(s, &running, mode, update_mode)
+        });
+        match next {
+            None => {
+                if let Some(prev) = shown_update_notif.with(Option::take) {
+                    close_notification(prev);
+                }
+            }
+            Some((notif_id, notif)) => {
+                let already = shown_update_notif.with(|cur| cur.as_deref() == Some(notif_id.as_str()));
+                if already {
+                    return;
+                }
+                if let Some(prev) = shown_update_notif.with(|cur| cur.replace(notif_id.clone())) {
+                    close_notification(prev);
+                }
+                spawn(async move {
+                    if notification_permission().await != NotificationPermission::Granted {
+                        return;
+                    }
+                    let _ = show_notification(notif).await;
+                });
+            }
+        }
+    });
+
     // Clicking a system notification brings the window to front and jumps straight to that item.
     let press_win = current_window();
     spawn(async move {
         loop {
             let id = next_notification_press().await;
+            if is_local_update_notification_id(&id) {
+                press_win.show();
+                press_win.focus();
+                store.open_settings(SettingsSection::Diagnostics);
+                continue;
+            }
             let Some(waiting_id) = parse_waiting_notification_id(&id).map(str::to_owned) else {
                 continue;
             };
@@ -327,5 +443,62 @@ mod tests {
         .expect("self path waiting redacted");
         assert_eq!(self_notif.title, "UnTread");
         assert_eq!(self_notif.body, "有新的待办，请打开查看");
+    }
+
+    #[test]
+    fn local_update_notification_fires_on_ready_or_notify_only_available() {
+        let mut snap = LocalUpdateSnapshot {
+            phase: LocalUpdatePhase::Available,
+            remote_sha: Some("b282d139c9365fb2".into()),
+            behind_count: 2,
+            commits: vec![ut_client::local_updater::LocalUpdateCommit {
+                sha: "b282d139c9365fb2".into(),
+                short_sha: "b282d139".into(),
+                subject: "fix(v030): demo".into(),
+            }],
+            ..Default::default()
+        };
+        // In Auto mode, `Available` waits quietly for background build to finish before notifying.
+        assert!(
+            format_local_update_notification(
+                &snap,
+                "342571ee",
+                NotificationMode::Banner,
+                LocalUpdateMode::Auto
+            )
+            .is_none()
+        );
+        // In NotifyOnly mode, `Available` notifies immediately.
+        let (id_avail, n_avail) = format_local_update_notification(
+            &snap,
+            "342571ee",
+            NotificationMode::Banner,
+            LocalUpdateMode::NotifyOnly,
+        )
+        .expect("notify-only emits on Available");
+        assert!(is_local_update_notification_id(&id_avail));
+        assert_eq!(n_avail.title, "UnTread 有新版本可更新");
+        assert!(n_avail.body.contains("b282d139"));
+
+        // Ready always notifies unless OS notifications are Off.
+        snap.phase = LocalUpdatePhase::Ready;
+        assert!(
+            format_local_update_notification(
+                &snap,
+                "342571ee",
+                NotificationMode::Off,
+                LocalUpdateMode::Auto
+            )
+            .is_none()
+        );
+        let (_, n_ready) = format_local_update_notification(
+            &snap,
+            "342571ee",
+            NotificationMode::BannerAndSound,
+            LocalUpdateMode::Auto,
+        )
+        .expect("ready emits notification");
+        assert_eq!(n_ready.title, "UnTread 新版本已就绪");
+        assert!(!n_ready.silent);
     }
 }

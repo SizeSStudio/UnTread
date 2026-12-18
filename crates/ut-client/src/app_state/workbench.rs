@@ -213,6 +213,10 @@ impl DesktopAppState {
             fcm_token_updating: false,
             shared_ingress_draft: None,
             user_navigated_since_startup: false,
+            local_update: None,
+            local_update_available: false,
+            dismissed_update_sha: None,
+            local_updater: None,
         };
         app.hydrate_initial_views_from_session();
         app
@@ -252,6 +256,11 @@ impl DesktopAppState {
             app.apply_preferences_to_runtime();
         }
         app.profile_store = store;
+        if let Some(updater) = crate::local_updater::LocalUpdaterClient::default_live() {
+            app.local_updater = Some(updater);
+            app.local_update_available = true;
+            let _ = app.poll_local_update(true);
+        }
         // A saved hub that can't be used falls back cleanly to demo/unpaired mode, remembers
         // `stale_saved_hub_id` so unpair can clear both paired-hub.json and any leftover key,
         // and explains why (never leaving a deadlock).
@@ -687,7 +696,9 @@ impl DesktopAppState {
         let mut chunk_budget = MAX_UPLOAD_CHUNKS_PER_POLL;
         let paired = self.take_pairing_result();
         let key_loaded = self.take_pending_key_load();
-        let mut progressed = self.advance_uploads(&mut chunk_budget) || paired || key_loaded;
+        let update_changed = self.poll_local_update(false);
+        let mut progressed =
+            self.advance_uploads(&mut chunk_budget) || paired || key_loaded || update_changed;
         let frames = match &mut self.reconnector {
             // Live: a transport error is a drop (writes back to Pending, backoff, redial), not lost.
             Some(r) => match r.pump(&mut self.session) {

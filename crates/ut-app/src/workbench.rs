@@ -1531,6 +1531,38 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
         move || store.read(|app| app.waiting_count()),
         move || store.read(|app| format_seat_badge(app.session.store.seat.as_ref())),
         move || {
+            store.read(|app| {
+                if !app.local_update_available {
+                    return None;
+                }
+                let running = app.running_desktop_commit();
+                match app.local_update.as_ref() {
+                    Some(u) => match u.effective_phase(running) {
+                        ut_client::local_updater::LocalUpdatePhase::Ready => {
+                            let tag = u
+                                .target_sha()
+                                .map(ut_client::local_updater::short_sha)
+                                .unwrap_or("main");
+                            Some(format!("重启以更新至 {tag}"))
+                        }
+                        ut_client::local_updater::LocalUpdatePhase::Available => {
+                            Some(format!("发现新版本（{} 个提交）· 更新", u.behind_count.max(1)))
+                        }
+                        ut_client::local_updater::LocalUpdatePhase::WaitingIdle => {
+                            Some("查看待应用更新…".to_owned())
+                        }
+                        ut_client::local_updater::LocalUpdatePhase::Building
+                        | ut_client::local_updater::LocalUpdatePhase::Checking
+                        | ut_client::local_updater::LocalUpdatePhase::Applying => {
+                            Some("正在更新 UnTread…".to_owned())
+                        }
+                        _ => Some("检查 main 更新…".to_owned()),
+                    },
+                    None => Some("检查 main 更新…".to_owned()),
+                }
+            })
+        },
+        move || {
             if store.read_untracked(|app| app.waiting_count() > 0) {
                 store.open_waiting();
             } else {
@@ -1539,6 +1571,30 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
         },
         move || store.open_main_chat(),
         move || store.open_settings(SettingsSection::General),
+        move || {
+            let phase = store.read_untracked(|app| {
+                let running = app.running_desktop_commit();
+                app.local_update
+                    .as_ref()
+                    .map(|u| u.effective_phase(running))
+            });
+            match phase {
+                Some(ut_client::local_updater::LocalUpdatePhase::Ready) => {
+                    store.apply_local_update(false, false);
+                }
+                Some(ut_client::local_updater::LocalUpdatePhase::Available) => {
+                    store.sync_local_updates();
+                }
+                Some(
+                    ut_client::local_updater::LocalUpdatePhase::WaitingIdle
+                    | ut_client::local_updater::LocalUpdatePhase::Building
+                    | ut_client::local_updater::LocalUpdatePhase::Applying,
+                ) => {
+                    store.open_settings(SettingsSection::Diagnostics);
+                }
+                _ => store.check_local_updates(),
+            }
+        },
     );
     install_desktop_notifications(store);
     let reopen_win = current_window();
@@ -1708,6 +1764,108 @@ mod unread_ui_tests {
         app.press("id:nav-main-chat")?;
         assert!(!app.screen().matches("id:nav-main-chat-unread")?);
         app.wait_for("待复核 1")?;
+        Ok(())
+    }
+
+    #[test]
+    fn sidebar_local_update_banner_popover_and_later_deferral_flow() -> Result<(), String> {
+        use ut_client::local_updater::LocalUpdaterClient;
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let state_path = dir.path().join("local-update.json");
+        let marker_path = dir.path().join("invoked.txt");
+        let stub_script = dir.path().join("stub-updater.sh");
+        std::fs::write(
+            &stub_script,
+            format!("#!/usr/bin/env bash\necho \"$*\" >> '{}'\n", marker_path.display()),
+        )
+        .expect("write stub script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut perms = std::fs::metadata(&stub_script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&stub_script, perms).unwrap();
+        }
+        let json = format!(
+            r#"{{"schema_version":1,"branch":"main","phase":"ready","updater_script":"{}","current_sha":"1111aaaa1111aaaa","remote_sha":"b282d139b282d139","staged_sha":"b282d139b282d139","behind_count":2,"commits":[{{"sha":"b282d139b282d139","short_sha":"b282d139","subject":"fix(v030): demo main update"}}],"affected_components":["ut-app"],"pending_components":["ut-app"]}}"#,
+            stub_script.to_string_lossy().replace('\\', "\\\\")
+        );
+        std::fs::write(&state_path, json).unwrap();
+
+        static TEST_STATE: std::sync::Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>> =
+            std::sync::Mutex::new(None);
+        *TEST_STATE.lock().unwrap() = Some((state_path.clone(), stub_script.clone()));
+
+        #[component]
+        fn LocalUpdateDemoApp() -> impl IntoElement {
+            app_window().id("main").title("UnTread").content(|| {
+                let (sp, sc) = TEST_STATE.lock().unwrap().clone().unwrap();
+                let mut state = ut_client::app_state::DesktopAppState::new_connected_demo();
+                state.set_local_updater_for_tests(LocalUpdaterClient::new_for_paths(
+                    sp,
+                    Some(sc),
+                    "1111aaaa1111aaaa",
+                ));
+                let store = AppStore::from_state(state);
+                provide_context(store);
+                view()
+                    .relative()
+                    .flex_1()
+                    .bg(ui::surface_bg)
+                    .text_color(ui::fg)
+                    .child(
+                        view()
+                            .flex_1()
+                            .flex_row()
+                            .min_h(px(0.0))
+                            .child(sidebar_column(store))
+                            .child(main_panel(store)),
+                    )
+            })
+        }
+
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(Points(1360.0), Points(840.0)),
+            ..EngineConfig::new(Root::of::<LocalUpdateDemoApp>())
+        })
+        .expect("headless start");
+
+        // Banner renders quietly at the bottom of the sidebar.
+        app.wait_for("id:sidebar-update-banner")?;
+        app.wait_for("新版本 b282d139 已就绪")?;
+
+        // Clicking opens the T3 Code-style details popover with commit subject & node reassurance.
+        app.press("id:sidebar-update-banner")?;
+        app.wait_for("id:sidebar-update-popover")?;
+        app.wait_for("fix(v030): demo main update")?;
+        app.wait_for("id:sidebar-update-primary-btn")?;
+
+        // Clicking Settings inside popover jumps straight to Diagnostics & Auto-Update card.
+        app.press("id:sidebar-update-settings-btn")?;
+        app.wait_for("id:settings-local-update-card")?;
+        app.wait_for("id:settings-update-commits")?;
+
+        // Clicking "稍后" hides the sidebar banner for this SHA while keeping Settings card accessible.
+        app.press("id:sidebar-update-banner")?;
+        app.wait_for("id:sidebar-update-later-btn")?;
+        app.press("id:sidebar-update-later-btn")?;
+        assert!(!app.screen().matches("id:sidebar-update-banner")?);
+
+        // Triggering "重启以应用更新" from Settings invokes the stub updater script with `--apply --detached`.
+        app.press("id:settings-update-apply-btn")?;
+        for _ in 0..30 {
+            if marker_path.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let logged = std::fs::read_to_string(&marker_path)
+            .map_err(|e| format!("expected stub updater invocation: {e}"))?;
+        assert!(
+            logged.contains("--apply --detached"),
+            "unexpected args: {logged}"
+        );
         Ok(())
     }
 }
