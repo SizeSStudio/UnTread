@@ -11,22 +11,27 @@ use ut_protocol::api::project::{ProjectFile, SourceSpec};
 
 use crate::store::WriteTx;
 
-/// Display names of the Feishu chats a parsed project file lists.
+/// Display names of the Feishu chats a parsed project file lists (sources + outbound + group_agents).
 fn feishu_chats(config_json: &str) -> Vec<String> {
-    serde_json::from_str::<ProjectFile>(config_json)
-        .map(|f| {
-            f.sources
-                .into_iter()
-                .filter_map(|s| match s {
-                    SourceSpec::FeishuChat { chat, .. } => {
-                        let chat = chat.trim().to_owned();
-                        (!chat.is_empty()).then_some(chat)
-                    }
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    let Ok(f) = serde_json::from_str::<ProjectFile>(config_json) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut push = |raw: &str| {
+        let chat = raw.trim();
+        if !chat.is_empty() && !out.iter().any(|x| x == chat) {
+            out.push(chat.to_owned());
+        }
+    };
+    for s in &f.sources {
+        if let SourceSpec::FeishuChat { chat, .. } = s {
+            push(chat);
+        }
+    }
+    for ga in &f.group_agents {
+        push(&ga.chat);
+    }
+    out
 }
 
 fn bind(tx: &WriteTx<'_>, project: &str, display: &str, chat_ref: &str) -> rusqlite::Result<()> {

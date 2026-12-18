@@ -462,5 +462,37 @@ mod tests {
             "进度更新",
         );
         assert_ne!(h_card, h_other);
+
+        // Issue #507: attachments participate in `outbox_preimage_v2` and `GroupWorker` is non-seat.
+        let with_att = OutboxMeta {
+            attachments: vec![super::super::views::OutboxAttachment {
+                blob: Some(super::super::types::BlobRef(
+                    "blob:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+                )),
+                path: None,
+                name: "Draft_v2.docx".into(),
+                mime: None,
+            }],
+            ..OutboxMeta::default()
+        };
+        let h_att = outbox_preimage_v2(
+            Identity::Bot,
+            ChannelKind::FeishuChat,
+            "t1",
+            "项目群",
+            &with_att,
+            "进度更新",
+        );
+        let h_plain_bot = outbox_preimage_v2(
+            Identity::Bot,
+            ChannelKind::FeishuChat,
+            "t1",
+            "项目群",
+            &OutboxMeta::default(),
+            "进度更新",
+        );
+        assert_ne!(h_plain_bot, h_att);
+        assert!(!is_seat_lane(ThreadKind::Feishu, RoleName::GroupWorker));
+        assert!(!is_seat_lane(ThreadKind::General, RoleName::GroupWorker));
     }
 }

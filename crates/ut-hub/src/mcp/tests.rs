@@ -1692,6 +1692,7 @@ async fn gitlab_host_enters_destination_hash_and_card_and_sources_match_channel(
         automations: vec![],
         views: vec![],
         roles: None,
+        group_agents: vec![],
         outbound: vec![
             ut_protocol::api::project::OutboundSpec::Bot {
                 id: ut_protocol::api::types::OutboundId("gh-wrong".into()),
@@ -3082,6 +3083,7 @@ async fn gitlab_host_rejects_path_query_fragment_userinfo_whitespace_and_checks_
             automations: vec![],
             views: vec![],
             roles: None,
+            group_agents: vec![],
             outbound: vec![ut_protocol::api::project::OutboundSpec::Bot {
                 id: ut_protocol::api::types::OutboundId("gl-bot".into()),
                 channel: ut_protocol::api::project::BotChannelSpec::GitlabComment {
@@ -3134,6 +3136,7 @@ async fn gitlab_host_rejects_path_query_fragment_userinfo_whitespace_and_checks_
             automations: vec![],
             views: vec![],
             roles: None,
+            group_agents: vec![],
             outbound: vec![ut_protocol::api::project::OutboundSpec::Bot {
                 id: ut_protocol::api::types::OutboundId("gl-bot".into()),
                 channel: ut_protocol::api::project::BotChannelSpec::GitlabComment {
@@ -3184,6 +3187,7 @@ async fn gitlab_host_rejects_path_query_fragment_userinfo_whitespace_and_checks_
             automations: vec![],
             views: vec![],
             roles: None,
+            group_agents: vec![],
             outbound: vec![ut_protocol::api::project::OutboundSpec::Bot {
                 id: ut_protocol::api::types::OutboundId(oid.into()),
                 channel: ut_protocol::api::project::BotChannelSpec::GithubComment {

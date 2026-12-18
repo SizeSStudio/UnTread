@@ -20,11 +20,12 @@ use super::{ConfigError, sha256_hex};
 use crate::store::{Store, StoreError};
 
 /// Every role, in a stable order (for listing and defaults).
-pub const ALL_ROLES: [RoleName; 10] = [
+pub const ALL_ROLES: [RoleName; 11] = [
     RoleName::Main,
     RoleName::Fallback,
     RoleName::Review,
     RoleName::Patrol,
+    RoleName::GroupWorker,
     RoleName::Triage,
     RoleName::Draft,
     RoleName::CommitCheck,
@@ -44,7 +45,9 @@ pub enum RoleMode {
 
 pub fn role_mode(role: RoleName) -> RoleMode {
     match role {
-        RoleName::Main | RoleName::Fallback => RoleMode::Session(SessionMode::Widest),
+        RoleName::Main | RoleName::Fallback | RoleName::GroupWorker => {
+            RoleMode::Session(SessionMode::Widest)
+        }
         RoleName::Review | RoleName::Patrol => RoleMode::Session(SessionMode::ReadOnly),
         RoleName::Triage
         | RoleName::Draft
@@ -94,7 +97,9 @@ fn fixed(agent: &str) -> AgentChoice {
 pub fn default_binding(role: RoleName) -> RoleBinding {
     let mut model = None;
     let (agent, node) = match role {
-        RoleName::Main | RoleName::Patrol => (fixed("agy"), NodeKeyword::Seat),
+        RoleName::Main | RoleName::Patrol | RoleName::GroupWorker => {
+            (fixed("agy"), NodeKeyword::Seat)
+        }
         RoleName::Fallback => (fixed("claude-agent-acp"), NodeKeyword::Seat),
         RoleName::Review => (
             AgentChoice::OtherThanProducer(OtherThanProducer {

@@ -594,8 +594,10 @@ pub fn reconcile_outbound_confirmations(
         let mapped = stmt.query_map(params![project_id.0], |r| r.get(0))?;
         mapped.collect::<Result<_, _>>()?
     };
+    let group_superseded =
+        crate::feishu::group_agent::reconcile_group_agent_confirmations(tx, project_id)?;
     if rows.is_empty() && pending_cards.is_empty() && rejected_oids.is_empty() {
-        return Ok(0);
+        return Ok(group_superseded);
     }
 
     let config_json: Option<String> = tx
@@ -731,7 +733,7 @@ pub fn reconcile_outbound_confirmations(
             )?;
         }
     }
-    Ok(superseded)
+    Ok(superseded + group_superseded)
 }
 
 /// Records that `(project_id, outbound_id)` was tightened (or removed/switched to owner) so a later

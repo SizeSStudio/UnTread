@@ -133,6 +133,9 @@
         "fallback": {
           "$ref": "#/$defs/RoleBinding"
         },
+        "group_worker": {
+          "$ref": "#/$defs/RoleBinding"
+        },
         "lens_read": {
           "$ref": "#/$defs/RoleBinding"
         },

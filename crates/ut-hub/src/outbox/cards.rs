@@ -143,7 +143,7 @@ impl CardModel {
                 .and_then(|v| {
                     v.get("what")
                         .and_then(Value::as_str)
-                        .map(|w| w == "outbound_relaxation")
+                        .map(|w| matches!(w, "outbound_relaxation" | "group_agent_activation"))
                 })
                 .unwrap_or(false)
     }

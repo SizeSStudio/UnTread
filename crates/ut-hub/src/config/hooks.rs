@@ -293,6 +293,7 @@ fn minimal_project_file(
         views: Vec::new(),
         roles: None,
         outbound: Vec::new(),
+        group_agents: Vec::new(),
     }
 }
 
@@ -715,6 +716,7 @@ fn event_promote_project_in_tx(
         views: Vec::new(),
         roles: None,
         outbound: Vec::new(),
+        group_agents: Vec::new(),
     };
     let config_json = serde_json::to_string(&project_file).map_err(internal_err)?;
     let id = ids::new_id("pj");

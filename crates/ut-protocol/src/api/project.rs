@@ -89,6 +89,9 @@ pub struct ProjectFile {
     pub roles: Option<ProjectRoles>,
     #[serde(default)]
     pub outbound: Vec<OutboundSpec>,
+    /// 群内无人值守协作者配置（Issue #507）：显式 opt-in，经 owner 一次性 `glance` 确认后才激活。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_agents: Vec<GroupAgentSpec>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
@@ -384,4 +387,47 @@ pub enum BotChannelSpec {
     GitlabComment {
         source: SourceId,
     },
+}
+
+/// 群内无人值守协作者的触发方式（Issue #507）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupAgentTrigger {
+    /// 仅当消息明确 `@机器人` 时触发（默认，最安静）。
+    #[default]
+    OnMention,
+    /// 白名单成员在群内发言即触发（配防抖合并短时连发）。
+    All,
+}
+
+/// 群内无人值守协作者声明（Issue #507）：放在 `ut-project.yaml` 中，agent 可代写，
+/// 但主在未收到 owner 的一次性 `glance` 确认前不会激活；修改群名/白名单/触发模式/渠道后须重审。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GroupAgentSpec {
+    pub id: String,
+    /// 绑定的飞书群显示名（不写 `oc_` 内部 ID）。
+    pub chat: String,
+    /// 触发模式：默认 `on_mention`。
+    #[serde(default)]
+    pub trigger: GroupAgentTrigger,
+    /// 允许唤醒干活的发言人显示名白名单（必填非空；不写 `ou_` 内部 ID）。
+    pub allowed_senders: Vec<String>,
+    /// 绑定的机器人外发渠道 id（须为同群 `as: bot` 的 `outbound[].id`）。
+    pub outbound: OutboundId,
+    /// 可选：相对项目根的工作目录（空 = 项目根；禁止路径穿越）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// 短时连发合并防抖秒数（默认 8，上限 60）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debounce_secs: Option<u32>,
+    /// 单群每小时最多触发 run 次数（默认 12，上限 60）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_runs_per_hour: Option<u32>,
+    /// 给群协作者的附加工作守则与背景说明。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    /// 默认启用；设为 false 时暂停实时唤醒。
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }

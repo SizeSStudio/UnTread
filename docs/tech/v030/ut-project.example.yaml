@@ -71,3 +71,15 @@ outbound:
     channel:
       kind: email
       to: [vendor-contact]
+
+# 可选：群内无人值守协作者（Issue #507）。须经 owner 对一次性 glance 确认卡批准后才激活；
+# 仅白名单成员可触发，不读 self/ 隐私，工作目录锁死在项目根或相对子目录内。
+group_agents:
+  - id: team-helper
+    chat: 排班助手项目群
+    trigger: on_mention
+    allowed_senders: [Alice, Bob]
+    outbound: team-bot
+    debounce_secs: 8
+    max_runs_per_hour: 12
+    notes: 仅在项目目录内协助审阅文档、整理纪要并经 team-bot 回复群聊。

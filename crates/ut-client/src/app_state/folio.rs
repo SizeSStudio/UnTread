@@ -38,6 +38,7 @@ pub const fn format_role_name(role: ut_protocol::api::types::RoleName) -> &'stat
         R::Dream => "dream",
         R::Title => "title",
         R::Patrol => "patrol",
+        R::GroupWorker => "group_worker",
     }
 }
 

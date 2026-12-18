@@ -183,11 +183,22 @@ impl Transport for Router {
 /// Bot-identity sends over OpenAPI (`im/v1/messages`, `uuid` = idempotency key).
 pub struct BotTransport {
     api: OpenApi,
+    blobs_dir: Option<std::path::PathBuf>,
 }
 
 impl BotTransport {
     pub fn new(api: OpenApi) -> Self {
-        Self { api }
+        Self {
+            api,
+            blobs_dir: None,
+        }
+    }
+
+    /// Configures the hub blob store directory so `meta.attachments` can be uploaded to Feishu
+    /// (Issue #507).
+    pub fn with_blobs_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.blobs_dir = Some(dir);
+        self
     }
 }
 
@@ -654,9 +665,90 @@ impl Transport for BotTransport {
                 .await
                 .map_err(map_api_error)?;
             // Code 0 without a message id: we cannot tell what happened, so never call it sent.
-            data.message_id
+            let primary_id = data
+                .message_id
                 .filter(|m| !m.is_empty())
-                .ok_or_else(|| SendError::Unknown("send answered without a message id".into()))
+                .ok_or_else(|| SendError::Unknown("send answered without a message id".into()))?;
+
+            // Issue #507: upload and send any validated bot file attachments to the same target.
+            if !msg.meta.attachments.is_empty() {
+                let blobs_dir = self.blobs_dir.as_ref().ok_or_else(|| {
+                    SendError::Permanent("blob store not configured for bot attachments".into())
+                })?;
+                const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
+                for (idx, att) in msg.meta.attachments.iter().enumerate() {
+                    let sha = att
+                        .blob
+                        .as_ref()
+                        .and_then(|b| b.0.strip_prefix("blob:"))
+                        .filter(|h| {
+                            h.len() == 64
+                                && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                        })
+                        .ok_or_else(|| {
+                            SendError::Permanent(format!(
+                                "invalid attachment blob ref for `{}`",
+                                att.name
+                            ))
+                        })?;
+                    let blob_path = blobs_dir.join(sha);
+                    let att_name = att.name.clone();
+                    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+                        let meta = std::fs::metadata(&blob_path).map_err(|e| {
+                            format!("attachment blob `{att_name}` missing on hub: {e}")
+                        })?;
+                        if meta.len() > MAX_ATTACHMENT_BYTES {
+                            return Err(format!("attachment `{att_name}` exceeds 20 MiB limit"));
+                        }
+                        std::fs::read(&blob_path).map_err(|e| {
+                            format!("failed reading attachment blob `{att_name}`: {e}")
+                        })
+                    })
+                    .await
+                    .map_err(|e| SendError::Transient(format!("blob read task failed: {e}")))?
+                    .map_err(SendError::Permanent)?;
+                    let file_key = self
+                        .api
+                        .upload_file(&att.name, &bytes)
+                        .await
+                        .map_err(map_api_error)?;
+                    let file_content = json!({ "file_key": file_key }).to_string();
+                    let att_idem = format!("{}:att:{idx}", msg.idem_key);
+                    let (att_path, att_query, att_body) = match msg.channel {
+                        ChannelKind::FeishuChat => (
+                            "/im/v1/messages".to_owned(),
+                            vec![("receive_id_type", "chat_id".to_owned())],
+                            json!({
+                                "receive_id": msg.target_ref,
+                                "msg_type": "file",
+                                "content": file_content,
+                                "uuid": att_idem,
+                            }),
+                        ),
+                        ChannelKind::FeishuDm => (
+                            "/im/v1/messages".to_owned(),
+                            vec![("receive_id_type", "open_id".to_owned())],
+                            json!({
+                                "receive_id": msg.target_ref,
+                                "msg_type": "file",
+                                "content": file_content,
+                                "uuid": att_idem,
+                            }),
+                        ),
+                        other => {
+                            return Err(SendError::Permanent(format!(
+                                "bot attachments not supported on {other:?}"
+                            )));
+                        }
+                    };
+                    let _: SentData = self
+                        .api
+                        .call(reqwest::Method::POST, &att_path, &att_query, Some(&att_body))
+                        .await
+                        .map_err(map_api_error)?;
+                }
+            }
+            Ok(primary_id)
         })
     }
 

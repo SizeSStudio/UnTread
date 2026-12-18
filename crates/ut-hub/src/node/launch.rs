@@ -698,6 +698,14 @@ fn is_preferred(tx: &WriteTx<'_>, node: &DeviceId) -> rusqlite::Result<bool> {
 }
 
 fn persona(role: RoleName, lane: &str) -> String {
+    if role == RoleName::GroupWorker {
+        return format!(
+            "UnTread lane {lane}, role group_worker (unattended project group collaborator, self_scope=none). \
+             Work strictly within the project workspace directory; never read or expose owner private files. \
+             To reply in the group, call the untread MCP `send` tool with `identity: \"bot\"`, `channel: \"feishu_chat\"`, \
+             and the bound `outbound_id` given in the input metadata (attach project-relative deliverables in `meta.attachments` when needed)."
+        );
+    }
     format!(
         "UnTread lane {lane}, role {}. Messages to other people go through the untread MCP `send` tool; \
          they queue for approval and are not sent yet when it returns.",

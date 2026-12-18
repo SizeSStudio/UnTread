@@ -553,6 +553,17 @@ pub(crate) fn approval_detail(
             d.push_str(&format!("副标题：{sub}\n"));
         }
     }
+    if !meta.attachments.is_empty() {
+        let names: Vec<&str> = meta
+            .attachments
+            .iter()
+            .map(|a| a.name.trim())
+            .filter(|n| !n.is_empty())
+            .collect();
+        if !names.is_empty() {
+            d.push_str(&format!("附件：{}\n", names.join("、")));
+        }
+    }
     if !d.is_empty() {
         d.push('\n');
     }
@@ -1700,7 +1711,12 @@ enum GlancePayload {
         outbound_id: OutboundId,
         spec_hash: String,
     },
-    /// Marked `what = "outbound_relaxation"` but missing required fields; never confirm.
+    GroupAgentActivation {
+        project_id: ProjectId,
+        agent_id: String,
+        spec_hash: String,
+    },
+    /// Marked `what = "outbound_relaxation"` / `"group_agent_activation"` but missing required fields; never confirm.
     MalformedOutboundRelaxation,
 }
 
@@ -1708,9 +1724,7 @@ fn parse_glance_payload(detail: &str) -> GlancePayload {
     let Ok(v) = serde_json::from_str::<Value>(detail) else {
         return GlancePayload::Other;
     };
-    if v.get("what").and_then(Value::as_str) != Some("outbound_relaxation") {
-        return GlancePayload::Other;
-    }
+    let what = v.get("what").and_then(Value::as_str);
     let field = |k: &str| {
         v.get(k)
             .and_then(Value::as_str)
@@ -1718,17 +1732,30 @@ fn parse_glance_payload(detail: &str) -> GlancePayload {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     };
-    match (
-        field("project_id"),
-        field("outbound_id"),
-        field("spec_hash"),
-    ) {
-        (Some(p), Some(o), Some(h)) => GlancePayload::OutboundRelaxation {
-            project_id: ProjectId(p),
-            outbound_id: OutboundId(o),
-            spec_hash: h,
+    match what {
+        Some("outbound_relaxation") => match (
+            field("project_id"),
+            field("outbound_id"),
+            field("spec_hash"),
+        ) {
+            (Some(p), Some(o), Some(h)) => GlancePayload::OutboundRelaxation {
+                project_id: ProjectId(p),
+                outbound_id: OutboundId(o),
+                spec_hash: h,
+            },
+            _ => GlancePayload::MalformedOutboundRelaxation,
         },
-        _ => GlancePayload::MalformedOutboundRelaxation,
+        Some("group_agent_activation") => {
+            match (field("project_id"), field("agent_id"), field("spec_hash")) {
+                (Some(p), Some(a), Some(h)) => GlancePayload::GroupAgentActivation {
+                    project_id: ProjectId(p),
+                    agent_id: a,
+                    spec_hash: h,
+                },
+                _ => GlancePayload::MalformedOutboundRelaxation,
+            }
+        }
+        _ => GlancePayload::Other,
     }
 }
 
@@ -1922,6 +1949,16 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<(DecideOutcome, bool)
                     outbound_id,
                     spec_hash,
                 } => confirm_outbound(tx, &project_id, &outbound_id, &spec_hash)?,
+                GlancePayload::GroupAgentActivation {
+                    project_id,
+                    agent_id,
+                    spec_hash,
+                } => crate::feishu::group_agent::confirm_group_agent(
+                    tx,
+                    &project_id,
+                    &agent_id,
+                    &spec_hash,
+                )?,
                 GlancePayload::MalformedOutboundRelaxation | GlancePayload::Other => {
                     ConfirmOutcome::Stale {
                         superseded_by: None,
@@ -2620,6 +2657,7 @@ pub fn ingest_script_drafts_in_tx(
             reply_to: entry.reply_to.clone(),
             feishu_card: entry.feishu_card.clone().map(Box::new),
             mentions: entry.mentions.clone(),
+            attachments: Vec::new(),
         };
 
         // Pre-validate git comment targets so broken drafts fail loudly instead of poisoning outbox.

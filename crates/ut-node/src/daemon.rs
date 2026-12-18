@@ -3669,8 +3669,21 @@ impl NodeRuntime {
                         break Err(e);
                     }
                 }
-                Some(fwd) = recv_mcp(&mut mcp_rx) => {
+                Some(mut fwd) = recv_mcp(&mut mcp_rx) => {
                     let call_id = fwd.call.call_id.clone();
+                    // Issue #507: upload any project-relative `meta.attachments[].path` via BlobPut
+                    // before forwarding `untread.send` to the hub, locking immutable `BlobRef`s.
+                    if let Err(err_msg) = self
+                        .resolve_send_attachments_on_node(link, &fwd.lane, &mut fwd.call)
+                        .await
+                    {
+                        let _ = fwd.reply.send(ut_protocol::node::McpResult {
+                            call_id,
+                            ok: false,
+                            result: serde_json::json!({ "error": err_msg }),
+                        });
+                        continue;
+                    }
                     let pending = PendingMcp {
                         lane: fwd.lane,
                         tool: fwd.call.tool.clone(),
@@ -3973,6 +3986,139 @@ fn kill_pid_group(pid: u32) {
 #[cfg(unix)]
 async fn recv_mcp(rx: &mut mpsc::UnboundedReceiver<ForwardedMcpCall>) -> Option<ForwardedMcpCall> {
     rx.recv().await
+}
+
+/// Allowed extensions and size ceiling for node-side bot attachment uploads (Issue #507).
+#[cfg(unix)]
+const MAX_OUTBOX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
+#[cfg(unix)]
+const ALLOWED_OUTBOX_ATTACHMENT_EXTS: &[&str] = &[
+    "docx", "doc", "pdf", "xlsx", "xls", "pptx", "ppt", "md", "txt", "csv", "png", "jpg", "jpeg",
+    "zip",
+];
+
+/// Resolves a project-relative attachment path strictly inside `base_cwd` (blocks traversal,
+/// symlinks escaping the project root, disallowed extensions, and files > 20 MiB).
+#[cfg(unix)]
+pub(crate) fn resolve_node_attachment_path(
+    base_cwd: &Path,
+    raw_rel: &str,
+) -> Result<(PathBuf, String), String> {
+    let rel = raw_rel.trim();
+    if rel.is_empty() || rel.chars().any(char::is_control) || rel.contains('\\') {
+        return Err("attachment path is empty or contains forbidden characters".into());
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() || rel.starts_with('/') {
+        return Err("attachment path must be relative to the project working directory".into());
+    }
+    for comp in rel_path.components() {
+        match comp {
+            std::path::Component::Normal(_) | std::path::Component::CurDir => {}
+            _ => return Err("attachment path cannot climb out of the project directory".into()),
+        }
+    }
+    let canon_base = std::fs::canonicalize(base_cwd)
+        .map_err(|e| format!("cannot access lane working directory: {e}"))?;
+    let canon_file = std::fs::canonicalize(canon_base.join(rel_path))
+        .map_err(|e| format!("attachment `{rel}` not found: {e}"))?;
+    if !canon_file.starts_with(&canon_base) {
+        return Err(format!("attachment `{rel}` escapes the project directory"));
+    }
+    let meta = std::fs::metadata(&canon_file)
+        .map_err(|e| format!("cannot stat attachment `{rel}`: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("attachment `{rel}` is not a regular file"));
+    }
+    if meta.len() > MAX_OUTBOX_ATTACHMENT_BYTES {
+        return Err(format!("attachment `{rel}` exceeds 20 MiB limit"));
+    }
+    let file_name = canon_file
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("attachment `{rel}` has invalid filename"))?;
+    let ext = Path::new(&file_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    if !ext
+        .as_deref()
+        .is_some_and(|e| ALLOWED_OUTBOX_ATTACHMENT_EXTS.contains(&e))
+    {
+        return Err(format!(
+            "attachment `{file_name}` extension is not allowed"
+        ));
+    }
+    Ok((canon_file, file_name))
+}
+
+#[cfg(unix)]
+impl NodeRuntime {
+    async fn resolve_send_attachments_on_node(
+        &self,
+        link: &mut RelayLink,
+        lane: &LaneId,
+        call: &mut ut_protocol::node::McpCall,
+    ) -> Result<(), String> {
+        if call.tool != "send" && call.tool != "untread.send" {
+            return Ok(());
+        }
+        let has_paths = call
+            .args
+            .pointer("/meta/attachments")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|item| item.get("path").and_then(|p| p.as_str()).is_some())
+            });
+        if !has_paths {
+            return Ok(());
+        }
+        let cwd = self
+            .inner
+            .lanes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(lane)
+            .map(|m| m.cwd.clone())
+            .ok_or_else(|| "cannot resolve attachment path: lane working directory unknown".to_owned())?;
+        let Some(attachments) = call
+            .args
+            .get_mut("meta")
+            .and_then(|m| m.get_mut("attachments"))
+            .and_then(|a| a.as_array_mut())
+        else {
+            return Ok(());
+        };
+        if attachments.len() > 5 {
+            return Err("at most 5 attachments may be sent in one outbox message".into());
+        }
+        for item in attachments.iter_mut() {
+            let Some(obj) = item.as_object_mut() else {
+                return Err("each attachment must be an object".into());
+            };
+            let Some(rel) = obj.get("path").and_then(|v| v.as_str()).map(str::to_owned) else {
+                continue;
+            };
+            let (canon_file, default_name) = resolve_node_attachment_path(&cwd, &rel)?;
+            let (blob_ref, _) = link
+                .put_blob(&canon_file)
+                .await
+                .map_err(|e| format!("failed uploading attachment `{rel}` to hub: {e}"))?;
+            obj.remove("path");
+            obj.insert("blob".to_owned(), serde_json::Value::String(blob_ref.0));
+            let missing_name = obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .is_none_or(str::is_empty);
+            if missing_name {
+                obj.insert("name".to_owned(), serde_json::Value::String(default_name));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Read `<root_path>/ut-project.yaml`, enforcing the 1 MiB size ceiling and computing SHA-256.
@@ -4412,5 +4558,31 @@ mod tests {
             }
             other => panic!("expected Stdio MCP server, got {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_node_attachment_path_enforces_workdir_sandbox_and_extensions() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+        let good = dir.path().join("refs").join("Draft_v2.docx");
+        std::fs::create_dir_all(good.parent().unwrap()).unwrap();
+        std::fs::write(&good, b"docx-bytes").unwrap();
+        let bad_ext = dir.path().join("run.sh");
+        std::fs::write(&bad_ext, b"#!/bin/sh").unwrap();
+        let secret = outside.path().join("secret.pdf");
+        std::fs::write(&secret, b"%PDF-1.4").unwrap();
+        let link_out = dir.path().join("escape.pdf");
+        std::os::unix::fs::symlink(&secret, &link_out).unwrap();
+
+        let (resolved, name) =
+            resolve_node_attachment_path(dir.path(), "refs/Draft_v2.docx").unwrap();
+        assert_eq!(name, "Draft_v2.docx");
+        assert!(resolved.ends_with("Draft_v2.docx"));
+
+        assert!(resolve_node_attachment_path(dir.path(), "../secret.pdf").is_err());
+        assert!(resolve_node_attachment_path(dir.path(), "/etc/passwd").is_err());
+        assert!(resolve_node_attachment_path(dir.path(), "escape.pdf").is_err());
+        assert!(resolve_node_attachment_path(dir.path(), "run.sh").is_err());
     }
 }

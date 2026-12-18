@@ -167,6 +167,50 @@ impl EnqueueOutboxRequest {
                 "mentions is only supported for Feishu channels".into(),
             ));
         }
+        if !self.meta.attachments.is_empty() {
+            if self.identity != Identity::Bot
+                || !matches!(
+                    self.channel,
+                    ChannelKind::FeishuChat | ChannelKind::FeishuDm
+                )
+            {
+                return Err(OutboxPortError::Invalid(
+                    "attachments are only supported for bot Feishu sends".into(),
+                ));
+            }
+            if self.meta.attachments.len() > 5 {
+                return Err(OutboxPortError::Invalid(
+                    "at most 5 attachments may be sent in one outbox message".into(),
+                ));
+            }
+            for att in &self.meta.attachments {
+                if att.path.is_some() {
+                    return Err(OutboxPortError::Invalid(
+                        "attachment path must be uploaded to a blob by the node before reaching hub"
+                            .into(),
+                    ));
+                }
+                let Some(blob) = &att.blob else {
+                    return Err(OutboxPortError::Invalid(
+                        "attachment is missing a resolved blob ref".into(),
+                    ));
+                };
+                let valid_hex = blob
+                    .0
+                    .strip_prefix("blob:")
+                    .is_some_and(|h| {
+                        h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                    });
+                if !valid_hex {
+                    return Err(OutboxPortError::Invalid(format!(
+                        "invalid attachment blob ref `{}`",
+                        blob.0
+                    )));
+                }
+                crate::config::project::validate_attachment_name(&att.name)
+                    .map_err(OutboxPortError::Invalid)?;
+            }
+        }
         Ok(())
     }
 

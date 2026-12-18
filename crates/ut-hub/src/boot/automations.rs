@@ -1156,6 +1156,7 @@ mod tests {
             views: vec![],
             roles: None,
             outbound: vec![],
+            group_agents: vec![],
         };
         let cfg_json = serde_json::to_string(&cfg).unwrap();
         let root_str = dir.path().to_string_lossy().into_owned();

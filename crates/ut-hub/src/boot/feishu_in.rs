@@ -133,8 +133,24 @@ impl FeishuIn {
                 owner_dm_chat: f.owner_dm_chat.clone(),
                 main_lane: MAIN_LANE.to_owned(),
                 tz: settings.hub.tz.clone(),
+                bot_open_id: None,
+                bot_name: None,
             },
         ));
+        {
+            let ingest_bg = ingest.clone();
+            let api_bg = app.api.clone();
+            tokio::spawn(async move {
+                match api_bg.bot_info().await {
+                    Ok((open_id, name)) => {
+                        ingest_bg.set_bot_identity(open_id, name);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed fetching Feishu bot info for @mention matching");
+                    }
+                }
+            });
+        }
         let mut backfiller = Backfiller::new(
             ingest.clone(),
             Arc::new(app.api.clone()),

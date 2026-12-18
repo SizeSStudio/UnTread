@@ -50,6 +50,7 @@ sqlite3 :memory: '.read docs/tech/v030/schema.sql'
 | `fallback` | `claude-agent-acp` | `seat` | 最宽 |
 | `review` | `other_than_producer: [agy, claude-agent-acp]` | `seat` | 只读 |
 | `patrol` | `agy` | `seat` | 只读（读项目目录；状态页和草稿经 MCP 写回主）；`ut-project.yaml` 的 `roles.patrol` 只能选只读角色 |
+| `group_worker` | `agy` | `seat` | 隔离群协作者（Issue #507）：运行在 `feishu:chat:*` 非席位 lane，强制 `OriginKind::Other` / `SelfScope::None`（绝不读 `self/`），工作目录锁死在项目根，仅可经绑定 `as: bot` 外发 |
 | `triage`、`draft`、`commit_check`、`title` | `claude-agent-acp` + `claude-haiku-5-5`※（D22；§2.3 比测后可改） | `any` | 一次性调用，原生工具真关（`tools: []`、`strictMcpConfig`、`settingSources: []`）；改指 agy / pi 时带工具跑并标「原生工具未关」 |
 | `lens_read`、`dream` | 同上 | 固定 `hub`，写别的拒绝加载 | 一次性调用，原生工具关 |
 
@@ -59,7 +60,8 @@ sqlite3 :memory: '.read docs/tech/v030/schema.sql'
 - `aliases`：内部代号、交付物编号前缀、简称（只写显示文字，校验拒 `oc_` 这类 ID）。`dirs[].branch`：在该目录开线程 / worktree 时的默认基线分支，`ThreadCreate` 没给 `branch` 时按工作目录匹配到的那项继承，显式给的优先。
 - 分拣归项（`events.project_id`）按序取第一个确定的：① 该群的 `project_bindings`；② 文件 `feishu_chat` 显示名唯一命中，顺手写绑定；③ 工作事件的摘要 / 引用消息 / 群名唯一命中某项目的 `aliases`（ASCII 代号按词边界，两个以上项目命中算不确定）；④ 同一次分拣调用里模型按对话内容填的 `project`，只认 `work` 事件、在用（未归档）项目的 id，编造 / 归档 / 个人事件一律不归。提示词里的项目目录只有名字、≤80 字简介和别名（内部 ID 抹掉），最多 40 个。归项后 emit `project`。
 - 项目时间线从知识库补历史：实体或域按 id / 名字 / slug / 目录名 / `aliases` 匹配；另外摘要里出现「够独特」的别名（纯 ASCII ≥ 4 字符、其他 ≥ 3 字符，ASCII 按词边界）也算，挂在泛实体或没有实体的历史事件因此能找回。范围不变：只 `work:*`、非 `private_self`、跳过主自己同步进去的。
-- 外发渠道按 `as` 区分：`as: owner` 没有 `confirm` 字段（写了就解析失败），底线 1 不能在文件里关掉；`as: bot` 的 `confirm` 默认 `true`，写 `false` 才直接发 ※；`as: bot` 的渠道是 `BotChannelSpec`，没有 `email`（Q13）。
+- 外发渠道按 `as` 区分：`as: owner` 没有 `confirm` 字段（写了就解析失败），底线 1 不能在文件里关掉；`as: bot` 的 `confirm` 默认 `true`，写 `false` 才直接发 ※；`as: bot` 的渠道是 `BotChannelSpec`，没有 `email`（Q13）。机器人飞书外发可通过 `OutboxMeta.attachments` 携带项目相对路径交付件（由 `ut-node` 校验目录边界与白名单扩展名并走 `BlobPut` 转为不可变 `BlobRef` 锁进 `content_hash`，`ut-hub` 经 `im/v1/files` 上传发出）。
+- 群内无人值守协作者（`group_agents[]`，Issue #507）：显式 opt-in，必须绑定同群 `as: bot` 外发渠道并列出非空 `allowed_senders` 显示名白名单；agent 可代写，但未经 owner 一次性 `glance` 确认卡批准前不激活，修改群名/白名单/触发模式/渠道自动失效重审；实时消息忽略机器人自身防循环，经 `not_before` 防抖合并并受 `max_runs_per_hour` 预算护栏约束。
 - `patrol` 的 `every` / `cron` 二选一，主加载时检查；一键动作 `run` 是 `{ command }` 或 `{ prompt, role? }`，`node` 只能是 `seat`、`any` 或指定节点，不能是 `hub`（12 §3.1：主账号下不跑命令和带工具的 agent）。要写发件箱的 agent 动作得用开会话的角色（`main`、`patrol`），`draft` 这类一次性调用没有 MCP。
 - 发件箱：所有外发先进 `outbox`（`queued_unsent`）。要人确认的（以我名义的全部、机器人名义且 `confirm: true` 的）都开一张 `approvals(kind = send)`：一条路径、一份审计。批准锁住 `content_hash`；发送器在同事务校验 `approved_hash = content_hash` 才发，改稿让旧批准失效。
 
