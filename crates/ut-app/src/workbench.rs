@@ -7,10 +7,10 @@ use nsh_core::{
     prelude::*,
 };
 use ut_client::app_state::{
-    DesktopAppState, DesktopRoute, InspectorState, KB_SEARCH_MIN_CHARS, PaletteItem,
-    PaletteTarget, ProjectMode, SeatModalTab, SettingsSection, ToastTone, UNGROUPED_PROJECT_LABEL,
-    format_kb_engine, format_kb_freshness, format_role_binding, format_role_name,
-    format_seat_badge,
+    DESKTOP_SHORTCUTS, DesktopAppState, DesktopRoute, InspectorState, KB_SEARCH_MIN_CHARS,
+    PaletteItem, PaletteTarget, ProjectMode, SeatModalTab, SettingsSection, ToastTone,
+    UNGROUPED_PROJECT_LABEL, format_kb_engine, format_kb_freshness, format_role_binding,
+    format_role_name, format_seat_badge,
 };
 use ut_protocol::api::types::RoleName;
 use ut_protocol::api::views::KbHitView;
@@ -594,7 +594,7 @@ fn command_palette_overlay(store: AppStore) -> impl IntoElement {
                         .border_color(ui::border_color)
                         .bg(ui::card_bg)
                         .child(
-                            text("↑↓ 选择 · Enter 打开 · Esc 清空 / 关闭 · 输入 2 字起搜知识库")
+                            text("↑↓ 选择 · Enter 打开 · Esc 清空 / 关闭 · 2 字起搜对话正文与知识库")
                                 .text_xs()
                                 .text_color(ui::muted_fg),
                         ),
@@ -1399,6 +1399,150 @@ fn install_presence_heartbeat(store: AppStore) {
     });
 }
 
+/// Centered keyboard shortcuts reference overlay (`⌘/`), backed by [`DESKTOP_SHORTCUTS`].
+fn shortcuts_sheet_overlay(store: AppStore) -> impl IntoElement {
+    let is_mac = cfg!(target_os = "macos");
+    let categories = ["导航", "对话与输入", "待定夺批卡", "系统"];
+    view()
+        .test_id("shortcuts-sheet-overlay")
+        .absolute()
+        .inset(px(0.0))
+        .z_index(46)
+        .items_center()
+        .justify_center()
+        .px_6()
+        .py_8()
+        .child(
+            view()
+                .test_id("shortcuts-sheet-backdrop")
+                .absolute()
+                .inset(px(0.0))
+                .bg(ui::backdrop_color)
+                .role(AccessibilityRole::Button)
+                .label("关闭快捷键速查")
+                .on_press(move || store.close_shortcuts_sheet()),
+        )
+        .child(
+            view()
+                .test_id("shortcuts-sheet-card")
+                .w_full()
+                .max_w(px(620.0))
+                .max_h(px(560.0))
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(ui::border_color)
+                .bg(ui::surface_bg)
+                .shadow_lg()
+                .overflow_hidden()
+                .on_press(|| {})
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px_4()
+                        .h(px(46.0))
+                        .flex_shrink_0()
+                        .border_b_1()
+                        .border_color(ui::border_color)
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    text("快捷键速查")
+                                        .test_id("shortcuts-sheet-title")
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ui::fg),
+                                )
+                                .child(pill_badge(if is_mac { "⌘ /" } else { "Ctrl /" }, false)),
+                        )
+                        .child(icon_button(
+                            "shortcuts-sheet-close-btn",
+                            Icon::Close,
+                            "关闭（Esc）",
+                            || false,
+                            || false,
+                            move || store.close_shortcuts_sheet(),
+                        )),
+                )
+                .child(
+                    scroll()
+                        .test_id("shortcuts-sheet-scroll")
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .child(view().p_4().gap_4().children(categories.into_iter().map(
+                            move |cat| {
+                                let rows: Vec<_> = DESKTOP_SHORTCUTS
+                                    .iter()
+                                    .filter(|s| s.category == cat)
+                                    .collect();
+                                view()
+                                    .gap_1p5()
+                                    .child(section_label(cat))
+                                    .child(view().gap_1().children(rows.into_iter().map(
+                                        move |item| {
+                                            let keys = if is_mac {
+                                                item.keys_mac
+                                            } else {
+                                                item.keys_other
+                                            };
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_3()
+                                                .px_2p5()
+                                                .py_1p5()
+                                                .rounded(px(6.0))
+                                                .bg(ui::card_bg)
+                                                .border_1()
+                                                .border_color(ui::border_color)
+                                                .child(
+                                                    view()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .gap_0p5()
+                                                        .child(
+                                                            text(item.action)
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(ui::fg),
+                                                        )
+                                                        .child(
+                                                            text(item.note)
+                                                                .text_xs()
+                                                                .number_of_lines(1)
+                                                                .text_color(ui::muted_fg),
+                                                        ),
+                                                )
+                                                .child(
+                                                    view()
+                                                        .flex_shrink_0()
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .rounded(px(5.0))
+                                                        .border_1()
+                                                        .border_color(ui::border_color)
+                                                        .bg(ui::surface_bg)
+                                                        .child(
+                                                            text(keys)
+                                                                .text_xs()
+                                                                .font_family("ui-monospace")
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(ui::fg),
+                                                        ),
+                                                )
+                                        },
+                                    )))
+                            },
+                        ))),
+                ),
+        )
+}
+
 /// Root workbench view mounted inside the desktop window.
 pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
     let store = AppStore::startup(show_demo_controls);
@@ -1454,6 +1598,28 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
         },
         move |_| store.toggle_terminal(),
     );
+    // `⌘F` (`Ctrl+F`): in-thread transcript search bar when viewing a conversation.
+    on_key_with(
+        "mod+f",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| {
+            if store.read_untracked(DesktopAppState::can_open_transcript_find) {
+                store.open_transcript_find();
+            }
+        },
+    );
+    // `⌘/` (`Ctrl+/`): centered keyboard shortcuts reference sheet.
+    on_key_with(
+        "mod+/",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| store.toggle_shortcuts_sheet(),
+    );
     // `⌘⇧N` (`Ctrl+Shift+N`): the 3-second 随手记 sheet, from anywhere.
     on_key_with(
         "mod+shift+n",
@@ -1492,20 +1658,33 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
             ..Default::default()
         },
         move |_| {
-            let (cmdk_open, create_open, modal_open, pop_open, insp_open, term_open, in_settings) =
-                store.read_untracked(|app| {
-                    (
-                        app.command_palette_open,
-                        app.create_project_modal.open,
-                        app.seat_modal_open,
-                        app.running_popover_open,
-                        app.inspector.is_some(),
-                        app.terminal_open,
-                        matches!(app.route, DesktopRoute::Settings(_)),
-                    )
-                });
+            let (
+                shortcuts_open,
+                cmdk_open,
+                create_open,
+                modal_open,
+                find_open,
+                pop_open,
+                insp_open,
+                term_open,
+                in_settings,
+            ) = store.read_untracked(|app| {
+                (
+                    app.shortcuts_sheet_open,
+                    app.command_palette_open,
+                    app.create_project_modal.open,
+                    app.seat_modal_open,
+                    app.transcript_find_open && app.can_open_transcript_find(),
+                    app.running_popover_open,
+                    app.inspector.is_some(),
+                    app.terminal_open,
+                    matches!(app.route, DesktopRoute::Settings(_)),
+                )
+            });
             if store.quick_note_open.get_untracked() {
                 store.close_quick_note();
+            } else if shortcuts_open {
+                store.close_shortcuts_sheet();
             } else if cmdk_open {
                 store.escape_command_palette();
             } else if create_open {
@@ -1514,6 +1693,8 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
                 store.close_seat_modal();
             } else if store.dismiss_assist_popovers() {
                 // A composer popover (`/`, `@`, `ctx`) was open: that is all `Esc` does.
+            } else if find_open {
+                store.close_transcript_find();
             } else if pop_open {
                 store.toggle_running_popover();
             } else if insp_open {
@@ -1638,6 +1819,10 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
         .child(when(
             move || store.read(|app| app.command_palette_open),
             move || command_palette_overlay(store),
+        ))
+        .child(when(
+            move || store.read(|app| app.shortcuts_sheet_open),
+            move || shortcuts_sheet_overlay(store),
         ))
         .child(when(
             move || store.quick_note_open.get(),

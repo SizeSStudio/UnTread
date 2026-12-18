@@ -2819,6 +2819,10 @@
             "command_palette",
             "today_board_tab",
             "inspector",
+            "prompt_queues",
+            "transcript_find",
+            "shortcuts_sheet",
+            "composer_history",
         ] {
             assert!(
                 !raw_cache.contains(forbidden),

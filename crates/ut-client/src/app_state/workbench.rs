@@ -217,6 +217,18 @@ impl DesktopAppState {
             local_update_available: false,
             dismissed_update_sha: None,
             local_updater: None,
+            prompt_queues: BTreeMap::new(),
+            next_queued_prompt_id: 1,
+            last_observed_lane_running: BTreeMap::new(),
+            run_started_at: BTreeMap::new(),
+            run_last_activity: BTreeMap::new(),
+            composer_history_cursor: None,
+            composer_history_saved_draft: None,
+            transcript_find_open: false,
+            transcript_find_query: String::new(),
+            transcript_find_index: 0,
+            transcript_find_only_matches: false,
+            shortcuts_sheet_open: false,
         };
         app.hydrate_initial_views_from_session();
         app
@@ -786,6 +798,9 @@ impl DesktopAppState {
         if self.sync_unread_state() {
             progressed = true;
         }
+        if self.advance_prompt_queues() {
+            progressed = true;
+        }
         let toast_expired = self.expire_toast_at(now_ms());
         progressed || had_outcomes || toast_expired
     }
@@ -793,6 +808,8 @@ impl DesktopAppState {
     /// Opens the global `今日` decision & cross-project overview board (no bottom chat composer).
     pub fn open_today(&mut self) {
         self.close_inspector();
+        self.close_transcript_find();
+        self.shortcuts_sheet_open = false;
         self.artifact_browser = Default::default();
         self.save_active_draft();
         self.confirming_action = None;
@@ -1004,6 +1021,7 @@ impl DesktopAppState {
 
     /// Opens the `⌘K` global command palette.
     pub fn open_command_palette(&mut self) {
+        self.shortcuts_sheet_open = false;
         self.command_palette_open = true;
         if self.session.connection.state().is_connected() {
             let _ = self.session.load_archived_threads(None);
@@ -1262,6 +1280,10 @@ impl DesktopAppState {
                 self.open_project(project_id, ProjectMode::Dossier);
             }
             PaletteTarget::Thread(lane) => self.select_thread(lane),
+            PaletteTarget::ThreadMessage { lane, query } => {
+                self.select_thread(lane);
+                self.open_transcript_find_with_query(query);
+            }
             PaletteTarget::WaitingItem(waiting_id) => self.select_waiting_item(waiting_id),
             PaletteTarget::KbHit(hit) => self.open_kb_hit_inspector(hit),
         }
@@ -1749,12 +1771,11 @@ impl DesktopAppState {
             }
         }
 
-        // 3. All threads.
+        // 3. All threads (urgency-first: waiting -> unread -> running -> pinned -> recent -> archived).
         let mut threads: Vec<&ThreadView> = self.session.store.threads.values().collect();
         threads.sort_by(|a, b| {
-            (a.status == ThreadStatus::Archived)
-                .cmp(&(b.status == ThreadStatus::Archived))
-                .then_with(|| b.pinned.cmp(&a.pinned))
+            self.palette_thread_urgency(a)
+                .cmp(&self.palette_thread_urgency(b))
                 .then_with(|| {
                     let ta = a.last_item_at.unwrap_or(a.created_at);
                     let tb = b.last_item_at.unwrap_or(b.created_at);
@@ -1762,6 +1783,7 @@ impl DesktopAppState {
                 })
                 .then_with(|| a.id.cmp(&b.id))
         });
+        let mut matched_lanes = HashSet::new();
         for thread in threads {
             let title = thread.title.clone().unwrap_or_else(|| thread.id.0.clone());
             let proj_name = thread
@@ -1770,9 +1792,16 @@ impl DesktopAppState {
                 .and_then(|pid| self.session.store.projects.get(pid))
                 .map(|p| p.name.as_str())
                 .unwrap_or("全局");
-            let subtitle = format!("{} · {}", proj_name, format_thread_status(thread.status));
+            let mut subtitle = format!("{} · {}", proj_name, format_thread_status(thread.status));
+            if self.is_thread_unread(&thread.id) {
+                subtitle.push_str(" · 新回复");
+            }
+            if let Some(q) = self.prompt_queue_for_lane(&thread.id) {
+                subtitle.push_str(&format!(" · 队列 {}", q.items.len()));
+            }
             let haystack = format!("{title} {subtitle} {}", thread.id.0);
             if matches(&haystack) {
+                matched_lanes.insert(thread.id.clone());
                 out.push(PaletteItem {
                     id: format!("thread:{}", thread.id.0),
                     title,
@@ -1783,7 +1812,10 @@ impl DesktopAppState {
             }
         }
 
-        // 4. All waiting items (`WaitingView`).
+        // 4. Local thread transcript matches (from 2 chars on, skipping lanes already matched by title).
+        out.extend(self.palette_transcript_hits(&tokens, &matched_lanes));
+
+        // 5. All waiting items (`WaitingView`).
         for waiting in self.waiting_items(WaitingFilter::All) {
             let kind_label = self.waiting_label(&waiting);
             let proj_label = waiting
@@ -2037,6 +2069,10 @@ impl DesktopAppState {
         }
         self.save_active_draft();
         self.confirming_action = None;
+        self.shortcuts_sheet_open = false;
+        if mode == ProjectMode::Dossier {
+            self.close_transcript_find();
+        }
         self.user_navigated_since_startup = true;
         if !matches!(&self.route, DesktopRoute::Project { project_id: id, mode: m }
             if id == &project_id && *m == mode)
@@ -2108,6 +2144,7 @@ impl DesktopAppState {
         };
         self.save_active_draft();
         self.confirming_action = None;
+        self.shortcuts_sheet_open = false;
         self.user_navigated_since_startup = true;
         if self.currently_viewed_lane().as_ref() != Some(&lane) {
             // Progress follows sibling switches, but a file or diff belongs to its original lane.
@@ -2137,6 +2174,8 @@ impl DesktopAppState {
     /// Opens the global `等你 N` route.
     pub fn open_waiting(&mut self) {
         self.close_inspector();
+        self.close_transcript_find();
+        self.shortcuts_sheet_open = false;
         self.user_navigated_since_startup = true;
         self.save_active_draft();
         self.confirming_action = None;
@@ -2272,6 +2311,8 @@ impl DesktopAppState {
     /// Opens the global seat status route.
     pub fn open_seat(&mut self) {
         self.close_inspector();
+        self.close_transcript_find();
+        self.shortcuts_sheet_open = false;
         self.user_navigated_since_startup = true;
         self.save_active_draft();
         self.confirming_action = None;
@@ -2281,6 +2322,8 @@ impl DesktopAppState {
     /// Opens the Pairing, Keystore & Devices route.
     pub fn open_pairing(&mut self) {
         self.close_inspector();
+        self.close_transcript_find();
+        self.shortcuts_sheet_open = false;
         self.user_navigated_since_startup = true;
         self.save_active_draft();
         self.confirming_action = None;
@@ -3388,6 +3431,7 @@ impl DesktopAppState {
             return false;
         };
         let lane = self.active_lane.clone();
+        self.reset_composer_history();
         self.session.store.set_draft(lane.clone(), String::new());
         self.draft_attachments.remove(&lane);
         let sent = self.submit_payload_to_lane(
@@ -4055,11 +4099,12 @@ impl DesktopAppState {
         }
     }
 
-    /// Stops the active run on the current thread (`Command::RunStop`).
+    /// Stops the active run on the current thread (`Command::RunStop`) and pauses any queued
+    /// follow-up prompts on that lane so nothing fires automatically after an explicit stop.
     pub fn stop_active_run(&mut self) {
-        match self.session.send_command(Command::RunStop {
-            lane: self.active_lane.clone(),
-        }) {
+        let lane = self.active_lane.clone();
+        self.pause_prompt_queue_on_stop(&lane);
+        match self.session.send_command(Command::RunStop { lane }) {
             Ok(op_id) => {
                 self.pending_actions
                     .insert(op_id, PendingWriteAction::StopRun);

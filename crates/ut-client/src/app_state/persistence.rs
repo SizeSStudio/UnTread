@@ -205,6 +205,7 @@ impl DesktopAppState {
         kind_label: &str,
         error: String,
     ) {
+        self.pause_prompt_queue_on_send_failure(lane);
         self.drop_optimistic_send(lane, &text);
         let same_lane = &self.active_lane == lane;
         let composer_empty = self.composer.draft.is_empty() && self.composer.attachments.is_empty();
@@ -387,6 +388,8 @@ impl DesktopAppState {
         self.load_attachments_into_composer(restored_atts);
         self.restore_lane_mentions(&lane);
         self.composer.set_composition(false, "");
+        self.reset_composer_history();
+        self.close_transcript_find();
         let _ = self.session.load_thread(lane.clone());
         let _ = self.session.load_diff(lane.clone());
         let _ = self.session.load_progress(lane);

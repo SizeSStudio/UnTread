@@ -1,6 +1,6 @@
 //! Global `等你 N` queue and interactive approval / glance / ask / review / auth-retry cards (12 §5.1).
 
-use nsh_core::{platform::Os, prelude::*};
+use nsh_core::{keymap::When, platform::Os, prelude::*};
 use ut_client::app_state::{
     DesktopAppState, WaitingFilter, civil_from_days, format_approval_status, format_clock,
     format_deadline_countdown, format_identity, format_review_verdict,
@@ -18,7 +18,7 @@ use crate::ui::{
     self,
     controls::{
         action_button, chip_button, danger_button, empty_state, eyebrow_text, icon_button,
-        pill_badge, sidebar_row, tab_button, text_field,
+        ime_input_field_with_ref, pill_badge, sidebar_row, tab_button, text_field,
     },
     icons::Icon,
     markdown::streaming_markdown_view,
@@ -358,15 +358,30 @@ pub(crate) fn approval_detail_card(store: AppStore, approval_id: ApprovalId) -> 
                 let id_approve = approval_id.clone();
                 let guard_id = approval_id.clone();
                 let id_reject = approval_id.clone();
+                let id_reject_submit = approval_id.clone();
                 let id_rej_val = approval_id.clone();
                 let id_rej_chg = approval_id.clone();
                 let id_sim = aid_outbox_sim.clone();
+                let reject_ref = element_ref();
+                let seen_reject_tick = stored(store.waiting_reject_focus_tick.get_untracked());
+                effect(move || {
+                    let tick = store.waiting_reject_focus_tick.get();
+                    let bumped = seen_reject_tick.with(|seen| {
+                        let changed = *seen != tick;
+                        *seen = tick;
+                        changed
+                    });
+                    if bumped {
+                        nsh_core::element::after_render(move || reject_ref.focus());
+                    }
+                });
                 view()
                     .gap_2()
-                    .child(text_field(
+                    .child(ime_input_field_with_ref(
                         "appr-reject-reason-input",
-                        "可选：填写拒绝理由…",
-                        false,
+                        "可选：填写拒绝理由（按 R 聚焦，回车确认拒绝）…",
+                        reject_ref,
+                        move || is_busy.get() || !is_pending.get(),
                         move || {
                             store.read(|app| {
                                 app.approval_reject_reasons
@@ -376,6 +391,25 @@ pub(crate) fn approval_detail_card(store: AppStore, approval_id: ApprovalId) -> 
                             })
                         },
                         move |v| store.set_approval_reject_reason(id_rej_chg.clone(), v.to_owned()),
+                        move |_| {
+                            if is_busy.get_untracked() || !is_pending.get_untracked() {
+                                return;
+                            }
+                            let (ver, reason) = store.read_untracked(|app| {
+                                let v = app.approval_rendered_version(&id_reject_submit);
+                                let r = app
+                                    .approval_reject_reasons
+                                    .get(&id_reject_submit)
+                                    .map(|s| s.trim().to_owned())
+                                    .filter(|s| !s.is_empty());
+                                (v, r)
+                            });
+                            store.decide_approval_at_version(
+                                id_reject_submit.clone(),
+                                Decision::Reject { reason },
+                                ver,
+                            );
+                        },
                     ))
                     .child(
                         view()
@@ -755,6 +789,56 @@ pub(crate) fn waiting_view(store: AppStore) -> impl IntoElement {
     let items = computed(move || store.read(|app| app.filtered_waiting()));
     let selected = computed(move || store.read(|app| app.selected_waiting()));
 
+    // Keyboard continuous triage (DESIGN §触6.1): active only while no text field or overlay has focus.
+    let triage_allowed = move || {
+        !store.quick_note_open.get_untracked()
+            && store.read_untracked(|app| {
+                !app.command_palette_open
+                    && !app.shortcuts_sheet_open
+                    && !app.seat_modal_open
+                    && !app.create_project_modal.open
+            })
+    };
+    for (key, delta) in [("j", 1_isize), ("down", 1), ("k", -1), ("up", -1)] {
+        on_key_with(
+            key,
+            KeyOptions {
+                when: When::NotEditing,
+                repeat: true,
+                ..Default::default()
+            },
+            move |_| {
+                if triage_allowed() {
+                    store.step_waiting_selection(delta);
+                }
+            },
+        );
+    }
+    on_key_with(
+        "a",
+        KeyOptions {
+            when: When::NotEditing,
+            ..Default::default()
+        },
+        move |_| {
+            if triage_allowed() {
+                store.keyboard_approve_selected_waiting();
+            }
+        },
+    );
+    on_key_with(
+        "r",
+        KeyOptions {
+            when: When::NotEditing,
+            ..Default::default()
+        },
+        move |_| {
+            if triage_allowed() {
+                store.focus_waiting_reject_input();
+            }
+        },
+    );
+
     view()
         .flex_1()
         .min_w(px(0.0))
@@ -771,16 +855,28 @@ pub(crate) fn waiting_view(store: AppStore) -> impl IntoElement {
                 .border_b_1()
                 .border_color(ui::border_color)
                 .child(
-                    text(move || {
-                        SharedString::from(format!(
-                            "等你 {}",
-                            store.read(|app| app.waiting_count())
-                        ))
-                    })
-                    .test_id("route-title")
-                    .text_xl()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(ui::fg),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            text(move || {
+                                SharedString::from(format!(
+                                    "等你 {}",
+                                    store.read(|app| app.waiting_count())
+                                ))
+                            })
+                            .test_id("route-title")
+                            .text_xl()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(ui::fg),
+                        )
+                        .child(
+                            text("J/K 切卡 · A 批准 · R 填拒绝理由")
+                                .test_id("waiting-keyboard-hint")
+                                .text_xs()
+                                .text_color(ui::muted_fg),
+                        ),
                 )
                 .child(
                     view()
