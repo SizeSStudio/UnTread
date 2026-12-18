@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read as _;
 use std::path::{Component as PathComponent, Path, PathBuf};
 use std::sync::mpsc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -1140,10 +1140,13 @@ struct PendingKeyLoad {
     hub_id: HubId,
     device: DeviceId,
     rx: mpsc::Receiver<Result<DeviceKeypair, String>>,
+    started_at: Instant,
 }
 
 /// Live pairing over the network: invite exchange plus the hub's answer.
 const LIVE_PAIRING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Prevent a blocked native keychain lookup from leaving the client in an endless reconnect state.
+const KEYCHAIN_LOAD_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The tokio runtime behind the live link. Shut down in the background on drop, so dropping the
 /// app state never blocks (or panics inside another runtime, as in async tests).

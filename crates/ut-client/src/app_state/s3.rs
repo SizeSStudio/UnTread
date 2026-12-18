@@ -19,6 +19,7 @@ use super::{
 impl DesktopAppState {
     /// Opens the S3 cross-project 5-column Kanban board (`DesktopRoute::Board`).
     pub fn open_board(&mut self) {
+        self.close_inspector();
         self.save_active_draft();
         self.confirming_action = None;
         self.route = DesktopRoute::Board;
@@ -27,6 +28,7 @@ impl DesktopAppState {
 
     /// Opens the S3 Five-Ring (`办 / 读 / 参 / 觉 / 改`) overview and refreshes live metrics.
     pub fn open_five_rings(&mut self) {
+        self.close_inspector();
         self.save_active_draft();
         self.confirming_action = None;
         self.route = DesktopRoute::FiveRings;
@@ -36,6 +38,7 @@ impl DesktopAppState {
 
     /// Opens the S3 owner-only chart & `self/` workspace on the Bazi tab and refreshes live chart data.
     pub fn open_chart(&mut self) {
+        self.close_inspector();
         self.save_active_draft();
         self.confirming_action = None;
         self.route = DesktopRoute::Chart;
@@ -48,6 +51,7 @@ impl DesktopAppState {
     /// Atomically opens the S3 owner-only chart workspace directly on the `self/` reader tab and
     /// loads the requested `self/*.md` page without a race against synchronous route mounting.
     pub fn open_chart_self_page(&mut self, path: impl Into<String>) {
+        self.close_inspector();
         self.save_active_draft();
         self.confirming_action = None;
         self.route = DesktopRoute::Chart;
