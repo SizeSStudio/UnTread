@@ -122,6 +122,8 @@ pub enum PendingActionKind {
         draft_version: u32,
         content_hash: String,
         approval_id: ApprovalId,
+        #[serde(default)]
+        allow_future_bot: bool,
     },
     AutoApprove {
         approval_id: ApprovalId,
@@ -762,6 +764,7 @@ impl ClientStore {
             | QueryResult::FiveRingsSummary(_)
             | QueryResult::BrowserMcpStatus(_)
             | QueryResult::HubSettings(_)
+            | QueryResult::BotOutboundRules(_)
             | QueryResult::ProjectViewContent(_)
             | QueryResult::ProjectViewHealth(_)
             | QueryResult::SoulStatus(_)

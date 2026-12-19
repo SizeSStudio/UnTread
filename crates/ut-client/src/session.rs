@@ -287,6 +287,7 @@ pub const fn is_view_query(query: &Query) -> bool {
             | Query::BrowserMcpStatus
             | Query::NodeExternalSessions { .. }
             | Query::HubSettings
+            | Query::BotOutboundRules
             | Query::ProjectViewContent { .. }
             | Query::ProjectViewHealth { .. }
             | Query::SoulStatus
@@ -624,6 +625,11 @@ impl<T: HubTransport> ClientSession<T> {
     /// Loads hot-reloading hub operational settings (`Query::HubSettings`).
     pub fn load_hub_settings(&mut self) -> Result<(), SessionError> {
         self.query(Query::HubSettings)
+    }
+
+    /// Loads owner-managed Bot auto-send outbound rules (`Query::BotOutboundRules`).
+    pub fn load_bot_outbound_rules(&mut self) -> Result<(), SessionError> {
+        self.query(Query::BotOutboundRules)
     }
 
     /// Loads HTML content for a project's declarative `html_file` view (`Query::ProjectViewContent`).

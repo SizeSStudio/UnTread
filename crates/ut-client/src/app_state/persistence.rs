@@ -262,6 +262,7 @@ impl DesktopAppState {
                         draft_version,
                         ref content_hash,
                         ref approval_id,
+                        ..
                     } => {
                         matches!(
                             &entry.command,
@@ -279,7 +280,9 @@ impl DesktopAppState {
                             Command::ApprovalDecide {
                                 approval,
                                 draft_version: command_version,
-                                decision: Decision::Approve { text: None },
+                                decision:
+                                    Decision::Approve { text: None }
+                                    | Decision::ApproveAndAllowBot { text: None },
                             } if approval == approval_id && *command_version == draft_version
                         ) && self.session.store.approvals.get(approval_id)
                             .and_then(|card| card.outbox_id.as_ref())
@@ -293,6 +296,7 @@ impl DesktopAppState {
                         outbox_id,
                         draft_version,
                         approval_id,
+                        allow_future_bot,
                         ..
                     } => {
                         self.session.write_queue.bind_preflight(&op_id, &approval_id);
@@ -302,6 +306,7 @@ impl DesktopAppState {
                                 outbox_id,
                                 draft_version,
                                 auto_approve_after_preflight: Some(approval_id),
+                                allow_future_bot,
                             },
                         );
                     }
@@ -311,6 +316,7 @@ impl DesktopAppState {
                             PendingWriteAction::DecideApproval {
                                 approval_id,
                                 is_send_approve: true,
+                                allow_future_bot: false,
                             },
                         );
                     }

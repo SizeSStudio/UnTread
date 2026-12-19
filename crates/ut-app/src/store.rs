@@ -21,7 +21,7 @@ use ut_protocol::api::types::{
     ActionId, ApprovalId, ClientOpId, DeviceId, ItemId, LaneId, OutboxId, ProjectId, RoleName,
 };
 use ut_protocol::api::views::{
-    BodyEntryKindView, CrosscheckSourcesView, HubSettingsPatch, LearningDomainView,
+    BodyEntryKindView, ChannelKind, CrosscheckSourcesView, HubSettingsPatch, LearningDomainView,
     OutlookHorizonView, OutlookItemView, PersonalReviewKindView, PersonalReviewStatusView,
     ProjectEventCategory, ProjectEventView, RevisitFeelingView, RuleDecision, SelfItemKindView,
     SelfItemPolarityView, SelfItemStatusView, SnoozePresetKind,
@@ -953,6 +953,42 @@ impl AppStore {
     pub(crate) fn one_click_send_outbox(self, id: OutboxId) {
         self.mutate(|app| {
             let _ = app.one_click_send_outbox(id);
+        });
+    }
+
+    pub(crate) fn one_click_send_outbox_with_allow_bot(
+        self,
+        id: OutboxId,
+        allow_future_bot: bool,
+    ) {
+        self.mutate(|app| {
+            let _ = app.one_click_send_outbox_with_allow_bot(id, allow_future_bot);
+        });
+    }
+
+    pub(crate) fn refresh_bot_outbound_rules(self) {
+        self.mutate(|app| {
+            app.refresh_bot_outbound_rules();
+        });
+    }
+
+    pub(crate) fn add_bot_outbound_rule(self, channel: ChannelKind, target: String) -> bool {
+        let mut ok = false;
+        self.mutate(|app| {
+            ok = app.add_bot_outbound_rule(channel, target);
+        });
+        ok
+    }
+
+    pub(crate) fn toggle_bot_outbound_rule(self, rule_id: String, enabled: bool) {
+        self.mutate(|app| {
+            let _ = app.toggle_bot_outbound_rule(rule_id, enabled);
+        });
+    }
+
+    pub(crate) fn delete_bot_outbound_rule(self, rule_id: String) {
+        self.mutate(|app| {
+            let _ = app.delete_bot_outbound_rule(rule_id);
         });
     }
 

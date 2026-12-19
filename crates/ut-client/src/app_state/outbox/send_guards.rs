@@ -194,7 +194,7 @@ fn outbox_send_preflight_completion_rechecks_same_draft() {
         .unwrap()
         .draft_version = 2;
 
-    assert!(!app.finish_outbox_preflight(outbox_id.clone(), approval_id, 1, &preflight));
+    assert!(!app.finish_outbox_preflight(outbox_id.clone(), approval_id, 1, &preflight, false));
     assert_eq!(
         app.session.store.outbox[&outbox_id].status,
         OutboxStatus::QueuedUnsent

@@ -9,8 +9,8 @@ use ut_client::app_state::{
 use ut_protocol::api::Decision;
 use ut_protocol::api::types::{ApprovalId, OutboxId, TsMs};
 use ut_protocol::api::views::{
-    ApprovalKind, ApprovalOption, ApprovalStatus, ApprovalView, EntityKind, OutboxStatus, SnoozeOptionView,
-    SnoozePresetKind, WaitingKind, WaitingView,
+    ApprovalKind, ApprovalOption, ApprovalStatus, ApprovalView, EntityKind, Identity, OutboxStatus,
+    SnoozeOptionView, SnoozePresetKind, WaitingKind, WaitingView,
 };
 
 use crate::store::AppStore;
@@ -356,7 +356,10 @@ pub(crate) fn approval_detail_card(store: AppStore, approval_id: ApprovalId) -> 
             move || matches!(kind.get(), Some(ApprovalKind::Send | ApprovalKind::Plan)),
             move || {
                 let id_approve = approval_id.clone();
+                let id_allow_bot = approval_id.clone();
+                let id_allow_check = approval_id.clone();
                 let guard_id = approval_id.clone();
+                let guard_id_allow = approval_id.clone();
                 let id_reject = approval_id.clone();
                 let id_reject_submit = approval_id.clone();
                 let id_rej_val = approval_id.clone();
@@ -440,6 +443,48 @@ pub(crate) fn approval_detail_card(store: AppStore, approval_id: ApprovalId) -> 
                                         id_approve.clone(),
                                         Decision::Approve { text: None },
                                         ver,
+                                    )
+                                },
+                            ))
+                            .child(when(
+                                move || {
+                                    kind.get() == Some(ApprovalKind::Send)
+                                        && store.read(|app| {
+                                            app.session
+                                                .store
+                                                .approvals
+                                                .get(&id_allow_check)
+                                                .and_then(|a| a.outbox_id.as_ref())
+                                                .and_then(|oid| app.session.store.outbox.get(oid))
+                                                .is_some_and(|ob| ob.identity == Identity::Bot)
+                                        })
+                                },
+                                move || {
+                                    let id_allow = id_allow_bot.clone();
+                                    let guard_allow = guard_id_allow.clone();
+                                    action_button(
+                                        "appr-approve-allow-bot-btn",
+                                        "批准并此后免批",
+                                        false,
+                                        move || {
+                                            has_conflict.get()
+                                                || is_stale.get()
+                                                || is_busy.get()
+                                                || !is_pending.get()
+                                                || !store.read(|app| {
+                                                    app.can_approve_send_card(&guard_allow)
+                                                })
+                                        },
+                                        move || {
+                                            let ver = store.read_untracked(|app| {
+                                                app.approval_rendered_version(&id_allow)
+                                            });
+                                            store.decide_approval_at_version(
+                                                id_allow.clone(),
+                                                Decision::ApproveAndAllowBot { text: None },
+                                                ver,
+                                            )
+                                        },
                                     )
                                 },
                             ))

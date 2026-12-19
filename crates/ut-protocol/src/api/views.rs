@@ -2469,3 +2469,32 @@ pub enum RuleDecision {
     Reject,
     Undo,
 }
+
+/// 主人显式放宽的一条「Bot 名义免批外发」目标规则（`ut.db` `kv` 权威存储，仅主人可改，Agent 无写入路径）。
+///
+/// 严守 D11：不暴露任何飞书内部 ID（`oc_`/`ou_`）；`id` 为不透明哈希标识。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotOutboundRuleView {
+    /// 不透明规则标识（`bot_<16 hex>`），不含渠道内部 ID。
+    pub id: String,
+    pub channel: ChannelKind,
+    /// 可读目标名（飞书群/人名实时解析、邮箱地址或 `owner/repo`）。
+    pub target_display: String,
+    /// 是否启用免批；关闭后保留记录但不放行。
+    #[serde(default)]
+    pub enabled: bool,
+    /// 授权来源（`"approval_card"` / `"settings"`）。
+    #[serde(default)]
+    pub granted_via: String,
+    pub updated_at: TsMs,
+    /// 为 true 表示该渠道（GitHub/GitLab 评论）主端尚未配置独立 Bot 凭证，仍强制走审批卡。
+    #[serde(default)]
+    pub blocked_missing_bot_creds: bool,
+}
+
+/// `Query::BotOutboundRules` / `WriteResult::BotOutboundRules` 返回。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotOutboundRulesReply {
+    #[serde(default)]
+    pub rules: Vec<BotOutboundRuleView>,
+}

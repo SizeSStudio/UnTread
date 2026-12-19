@@ -739,6 +739,7 @@ enum PendingWriteAction {
         outbox_id: OutboxId,
         draft_version: u32,
         auto_approve_after_preflight: Option<ApprovalId>,
+        allow_future_bot: bool,
     },
     AiReviseOutbox {
         outbox_id: OutboxId,
@@ -810,6 +811,7 @@ enum PendingWriteAction {
     DecideApproval {
         approval_id: ApprovalId,
         is_send_approve: bool,
+        allow_future_bot: bool,
     },
     ShowInviteLink,
     RemoveDevice,
@@ -820,6 +822,9 @@ enum PendingWriteAction {
     SyncSources,
     SaveOwnerSelfProfile,
     UpdateHubSettings,
+    UpdateBotOutboundRules {
+        notice: &'static str,
+    },
     ToggleJob {
         name: String,
         enabled: bool,
@@ -1081,6 +1086,11 @@ pub struct DesktopAppState {
     pub hub_settings_loading: bool,
     pub hub_settings_saving: bool,
     pub hub_settings_error: Option<String>,
+    /// Owner-managed Bot auto-send outbound rules (`Query::BotOutboundRules`).
+    pub bot_outbound_rules: Vec<ut_protocol::api::views::BotOutboundRuleView>,
+    pub bot_outbound_rules_loading: bool,
+    pub bot_outbound_rules_saving: bool,
+    pub bot_outbound_rules_error: Option<String>,
     /// Global `jobs.yaml` task names currently awaiting an in-flight `JobRunNow`.
     pub job_running: BTreeSet<String>,
     /// Role currently awaiting an in-flight `RoleBindingUpdate`.

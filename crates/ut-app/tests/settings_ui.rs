@@ -792,3 +792,60 @@ fn general_section_sets_the_hub_time_zone_apart_from_the_local_display_zone()
     app.wait_for("id:diagnostics-rows >> text:Asia/Tokyo")?;
     Ok(())
 }
+
+#[test]
+fn bot_outbound_allowlist_grants_from_bot_card_only_and_manages_in_settings() -> Result<(), String> {
+    let mut app = start_desktop();
+
+    // 1. Owner send card (email to 供应商联系人): NEVER offers "发送并此后免批".
+    app.press("text:以我名义发送邮件给 供应商联系人 >> nth=1")?;
+    app.wait_for("id:outbox-one-click-send")?;
+    assert!(!app.screen().matches("id:outbox-approve-and-allow-bot")?);
+    app.press("id:inspector-close-btn")?;
+
+    // 2. Bot send card (Feishu group 排班助手项目群): offers "发送并此后免批", which approves
+    //    and adds 排班助手项目群 into the owner-managed Bot allowlist.
+    app.press("text:以机器人名义发送至 排班助手项目群 >> nth=0")?;
+    app.wait_for("id:outbox-one-click-send")?;
+    app.wait_for("id:outbox-approve-and-allow-bot")?;
+    app.press("id:outbox-approve-and-allow-bot")?;
+    app.wait_for("text:已批准发送，后续以机器人名义发往此目标将免批直发")?;
+
+    // 3. Settings search for "免批" finds 规则与权限 and displays the allowlist.
+    app.press("id:nav-settings")?;
+    app.wait_for("id:settings-view")?;
+    app.type_text("id:settings-search-input", "免批")?;
+    app.wait_for("id:settings-nav-rules")?;
+    app.press("id:settings-nav-rules")?;
+    app.wait_for("id:settings-bot-outbound-rules")?;
+    app.wait_for("id:settings-bot-rules-list >> text:排班助手项目群")?;
+    app.wait_for("id:settings-bot-rules-list >> text:巡检同步群")?;
+    app.wait_for("id:settings-bot-rules-list >> text:/来自审批卡一键放宽/")?;
+    assert!(!app.screen().shows("oc_"));
+    assert!(!app.screen().shows("ou_"));
+
+    // 4. Toggle the seeded demo rule OFF then back ON, then remove it.
+    app.press("id:bot-rule-toggle-bot_0102030405060708")?;
+    app.wait_for("text:已暂停免批，后续发往该目标恢复审批")?;
+    app.wait_for("id:bot-rule-row-bot_0102030405060708 >> text:/已暂停（恢复审批）/")?;
+    app.press("id:bot-rule-toggle-bot_0102030405060708")?;
+    app.wait_for("text:已开启该目标的 Bot 免批直发")?;
+    app.press("id:bot-rule-delete-bot_0102030405060708")?;
+    app.wait_for("text:已移除该 Bot 免批规则")?;
+    assert!(!app.screen().matches("id:bot-rule-row-bot_0102030405060708")?);
+
+    // 5. Quick-add a known Feishu chat in 1 click without typing.
+    app.press("text:+ 港湾交付群")?;
+    app.wait_for("id:settings-bot-rules-list >> text:港湾交付群")?;
+
+    // 6. Add a GitHub repo rule directly in Settings and verify the missing-creds guard badge.
+    app.press("id:bot-rule-channel-select")?;
+    app.wait_for("role:listbox")?;
+    app.press("role:option[GitHub 评论]")?;
+    app.type_text("id:bot-rule-target-input", "example-org/harbor-roster")?;
+    app.press("id:bot-rule-add-btn")?;
+    app.wait_for("text:已加入 Bot 免批白名单")?;
+    app.wait_for("id:settings-bot-rules-list >> text:example-org/harbor-roster")?;
+    app.wait_for("id:settings-bot-rules-list >> text:缺独立 Bot 凭证，仍需审批")?;
+    Ok(())
+}

@@ -58,13 +58,24 @@ fn is_feishu_id(kind: &str, s: &str) -> bool {
 
 /// The hub has met this id: in the name cache, a project binding, or a stored Feishu message (as the
 /// sender for a person, as the chat for a chat). An id it never saw is refused like an unknown name.
-fn seen_feishu_ref(tx: &WriteTx<'_>, kind: &str, id: &str) -> rusqlite::Result<bool> {
+/// Shared target resolver used by both [`OutboxPort::enqueue_tx`] and owner-managed Bot allowlist
+/// lookups (`bot_allow`, `mcp::outbound`).
+pub(crate) fn resolve_target_ref_in_tx(
+    conn: &rusqlite::Connection,
+    channel: ChannelKind,
+    target: &OutboxTarget,
+    owner: Option<&str>,
+) -> Result<String, OutboxPortError> {
+    resolve_target(conn, channel, target, owner)
+}
+
+fn seen_feishu_ref(conn: &rusqlite::Connection, kind: &str, id: &str) -> rusqlite::Result<bool> {
     let msg_col = if kind == "person" {
         "sender_ref"
     } else {
         "chat_ref"
     };
-    tx.prepare_cached(&format!(
+    conn.prepare_cached(&format!(
         "SELECT EXISTS(SELECT 1 FROM names WHERE kind = ?1 AND ref = ?2)
              OR EXISTS(SELECT 1 FROM project_bindings WHERE kind = ?1 AND ref = ?2)
              OR EXISTS(SELECT 1 FROM messages WHERE surface = 'feishu' AND {msg_col} = ?2)"
@@ -83,7 +94,7 @@ fn seen_feishu_ref(tx: &WriteTx<'_>, kind: &str, id: &str) -> rusqlite::Result<b
 /// wire. Whatever matched, the card shows the name the outbox looks up for the resolved id, and a
 /// `Name` target is always confirmed ([`OutboxPort::enqueue_tx`]).
 fn resolve_target(
-    tx: &WriteTx<'_>,
+    tx: &rusqlite::Connection,
     channel: ChannelKind,
     target: &OutboxTarget,
     owner: Option<&str>,
@@ -168,8 +179,10 @@ impl OutboxPort for Outbox {
         tx: &WriteTx<'_>,
         mut req: EnqueueOutboxRequest,
     ) -> Result<EnqueueOutboxResult, OutboxPortError> {
-        // Baseline 1 and the trait contract (#357 bfabbbd): owner sends, agent-typed names, and
-        // group `@all` broadcasts always require confirmation regardless of caller flags.
+        // Baseline 1 and the trait contract (#357 bfabbbd): owner sends, unresolved agent-typed
+        // names, and group `@all` broadcasts always require confirmation regardless of caller flags.
+        // (`enqueue_in_tx` and `sender.rs` additionally enforce confirmation for Bot git comments
+        // when dedicated bot git credentials are not configured.)
         if req.identity == Identity::Owner
             || matches!(req.target, OutboxTarget::Name(_))
             || (req.channel == ChannelKind::FeishuChat
@@ -223,5 +236,9 @@ impl OutboxPort for Outbox {
     fn notify_cards_changed(&self) {
         self.cards_changed();
         self.kick_sender();
+    }
+
+    fn owner_ref(&self) -> Option<&str> {
+        Outbox::owner_ref(self)
     }
 }

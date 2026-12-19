@@ -323,6 +323,12 @@ pub fn render_card(m: &CardModel) -> Value {
         };
         let actions = if m.truncated() || !can_approve {
             vec![button(reject_label, "danger", "reject")]
+        } else if m.kind == ApprovalKind::Send && m.identity == Some(Identity::Bot) {
+            vec![
+                button(approve_label, "primary", "approve"),
+                button("批准并此后免批", "default", "approve_allow_bot"),
+                button(reject_label, "danger", "reject"),
+            ]
         } else {
             vec![
                 button(approve_label, "primary", "approve"),
@@ -348,7 +354,14 @@ pub fn render_card(m: &CardModel) -> Value {
 struct ButtonValue {
     approval_id: String,
     version: u32,
-    approve: bool,
+    action: ButtonAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ButtonAction {
+    Approve,
+    ApproveAllowBot,
+    Reject,
 }
 
 fn parse_button(action: &CardActionTrigger) -> Option<ButtonValue> {
@@ -364,9 +377,10 @@ fn parse_button(action: &CardActionTrigger) -> Option<ButtonValue> {
     Some(ButtonValue {
         approval_id: v.get("ap")?.as_str()?.to_owned(),
         version: u32::try_from(v.get("v")?.as_u64()?).ok()?,
-        approve: match v.get("d")?.as_str()? {
-            "approve" => true,
-            "reject" => false,
+        action: match v.get("d")?.as_str()? {
+            "approve" => ButtonAction::Approve,
+            "approve_allow_bot" => ButtonAction::ApproveAllowBot,
+            "reject" => ButtonAction::Reject,
             _ => return None,
         },
     })
@@ -684,7 +698,7 @@ impl ApprovalCards {
                 json!({ "toast": toast("error", "这张卡不是这条审批的卡，没有生效") }),
             ));
         }
-        if b.approve && m.truncated() {
+        if b.action != ButtonAction::Reject && m.truncated() {
             return Ok(Some(json!({
                 "toast": toast("warning", "正文太长，卡上没显示全；请在客户端看完全文后批准")
             })));
@@ -708,6 +722,7 @@ impl ApprovalCards {
                     .map(str::to_owned)
             })
             .filter(|s| !s.trim().is_empty());
+        let allow_bot = b.action == ButtonAction::ApproveAllowBot;
         let click = Click {
             approval_id: b.approval_id.clone(),
             surface: Surface::Feishu,
@@ -715,10 +730,10 @@ impl ApprovalCards {
             is_owner,
             event_key: format!("feishu:{}", header.event_id),
             draft_version: b.version,
-            decision: if b.approve {
-                Decision::Approve { text: None }
-            } else {
-                Decision::Reject { reason }
+            decision: match b.action {
+                ButtonAction::Approve => Decision::Approve { text: None },
+                ButtonAction::ApproveAllowBot => Decision::ApproveAndAllowBot { text: None },
+                ButtonAction::Reject => Decision::Reject { reason },
             },
         };
         let is_glance = m.kind == ApprovalKind::Glance;
@@ -737,6 +752,8 @@ impl ApprovalCards {
                         toast("success", "已批准，免确认已生效")
                     } else if is_glance {
                         toast("success", "已批准")
+                    } else if allow_bot {
+                        toast("success", "已批准，后续以机器人名义发往此目标将直接发出")
                     } else {
                         toast("success", "已批准，正在发出")
                     }

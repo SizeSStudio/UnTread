@@ -5670,3 +5670,313 @@ exit 1
         r#"<at user_id="ou_fake_elena">Elena Vance</at> 收到，已同步 <at user_id="ou_fake_quiet_member">陈小北</at>"#
     );
 }
+
+#[tokio::test]
+async fn bot_outbound_allowlist_approve_and_allow_enables_direct_send_and_preserves_guards() {
+    use crate::config::roles::{RoleTable, RolesHandle};
+    use crate::mcp::{IssueTokenRequest, SecretRegistry, TokenAuthority, TokenSigner, UntreadMcp};
+    use ut_protocol::api::types::{DeviceId, LaneId, RunId};
+    use ut_protocol::api::views::ApprovalKind;
+    use ut_protocol::node::McpCall;
+
+    let r = rig().await;
+    const OTHER_LANE: &str = "feishu:other_bot_allow";
+    r.outbox
+        .store()
+        .write(|tx| {
+            ensure_lane(
+                tx,
+                &LaneSpec::new(OTHER_LANE, ThreadKind::General, Domain::Work, RoleName::Main),
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO runs(id, lane, attempt, origin_kind, origin_label, role, agent_json, status, started_at, side_effects)
+                 VALUES ('r_bot_owner', ?1, 1, 'owner', 'owner@desktop', 'main', '{}', 'running', 0, 0)",
+                [LANE],
+            )?;
+            tx.execute(
+                "INSERT INTO runs(id, lane, attempt, origin_kind, origin_label, role, agent_json, status, started_at, side_effects)
+                 VALUES ('r_bot_other', ?1, 1, 'other', 'other@feishu', 'main', '{}', 'running', 0, 0)",
+                [OTHER_LANE],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+
+    let node_id = DeviceId("nd_bot_allow".into());
+    let tokens = TokenAuthority::new(r.outbox.store().clone(), TokenSigner::from_key([0x66; 32]));
+    let tok_owner = tokens
+        .issue(IssueTokenRequest {
+            lane: LaneId(LANE.into()),
+            run_id: RunId("r_bot_owner".into()),
+            origin_kind: OriginKind::Owner,
+            venue: None,
+            epoch: None,
+            attempt: 1,
+            node_id: node_id.clone(),
+            ttl_ms: None,
+        })
+        .await
+        .unwrap();
+    let tok_other = tokens
+        .issue(IssueTokenRequest {
+            lane: LaneId(OTHER_LANE.into()),
+            run_id: RunId("r_bot_other".into()),
+            origin_kind: OriginKind::Other,
+            venue: None,
+            epoch: None,
+            attempt: 1,
+            node_id: node_id.clone(),
+            ttl_ms: None,
+        })
+        .await
+        .unwrap();
+
+    let mcp = UntreadMcp::new(
+        r.outbox.store().clone(),
+        tokens,
+        RolesHandle::fixed(RoleTable::defaults()),
+        Arc::new(r.outbox.clone()),
+        Arc::new(SecretRegistry::new()),
+    );
+
+    let call_send = |tok: ut_protocol::api::types::SecretToken, args: Value| {
+        let mcp = mcp.clone();
+        let node = node_id.clone();
+        async move {
+            let res = mcp
+                .handle_node_call(
+                    &node,
+                    McpCall {
+                        call_id: format!("c-bot-allow-{}", fastrand::u32(..)),
+                        token: tok,
+                        tool: "untread.send".into(),
+                        args,
+                    },
+                )
+                .await;
+            assert!(res.ok, "{res:?}");
+            res
+        }
+    };
+
+    // 1. First Bot send without ut-project.yaml asks for approval.
+    let first = call_send(
+        tok_owner.token.clone(),
+        json!({
+            "channel": "feishu_chat",
+            "target": GROUP_NAME,
+            "identity": "bot",
+            "body": "首次机器人同步"
+        }),
+    )
+    .await;
+    assert_eq!(first.result["confirm_required"], json!(true));
+    let ap_bot = first.result["approval_id"].as_str().unwrap().to_owned();
+
+    // Feishu card for Bot send renders 3 buttons (including "批准并此后免批").
+    let bot_card = cards::render_card(&cards::CardModel {
+        approval_id: ap_bot.clone(),
+        kind: ApprovalKind::Send,
+        status: ApprovalStatus::Pending,
+        title: "发送至 A 项目群".into(),
+        detail: "首次机器人同步".into(),
+        draft_version: 1,
+        card_msg_ref: None,
+        identity: Some(Identity::Bot),
+        outbox_status: Some("queued_unsent".into()),
+        options: vec![],
+    });
+    let bot_buttons = bot_card["elements"][2]["actions"].as_array().unwrap();
+    assert_eq!(bot_buttons.len(), 3, "{bot_buttons:?}");
+    assert_eq!(bot_buttons[1]["value"]["d"], json!("approve_allow_bot"));
+
+    // 2. Owner approves with `ApproveAndAllowBot`: approves this send AND grants Bot auto-send for GROUP.
+    let decided = r
+        .outbox
+        .decide(Click {
+            approval_id: ap_bot,
+            surface: Surface::Desktop,
+            actor_ref: "dev_owner".into(),
+            is_owner: true,
+            event_key: "ev_allow_bot_1".into(),
+            draft_version: 1,
+            decision: Decision::ApproveAndAllowBot { text: None },
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        decided,
+        DecideOutcome::Applied {
+            status: ApprovalStatus::Approved,
+            ..
+        }
+    ));
+
+    // Rules list shows 1 active D11-safe rule (no oc_ in id or display).
+    let rules = r
+        .outbox
+        .store()
+        .read(super::bot_allow::list_rules)
+        .await
+        .unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].channel, ChannelKind::FeishuChat);
+    assert_eq!(rules[0].target_display, GROUP_NAME);
+    assert!(rules[0].enabled);
+    assert!(!rules[0].id.contains("oc_"));
+
+    // 3. Subsequent Bot send to the same group WITHOUT ut-project.yaml skips confirmation!
+    let second = call_send(
+        tok_owner.token.clone(),
+        json!({
+            "channel": "feishu_chat",
+            "target": GROUP_NAME,
+            "identity": "bot",
+            "body": "第二次机器人同步"
+        }),
+    )
+    .await;
+    assert_eq!(second.result["confirm_required"], json!(false), "{second:?}");
+    assert!(second.result["approval_id"].is_null());
+
+    // 4. Hard lock: `@all` group broadcast STILL requires confirmation even when allowlisted!
+    let at_all = call_send(
+        tok_owner.token.clone(),
+        json!({
+            "channel": "feishu_chat",
+            "target": GROUP_NAME,
+            "identity": "bot",
+            "body": "@所有人 紧急通知"
+        }),
+    )
+    .await;
+    assert_eq!(at_all.result["confirm_required"], json!(true), "{at_all:?}");
+    assert!(at_all.result["approval_id"].is_string());
+
+    // 5. Hard lock: agent tightening (`confirm_required: true`) STILL asks.
+    let tightened = call_send(
+        tok_owner.token.clone(),
+        json!({
+            "channel": "feishu_chat",
+            "target": GROUP_NAME,
+            "identity": "bot",
+            "confirm_required": true,
+            "body": "模型主动要求主人确认"
+        }),
+    )
+    .await;
+    assert_eq!(tightened.result["confirm_required"], json!(true));
+
+    // 6. Hard lock: untrusted third-party (`OriginKind::Other`) run is still denied `untread.send`.
+    let from_other = mcp
+        .handle_node_call(
+            &node_id,
+            McpCall {
+                call_id: "c-bot-allow-other".into(),
+                token: tok_other.token.clone(),
+                tool: "untread.send".into(),
+                args: json!({
+                    "channel": "feishu_chat",
+                    "target": GROUP_NAME,
+                    "identity": "bot",
+                    "body": "他人触发的机器人消息"
+                }),
+            },
+        )
+        .await;
+    assert!(!from_other.ok, "OriginKind::Other must stay denied: {from_other:?}");
+
+    // 7. Hard lock (Baseline 1): Owner send to the same group STILL requires approval,
+    // renders only 2 buttons on Feishu card, and REFUSES `ApproveAndAllowBot`.
+    let as_owner = call_send(
+        tok_owner.token.clone(),
+        json!({
+            "channel": "feishu_chat",
+            "target": GROUP_NAME,
+            "identity": "owner",
+            "body": "以我名义发送"
+        }),
+    )
+    .await;
+    assert_eq!(as_owner.result["confirm_required"], json!(true));
+    let ap_owner = as_owner.result["approval_id"].as_str().unwrap().to_owned();
+    let owner_card = cards::render_card(&cards::CardModel {
+        approval_id: ap_owner.clone(),
+        kind: ApprovalKind::Send,
+        status: ApprovalStatus::Pending,
+        title: "发送至 A 项目群".into(),
+        detail: "以我名义发送".into(),
+        draft_version: 1,
+        card_msg_ref: None,
+        identity: Some(Identity::Owner),
+        outbox_status: Some("queued_unsent".into()),
+        options: vec![],
+    });
+    assert_eq!(owner_card["elements"][2]["actions"].as_array().unwrap().len(), 2);
+
+    let refused = r
+        .outbox
+        .decide(Click {
+            approval_id: ap_owner,
+            surface: Surface::Desktop,
+            actor_ref: "dev_owner".into(),
+            is_owner: true,
+            event_key: "ev_owner_refuse_allow".into(),
+            draft_version: 1,
+            decision: Decision::ApproveAndAllowBot { text: None },
+        })
+        .await
+        .unwrap();
+    assert_eq!(refused, DecideOutcome::NotApplied(NotApplied::Unsupported));
+
+    // 8. Toggling the rule OFF restores confirmation for Bot sends immediately.
+    let rule_id = rules[0].id.clone();
+    r.outbox
+        .store()
+        .write(move |tx| super::bot_allow::set_enabled_in_tx(tx, &rule_id, false))
+        .await
+        .unwrap();
+    let after_disable = call_send(
+        tok_owner.token.clone(),
+        json!({
+            "channel": "feishu_chat",
+            "target": GROUP_NAME,
+            "identity": "bot",
+            "body": "关闭后再次机器人同步"
+        }),
+    )
+    .await;
+    assert_eq!(after_disable.result["confirm_required"], json!(true));
+
+    // 9. Hard lock: allowlisted GitHub repo still creates an approval card when bot Git creds are absent.
+    if !super::git_comment::has_bot_credentials(ChannelKind::GithubComment) {
+        r.outbox
+            .store()
+            .write(|tx| {
+                super::bot_allow::add_by_target_in_tx(
+                    tx,
+                    ChannelKind::GithubComment,
+                    "example-org/harbor-roster",
+                    None,
+                )
+            })
+            .await
+            .unwrap();
+        let gh_comment = call_send(
+            tok_owner.token.clone(),
+            json!({
+                "channel": "github_comment",
+                "target": "example-org/harbor-roster#41",
+                "identity": "bot",
+                "body": "自动评论需要独立 Bot 凭证"
+            }),
+        )
+        .await;
+        assert!(
+            gh_comment.result["approval_id"].is_string(),
+            "missing bot git creds must still force an approval card: {gh_comment:?}"
+        );
+    }
+}

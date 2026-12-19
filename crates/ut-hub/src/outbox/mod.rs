@@ -18,6 +18,7 @@
 //! Every state change the originating lane should know about becomes an input on that lane through
 //! [`crate::lane::post_in_tx`], so its next run sees the real status.
 
+pub mod bot_allow;
 pub mod cards;
 pub mod git_comment;
 pub mod hooks;
@@ -28,6 +29,7 @@ pub mod sender;
 pub mod transport;
 
 pub use hooks::OutboxHooks;
+pub(crate) use port::OutboxTarget;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -176,6 +178,7 @@ pub struct SendReceipt {
     pub status: OutboxStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approval_id: Option<String>,
+    pub confirm_required: bool,
 }
 
 impl SendReceipt {
@@ -1681,12 +1684,13 @@ pub(crate) fn enqueue_in_tx(
         outbox_id: id,
         status: OutboxStatus::QueuedUnsent,
         approval_id,
+        confirm_required: confirm,
     })
 }
 
 fn action_name(d: &Decision) -> &'static str {
     match d {
-        Decision::Approve { .. } => "approve",
+        Decision::Approve { .. } | Decision::ApproveAndAllowBot { .. } => "approve",
         Decision::Reject { .. } => "reject",
         Decision::Choose { .. } => "choose",
         Decision::Reply { .. } => "reply",
@@ -1780,7 +1784,7 @@ fn resolve_glance_decision(
                 | ApprovalOptionKind::Ack => None,
             }
         }
-        Decision::Reply { .. } | Decision::Ack => None,
+        Decision::ApproveAndAllowBot { .. } | Decision::Reply { .. } | Decision::Ack => None,
     }
 }
 
@@ -1896,9 +1900,14 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<(DecideOutcome, bool)
     if is_send
         && !matches!(
             click.decision,
-            Decision::Approve { .. } | Decision::Reject { .. }
+            Decision::Approve { .. }
+                | Decision::ApproveAndAllowBot { .. }
+                | Decision::Reject { .. }
         )
     {
+        return refuse(NotApplied::Unsupported);
+    }
+    if !is_send && click.decision.allows_future_bot() {
         return refuse(NotApplied::Unsupported);
     }
 
@@ -1970,11 +1979,17 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<(DecideOutcome, bool)
     {
         return refuse(NotApplied::AlreadyDecided(ApprovalStatus::Superseded));
     }
+    // Baseline 1: `ApproveAndAllowBot` is strictly restricted to `Identity::Bot` send cards.
+    if click.decision.allows_future_bot()
+        && row.as_ref().is_none_or(|r| r.identity != Identity::Bot)
+    {
+        return refuse(NotApplied::Unsupported);
+    }
 
     let mut version = version;
     let mut approval_id = click.approval_id.clone();
     let mut row = row;
-    if let (Decision::Approve { text: Some(t) }, Some(r)) = (&click.decision, &row)
+    if let (Some(t), Some(r)) = (click.decision.approve_text(), &row)
         && !t.trim().is_empty()
     {
         // Edit → new card for the new text, and this click approves that card. The Feishu message (if
@@ -2000,7 +2015,11 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<(DecideOutcome, bool)
         Decision::Reject { .. } => ApprovalStatus::Rejected,
         _ => ApprovalStatus::Approved,
     });
-    record(&approval_id, true, version, None)?;
+    let action_note = click
+        .decision
+        .allows_future_bot()
+        .then(|| "bot_allow_granted".to_owned());
+    record(&approval_id, true, version, action_note)?;
     let device = matches!(click.surface, Surface::Desktop | Surface::Android)
         .then_some(click.actor_ref.as_str());
     tx.prepare_cached(
@@ -2049,6 +2068,15 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<(DecideOutcome, bool)
                      WHERE id = ?1 AND status = 'queued_unsent' AND draft_version = ?3",
                     params![row.id, tx.now(), version],
                 )?;
+                if click.decision.allows_future_bot() && row.identity == Identity::Bot {
+                    bot_allow::grant_in_tx(
+                        tx,
+                        row.channel,
+                        &row.target_ref,
+                        &row.target_display,
+                        "approval_card",
+                    )?;
+                }
                 (OutboxStatus::Approved, None)
             }
         };
@@ -2066,6 +2094,7 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<(DecideOutcome, bool)
                 "draft_version": version,
                 "reason": reason,
                 "via": click.surface.as_str(),
+                "bot_allow_granted": click.decision.allows_future_bot() && row.identity == Identity::Bot,
             }),
             wakes_agent(ob_status, reason.as_deref()),
         )?;

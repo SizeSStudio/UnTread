@@ -286,6 +286,8 @@ pub enum Query {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
     },
+    /// 列出主人已配置的「Bot 名义免批外发」目标规则（不含渠道内部 ID）。
+    BotOutboundRules,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -332,6 +334,7 @@ pub enum QueryResult {
     LaneInputs(LaneInputsReply),
     LaneRuns(LaneRunsReply),
     NodeExternalSessions(ExternalSessionsReply),
+    BotOutboundRules(BotOutboundRulesReply),
 }
 
 /// 节点上发现的外部原生 CLI 会话列表。
@@ -904,6 +907,21 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         node: Option<DeviceId>,
     },
+    /// 在设置页新增一条「Bot 名义免批外发」目标规则（仅配对的主人设备可调，Agent 不可写）。
+    BotOutboundRuleAdd {
+        channel: ChannelKind,
+        /// 可读目标名（飞书群名/人名、邮箱地址或 `owner/repo`）。
+        target: String,
+    },
+    /// 启停一条「Bot 名义免批外发」目标规则。
+    BotOutboundRuleToggle {
+        rule_id: String,
+        enabled: bool,
+    },
+    /// 删除一条「Bot 名义免批外发」目标规则。
+    BotOutboundRuleDelete {
+        rule_id: String,
+    },
 }
 
 /// 对一张卡的回答。卡上给了哪些选项，就只能答哪些。
@@ -912,6 +930,11 @@ pub enum Command {
 pub enum Decision {
     /// 批准；`text` 非空 = 改稿后批（等于先 `OutboxEdit` 再批，版本加一）。
     Approve {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+    /// 批准本次外发，同时将该目标加入「Bot 免批白名单」（仅限 `Identity::Bot` 外发卡；`Identity::Owner` 卡拒绝）。
+    ApproveAndAllowBot {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
     },
@@ -928,6 +951,26 @@ pub enum Decision {
         text: String,
     },
     Ack,
+}
+
+impl Decision {
+    /// 是否为批准类决策（`Approve` 或 `ApproveAndAllowBot`）。
+    pub fn is_approve(&self) -> bool {
+        matches!(self, Self::Approve { .. } | Self::ApproveAndAllowBot { .. })
+    }
+
+    /// 若为批准且带改稿正文，返回该正文。
+    pub fn approve_text(&self) -> Option<&str> {
+        match self {
+            Self::Approve { text } | Self::ApproveAndAllowBot { text } => text.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// 是否附带「此后以 Bot 直发此目标」放宽意图。
+    pub fn allows_future_bot(&self) -> bool {
+        matches!(self, Self::ApproveAndAllowBot { .. })
+    }
 }
 
 /// 写的回执：`seq` 是这次写入对应的序号，客户端追到它再去掉乐观层。
@@ -1051,6 +1094,8 @@ pub enum WriteResult {
         backup_ref: Option<String>,
         truncated_items: u32,
     },
+    /// `Command::BotOutboundRule*` 变更后的最新 Bot 免批白名单快照。
+    BotOutboundRules(BotOutboundRulesReply),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

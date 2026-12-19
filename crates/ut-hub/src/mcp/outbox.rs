@@ -245,6 +245,11 @@ pub trait OutboxPort: Send + Sync + 'static {
     /// Wakes any approval-card sync loop after a transaction changed approval cards outside
     /// [`Self::enqueue_tx`] (for example, `record_sighting` raising or superseding a glance card).
     fn notify_cards_changed(&self) {}
+
+    /// The owner's Feishu `open_id`, if configured, used to resolve `owner` aliases on `feishu_dm`.
+    fn owner_ref(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Minimal outbox for unit tests and bootstrap before `src/outbox/` lands: resolves names through
