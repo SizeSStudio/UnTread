@@ -2189,28 +2189,32 @@ impl DesktopAppState {
         self.refresh_rule_candidates();
     }
 
-    /// Opens the centered `席位 · 配对 · 规则` modal on `tab`, over the current route.
+    /// Consolidated in Wave E: routes directly to the canonical `Settings` section (no duplicate
+    /// floating modal shell), preserving the unpaired onboarding screen when unpaired.
     pub fn open_seat_modal(&mut self, tab: SeatModalTab) {
         self.running_popover_open = false;
         self.command_palette_open = false;
         self.seat_modal_tab = tab;
-        self.seat_modal_open = true;
-        if tab == SeatModalTab::Skills {
-            self.refresh_skills();
+        self.seat_modal_open = false;
+        match tab {
+            SeatModalTab::Seat => self.open_settings(SettingsSection::Seat),
+            SeatModalTab::Pairing => self.open_pairing(),
+            SeatModalTab::Rules => self.open_settings(SettingsSection::Rules),
+            SeatModalTab::Skills => self.open_settings(SettingsSection::Skills),
         }
     }
 
-    /// Closes the `席位 · 配对 · 规则` modal; the route under it is untouched.
+    /// Closes Settings if opened via `open_seat_modal`, restoring the previous route.
     pub fn close_seat_modal(&mut self) {
         self.seat_modal_open = false;
+        if matches!(self.route, DesktopRoute::Settings(_)) {
+            self.close_settings();
+        }
     }
 
-    /// Switches the `席位 · 配对 · 规则` modal tab.
+    /// Switches directly to the matching canonical `Settings` section.
     pub fn set_seat_modal_tab(&mut self, tab: SeatModalTab) {
-        self.seat_modal_tab = tab;
-        if tab == SeatModalTab::Skills {
-            self.refresh_skills();
-        }
+        self.open_seat_modal(tab);
     }
 
     /// The active thread stopped mid-turn and can pick the turn back up (`Command::RunResume`):
@@ -2317,26 +2321,25 @@ impl DesktopAppState {
         }
     }
 
-    /// Opens the global seat status route.
+    /// Opens canonical `Settings → 席位与节点` (consolidated in Wave E).
     pub fn open_seat(&mut self) {
-        self.close_inspector();
-        self.close_transcript_find();
-        self.shortcuts_sheet_open = false;
-        self.user_navigated_since_startup = true;
-        self.save_active_draft();
-        self.confirming_action = None;
-        self.route = DesktopRoute::Seat;
+        self.open_settings(SettingsSection::Seat);
     }
 
-    /// Opens the Pairing, Keystore & Devices route.
+    /// Opens the unpaired onboarding screen when unpaired, or canonical `Settings → 配对与设备`
+    /// once paired (consolidated in Wave E).
     pub fn open_pairing(&mut self) {
-        self.close_inspector();
-        self.close_transcript_find();
-        self.shortcuts_sheet_open = false;
-        self.user_navigated_since_startup = true;
-        self.save_active_draft();
-        self.confirming_action = None;
-        self.route = DesktopRoute::Pairing;
+        if self.is_unpaired() {
+            self.close_inspector();
+            self.close_transcript_find();
+            self.shortcuts_sheet_open = false;
+            self.user_navigated_since_startup = true;
+            self.save_active_draft();
+            self.confirming_action = None;
+            self.route = DesktopRoute::Pairing;
+        } else {
+            self.open_settings(SettingsSection::Pairing);
+        }
     }
 
     /// Updates the pasted pairing link input buffer.

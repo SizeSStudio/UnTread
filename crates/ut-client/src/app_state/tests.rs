@@ -2291,9 +2291,9 @@
         app.open_waiting();
         assert_eq!(app.route, DesktopRoute::Waiting);
         app.open_seat();
-        assert_eq!(app.route, DesktopRoute::Seat);
+        assert_eq!(app.route, DesktopRoute::Settings(SettingsSection::Seat));
         app.open_pairing();
-        assert_eq!(app.route, DesktopRoute::Pairing);
+        assert_eq!(app.route, DesktopRoute::Settings(SettingsSection::Pairing));
         app.open_today();
         assert_eq!(app.route, DesktopRoute::Today);
 
@@ -3694,16 +3694,15 @@
     }
 
     #[test]
-    fn seat_modal_floats_over_the_route_and_keeps_it() {
+    fn seat_and_pairing_consolidate_into_canonical_settings_and_restore_route() {
         let mut app = DesktopAppState::new_connected_demo();
         app.open_project(ProjectId::from("proj-harbor-roster"), ProjectMode::Dossier);
         let route = app.route.clone();
         app.open_seat_modal(SeatModalTab::Pairing);
-        assert!(app.seat_modal_open);
-        assert_eq!(app.seat_modal_tab, SeatModalTab::Pairing);
-        assert_eq!(app.route, route);
+        assert!(!app.seat_modal_open, "duplicate modal shell is retired");
+        assert_eq!(app.route, DesktopRoute::Settings(SettingsSection::Pairing));
         app.set_seat_modal_tab(SeatModalTab::Rules);
-        assert_eq!(app.seat_modal_tab, SeatModalTab::Rules);
+        assert_eq!(app.route, DesktopRoute::Settings(SettingsSection::Rules));
         app.close_seat_modal();
         assert!(!app.seat_modal_open);
         assert_eq!(app.route, route);

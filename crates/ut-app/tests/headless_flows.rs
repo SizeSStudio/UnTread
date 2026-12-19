@@ -1624,44 +1624,40 @@ fn sidebar_row_opens_and_expands_and_plus_starts_a_thread_intent() -> Result<(),
 }
 
 #[test]
-fn seat_modal_floats_over_the_page_with_three_tabs() -> Result<(), String> {
+fn pairing_and_seat_entries_consolidate_into_settings_and_return_to_previous_route() -> Result<(), String> {
     let mut app = start_desktop();
 
-    // The page under the modal stays as it is.
+    // Open a project dossier, then jump to Pairing from the sidebar: it routes straight into
+    // canonical Settings → 配对与设备 without a duplicate modal overlay.
     app.press("id:project-proj-harbor-roster")?;
     app.wait_for("id:project-dossier")?;
-    // The seat capsule opens Settings now; `配对` still opens the modal.
     app.press("id:nav-pairing")?;
-    app.wait_for("id:seat-modal-overlay")?;
-    app.press("id:seat-modal-tab-seat")?;
-    app.wait_for("id:seat-modal-title")?;
-    app.wait_for("席位 · 配对 · 规则 · 技能")?;
-    assert!(app.screen().selected("id:seat-modal-tab-seat")?);
-    app.wait_for("text:/当前在首选机器（Mac）/")?;
-    assert!(app.screen().matches("id:project-dossier")?);
-
-    // Tabs: pairing & devices, then the long-lived role rules.
-    app.press("id:seat-modal-tab-pairing")?;
+    app.wait_for("id:settings-view")?;
+    assert!(!app.screen().matches("id:seat-modal-overlay")?);
+    assert!(app.screen().selected("id:settings-nav-pairing")?);
     app.wait_for("id:pair-invite-btn")?;
-    app.press("id:seat-modal-tab-rules")?;
-    app.wait_for("id:seat-modal-rules")?;
+
+    // Switch through Seat and Rules inside the same canonical Settings shell.
+    app.press("id:settings-nav-seat")?;
+    assert!(app.screen().selected("id:settings-nav-seat")?);
+    app.wait_for("text:/当前在首选机器（Mac）/")?;
+    app.press("id:settings-nav-rules")?;
+    assert!(app.screen().selected("id:settings-nav-rules")?);
+    app.wait_for("id:settings-rules")?;
     app.wait_for("id:rule-role-main")?;
 
-    // Esc closes; the dossier is still there.
+    // Esc closes Settings and restores the project dossier.
     app.press_key("Escape")?;
-    assert!(!app.screen().matches("id:seat-modal-overlay")?);
-    assert!(app.screen().matches("id:project-dossier")?);
+    assert!(!app.screen().matches("id:settings-view")?);
+    app.wait_for("id:project-dossier")?;
 
-    // `配对` opens the same modal on its tab; the backdrop closes it.
+    // `配对` opens Settings on Pairing again; the rail's back button returns to the dossier.
     app.press("id:nav-pairing")?;
-    app.wait_for("id:seat-modal-overlay")?;
-    assert!(app.screen().selected("id:seat-modal-tab-pairing")?);
-    app.press_at(
-        "id:seat-modal-backdrop",
-        nsh_engine::Point::new(Points(12.0), Points(12.0)),
-    )?;
-    assert!(!app.screen().matches("id:seat-modal-overlay")?);
-    assert!(app.screen().matches("id:project-dossier")?);
+    app.wait_for("id:settings-view")?;
+    assert!(app.screen().selected("id:settings-nav-pairing")?);
+    app.press("id:settings-back-btn")?;
+    assert!(!app.screen().matches("id:settings-view")?);
+    app.wait_for("id:project-dossier")?;
     Ok(())
 }
 
@@ -2157,9 +2153,9 @@ fn settings_skills_tab_lists_skills_and_mcp_and_inserts_into_the_composer() -> R
     let mut app = start_desktop();
     app.press("id:nav-main-chat")?;
     app.press("id:nav-pairing")?;
-    app.wait_for("id:seat-modal-overlay")?;
-    app.press("id:seat-modal-tab-skills")?;
-    assert!(app.screen().selected("id:seat-modal-tab-skills")?);
+    app.wait_for("id:settings-view")?;
+    app.press("id:settings-nav-skills")?;
+    assert!(app.screen().selected("id:settings-nav-skills")?);
     app.wait_for("id:seat-modal-skills")?;
     app.wait_for("id:skills-modal-count >> text:3 个技能")?;
     app.wait_for("id:skill-row-roster-audit >> text:项目")?;
@@ -2177,7 +2173,7 @@ fn settings_skills_tab_lists_skills_and_mcp_and_inserts_into_the_composer() -> R
         Some("/home/demo/.claude/skills/weekly-report")
     );
     app.press("id:skill-use-weekly-report")?;
-    assert!(!app.screen().matches("id:seat-modal-overlay")?);
+    assert!(!app.screen().matches("id:settings-view")?);
     assert_eq!(
         app.screen().input_text("id:composer-input")?,
         Some("/weekly-report ")

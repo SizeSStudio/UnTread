@@ -11,8 +11,7 @@ use nsh_core::prelude::*;
 use ut_client::app_state::composer_assist::{ComposerMention, SlashCandidate};
 use ut_client::app_state::{
     AssistTarget, DesktopAppState, DesktopRoute, DossierComposerMode, HtmlViewport, InspectorState,
-    InspectorWidthPreset, PaletteTarget, ProjectMode, ProjectTimelineFilter, SeatModalTab,
-    SettingsSection, ThreadArtifactTab, ToastTone, TodayProjectTab, WaitingFilter,
+    InspectorWidthPreset, PaletteTarget, ProjectMode, ProjectTimelineFilter, SettingsSection, ThreadArtifactTab, ToastTone, TodayProjectTab, WaitingFilter,
     event_follow_up_prompt,
 };
 use ut_client::preferences::{FontScale, LocalUpdateMode, NotificationMode, SendShortcut, ThemeMode};
@@ -198,6 +197,10 @@ impl AppStore {
         self.mutate(DesktopAppState::open_seat);
     }
 
+    pub(crate) fn open_pairing(self) {
+        self.mutate(DesktopAppState::open_pairing);
+    }
+
     pub(crate) fn open_project(self, project_id: ProjectId, mode: ProjectMode) {
         self.mutate(|app| app.open_project(project_id, mode));
     }
@@ -236,16 +239,8 @@ impl AppStore {
         self.dossier_focus_request.set(true);
     }
 
-    pub(crate) fn open_seat_modal(self, tab: SeatModalTab) {
-        self.mutate(|app| app.open_seat_modal(tab));
-    }
-
     pub(crate) fn close_seat_modal(self) {
         self.mutate(DesktopAppState::close_seat_modal);
-    }
-
-    pub(crate) fn set_seat_modal_tab(self, tab: SeatModalTab) {
-        self.mutate(|app| app.set_seat_modal_tab(tab));
     }
 
     /// Shows a bound project directory in Finder / the file manager.
