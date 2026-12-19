@@ -775,7 +775,7 @@ impl Lane {
                                     let _ = ack.send(outcome);
                                     r
                                 }
-                                _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                                _ = tokio::time::sleep(Duration::from_millis(80)) => {
                                     let _ = ack.send(Ok(()));
                                     fut.await
                                 }
