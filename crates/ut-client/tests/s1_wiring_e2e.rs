@@ -571,6 +571,15 @@ impl Desktop {
             }
             if let Some(run) = self.runs().into_iter().find(|r| !before.contains(r))
                 && self.run_text(&run).contains(last)
+                && self.session.store.runs.get(&run).is_some_and(|r| {
+                    matches!(
+                        r.status,
+                        ut_protocol::api::views::RunStatus::Done
+                            | ut_protocol::api::views::RunStatus::Failed
+                            | ut_protocol::api::views::RunStatus::Stopped
+                            | ut_protocol::api::views::RunStatus::Interrupted
+                    )
+                })
             {
                 return run;
             }
