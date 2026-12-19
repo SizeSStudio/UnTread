@@ -99,6 +99,9 @@ mod desktop {
 
     /// Cadence for draining raw PTY bytes into `nsh_base::TerminalApi`.
     const POLL_PERIOD: Duration = Duration::from_millis(32);
+    /// Bounded raw byte history replayed into a newly mounted `nsh_base::Terminal` when the drawer
+    /// is closed and reopened so screen & scrollback survive toggles.
+    const MAX_HISTORY_BYTES: usize = 64 * 1024;
 
     /// Terminal state owned by the workbench so closing the drawer preserves running processes.
     #[derive(Clone, Copy)]
@@ -118,6 +121,8 @@ mod desktop {
         dims: Stored<(u16, u16)>,
         /// Bytes accumulated while the drawer was closed or before the component mounted.
         backlog: Stored<Vec<u8>>,
+        /// Rolling history replayed into the emulator whenever the drawer remounts.
+        history: Stored<Vec<u8>>,
     }
 
     impl Term {
@@ -138,12 +143,14 @@ mod desktop {
                 error: signal(None),
                 dims: stored((DEFAULT_ROWS, DEFAULT_COLS)),
                 backlog: stored(Vec::new()),
+                history: stored(Vec::new()),
             }
         }
 
         fn spawn_in(self, cwd_override: Option<PathBuf>, initial_cmd: Option<String>) {
             drop(self.session.replace(None));
             self.backlog.with(Vec::clear);
+            self.history.with(Vec::clear);
             self.title_label.set(None);
             self.exited.set(None);
             if let Some(api) = self.current_api() {
@@ -193,6 +200,13 @@ mod desktop {
                 None => (Vec::new(), None),
             });
             if !chunk.is_empty() {
+                self.history.with(|hist| {
+                    hist.extend_from_slice(&chunk);
+                    if hist.len() > MAX_HISTORY_BYTES {
+                        let drop_n = hist.len() - MAX_HISTORY_BYTES;
+                        hist.drain(..drop_n);
+                    }
+                });
                 if let Some(api) = self.current_api() {
                     let pending = self.backlog.with(std::mem::take);
                     if !pending.is_empty() {
@@ -264,6 +278,15 @@ mod desktop {
         } else if term.session.with(|s| s.is_none()) {
             term.spawn();
         } else {
+            // Replay recent PTY bytes so reopening the drawer restores the live screen immediately.
+            let replay = term.history.with(|h| h.clone());
+            if !replay.is_empty() {
+                term.backlog.with(|buf| {
+                    let existing = std::mem::take(buf);
+                    buf.extend_from_slice(&replay);
+                    buf.extend_from_slice(&existing);
+                });
+            }
             term.poll();
         }
         set_interval(POLL_PERIOD, move || term.poll());
@@ -396,6 +419,7 @@ mod desktop {
                         || false,
                         move || !running(),
                         move || {
+                            term.history.with(Vec::clear);
                             if let Some(api) = term.current_api() {
                                 api.reset();
                             }

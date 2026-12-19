@@ -190,14 +190,14 @@ fn terminal_drawer_toggles_runs_real_pty_command_and_closes() -> Result<(), Stri
     app.press_key("Escape")?;
     app.wait_for_gone("id:terminal-drawer", Duration::from_secs(5))?;
 
-    // The sidebar button opens it with a live login shell.
+    // The sidebar button opens it with a live interactive `nsh_base::terminal()` shell.
     app.press("id:nav-terminal")?;
     app.wait_for("id:terminal-drawer")?;
     assert!(app.screen().selected("id:nav-terminal")?);
     app.wait_for("id:terminal-header >> text:内置终端")?;
     app.wait_for_within("id:terminal-status >> text:运行中", Duration::from_secs(20))?;
     app.wait_for("id:terminal-cwd")?;
-    app.wait_for("id:terminal-input")?;
+    app.wait_for("id:terminal-screen")?;
 
     // Height toggle switches between the two presets.
     app.wait_for("id:terminal-height-toggle >> text:加高")?;
@@ -206,73 +206,61 @@ fn terminal_drawer_toggles_runs_real_pty_command_and_closes() -> Result<(), Stri
     app.press("id:terminal-height-toggle")?;
     app.wait_for("id:terminal-height-toggle >> text:加高")?;
 
-    // A real command runs in the PTY: `printf` assembles the marker so only real output (not the
-    // echoed command line) reads exactly `UT_S3_PTY_OK`.
-    app.type_text("id:terminal-input", "printf 'UT_S3_%s\\n' PTY_OK")?;
-    app.submit("id:terminal-input")?;
-    app.wait_for_within(
-        "id:terminal-screen >> text:UT_S3_PTY_OK",
-        Duration::from_secs(20),
-    )?;
-    // Submitting clears the input back to its placeholder.
-    app.wait_for("id:terminal-drawer >> text:输入命令后按 Enter 执行…")?;
+    // Type directly into the interactive terminal emulator's input sink and submit Enter.
+    let send_line = |app: &mut TestApp, line: &str| -> Result<(), String> {
+        app.press("id:terminal-screen")?;
+        app.type_text("label:内置交互终端", line)?;
+        app.submit("label:内置交互终端")?;
+        Ok(())
+    };
 
-    // `执行` button sends too.
-    app.type_text("id:terminal-input", "printf 'UT_S3_%s\\n' BTN_OK")?;
-    app.press("id:terminal-send-btn")?;
+    // A real command runs in the PTY: `printf` assembles the marker so only real output reads
+    // `UT_S3_PTY_OK`.
+    send_line(&mut app, "printf 'UT_S3_%s\\n' PTY_OK")?;
     app.wait_for_within(
-        "id:terminal-screen >> text:UT_S3_BTN_OK",
+        "id:terminal-screen >> text:/UT_S3_PTY_OK/",
         Duration::from_secs(20),
     )?;
 
     // `清屏` wipes the screen (the shell redraws only its prompt).
     app.press("id:terminal-clear")?;
     app.wait_for_gone(
-        "id:terminal-screen >> text:UT_S3_PTY_OK",
+        "id:terminal-screen >> text:/UT_S3_PTY_OK/",
         Duration::from_secs(20),
     )?;
 
-    // `Ctrl+C` interrupts a running command and the shell stays usable. Wait for the pre-sleep
-    // marker so SIGINT always lands on the foreground `sleep 30` job rather than racing ZLE/bash.
-    app.type_text(
-        "id:terminal-input",
-        "printf 'UT_S3_%s\\n' SLEEPING && sleep 30",
-    )?;
-    app.submit("id:terminal-input")?;
+    // `Ctrl+C` interrupts a running command and the shell stays usable.
+    send_line(&mut app, "printf 'UT_S3_%s\\n' SLEEPING && sleep 30")?;
     app.wait_for_within(
-        "id:terminal-screen >> text:UT_S3_SLEEPING",
+        "id:terminal-screen >> text:/UT_S3_SLEEPING/",
         Duration::from_secs(20),
     )?;
     app.press("id:terminal-ctrl-c")?;
-    app.type_text("id:terminal-input", "printf 'UT_S3_%s\\n' AFTER_INT")?;
-    app.submit("id:terminal-input")?;
+    send_line(&mut app, "printf 'UT_S3_%s\\n' AFTER_INT")?;
     app.wait_for_within(
-        "id:terminal-screen >> text:UT_S3_AFTER_INT",
+        "id:terminal-screen >> text:/UT_S3_AFTER_INT/",
         Duration::from_secs(20),
     )?;
 
     // `重启` starts a fresh shell with an empty screen.
     app.press("id:terminal-restart")?;
     app.wait_for_gone(
-        "id:terminal-screen >> text:UT_S3_AFTER_INT",
+        "id:terminal-screen >> text:/UT_S3_AFTER_INT/",
         Duration::from_secs(20),
     )?;
     app.wait_for_within("id:terminal-status >> text:运行中", Duration::from_secs(20))?;
 
-    // A hidden shell keeps its state and the input the user has not submitted.
-    app.type_text("id:terminal-input", "UT_TEST_MARK=KEPT")?;
-    app.submit("id:terminal-input")?;
-    app.type_text("id:terminal-input", "printf 'UT_S3_%s\\n' $UT_TEST_MARK")?;
+    // Hiding and reopening the drawer preserves the running shell's environment variables.
+    send_line(&mut app, "UT_TEST_MARK=KEPT")?;
     app.press("id:terminal-close-btn")?;
     app.wait_for_gone("id:terminal-drawer", Duration::from_secs(5))?;
     assert!(!app.screen().selected("id:nav-terminal")?);
 
-    // A new shell would have lost both the variable and the draft.
     app.press_key("mod+j")?;
     app.wait_for("id:terminal-drawer")?;
-    app.submit("id:terminal-input")?;
+    send_line(&mut app, "printf 'UT_S3_%s\\n' $UT_TEST_MARK")?;
     app.wait_for_within(
-        "id:terminal-screen >> text:UT_S3_KEPT",
+        "id:terminal-screen >> text:/UT_S3_KEPT/",
         Duration::from_secs(20),
     )?;
     app.press_key("mod+j")?;
