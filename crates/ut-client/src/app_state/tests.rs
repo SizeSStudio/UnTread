@@ -2642,6 +2642,10 @@
                         context_size: None,
                         available_commands: vec![],
                         queue_paused: false,
+                        session_ref: None,
+                        session_node: None,
+                        session_agent: None,
+                        resolved_cwd: None,
                     },
                 );
             }

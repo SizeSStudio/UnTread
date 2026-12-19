@@ -198,4 +198,65 @@ impl NodeHub {
             None => Err("还原快照超时或节点离线".to_owned()),
         }
     }
+
+    /// Discovers local native CLI sessions on one connected node (or across all online nodes when
+    /// `preferred_node` is `None`). Read-only and redacted on the node side.
+    pub async fn list_external_sessions(
+        &self,
+        preferred_node: Option<DeviceId>,
+        agent: Option<ut_protocol::api::types::AgentId>,
+        cwd: Option<String>,
+        limit: Option<u32>,
+        timeout: Duration,
+    ) -> Result<Vec<ut_protocol::api::views::ExternalSessionSummary>, String> {
+        let targets: Vec<DeviceId> = match preferred_node {
+            Some(n) => {
+                if self.online(&n) {
+                    vec![n]
+                } else {
+                    return Err("目标节点当前离线".to_owned());
+                }
+            }
+            None => {
+                let mut list: Vec<DeviceId> = lock(&self.inner.links).keys().cloned().collect();
+                if let Some(holder) = lock(&self.inner.holder).clone()
+                    && let Some(pos) = list.iter().position(|n| n == &holder)
+                {
+                    let h = list.remove(pos);
+                    list.insert(0, h);
+                }
+                if list.is_empty() {
+                    return Ok(Vec::new());
+                }
+                list
+            }
+        };
+        let mut all = Vec::new();
+        for target in targets {
+            let cmd = NodeCmd::ListExternalSessions {
+                agent: agent.clone(),
+                cwd: cwd.clone(),
+                limit,
+            };
+            if let Some(CommandOutcome::ExternalSessions { mut sessions }) =
+                self.rpc_node_cmd(&target, cmd, timeout).await
+            {
+                for s in &mut sessions {
+                    if s.node.is_none() {
+                        s.node = Some(target.clone());
+                    }
+                }
+                all.extend(sessions);
+            }
+        }
+        all.sort_by(|a, b| {
+            b.updated_at
+                .unwrap_or(0)
+                .cmp(&a.updated_at.unwrap_or(0))
+                .then_with(|| a.session_ref.cmp(&b.session_ref))
+        });
+        let cap = limit.unwrap_or(30).clamp(1, 100) as usize;
+        all.truncate(cap);
+        Ok(all)
+    }
 }

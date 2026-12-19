@@ -548,6 +548,247 @@ impl DesktopAppState {
         }
     }
 
+    // ---------------------------------------------------------------- Wave D: CLI escape hatch, external sessions & 2-pane split
+
+    /// Builds a safely shell-quoted native CLI resume command for `lane`'s latest non-rewound
+    /// session (`cd '<cwd>' && claude --resume '<id>'` / `agy --resume '<id>'` / `codex resume '<id>'`).
+    pub fn cli_resume_command_for_lane(&self, lane: &LaneId) -> Option<String> {
+        let thread = self.session.store.threads.get(lane)?;
+        let session_ref = thread.session_ref.as_deref()?.trim();
+        if session_ref.is_empty() {
+            return None;
+        }
+        let agent = thread
+            .session_agent
+            .as_ref()
+            .map(|a| a.0.as_str())
+            .or_else(|| thread.agent_override.as_ref().map(|a| a.agent.0.as_str()))
+            .unwrap_or("agy");
+        let resume_part = format_cli_resume_invocation(agent, session_ref);
+        let cwd = thread
+            .resolved_cwd
+            .as_deref()
+            .or_else(|| thread.workdir.as_ref().map(|w| w.path.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        Some(match cwd {
+            Some(dir) => format!("cd {} && {}", shell_single_quote(dir), resume_part),
+            None => resume_part,
+        })
+    }
+
+    /// Releases the live ACP process for `lane` while preserving `session_ref` so native CLI can
+    /// resume without two clients racing the same session.
+    pub fn release_thread_session(&mut self, lane: LaneId) -> bool {
+        if self.is_unpaired() {
+            self.notice = Some("本机已解除配对，无法释放进程".to_owned());
+            return false;
+        }
+        match self
+            .session
+            .send_command(Command::ThreadRelease { lane })
+        {
+            Ok(op_id) => {
+                self.pending_actions
+                    .insert(op_id, PendingWriteAction::ReleaseThread);
+                self.poll_events();
+                true
+            }
+            Err(err) => {
+                self.notice = Some(err.to_string());
+                false
+            }
+        }
+    }
+
+    /// Releases `lane`'s live ACP process, opens the interactive PTY terminal drawer at the exact
+    /// resolved working directory, and queues the native CLI `--resume` command for immediate execution.
+    pub fn handoff_thread_to_terminal(&mut self, lane: LaneId) -> bool {
+        let Some(thread) = self.session.store.threads.get(&lane).cloned() else {
+            return false;
+        };
+        let Some(session_ref) = thread
+            .session_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            self.push_toast("当前线程还没有可接管的外部会话 ID", ToastTone::Pending);
+            return false;
+        };
+        let agent = thread
+            .session_agent
+            .as_ref()
+            .map(|a| a.0.as_str())
+            .or_else(|| thread.agent_override.as_ref().map(|a| a.agent.0.as_str()))
+            .unwrap_or("agy");
+        let cmd = format_cli_resume_invocation(agent, session_ref);
+        let cwd = thread
+            .resolved_cwd
+            .as_deref()
+            .or_else(|| thread.workdir.as_ref().map(|w| w.path.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        let _ = self.release_thread_session(lane);
+        self.terminal_pending_cwd = cwd;
+        self.terminal_pending_command = Some(cmd);
+        self.terminal_launch_nonce = self.terminal_launch_nonce.wrapping_add(1);
+        self.terminal_open = true;
+        true
+    }
+
+    /// Consumes a queued terminal handoff `(cwd, command)` scheduled by `handoff_thread_to_terminal`.
+    pub fn take_pending_terminal_command(&mut self) -> Option<(Option<std::path::PathBuf>, String)> {
+        let cmd = self.terminal_pending_command.take()?;
+        let cwd = self.terminal_pending_cwd.take();
+        Some((cwd, cmd))
+    }
+
+    /// Opens the opt-in external native CLI session discovery sheet and queries connected nodes.
+    pub fn open_external_sessions_modal(&mut self, cwd_filter: Option<String>) {
+        self.external_sessions_open = true;
+        self.refresh_external_sessions(cwd_filter);
+    }
+
+    pub fn close_external_sessions_modal(&mut self) {
+        self.external_sessions_open = false;
+    }
+
+    pub fn refresh_external_sessions(&mut self, cwd_filter: Option<String>) {
+        if !self.session.connection.state().is_connected() {
+            self.external_sessions_loading = false;
+            self.external_sessions_error = Some("尚未连接到主端".to_owned());
+            return;
+        }
+        self.external_sessions_loading = true;
+        self.external_sessions_error = None;
+        if let Err(err) = self
+            .session
+            .load_external_sessions(None, None, cwd_filter, Some(30))
+        {
+            self.external_sessions_loading = false;
+            self.external_sessions_error = Some(err.to_string());
+        } else {
+            self.poll_events();
+        }
+    }
+
+    /// Explicitly attaches an owner-selected external CLI session as a new UnTread thread.
+    pub fn attach_external_session(
+        &mut self,
+        session: &ut_protocol::api::views::ExternalSessionSummary,
+    ) -> bool {
+        if self.is_unpaired() {
+            self.notice = Some("本机已解除配对，无法导入外部会话".to_owned());
+            return false;
+        }
+        let project = session.cwd.as_deref().and_then(|cwd| {
+            let norm = cwd.trim().trim_end_matches('/');
+            self.session.store.projects.values().find_map(|p| {
+                p.dirs.iter().any(|d| {
+                    let root = d.path.trim().trim_end_matches('/');
+                    !root.is_empty() && (norm == root || norm.starts_with(&format!("{root}/")))
+                })
+                .then(|| p.id.clone())
+            })
+        });
+        match self.session.send_command(Command::ThreadAttachSession {
+            project,
+            title: session.title.clone(),
+            agent: ut_protocol::api::types::AgentSpec {
+                agent: session.agent.clone(),
+                model: None,
+                thinking: None,
+            },
+            session_ref: session.session_ref.clone(),
+            workdir: session.cwd.clone(),
+            node: session.node.clone(),
+        }) {
+            Ok(op_id) => {
+                self.pending_actions
+                    .insert(op_id, PendingWriteAction::AttachExternalSession);
+                self.poll_events();
+                true
+            }
+            Err(err) => {
+                self.notice = Some(err.to_string());
+                false
+            }
+        }
+    }
+
+    /// Opens `lane` in the secondary split stage pane side-by-side with the primary stage.
+    pub fn open_in_secondary_pane(&mut self, lane: LaneId) {
+        if !self.session.store.threads.contains_key(&lane) {
+            return;
+        }
+        if self.secondary_lane.as_ref() != Some(&lane) {
+            self.secondary_composer_draft.clear();
+        }
+        self.secondary_lane = Some(lane.clone());
+        let _ = self.session.load_thread(lane.clone());
+        let _ = self.session.load_lane_inputs(lane.clone());
+        let _ = self.session.load_lane_runs(lane, Some(20));
+        self.poll_events();
+    }
+
+    /// Closes the secondary split pane.
+    pub fn close_secondary_pane(&mut self) {
+        self.secondary_lane = None;
+        self.secondary_composer_draft.clear();
+    }
+
+    /// Swaps the primary thread (`active_lane`) and secondary split pane (`secondary_lane`).
+    pub fn swap_split_panes(&mut self) {
+        let Some(sec) = self.secondary_lane.take() else {
+            return;
+        };
+        let prev_primary = self.active_lane.clone();
+        self.select_thread(sec);
+        if prev_primary != self.active_lane {
+            self.open_in_secondary_pane(prev_primary);
+        }
+    }
+
+    /// Sets the primary/secondary split pane width ratio (clamped to `0.28..=0.72`).
+    pub fn set_split_ratio(&mut self, ratio: f32) {
+        if ratio.is_finite() {
+            self.split_ratio = ratio.clamp(0.28, 0.72);
+        }
+    }
+
+    pub fn set_secondary_composer_draft(&mut self, draft: String) {
+        self.secondary_composer_draft = draft;
+    }
+
+    /// Sends the quick-reply draft directly to `secondary_lane` without disturbing the primary composer.
+    pub fn send_secondary_composer(&mut self) -> bool {
+        let Some(lane) = self.secondary_lane.clone() else {
+            return false;
+        };
+        let text = self.secondary_composer_draft.trim().to_owned();
+        if text.is_empty() || self.is_unpaired() {
+            return false;
+        }
+        match self.session.send_command(Command::ThreadSend {
+            lane,
+            text,
+            attachments: Vec::new(),
+            mode: Some(SendMode::Auto),
+        }) {
+            Ok(_) => {
+                self.secondary_composer_draft.clear();
+                self.poll_events();
+                true
+            }
+            Err(err) => {
+                self.notice = Some(err.to_string());
+                false
+            }
+        }
+    }
+
     /// Tracks live run elapsed/quiet activity timestamps for active lanes.
     pub(crate) fn advance_prompt_queues(&mut self) -> bool {
         let now = now_ms();
@@ -980,6 +1221,31 @@ impl DesktopAppState {
         } else {
             4
         }
+    }
+}
+
+fn shell_single_quote(raw: &str) -> String {
+    if !raw.is_empty()
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':' | '@'))
+    {
+        return raw.to_owned();
+    }
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+fn format_cli_resume_invocation(agent: &str, session_ref: &str) -> String {
+    let quoted = shell_single_quote(session_ref);
+    let lower = agent.to_ascii_lowercase();
+    if lower.contains("claude") {
+        format!("claude --resume {quoted}")
+    } else if lower.contains("codex") {
+        format!("codex resume {quoted}")
+    } else if lower.contains("agy") {
+        format!("agy --resume {quoted}")
+    } else {
+        format!("{} --resume {quoted}", shell_single_quote(agent))
     }
 }
 
@@ -1502,5 +1768,60 @@ mod tests {
         let snippet = transcript_match_snippet(long, "排班算法校验");
         assert!(snippet.contains("排班算法校验"));
         assert!(snippet.chars().count() <= 56);
+    }
+
+    #[test]
+    fn wave_d_cli_escape_hatch_external_attach_and_split_pane() {
+        let mut app = DesktopAppState::new_connected_demo();
+        let lane = LaneId::from("th_harbor_sched");
+        let cmd = app
+            .cli_resume_command_for_lane(&lane)
+            .expect("demo harbor thread carries session_ref");
+        assert!(
+            cmd.contains("claude --resume sess_demo_harbor_sched"),
+            "unexpected resume cmd: {cmd}"
+        );
+        assert!(
+            cmd.contains("cd /workspace/harbor-roster/.ut-worktrees/fix-overnight-shift &&"),
+            "must cd to worktree resolved_cwd: {cmd}"
+        );
+
+        // Handoff releases live ACP process, opens terminal, and queues exact resume command.
+        assert!(app.handoff_thread_to_terminal(lane.clone()));
+        assert!(app.terminal_open);
+        let (cwd, queued_cmd) = app
+            .take_pending_terminal_command()
+            .expect("pending terminal handoff");
+        assert_eq!(
+            cwd.as_deref().and_then(|p| p.to_str()),
+            Some("/workspace/harbor-roster/.ut-worktrees/fix-overnight-shift")
+        );
+        assert_eq!(queued_cmd, "claude --resume sess_demo_harbor_sched");
+
+        // External sessions discovery + opt-in attach creates a new thread with session_ref preserved.
+        app.open_external_sessions_modal(None);
+        assert!(app.external_sessions_open);
+        assert!(!app.external_sessions.is_empty());
+        let first = app.external_sessions[0].clone();
+        assert!(app.attach_external_session(&first));
+        assert!(!app.external_sessions_open);
+        let attached = app.active_thread().expect("attached thread selected");
+        assert_eq!(
+            attached.session_ref.as_deref(),
+            Some(first.session_ref.as_str())
+        );
+
+        // 2-pane split stage: open secondary, send quick reply, swap panes, and close.
+        let primary_before = app.active_lane.clone();
+        app.open_in_secondary_pane(lane.clone());
+        assert_eq!(app.secondary_lane.as_ref(), Some(&lane));
+        app.set_secondary_composer_draft("分屏快速跟进".into());
+        assert!(app.send_secondary_composer());
+        assert!(app.secondary_composer_draft.is_empty());
+        app.swap_split_panes();
+        assert_eq!(app.active_lane, lane);
+        assert_eq!(app.secondary_lane.as_ref(), Some(&primary_before));
+        app.close_secondary_pane();
+        assert!(app.secondary_lane.is_none());
     }
 }

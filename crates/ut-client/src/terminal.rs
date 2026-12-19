@@ -79,11 +79,15 @@ pub struct TerminalSnapshot {
     pub revision: u64,
 }
 
+/// Maximum raw PTY bytes buffered between UI drains (~512 KiB).
+const MAX_RAW_BUFFER_BYTES: usize = 512 * 1024;
+
 /// Active embedded PTY session. Dropping kills the child shell cleanly.
 pub struct TerminalSession {
     cwd: PathBuf,
     shell: String,
     parser: Arc<Mutex<vt100::Parser>>,
+    raw_out: Arc<Mutex<Vec<u8>>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Mutex<Box<dyn Write + Send>>,
     child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
@@ -214,8 +218,10 @@ impl TerminalSession {
         let exited = Arc::new(AtomicBool::new(false));
         let exit_code = Arc::new(AtomicI32::new(0));
         let revision = Arc::new(AtomicU64::new(1));
+        let raw_out = Arc::new(Mutex::new(Vec::<u8>::new()));
 
         let parser_bg = Arc::clone(&parser);
+        let raw_bg = Arc::clone(&raw_out);
         let rev_bg = Arc::clone(&revision);
         let reader_handle = std::thread::Builder::new()
             .name("ut-terminal-pty".into())
@@ -227,6 +233,13 @@ impl TerminalSession {
                         Ok(n) => {
                             if let Ok(mut p) = parser_bg.lock() {
                                 p.process(&buf[..n]);
+                            }
+                            if let Ok(mut raw) = raw_bg.lock() {
+                                raw.extend_from_slice(&buf[..n]);
+                                if raw.len() > MAX_RAW_BUFFER_BYTES {
+                                    let drop_n = raw.len() - MAX_RAW_BUFFER_BYTES;
+                                    raw.drain(..drop_n);
+                                }
                             }
                             rev_bg.fetch_add(1, Ordering::Release);
                         }
@@ -242,6 +255,7 @@ impl TerminalSession {
             cwd: cwd.to_path_buf(),
             shell: program.to_owned(),
             parser,
+            raw_out,
             master: Mutex::new(pair.master),
             writer: Mutex::new(writer),
             child: Mutex::new(Some(child)),
@@ -262,6 +276,41 @@ impl TerminalSession {
             .map_err(|e| format!("写入终端失败：{e}"))?;
         let _ = w.flush();
         Ok(())
+    }
+
+    /// Drains all unread raw PTY output bytes for direct feeding into `nsh_base::TerminalApi`.
+    pub fn drain_raw_output(&self) -> Vec<u8> {
+        match self.raw_out.lock() {
+            Ok(mut buf) if !buf.is_empty() => std::mem::take(&mut *buf),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Resolved working directory of this PTY session.
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    /// Shell binary path launched for this PTY session.
+    pub fn shell(&self) -> &str {
+        &self.shell
+    }
+
+    /// Non-blocking exit check; returns `Some(exit_code)` once the child shell has terminated.
+    pub fn exit_status(&self) -> Option<i32> {
+        if self.exited.load(Ordering::Acquire) {
+            return Some(self.exit_code.load(Ordering::Acquire));
+        }
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(child) = guard.as_mut()
+            && let Ok(Some(status)) = child.try_wait()
+        {
+            let code = status.exit_code() as i32;
+            self.exit_code.store(code, Ordering::Release);
+            self.exited.store(true, Ordering::Release);
+            return Some(code);
+        }
+        None
     }
 
     /// Writes UTF-8 text to the PTY stdin.

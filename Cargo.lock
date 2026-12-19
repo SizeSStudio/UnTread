@@ -3714,6 +3714,7 @@ dependencies = [
  "unicode-linebreak",
  "unicode-segmentation",
  "unicode-width",
+ "vte",
 ]
 
 [[package]]

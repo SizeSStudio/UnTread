@@ -229,17 +229,25 @@ pub fn open_warm_session(
     Ok(next)
 }
 
-/// Records the agent's session id once the node reports `SessionStarted` (for resuming later).
+/// Records the agent's session id and resolved working directory once the node reports
+/// `SessionStarted` (for resuming later and native CLI escape hatch).
 pub fn set_session_ref(
     tx: &WriteTx<'_>,
     fence: &Fence,
     session_ref: &str,
+    resolved_cwd: Option<&str>,
 ) -> Result<bool, LaneError> {
     let n = tx
         .prepare_cached(
-            "UPDATE lane_sessions SET session_ref = ?3 WHERE lane = ?1 AND attempt = ?2",
+            "UPDATE lane_sessions
+             SET session_ref = ?3,
+                 resolved_cwd = COALESCE(?4, resolved_cwd)
+             WHERE lane = ?1 AND attempt = ?2",
         )?
-        .execute(params![fence.lane.0, fence.attempt, session_ref])?;
+        .execute(params![fence.lane.0, fence.attempt, session_ref, resolved_cwd])?;
+    if n == 1 {
+        tx.emit(EntityKind::Thread, &fence.lane.0, ChangeOp::Upsert)?;
+    }
     Ok(n == 1)
 }
 

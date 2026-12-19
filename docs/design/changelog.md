@@ -2,6 +2,12 @@
 
 从新到旧。设计变了，同一个 PR 里改对应文件、`../DESIGN.md` 的索引和这里。旧条目照当时写的留着，不改口吻和编号；v0.26 之前的纯数字号查 `renumber-v026.md`。
 
+### v0.30 Wave D 原生 CLI 逃生舱、外部会话导入、双栏分屏与交互式 PTY 终端（2026-12-19）
+- **原生 CLI 逃生舱（零锁死）**：`ut.db` 迁移 20 为 `lane_sessions` 补齐 `resolved_cwd`（worktree 线程记录真实 worktree 路径）；`/node/v1` `AgentEvent::SessionStarted` 携带 `resolved_cwd`，`/api/v1` `ThreadView` 透出最新未回退会话的 `session_ref` / `session_node` / `session_agent` / `resolved_cwd` 并新增 `Command::ThreadRelease`；线程顶栏提供「接管」菜单，支持一键「复制 CLI 恢复命令」（安全单引号转义 `cd <cwd> && claude --resume / agy --resume / codex resume`）、「释放并在内置终端接管」与「仅释放后台进程」。
+- **主人按需导入外部原生 CLI 会话**：`ut-node` 新增 `NodeCmd::ListExternalSessions` 与只读扫描器 `external_sessions.rs`（仅扫描 `~/.claude/projects` 与 `~/.codex/sessions` JSONL 摘要，全量经 `Redactor` 脱敏，严守 12 §2.2 绝不触碰任何凭证或 `agy` 账号文件）；`/api/v1` 新增 `Query::NodeExternalSessions` 与 `Command::ThreadAttachSession`（导入为新线程并预置可续接 `lane_sessions`），客户端提供按需「导入外部 CLI 会话」浮层。
+- **双栏分屏（2-Pane Split Stage）**：`DesktopAppState` 新增 `secondary_lane`、`split_ratio` 与独立草稿 `secondary_composer_draft`；主舞台支持左右可拖拽分屏（`stage-split-divider`），子任务卡片与回流横幅一键「分屏」打开即可与主对话并排实时观察流式输出、快速插话、左右对调。
+- **真实交互式内置终端 PTY**：根 `Cargo.toml` 为 `nsh-base` 启用纯 Rust `"term"`（`vte`）特性，`ut-client::terminal::TerminalSession` 暴露原始 PTY 字节流 `drain_raw_output()`，`ut-app` 底部 `⌘J` 终端抽屉升级为真实 `nsh_base::terminal()` 组件，支持完整键盘交互（Tab、方向键、Ctrl-C、Vim、IME、选区复制、动态标题）并与原生 CLI 逃生舱直接联动。
+
 ### v0.30 Wave C 节点插话修复、服务端权威待发队列与检查点回退/分叉（2026-12-19）
 - **修复 `ut-node` 3 处会话中插话（interject）缺陷**：`LaneHandle` 透出 `steers_mid_turn()` 能力并在 `cmd_prompt(interject=true)` 先行守卫；`Lane::prompt` 对并发 `session/prompt` 等待短拒收窗口后再确认 `ack`，避免向 `claude-agent-acp` 等不支持插话的 agent 谎报 `applied: true` 导致输入静默丢失；批量插话对 `input.inputs` 全部条目回报 `InterjectResult`，消除后续条目停在 `interject_applied = 0` 被重复执行的问题。
 - **服务端权威待发队列与 `SendMode`**：`ut.db` 迁移 19 新增 `inputs.sort_key`、`inputs.rewound_at`、`run_items.rewound_at` 与 `lanes.queue_paused`；`/api/v1` 纯加法扩展 `SendMode`（`auto | steer | queue | stop_and_run`）、`Query::{LaneInputs, LaneRuns}`、`Bootstrap.queued_inputs`、`InputView.{text, mode, attachments}` 与 `Command::{InputEdit, InputReorder, InputPromote, LaneQueueSetPaused}`；`ut-client` 移除纯内存 `prompt_queues` 改为直接投影服务端 `inputs` 队列，`RunStop` 自动暂停队列防意外级联执行。

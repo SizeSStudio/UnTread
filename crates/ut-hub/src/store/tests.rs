@@ -492,7 +492,7 @@ fn v5_to_v6_migration_is_lossless_and_adds_projects_group_name() {
 /// sha256 of each landed migration section (trailing whitespace trimmed, so appending the next marker
 /// after a blank line or not does not count as an edit). Landed sections never change: to alter the
 /// schema, append `-- @migration <n>` at the end of `schema.sql` and add its hash here.
-const FROZEN_SECTIONS: [&str; 19] = [
+const FROZEN_SECTIONS: [&str; 20] = [
     "6d1a88a9bcf011c1e48b65ab59eec6d479cb1763dd28962b527a4f6385d99049",
     "e24a91eb9be873c88232bb3a8533c73cffdff4d6e165b3e77791a1bc269ca3ad",
     // 3: outbox status/lock/fixed-column triggers + outbox.retries (#364, round 3).
@@ -529,6 +529,8 @@ const FROZEN_SECTIONS: [&str; 19] = [
     "775e22fa606bb3749ad16aa7a6ea3dc9d9a4d18d4149bd98dca053a3b6a2d58c",
     // 19: Wave C durable prompt queue order/pause and non-destructive rewind markers.
     "74318822536c6b917ec8d116d859f558af09dcff9e24bd20f9b7761fa5ce97aa",
+    // 20: Wave D resolved_cwd on lane_sessions for native CLI escape hatch & attach.
+    "4f81262d2025fef6e387daf2e5e0d2e75cbde03feb13c2a980b0f76632e1b4a6",
 ];
 
 fn section_hash(sql: &str) -> String {

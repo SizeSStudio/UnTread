@@ -1376,3 +1376,7 @@ ALTER TABLE lanes ADD COLUMN queue_paused INTEGER NOT NULL DEFAULT 0;
 DROP TRIGGER cl_lanes_u;
 CREATE TRIGGER cl_lanes_u AFTER UPDATE OF kind, domain, title, project_id, role, agent_override_json, workdir_json, task_id, pinned, archived, context_used, context_size, available_commands_json, queue_paused ON lanes BEGIN
   INSERT INTO change_log(ts, entity, ref, op) VALUES (CAST(unixepoch('subsec') * 1000 AS INTEGER), 'thread', NEW.id, 'upsert'); END;
+
+-- @migration 20：Wave D 记录会话实际工作目录（含 worktree 真实路径），供原生 CLI 逃生舱与外部会话导入。
+PRAGMA user_version = 20;
+ALTER TABLE lane_sessions ADD COLUMN resolved_cwd TEXT;

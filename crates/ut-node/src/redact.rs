@@ -243,8 +243,12 @@ impl Redactor {
                     *c = self.redact(c);
                 }
             }
-            AgentEvent::SessionStarted { .. }
-            | AgentEvent::InterjectResult { .. }
+            AgentEvent::SessionStarted { resolved_cwd, .. } => {
+                if let Some(dir) = resolved_cwd {
+                    *dir = self.redact(dir);
+                }
+            }
+            AgentEvent::InterjectResult { .. }
             | AgentEvent::Usage { .. }
             | AgentEvent::TurnEnded { .. } => {}
         }

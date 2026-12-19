@@ -1098,6 +1098,25 @@ impl NodeEntry for NodeHub {
         })
     }
 
+    fn list_external_sessions(
+        &self,
+        node: Option<DeviceId>,
+        agent: Option<ut_protocol::api::types::AgentId>,
+        cwd: Option<String>,
+        limit: Option<u32>,
+        timeout: Duration,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<Vec<ut_protocol::api::views::ExternalSessionSummary>, String>>
+                + Send,
+        >,
+    > {
+        let hub = self.clone();
+        Box::pin(async move {
+            NodeHub::list_external_sessions(&hub, node, agent, cwd, limit, timeout).await
+        })
+    }
+
     fn kick(&self, device: &DeviceId) {
         if let Some(l) = lock(&self.inner.links).remove(device) {
             lock(&self.inner.last_seen).insert(device.clone(), l.last_heartbeat);

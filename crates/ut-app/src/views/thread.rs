@@ -26,8 +26,9 @@ use crate::ui::{
     self,
     composer::{ComposerCallbacks, chat_composer},
     controls::{
-        ButtonTone, MenuOption, action_button, chip_button, empty_state, focused_ime_input_field,
-        clickable_row, icon_button, icon_label_button, menu_select, pill_badge, quiet_button, status_dot,
+        ButtonTone, MenuOption, action_button, chip_button, clickable_row, empty_state,
+        focused_ime_input_field, icon_button, icon_label_button, ime_input_field, menu_select,
+        pill_badge, quiet_button, status_dot,
     },
     icons::{Icon, icon},
     markdown::markdown_with_code_copy,
@@ -449,7 +450,9 @@ pub(crate) fn timeline_item_card(
             let raw_item_id = item.get_untracked().id.0;
             let banner_id = format!("delegate-return-{raw_item_id}");
             let open_id = format!("delegate-return-open-{raw_item_id}");
+            let split_id = format!("delegate-return-split-{raw_item_id}");
             let child_for_open = child_lane.clone();
+            let child_for_split = child_lane;
             let clock = move || {
                 let offset = store.read(|app| app.timeline_utc_offset_minutes);
                 item.with(|i| SharedString::from(format_clock(i.ts, offset)))
@@ -493,13 +496,26 @@ pub(crate) fn timeline_item_card(
                                 )
                                 .child(text(clock).text_xs().text_color(ui::muted_fg)),
                         )
-                        .child(quiet_button(
-                            &open_id,
-                            "进入会话 →",
-                            || false,
-                            || false,
-                            move || store.select_thread(child_for_open.clone()),
-                        )),
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(quiet_button(
+                                    &split_id,
+                                    "分屏",
+                                    || false,
+                                    || false,
+                                    move || store.open_in_secondary_pane(child_for_split.clone()),
+                                ))
+                                .child(quiet_button(
+                                    &open_id,
+                                    "进入会话 →",
+                                    || false,
+                                    || false,
+                                    move || store.select_thread(child_for_open.clone()),
+                                )),
+                        ),
                 )
                 .child(when(
                     move || item.with(|i| i.text.as_ref().is_some_and(|t| !t.is_empty())),
@@ -2796,8 +2812,10 @@ fn inline_spawned_children_strip(
             let lane = lane_sig.get_untracked();
             let card_id = format!("inline-delegate-card-{}", lane.0);
             let open_id = format!("inline-delegate-open-{}", lane.0);
+            let split_id = format!("inline-delegate-split-{}", lane.0);
             let lane_for_meta = lane.clone();
             let lane_for_open = lane.clone();
+            let lane_for_split = lane;
             let meta = computed(move || {
                 store.read(|app| {
                     let thread = app.session.store.threads.get(&lane_for_meta)?;
@@ -2840,7 +2858,9 @@ fn inline_spawned_children_strip(
                 move || {
                     let card_id = card_id.clone();
                     let open_id = open_id.clone();
+                    let split_id = split_id.clone();
                     let lane_open = lane_for_open.clone();
+                    let lane_split = lane_for_split.clone();
                     view()
                         .test_id(&card_id)
                         .px_3()
@@ -2922,13 +2942,26 @@ fn inline_spawned_children_strip(
                                             },
                                         )),
                                 )
-                                .child(quiet_button(
-                                    &open_id,
-                                    "进入会话 →",
-                                    || false,
-                                    || false,
-                                    move || store.select_thread(lane_open.clone()),
-                                )),
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(quiet_button(
+                                            &split_id,
+                                            "分屏",
+                                            || false,
+                                            || false,
+                                            move || store.open_in_secondary_pane(lane_split.clone()),
+                                        ))
+                                        .child(quiet_button(
+                                            &open_id,
+                                            "进入会话 →",
+                                            || false,
+                                            || false,
+                                            move || store.select_thread(lane_open.clone()),
+                                        )),
+                                ),
                         )
                         .child(when(
                             move || {
@@ -2955,6 +2988,477 @@ fn inline_spawned_children_strip(
             )
         },
     ))
+}
+
+/// Wave D: Native CLI escape hatch + external session import menu for thread headers.
+pub(crate) fn cli_escape_menu(store: AppStore) -> impl IntoElement {
+    let has_session = computed(move || {
+        store.read(|app| {
+            app.active_thread()
+                .and_then(|t| t.session_ref.as_deref())
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+    });
+    let has_split = computed(move || store.read(|app| app.secondary_lane.is_some()));
+    menu_select(
+        "thread-cli-escape-menu",
+        "原生 CLI 接管与分屏",
+        "接管",
+        60.0,
+        move || {
+            let mut opts = Vec::new();
+            if has_session.get() {
+                opts.push(MenuOption::new("copy_resume", "复制 CLI 恢复命令"));
+                opts.push(MenuOption::new("handoff_pty", "释放并在内置终端接管"));
+                opts.push(MenuOption::new("release_only", "仅释放后台进程"));
+            }
+            if has_split.get() {
+                opts.push(MenuOption::new("close_split", "关闭右侧分屏"));
+            } else {
+                opts.push(MenuOption::new("open_split", "在右侧分屏打开当前线程"));
+            }
+            opts.push(MenuOption::new("import_ext", "导入外部 CLI 会话…"));
+            opts
+        },
+        || None,
+        move || store.read(|app| app.is_unpaired()),
+        move |v: &str| {
+            let lane = store.read_untracked(|app| app.active_lane.clone());
+            match v {
+                "copy_resume" => {
+                    if let Some(cmd) = store.cli_resume_command_for_lane(&lane) {
+                        store.copy_text(cmd, "CLI 恢复命令");
+                    }
+                }
+                "handoff_pty" => store.handoff_thread_to_terminal(lane),
+                "release_only" => store.release_thread_session(lane),
+                "open_split" => store.open_in_secondary_pane(lane),
+                "close_split" => store.close_secondary_pane(),
+                "import_ext" => {
+                    let cwd = store.read_untracked(|app| {
+                        app.active_thread()
+                            .and_then(|t| t.resolved_cwd.clone().or_else(|| t.workdir.as_ref().map(|w| w.path.clone())))
+                    });
+                    store.open_external_sessions_modal(cwd);
+                }
+                _ => {}
+            }
+        },
+    )
+}
+
+/// Wave D: Secondary side-by-side split stage pane with live streaming timeline and quick reply.
+pub(crate) fn secondary_split_pane_view(store: AppStore) -> impl IntoElement {
+    let sec_lane = computed(move || store.read(|app| app.secondary_lane.clone()));
+    let sec_title = computed(move || {
+        store.read(|app| {
+            let Some(lane) = app.secondary_lane.as_ref() else {
+                return SharedString::default();
+            };
+            let title = app
+                .session
+                .store
+                .threads
+                .get(lane)
+                .and_then(|t| t.title.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&lane.0);
+            SharedString::from(title.to_owned())
+        })
+    });
+    let sec_status = computed(move || {
+        store.read(|app| {
+            let Some(lane) = app.secondary_lane.as_ref() else {
+                return SharedString::default();
+            };
+            let Some(t) = app.session.store.threads.get(lane) else {
+                return SharedString::default();
+            };
+            SharedString::from(match t.status {
+                ThreadStatus::Running => "运行中",
+                ThreadStatus::Waiting => "等你决定",
+                ThreadStatus::Queued => "排队中",
+                ThreadStatus::Interrupted => "已中断",
+                ThreadStatus::Archived => "已归档",
+                ThreadStatus::Idle => "空闲",
+            })
+        })
+    });
+    let sec_items = computed(move || {
+        store.read(|app| {
+            let Some(lane) = app.secondary_lane.as_ref() else {
+                return Vec::new();
+            };
+            app.session
+                .store
+                .items_for_lane(lane)
+                .iter()
+                .filter(|it| !(it.kind == ItemKind::User && it.status == ItemStatus::Cancelled))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+
+    view()
+        .test_id("secondary-split-pane")
+        .flex_1()
+        .min_w(px(280.0))
+        .min_h(px(0.0))
+        .flex_col()
+        .bg(ui::surface_bg)
+        .border_l_1()
+        .border_color(ui::border_color)
+        .child(
+            view()
+                .test_id("split-pane-header")
+                .h(px(48.0))
+                .px_4()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .border_b_1()
+                .border_color(ui::border_color)
+                .bg(ui::surface_bg)
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            text(move || sec_title.get())
+                                .test_id("split-pane-title")
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .number_of_lines(1)
+                                .text_color(ui::fg),
+                        )
+                        .child(pill_badge(move || sec_status.get(), false)),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .flex_shrink_0()
+                        .child(quiet_button(
+                            "split-pane-swap-btn",
+                            "对调 ⇄",
+                            || false,
+                            || false,
+                            move || store.swap_split_panes(),
+                        ))
+                        .child(quiet_button(
+                            "split-pane-promote-btn",
+                            "主屏打开",
+                            || false,
+                            || false,
+                            move || {
+                                if let Some(lane) = sec_lane.get_untracked() {
+                                    store.select_thread(lane);
+                                    store.close_secondary_pane();
+                                }
+                            },
+                        ))
+                        .child(quiet_button(
+                            "split-pane-close-btn",
+                            "关闭",
+                            || false,
+                            || false,
+                            move || store.close_secondary_pane(),
+                        )),
+                ),
+        )
+        .child(
+            scroll()
+                .test_id("split-pane-scroll")
+                .flex_1()
+                .min_h(px(0.0))
+                .child(
+                    view()
+                        .w_full()
+                        .px_4()
+                        .py_3()
+                        .gap_3()
+                        .child(when(
+                            move || sec_items.with(Vec::is_empty),
+                            || empty_state("暂无消息"),
+                        ))
+                        .child(each(
+                            sec_items,
+                            |item: &TimelineItem| item.id.0.clone(),
+                            move |item_sig, _| {
+                                let is_user = item_sig.get_untracked().kind == ItemKind::User;
+                                let label = match item_sig.get_untracked().kind {
+                                    ItemKind::User => "我",
+                                    ItemKind::Assistant => "助手",
+                                    ItemKind::Tool => "工具",
+                                    ItemKind::Thought => "思考",
+                                    ItemKind::Plan => "计划",
+                                    ItemKind::Notice => "通知",
+                                };
+                                view()
+                                    .w_full()
+                                    .px_3()
+                                    .py_2()
+                                    .gap_1()
+                                    .rounded(px(10.0))
+                                    .border_1()
+                                    .border_color(ui::border_color)
+                                    .bg(if is_user { ui::surface_bg } else { ui::card_bg })
+                                    .child(
+                                        text(label)
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ui::muted_fg),
+                                    )
+                                    .child(
+                                        text(move || {
+                                            item_sig.with(|i| {
+                                                let body = i
+                                                    .text
+                                                    .as_deref()
+                                                    .filter(|s| !s.is_empty())
+                                                    .or_else(|| {
+                                                        i.tool.as_ref().map(|t| t.title.as_str())
+                                                    })
+                                                    .unwrap_or("");
+                                                SharedString::from(body.to_owned())
+                                            })
+                                        })
+                                        .select_text()
+                                        .text_sm()
+                                        .line_height(px(20.0))
+                                        .text_color(ui::fg),
+                                    )
+                            },
+                        )),
+                ),
+        )
+        .child(
+            view()
+                .px_3()
+                .py_2()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .border_t_1()
+                .border_color(ui::border_color)
+                .bg(ui::surface_bg)
+                .child(
+                    view().flex_1().min_w(px(0.0)).child(ime_input_field(
+                        "split-pane-input",
+                        "在右侧分屏快速回复或插话…",
+                        move || store.read(|app| app.is_unpaired()),
+                        move || store.read(|app| app.secondary_composer_draft.clone()),
+                        move |v| store.set_secondary_composer_draft(v.to_owned()),
+                        move |_| store.send_secondary_composer(),
+                    )),
+                )
+                .child(action_button(
+                    "split-pane-send-btn",
+                    "发送",
+                    true,
+                    move || {
+                        store.read(|app| {
+                            app.is_unpaired() || app.secondary_composer_draft.trim().is_empty()
+                        })
+                    },
+                    move || store.send_secondary_composer(),
+                )),
+        )
+}
+
+/// Wave D: Opt-in modal listing read-only redacted external local CLI sessions to import & resume.
+pub(crate) fn external_sessions_modal(store: AppStore) -> impl IntoElement {
+    let sessions = computed(move || store.read(|app| app.external_sessions.clone()));
+    let loading = computed(move || store.read(|app| app.external_sessions_loading));
+    let error = computed(move || store.read(|app| app.external_sessions_error.clone()));
+
+    view()
+        .test_id("external-sessions-modal")
+        .absolute()
+        .inset(px(0.0))
+        .z_index(45)
+        .items_center()
+        .justify_center()
+        .px_6()
+        .py_8()
+        .child(
+            view()
+                .test_id("external-sessions-backdrop")
+                .absolute()
+                .inset(px(0.0))
+                .bg(ui::backdrop_color)
+                .role(AccessibilityRole::Button)
+                .label("关闭外部会话弹窗")
+                .on_press(move || store.close_external_sessions_modal()),
+        )
+        .child(
+            view()
+                .w_full()
+                .max_w(px(620.0))
+                .max_h(px(560.0))
+                .p_5()
+                .gap_3()
+                .rounded(px(14.0))
+                .border_1()
+                .border_color(ui::border_color)
+                .bg(ui::surface_bg)
+                .shadow_lg()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            view()
+                                .gap_0p5()
+                                .child(
+                                    text("导入外部 CLI 会话")
+                                        .text_base()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(ui::fg),
+                                )
+                                .child(
+                                    text("只读扫描本机 Claude / Codex 会话摘要（已脱敏，绝不碰凭证），点选后将在新线程中直接续接。")
+                                        .text_xs()
+                                        .text_color(ui::muted_fg),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(quiet_button(
+                                    "external-sessions-refresh-btn",
+                                    "全部目录",
+                                    || false,
+                                    move || loading.get(),
+                                    move || store.refresh_external_sessions(None),
+                                ))
+                                .child(quiet_button(
+                                    "external-sessions-close-btn",
+                                    "关闭",
+                                    || false,
+                                    || false,
+                                    move || store.close_external_sessions_modal(),
+                                )),
+                        ),
+                )
+                .child(when(
+                    move || error.with(Option::is_some),
+                    move || {
+                        text(move || SharedString::from(error.get().unwrap_or_default()))
+                            .text_xs()
+                            .text_color(ui::status_danger_color)
+                    },
+                ))
+                .child(when(
+                    move || loading.get(),
+                    || {
+                        text("正在向在线节点扫描本地会话…")
+                            .text_xs()
+                            .text_color(ui::muted_fg)
+                    },
+                ))
+                .child(
+                    scroll()
+                        .flex_1()
+                        .min_h(px(160.0))
+                        .child(
+                            view()
+                                .gap_2()
+                                .child(when(
+                                    move || !loading.get() && sessions.with(Vec::is_empty),
+                                    || empty_state("未发现可导入的外部会话"),
+                                ))
+                                .child(each(
+                                    sessions,
+                                    |s: &ut_protocol::api::views::ExternalSessionSummary| {
+                                        format!("{}:{}", s.agent.0, s.session_ref)
+                                    },
+                                    move |sess_sig, idx| {
+                                        let btn_id = format!(
+                                            "attach-external-session-{}",
+                                            idx.get_untracked()
+                                        );
+                                        let sess_for_click = sess_sig.get_untracked();
+                                        let agent_label = sess_for_click.agent.0.clone();
+                                        let title = sess_for_click
+                                            .title
+                                            .clone()
+                                            .unwrap_or_else(|| sess_for_click.session_ref.clone());
+                                        let cwd_line = sess_for_click
+                                            .cwd
+                                            .clone()
+                                            .unwrap_or_else(|| sess_for_click.session_ref.clone());
+                                        view()
+                                            .px_3()
+                                            .py_2p5()
+                                            .gap_1p5()
+                                            .rounded(px(10.0))
+                                            .border_1()
+                                            .border_color(ui::border_color)
+                                            .bg(ui::card_bg)
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .child(
+                                                        view()
+                                                            .flex_1()
+                                                            .min_w(px(0.0))
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .child(pill_badge(
+                                                                SharedString::from(agent_label),
+                                                                false,
+                                                            ))
+                                                            .child(
+                                                                text(SharedString::from(title))
+                                                                    .flex_1()
+                                                                    .min_w(px(0.0))
+                                                                    .text_sm()
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .number_of_lines(1)
+                                                                    .text_color(ui::fg),
+                                                            ),
+                                                    )
+                                                    .child(action_button(
+                                                        &btn_id,
+                                                        "导入接管",
+                                                        true,
+                                                        move || store.read(|app| app.is_unpaired()),
+                                                        move || {
+                                                            store.attach_external_session(
+                                                                sess_for_click.clone(),
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                text(SharedString::from(cwd_line))
+                                                    .text_xs()
+                                                    .font_family("ui-monospace")
+                                                    .number_of_lines(1)
+                                                    .text_color(ui::muted_fg),
+                                            )
+                                    },
+                                )),
+                        ),
+                ),
+        )
 }
 
 /// Project thread body under the single `<项目> / <线程>` header (`renderThreadWorkbench`): the
@@ -3455,6 +3959,48 @@ mod tests {
         app.press("id:checkpoint-rewind-chat-run_cp_1")?;
         assert!(app.screen().shows("检查点一回答"));
         assert!(!app.screen().shows("检查点二回答"));
+        Ok(())
+    }
+
+    #[component]
+    fn WaveDSplitAndExternalTestApp() -> impl IntoElement {
+        let mut state = DesktopAppState::new_connected_demo();
+        state.open_main_chat();
+        state.open_in_secondary_pane(LaneId::from("th_harbor_sched"));
+        let store = AppStore::from_state(state);
+        provide_context(store);
+        view()
+            .flex_1()
+            .flex_row()
+            .child(crate::views::main_chat::main_chat_view(store))
+            .child(when(
+                move || store.read(|app| app.secondary_lane.is_some()),
+                move || secondary_split_pane_view(store),
+            ))
+            .child(when(
+                move || store.read(|app| app.external_sessions_open),
+                move || external_sessions_modal(store),
+            ))
+    }
+
+    #[test]
+    fn wave_d_split_pane_sends_reply_swaps_and_closes_cleanly() -> Result<(), String> {
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(Points(1280.0), Points(900.0)),
+            ..EngineConfig::new(Root::of::<WaveDSplitAndExternalTestApp>())
+        })
+        .expect("wave d split fixture");
+
+        app.wait_for("id:secondary-split-pane")?;
+        app.wait_for("id:split-pane-title")?;
+        assert!(app.screen().shows("修复夜班跨日排班冲突"));
+
+        app.type_text("id:split-pane-input", "右侧分屏跟进")?;
+        app.press("id:split-pane-send-btn")?;
+        app.wait_for("text:右侧分屏跟进")?;
+
+        app.press("id:split-pane-close-btn")?;
+        assert!(!app.screen().matches("id:secondary-split-pane")?);
         Ok(())
     }
 }

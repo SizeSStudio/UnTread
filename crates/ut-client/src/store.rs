@@ -747,6 +747,7 @@ impl ClientStore {
                     self.runs.insert(r.id.clone(), r);
                 }
             }
+            QueryResult::NodeExternalSessions(_) => {}
             QueryResult::BlobRead(_) => {}
             QueryResult::ProjectEvents(_)
             | QueryResult::TodayBriefing(_)
@@ -1889,6 +1890,10 @@ mod tests {
                 context_size: None,
                 available_commands: Vec::new(),
                 queue_paused: false,
+                session_ref: None,
+                session_node: None,
+                session_agent: None,
+                resolved_cwd: None,
             },
         );
 
@@ -1966,6 +1971,10 @@ mod tests {
             context_size: None,
             available_commands: Vec::new(),
             queue_paused: false,
+            session_ref: None,
+            session_node: None,
+            session_agent: None,
+            resolved_cwd: None,
         };
         store.threads.insert(
             LaneId::from("th_active"),

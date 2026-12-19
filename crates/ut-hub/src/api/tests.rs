@@ -4080,3 +4080,105 @@ async fn wave_c_durable_queue_edit_reorder_promote_pause_and_rewind_fork() {
         .unwrap();
     assert_eq!(resumed, None, "rewound session must never be resumed");
 }
+
+#[tokio::test]
+async fn wave_d_session_metadata_release_and_attach_external_session() {
+    let h = hub().await;
+    let (mut c, _, _) = ready(&h).await;
+    exec(
+        &h.api,
+        "INSERT INTO seat(role, epoch, phase, holder_node, slot, agent_json, since, updated_at)
+         VALUES ('main', 1, 'active', 'node_a', 'primary', '{\"agent\":\"agy\"}', 0, 0);
+         INSERT INTO projects(id, slug, name, root_path, default_role, created_at, updated_at)
+         VALUES ('pj_wd', 'wd', 'WaveD', '/work/wd', 'main', 1, 1);"
+            .into(),
+    )
+    .await;
+
+    // 1. Attach an external Claude CLI session -> thread exposes session_ref, session_agent,
+    //    session_node, resolved_cwd, and `launch::resume_ref` resolves it on attempt 2.
+    let WriteResult::ThreadCreated { lane } = written(
+        c.write(
+            "wd-attach",
+            Command::ThreadAttachSession {
+                project: Some(ProjectId("pj_wd".into())),
+                title: Some("接管外部排查".into()),
+                agent: AgentSpec {
+                    agent: AgentId("claude".into()),
+                    model: None,
+                    thinking: None,
+                },
+                session_ref: "ext-claude-42".into(),
+                workdir: Some("/work/wd/.worktrees/feat-a".into()),
+                node: Some(DeviceId("node_a".into())),
+            },
+        )
+        .await,
+    )
+    .result
+    else {
+        panic!("expected ThreadCreated");
+    };
+
+    let Reply::Ok {
+        result: QueryResult::ThreadGet(thread),
+    } = c.query(Query::ThreadGet { lane: lane.clone() }).await
+    else {
+        panic!("expected ThreadGet");
+    };
+    assert_eq!(thread.session_ref.as_deref(), Some("ext-claude-42"));
+    assert_eq!(thread.session_agent.as_ref().map(|a| a.0.as_str()), Some("claude"));
+    assert_eq!(thread.session_node.as_ref().map(|n| n.0.as_str()), Some("node_a"));
+    assert_eq!(
+        thread.resolved_cwd.as_deref(),
+        Some("/work/wd/.worktrees/feat-a")
+    );
+
+    // Next attempt (=2) must resume `ext-claude-42` automatically.
+    let lane_check = lane.clone();
+    let resumed = h
+        .api
+        .store()
+        .write(move |tx| {
+            let r = crate::node::launch::resume_ref(
+                tx,
+                &lane_check,
+                &DeviceId("node_a".into()),
+                2,
+                "{\"agent\":\"claude\"}",
+            )?;
+            Ok::<_, StoreError>(r)
+        })
+        .await
+        .unwrap();
+    assert_eq!(resumed.as_deref(), Some("ext-claude-42"));
+
+    // 2. ThreadRelease succeeds on an idle thread and preserves session_ref for CLI resume.
+    written(
+        c.write("wd-release", Command::ThreadRelease { lane: lane.clone() })
+            .await,
+    );
+    let Reply::Ok {
+        result: QueryResult::ThreadGet(after_release),
+    } = c.query(Query::ThreadGet { lane: lane.clone() }).await
+    else {
+        panic!("expected ThreadGet");
+    };
+    assert_eq!(after_release.session_ref.as_deref(), Some("ext-claude-42"));
+
+    // 3. Query::NodeExternalSessions round-trips through internally tagged QueryResult cleanly.
+    let Reply::Ok {
+        result: QueryResult::NodeExternalSessions(reply),
+    } = c
+        .query(Query::NodeExternalSessions {
+            node: None,
+            agent: None,
+            cwd: None,
+            limit: Some(10),
+        })
+        .await
+    else {
+        panic!("expected NodeExternalSessions");
+    };
+    assert!(reply.sessions.is_empty());
+}

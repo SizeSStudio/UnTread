@@ -275,6 +275,17 @@ pub enum Query {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
     },
+    /// 只读列出节点上可导入的外部原生 CLI 会话（主人显式触发，不自动入库）。
+    NodeExternalSessions {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<DeviceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<AgentId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -320,6 +331,14 @@ pub enum QueryResult {
     WeeklyWorkCheckup(WeeklyWorkCheckupView),
     LaneInputs(LaneInputsReply),
     LaneRuns(LaneRunsReply),
+    NodeExternalSessions(ExternalSessionsReply),
+}
+
+/// 节点上发现的外部原生 CLI 会话列表。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExternalSessionsReply {
+    #[serde(default)]
+    pub sessions: Vec<ExternalSessionSummary>,
 }
 
 /// 线程当前排队的输入列表。
@@ -867,6 +886,23 @@ pub enum Command {
         steps: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+    },
+    /// 释放线程在节点上的活 ACP 进程（保留 `session_ref`），便于用户在原生 CLI / 内置终端安全接管。
+    ThreadRelease {
+        lane: LaneId,
+    },
+    /// 主人显式导入一条节点上已有的外部原生 CLI 会话为新线程（后续发消息直接续接该 session）。
+    ThreadAttachSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<ProjectId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        agent: AgentSpec,
+        session_ref: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workdir: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<DeviceId>,
     },
 }
 

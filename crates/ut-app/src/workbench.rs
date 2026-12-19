@@ -44,6 +44,7 @@ use crate::views::{
     settings::settings_view,
     sidebar::sidebar_view,
     terminal::terminal_drawer,
+    thread::{external_sessions_modal, secondary_split_pane_view},
     today::today_view,
     waiting::waiting_view,
 };
@@ -63,7 +64,9 @@ fn sanitize_cmdk_id(raw: &str) -> String {
 fn main_panel(store: AppStore) -> AnyElement {
     let route = computed(move || store.read(|app| app.route.clone()));
     let inspector_open = computed(move || store.read(|app| app.inspector.is_some()));
+    let split_open = computed(move || store.read(|app| app.secondary_lane.is_some()));
     let drag_from = stored(0.0_f32);
+    let split_drag_from = stored(0.5_f32);
 
     let sidebar_open = computed(move || store.read(|app| !app.sidebar_collapsed));
     let floating_pane = ui::tokens::uses_inset_pane();
@@ -101,52 +104,95 @@ fn main_panel(store: AppStore) -> AnyElement {
                 .child(
                     view()
                         .flex_1()
+                        .flex_row()
                         .min_w(px(0.0))
                         .min_h(px(0.0))
                         .bg(ui::surface_bg)
+                        .child(
+                            view()
+                                .flex_grow(move || {
+                                    if split_open.get() {
+                                        store.read(|app| app.split_ratio)
+                                    } else {
+                                        1.0
+                                    }
+                                })
+                                .basis(px(0.0))
+                                .min_w(px(0.0))
+                                .min_h(px(0.0))
+                                .bg(ui::surface_bg)
+                                .child(when(
+                                    move || matches!(route.get(), DesktopRoute::Today),
+                                    move || today_view(store),
+                                ))
+                                .child(when(
+                                    move || matches!(route.get(), DesktopRoute::MainChat),
+                                    move || main_chat_view(store),
+                                ))
+                                .child(when(
+                                    move || matches!(route.get(), DesktopRoute::Waiting),
+                                    move || waiting_view(store),
+                                ))
+                                .child(when(
+                                    move || matches!(route.get(), DesktopRoute::Seat),
+                                    move || seat_view(store),
+                                ))
+                                .child(when(
+                                    move || matches!(route.get(), DesktopRoute::Pairing),
+                                    move || pairing_view(store),
+                                ))
+                                .child(when(
+                                    move || matches!(route.get(), DesktopRoute::Project { .. }),
+                                    move || project_workbench_view(store),
+                                ))
+                                .child(when(
+                                    move || matches!(route.get(), DesktopRoute::Settings(_)),
+                                    move || settings_view(store),
+                                ))
+                                .child(when(
+                                    move || matches!(route.get(), DesktopRoute::Knowledge),
+                                    move || knowledge_view(store),
+                                ))
+                                .child(when(
+                                    move || matches!(route.get(), DesktopRoute::Board),
+                                    move || board_view(store),
+                                ))
+                                .child(when(
+                                    move || matches!(route.get(), DesktopRoute::FiveRings),
+                                    move || five_rings_view(store),
+                                ))
+                                .child(when(
+                                    move || matches!(route.get(), DesktopRoute::Chart),
+                                    move || chart_view(store),
+                                )),
+                        )
                         .child(when(
-                            move || matches!(route.get(), DesktopRoute::Today),
-                            move || today_view(store),
+                            move || split_open.get(),
+                            move || {
+                                pane_divider(
+                                    "stage-split-divider",
+                                    "拖动调整左右分屏比例",
+                                    move || {
+                                        split_drag_from
+                                            .replace(store.read_untracked(|app| app.split_ratio));
+                                    },
+                                    move |dx| {
+                                        let total = store.stage_width.get_untracked().max(640.0);
+                                        store.set_split_ratio(split_drag_from.get() + dx / total);
+                                    },
+                                )
+                            },
                         ))
                         .child(when(
-                            move || matches!(route.get(), DesktopRoute::MainChat),
-                            move || main_chat_view(store),
-                        ))
-                        .child(when(
-                            move || matches!(route.get(), DesktopRoute::Waiting),
-                            move || waiting_view(store),
-                        ))
-                        .child(when(
-                            move || matches!(route.get(), DesktopRoute::Seat),
-                            move || seat_view(store),
-                        ))
-                        .child(when(
-                            move || matches!(route.get(), DesktopRoute::Pairing),
-                            move || pairing_view(store),
-                        ))
-                        .child(when(
-                            move || matches!(route.get(), DesktopRoute::Project { .. }),
-                            move || project_workbench_view(store),
-                        ))
-                        .child(when(
-                            move || matches!(route.get(), DesktopRoute::Settings(_)),
-                            move || settings_view(store),
-                        ))
-                        .child(when(
-                            move || matches!(route.get(), DesktopRoute::Knowledge),
-                            move || knowledge_view(store),
-                        ))
-                        .child(when(
-                            move || matches!(route.get(), DesktopRoute::Board),
-                            move || board_view(store),
-                        ))
-                        .child(when(
-                            move || matches!(route.get(), DesktopRoute::FiveRings),
-                            move || five_rings_view(store),
-                        ))
-                        .child(when(
-                            move || matches!(route.get(), DesktopRoute::Chart),
-                            move || chart_view(store),
+                            move || split_open.get(),
+                            move || {
+                                view()
+                                    .flex_grow(move || 1.0 - store.read(|app| app.split_ratio))
+                                    .basis(px(0.0))
+                                    .min_w(px(280.0))
+                                    .min_h(px(0.0))
+                                    .child(secondary_split_pane_view(store))
+                            },
                         )),
                 )
                 .child(terminal_drawer(store)),
@@ -1667,6 +1713,7 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
         },
         move |_| {
             let (
+                ext_open,
                 shortcuts_open,
                 cmdk_open,
                 create_open,
@@ -1678,6 +1725,7 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
                 in_settings,
             ) = store.read_untracked(|app| {
                 (
+                    app.external_sessions_open,
                     app.shortcuts_sheet_open,
                     app.command_palette_open,
                     app.create_project_modal.open,
@@ -1691,6 +1739,8 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
             });
             if store.quick_note_open.get_untracked() {
                 store.close_quick_note();
+            } else if ext_open {
+                store.close_external_sessions_modal();
             } else if shortcuts_open {
                 store.close_shortcuts_sheet();
             } else if cmdk_open {
@@ -1827,6 +1877,10 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
         .child(when(
             move || store.read(|app| app.command_palette_open),
             move || command_palette_overlay(store),
+        ))
+        .child(when(
+            move || store.read(|app| app.external_sessions_open),
+            move || external_sessions_modal(store),
         ))
         .child(when(
             move || store.read(|app| app.shortcuts_sheet_open),

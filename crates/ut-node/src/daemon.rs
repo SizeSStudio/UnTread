@@ -1330,6 +1330,25 @@ impl RuntimeInner {
                         message: e.to_string(),
                     },
                 },
+                NodeCmd::ListExternalSessions { agent, cwd, limit } => {
+                    let redactor = Redactor::new();
+                    match tokio::task::spawn_blocking(move || {
+                        crate::external_sessions::discover_external_sessions(
+                            agent.as_ref(),
+                            cwd.as_deref(),
+                            limit,
+                            &redactor,
+                        )
+                    })
+                    .await
+                    {
+                        Ok(sessions) => CommandOutcome::ExternalSessions { sessions },
+                        Err(e) => CommandOutcome::Failed {
+                            class: ProtoErrorClass::Other,
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 NodeCmd::ProjectWatch { root_path } => {
                     let report = read_project_file(&root_path);
                     self.watched_projects
@@ -1971,6 +1990,7 @@ impl RuntimeInner {
             event: AgentEvent::SessionStarted {
                 session_ref,
                 resumed,
+                resolved_cwd: Some(ml.cwd.to_string_lossy().into_owned()),
             },
         });
 
@@ -2143,6 +2163,7 @@ impl RuntimeInner {
                     event: AgentEvent::SessionStarted {
                         session_ref,
                         resumed,
+                        resolved_cwd: Some(ml.cwd.to_string_lossy().into_owned()),
                     },
                 });
             }
@@ -2519,6 +2540,7 @@ impl RuntimeInner {
             event: AgentEvent::SessionStarted {
                 session_ref: new_sid,
                 resumed: false,
+                resolved_cwd: Some(ml.cwd.to_string_lossy().into_owned()),
             },
         });
     }
