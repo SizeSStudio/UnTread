@@ -184,6 +184,9 @@ pub struct ThreadView {
     /// agent 最近一次公布的斜杠命令（`available_commands_update`，不带 `/`）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_commands: Vec<String>,
+    /// 线程待发队列是否处于暂停状态（手动停本轮后自动暂停，等确认继续发送）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queue_paused: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -221,6 +224,12 @@ pub struct RunView {
     /// D22：这一轮的 agent 关不掉原生工具（agy、pi 跑轻活），界面标「原生工具未关」。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_tools_unrestricted: bool,
+    /// 本轮结束时的本地快照 ref（`refs/ut/snap/...`），用于一键回退与分叉。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_ref: Option<String>,
+    /// 本轮快照对应的 commit SHA。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_commit: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -250,6 +259,15 @@ pub struct InputView {
     pub interject_applied: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<RunId>,
+    /// 完整原文（排队态供客户端撤回/编辑用，不受 120 字 `preview` 截断）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// 发送模式（`queue` 表示不打断当前轮，仅在结束后顺序执行）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<SendMode>,
+    /// 随输入附带的附件 blob 引用。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<BlobRef>,
 }
 
 // ---------------------------------------------------------------- 时间线

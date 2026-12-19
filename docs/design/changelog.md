@@ -2,6 +2,11 @@
 
 从新到旧。设计变了，同一个 PR 里改对应文件、`../DESIGN.md` 的索引和这里。旧条目照当时写的留着，不改口吻和编号；v0.26 之前的纯数字号查 `renumber-v026.md`。
 
+### v0.30 Wave C 节点插话修复、服务端权威待发队列与检查点回退/分叉（2026-12-19）
+- **修复 `ut-node` 3 处会话中插话（interject）缺陷**：`LaneHandle` 透出 `steers_mid_turn()` 能力并在 `cmd_prompt(interject=true)` 先行守卫；`Lane::prompt` 对并发 `session/prompt` 等待短拒收窗口后再确认 `ack`，避免向 `claude-agent-acp` 等不支持插话的 agent 谎报 `applied: true` 导致输入静默丢失；批量插话对 `input.inputs` 全部条目回报 `InterjectResult`，消除后续条目停在 `interject_applied = 0` 被重复执行的问题。
+- **服务端权威待发队列与 `SendMode`**：`ut.db` 迁移 19 新增 `inputs.sort_key`、`inputs.rewound_at`、`run_items.rewound_at` 与 `lanes.queue_paused`；`/api/v1` 纯加法扩展 `SendMode`（`auto | steer | queue | stop_and_run`）、`Query::{LaneInputs, LaneRuns}`、`Bootstrap.queued_inputs`、`InputView.{text, mode, attachments}` 与 `Command::{InputEdit, InputReorder, InputPromote, LaneQueueSetPaused}`；`ut-client` 移除纯内存 `prompt_queues` 改为直接投影服务端 `inputs` 队列，`RunStop` 自动暂停队列防意外级联执行。
+- **`refs/ut/snap` 检查点回退（Rewind）与分叉（Fork）全链路接通**：`ut-node` 首轮前自动补拍 turn-0 基线快照，新增 `NodeCmd::RestoreSnapshot`（还原前自动拍 `pre-rewind` 备份快照保证可撤销）；`/api/v1` 新增 `RunView.{snapshot_ref, snapshot_commit}`、`Command::ThreadRewind`（非破坏性软隐藏回退点后条目并写 `lane_sessions.close_reason = 'rewound'` 阻断旧会话续接）与 `Command::ThreadFork`（按检查点摘要与可选独立 worktree 分叉新线程）；`ut-app` 在已结束轮次下方提供「回退到此轮（含文件）/ 仅回退对话 / 从此分叉 / 看 Diff」检查点条。
+
 ### v0.30 Wave B 主对话管家—子会话委派回流与联动闭环（2026-12-19）
 - **子会话完成/失败/中断/等待审批的被动回流（不破坏主对话暖会话）**：`ut-hub` 在委派子线程 `end_run`（`Done | Failed | Interrupted`，非 requeue）与审批/外发卡片挂起（`card()`、`outbox::enqueue`）时，向 `parent_lane` 投递去重的 `passive: true` 摘要输入（`InputKind::TaskDone` / `InputKind::Approval`），不推进父线程 `last_item_at`、不唤醒 System 轮次拆掉主对话暖会话，在用户下一次与主对话互动时自动随上下文带入；同时终态触发 `PushCategory::OwnerTaskTerminal` 提醒。
 - **主对话管家态势注入与 `thread_read` 进度**：`ut-hub` 强化 `console:main` 管家委派指引，并在父线程每轮上下文前缀注入紧凑的实时委派态势摘要（≤ 8 项 / ≤ 1200 B，按等待/中断/失败/运行/排队/近期完成排序并附最新 `progress`，经 `last_anchor_hash` 去重且严格不向工作域泄露 `self/`）；`thread_read` 同步返回子线程最新 `progress`。

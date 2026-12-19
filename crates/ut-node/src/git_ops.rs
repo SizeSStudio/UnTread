@@ -912,6 +912,41 @@ pub async fn create_turn_snapshot_async(
         .map_err(|e| GitError::InvalidWorkdir(format!("git task join error: {e}")))?
 }
 
+/// Safely restores `snapshot_ref` after capturing an automatic undo backup snapshot of the current
+/// working tree so every rewind remains reversible.
+pub fn restore_snapshot_with_backup(
+    repo: &Path,
+    lane: &str,
+    snapshot_ref: &str,
+) -> Result<Option<String>, GitError> {
+    if !is_git_repo(repo) {
+        return Err(GitError::InvalidWorkdir(format!(
+            "{} is not a git repository",
+            repo.display()
+        )));
+    }
+    let backup_seq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1);
+    let backup = create_turn_snapshot(repo, &format!("{lane}/pre-rewind"), 0, backup_seq)
+        .ok()
+        .map(|s| s.git_ref);
+    restore_snapshot(repo, snapshot_ref)?;
+    Ok(backup)
+}
+
+/// Async (`spawn_blocking`) wrapper around [`restore_snapshot_with_backup`].
+pub async fn restore_snapshot_with_backup_async(
+    repo: PathBuf,
+    lane: String,
+    snapshot_ref: String,
+) -> Result<Option<String>, GitError> {
+    tokio::task::spawn_blocking(move || restore_snapshot_with_backup(&repo, &lane, &snapshot_ref))
+        .await
+        .map_err(|e| GitError::InvalidWorkdir(format!("git task join error: {e}")))?
+}
+
 /// Async (`spawn_blocking`) wrapper around [`inspect_head_state`].
 pub async fn inspect_head_state_async(repo: PathBuf) -> Option<HeadState> {
     tokio::task::spawn_blocking(move || inspect_head_state(&repo))
@@ -1484,5 +1519,33 @@ mod tests {
         // No further changes -> diff must be empty.
         let again = capture_workspace_snapshot(&repo).unwrap();
         assert!(diff_workspace_snapshots(&repo, &after, &again).is_empty());
+    }
+
+    #[test]
+    fn restore_snapshot_with_backup_creates_undoable_backup_and_restores_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+
+        std::fs::write(repo.join("app.txt"), "turn-1\n").unwrap();
+        let snap1 = create_turn_snapshot(&repo, "th_rewind", 1, 1).unwrap();
+
+        std::fs::write(repo.join("app.txt"), "turn-2\n").unwrap();
+        std::fs::write(repo.join("extra.txt"), "added-in-turn-2\n").unwrap();
+
+        let backup = restore_snapshot_with_backup(&repo, "th_rewind", &snap1.git_ref)
+            .unwrap()
+            .expect("expected pre-rewind backup ref");
+        assert_eq!(std::fs::read_to_string(repo.join("app.txt")).unwrap(), "turn-1\n");
+        assert!(!repo.join("extra.txt").exists());
+
+        // Restoring the automatic backup brings turn-2 back cleanly (undoable rewind).
+        restore_snapshot(&repo, &backup).unwrap();
+        assert_eq!(std::fs::read_to_string(repo.join("app.txt")).unwrap(), "turn-2\n");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("extra.txt")).unwrap(),
+            "added-in-turn-2\n"
+        );
     }
 }

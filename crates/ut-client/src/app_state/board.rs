@@ -534,6 +534,8 @@ mod tests {
             ended_at: Some(2),
             stop_reason: None,
             native_tools_unrestricted: false,
+            snapshot_ref: None,
+            snapshot_commit: None,
         };
         app.session.store.runs.insert(run.id.clone(), run.clone());
         let cols = app.board_columns(None, "");

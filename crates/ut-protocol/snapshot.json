@@ -1398,6 +1398,13 @@
           },
           "type": "array"
         },
+        "queued_inputs": {
+          "description": "所有线程当前尚未被取走的排队输入（服务端权威队列，重启/跨设备同步）。",
+          "items": {
+            "$ref": "#/$defs/InputView"
+          },
+          "type": "array"
+        },
         "reviews": {
           "default": [],
           "description": "没结束的复核。",
@@ -2204,6 +2211,16 @@
             "lane": {
               "$ref": "#/$defs/LaneId"
             },
+            "mode": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SendMode"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "text": {
               "type": "string"
             }
@@ -2369,6 +2386,157 @@
           "required": [
             "cmd",
             "input"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "原地修改一条仍在排队（`received`）的输入正文。",
+          "properties": {
+            "cmd": {
+              "const": "input_edit",
+              "type": "string"
+            },
+            "input": {
+              "$ref": "#/$defs/InputId"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "input",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "调整线程排队输入的顺序（`delta < 0` 上移、`delta > 0` 下移）。",
+          "properties": {
+            "cmd": {
+              "const": "input_reorder",
+              "type": "string"
+            },
+            "delta": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "input": {
+              "$ref": "#/$defs/InputId"
+            },
+            "lane": {
+              "$ref": "#/$defs/LaneId"
+            }
+          },
+          "required": [
+            "cmd",
+            "lane",
+            "input",
+            "delta"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "将排队输入提权为即时插话（`steer`）或停本轮并立即运行（`stop_and_run`）。",
+          "properties": {
+            "cmd": {
+              "const": "input_promote",
+              "type": "string"
+            },
+            "input": {
+              "$ref": "#/$defs/InputId"
+            },
+            "mode": {
+              "$ref": "#/$defs/SendMode"
+            }
+          },
+          "required": [
+            "cmd",
+            "input",
+            "mode"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "显式暂停或恢复线程的待发队列。",
+          "properties": {
+            "cmd": {
+              "const": "lane_queue_set_paused",
+              "type": "string"
+            },
+            "lane": {
+              "$ref": "#/$defs/LaneId"
+            },
+            "paused": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "cmd",
+            "lane",
+            "paused"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "非破坏性回退线程到指定 `run` 检查点（软隐藏该轮之后的条目，可选同步还原工作区 `refs/ut/snap` 快照）。",
+          "properties": {
+            "cmd": {
+              "const": "thread_rewind",
+              "type": "string"
+            },
+            "lane": {
+              "$ref": "#/$defs/LaneId"
+            },
+            "restore_files": {
+              "default": false,
+              "type": "boolean"
+            },
+            "run": {
+              "$ref": "#/$defs/RunId"
+            }
+          },
+          "required": [
+            "cmd",
+            "lane",
+            "run"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "从当前线程（或指定 `run` 检查点）分叉出一条新线程（可选创建独立 worktree）。",
+          "properties": {
+            "cmd": {
+              "const": "thread_fork",
+              "type": "string"
+            },
+            "lane": {
+              "$ref": "#/$defs/LaneId"
+            },
+            "run": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RunId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "worktree": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "cmd",
+            "lane"
           ],
           "type": "object"
         },
@@ -3928,6 +4096,24 @@
           "properties": {
             "status": {
               "const": "diff",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "backup_ref": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "const": "snapshot_restored",
               "type": "string"
             }
           },
@@ -6495,6 +6681,13 @@
     },
     "InputView": {
       "properties": {
+        "attachments": {
+          "description": "随输入附带的附件 blob 引用。",
+          "items": {
+            "$ref": "#/$defs/BlobRef"
+          },
+          "type": "array"
+        },
         "id": {
           "$ref": "#/$defs/InputId"
         },
@@ -6507,6 +6700,17 @@
         },
         "lane": {
           "$ref": "#/$defs/LaneId"
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SendMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "发送模式（`queue` 表示不打断当前轮，仅在结束后顺序执行）。"
         },
         "origin": {
           "$ref": "#/$defs/Origin"
@@ -6527,6 +6731,13 @@
         },
         "status": {
           "$ref": "#/$defs/InputStatus"
+        },
+        "text": {
+          "description": "完整原文（排队态供客户端撤回/编辑用，不受 120 字 `preview` 截断）。",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "ts": {
           "format": "int64",
@@ -6784,6 +6995,32 @@
     "LaneId": {
       "description": "lane = 线程。`console:main`、`th_…`、`task:t12`、`feishu:dm:owner`。",
       "type": "string"
+    },
+    "LaneInputsReply": {
+      "description": "线程当前排队的输入列表。",
+      "properties": {
+        "inputs": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/InputView"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "LaneRunsReply": {
+      "description": "线程最近若干轮 run（含快照引用）。",
+      "properties": {
+        "runs": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RunView"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
     },
     "LearnedItemView": {
       "description": "「学到的」清单单条（DESIGN §进2.2 / §进3.2）。",
@@ -7565,6 +7802,31 @@
           },
           "required": [
             "cmd"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "还原工作目录到指定 `refs/ut/snap/...` 快照（还原前自动先拍一份备份快照），回 `CommandOutcome::SnapshotRestored`。",
+          "properties": {
+            "cmd": {
+              "const": "restore_snapshot",
+              "type": "string"
+            },
+            "lane": {
+              "$ref": "#/$defs/LaneId"
+            },
+            "path": {
+              "type": "string"
+            },
+            "snapshot_ref": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "path",
+            "lane",
+            "snapshot_ref"
           ],
           "type": "object"
         },
@@ -10841,6 +11103,48 @@
             "q"
           ],
           "type": "object"
+        },
+        {
+          "description": "读取线程当前仍在排队的非被动输入（按实际调度顺序，含完整文本供编辑/重排）。",
+          "properties": {
+            "lane": {
+              "$ref": "#/$defs/LaneId"
+            },
+            "q": {
+              "const": "lane_inputs",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q",
+            "lane"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "读取线程最近若干轮 run（含快照引用，供逐轮回退/分叉检查点）。",
+          "properties": {
+            "lane": {
+              "$ref": "#/$defs/LaneId"
+            },
+            "limit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "q": {
+              "const": "lane_runs",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q",
+            "lane"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -11336,6 +11640,32 @@
           "properties": {
             "q": {
               "const": "weekly_work_checkup",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/LaneInputsReply",
+          "properties": {
+            "q": {
+              "const": "lane_inputs",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/LaneRunsReply",
+          "properties": {
+            "q": {
+              "const": "lane_runs",
               "type": "string"
             }
           },
@@ -12164,6 +12494,20 @@
         "origin": {
           "$ref": "#/$defs/Origin"
         },
+        "snapshot_commit": {
+          "description": "本轮快照对应的 commit SHA。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "snapshot_ref": {
+          "description": "本轮结束时的本地快照 ref（`refs/ut/snap/...`），用于一键回退与分叉。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "started_at": {
           "format": "int64",
           "type": "integer"
@@ -12560,6 +12904,16 @@
         "size_bytes"
       ],
       "type": "object"
+    },
+    "SendMode": {
+      "description": "会话发送模式：默认按能力插话或排队，亦可显式插话、仅排队或停本轮立即执行。",
+      "enum": [
+        "auto",
+        "steer",
+        "queue",
+        "stop_and_run"
+      ],
+      "type": "string"
     },
     "SessionMode": {
       "description": "权限模式：按角色写死在主的代码里，不来自任何配置文件。",
@@ -13570,6 +13924,10 @@
               "type": "null"
             }
           ]
+        },
+        "queue_paused": {
+          "description": "线程待发队列是否处于暂停状态（手动停本轮后自动暂停，等确认继续发送）。",
+          "type": "boolean"
         },
         "queued_inputs": {
           "default": 0,
@@ -14914,6 +15272,31 @@
             "kind",
             "fcm_enabled",
             "registered"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`Command::ThreadRewind` 回执（含回退前自动备份快照引用与软隐藏条目数）。",
+          "properties": {
+            "backup_ref": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "thread_rewound",
+              "type": "string"
+            },
+            "truncated_items": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "truncated_items"
           ],
           "type": "object"
         }

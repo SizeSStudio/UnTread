@@ -62,7 +62,8 @@ pub use dispatch::{
     warm_target,
 };
 pub use inbox::{
-    abandon_run_in_tx, interrupted_waiting, post_in_tx, resume_interrupted_in_tx, resume_run_in_tx,
+    abandon_run_in_tx, edit_input_in_tx, interrupted_waiting, post_in_tx, promote_input_in_tx,
+    reorder_input_in_tx, resume_interrupted_in_tx, resume_run_in_tx, set_queue_paused_in_tx,
     withdraw_in_tx,
 };
 pub use runs::{
@@ -169,6 +170,9 @@ pub struct InputPayload {
     /// exclusive ([`LaneError::BadPassive`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub passive: bool,
+    /// When true (`SendMode::Queue`), never interjects into an active run; stays queued for the next turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queue_only: bool,
     /// Poster-specific context (timer id, outbox id, Feishu message refs …). Opaque to the dispatcher.
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub data: serde_json::Value,

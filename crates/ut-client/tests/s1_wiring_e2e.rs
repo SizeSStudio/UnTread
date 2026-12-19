@@ -558,6 +558,7 @@ impl Desktop {
                 lane: LaneId::from(MAIN),
                 text: text.to_owned(),
                 attachments: vec![],
+                mode: None,
             })
             .expect("send");
         let deadline = Instant::now() + limit;
@@ -990,6 +991,7 @@ async fn thread_send_shows_the_owner_message_live_and_after_reload() {
                 lane: lane.clone(),
                 text: text.clone(),
                 attachments: vec![],
+                mode: None,
             })
             .expect("send");
         d.wait_write(&op, "ThreadSend").await;
@@ -1421,6 +1423,7 @@ async fn relay_restart_mcp_blob_and_no_event_loss() {
                 lane: LaneId::from(MAIN),
                 text: "across a relay restart".into(),
                 attachments: vec![],
+                mode: None,
             })
             .expect("send");
         let mut next_load = Instant::now();
@@ -1513,6 +1516,7 @@ async fn lane_turn(d: &mut Desktop, lane: &LaneId, text: &str, last: &str) -> St
             lane: lane.clone(),
             text: text.to_owned(),
             attachments: vec![],
+            mode: None,
         })
         .expect("send");
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -1699,6 +1703,7 @@ async fn seat_epoch_fence() {
                 lane: LaneId::from(MAIN),
                 text: "fenced".into(),
                 attachments: vec![],
+                mode: None,
             })
             .expect("send");
         let mut next_load = Instant::now();
@@ -2400,6 +2405,7 @@ async fn live_real_agy_main_lane_turn() {
                 text: "请调用 untread.whoami 工具，然后只把它返回结果里的 lane 字段值原样告诉我。"
                     .into(),
                 attachments: vec![],
+                mode: None,
             })
             .expect("send");
         let deadline = Instant::now() + Duration::from_secs(180);

@@ -1082,6 +1082,22 @@ fn run(
                 &tz,
             ))
         }
+        Query::LaneInputs { lane } => {
+            if views::lane_kind(c, &lane.0)?.is_none() {
+                return Err(QErr::Api(Box::new(not_found("thread"))));
+            }
+            QueryResult::LaneInputs(ut_protocol::api::LaneInputsReply {
+                inputs: views::queued_inputs(c, Some(&lane.0))?,
+            })
+        }
+        Query::LaneRuns { lane, limit: lim } => {
+            if views::lane_kind(c, &lane.0)?.is_none() {
+                return Err(QErr::Api(Box::new(not_found("thread"))));
+            }
+            QueryResult::LaneRuns(ut_protocol::api::LaneRunsReply {
+                runs: views::lane_runs(c, &lane.0, limit(lim))?,
+            })
+        }
         // Handled before the read transaction.
         Query::BlobRead { .. }
         | Query::SkillsList { .. }
@@ -1581,6 +1597,7 @@ fn bootstrap(
         devices: views::devices(c)?,
         nodes,
         roles: views::roles_view(c, roles)?,
+        queued_inputs: views::queued_inputs(c, None)?,
     })
 }
 

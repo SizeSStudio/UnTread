@@ -39,18 +39,19 @@ const THREAD_COLS: &str =
     "l.id, l.kind, l.domain, l.title, l.project_id, l.role, l.agent_override_json,
     l.pinned, l.archived, l.created_at, l.last_item_at, l.task_id, l.workdir_json,
     (SELECT id FROM runs r WHERE r.lane = l.id AND r.status IN ('starting', 'running')),
-    (SELECT COUNT(*) FROM inputs i WHERE i.lane = l.id AND i.status = 'received'
+    (SELECT COUNT(*) FROM inputs i WHERE i.lane = l.id AND i.status = 'received' AND i.rewound_at IS NULL
                                         AND CASE WHEN json_valid(i.payload_json) THEN json_extract(i.payload_json, '$.passive') END IS NOT 1),
     (SELECT COUNT(*) FROM approvals a WHERE a.origin_lane = l.id AND a.status = 'pending'
                                            AND a.kind IN ('glance', 'ask')),
-    (SELECT COUNT(*) FROM inputs i WHERE i.lane = l.id AND i.status = 'interrupted'),
+    (SELECT COUNT(*) FROM inputs i WHERE i.lane = l.id AND i.status = 'interrupted' AND i.rewound_at IS NULL),
     l.context_used, l.context_size, l.available_commands_json,
     l.relationship, l.parent_lane, l.parent_run,
     CASE WHEN l.relationship = 'delegate'
          THEN (SELECT status FROM runs WHERE lane = l.id ORDER BY rowid DESC LIMIT 1)
          ELSE (SELECT status FROM runs WHERE lane = l.id ORDER BY started_at DESC, rowid DESC LIMIT 1) END,
     (SELECT status FROM tasks WHERE lane = l.id AND l.relationship = 'delegate'),
-    (SELECT agent_json FROM runs WHERE lane = l.id AND l.relationship = 'delegate' ORDER BY rowid DESC LIMIT 1)";
+    (SELECT agent_json FROM runs WHERE lane = l.id AND l.relationship = 'delegate' ORDER BY rowid DESC LIMIT 1),
+    COALESCE(l.queue_paused, 0)";
 
 fn children_summary(c: &Connection, parent: &str) -> rusqlite::Result<Option<ChildrenSummary>> {
     let mut summary = ChildrenSummary::default();
@@ -133,6 +134,7 @@ fn thread_row(c: &Connection, r: &Row<'_>) -> rusqlite::Result<ThreadView> {
         context_used: r.get::<_, Option<i64>>(17)?.map(|v| v.max(0) as u64),
         context_size: r.get::<_, Option<i64>>(18)?.map(|v| v.max(0) as u64),
         available_commands: json(r.get(19)?).unwrap_or_default(),
+        queue_paused: r.get::<_, i64>(26)? != 0,
     })
 }
 
@@ -208,7 +210,7 @@ fn cursor_page<T>(rows: Vec<(T, i64, String)>, limit: u32) -> (Vec<T>, Option<St
 
 const RUN_COLS: &str =
     "id, lane, status, origin_kind, origin_label, agent_json, node_id, epoch, attempt,
-    started_at, ended_at, stop_reason, native_tools_open";
+    started_at, ended_at, stop_reason, native_tools_open, snapshot_ref, snapshot_commit";
 
 fn run_row(r: &Row<'_>) -> rusqlite::Result<RunView> {
     Ok(RunView {
@@ -227,6 +229,8 @@ fn run_row(r: &Row<'_>) -> rusqlite::Result<RunView> {
         ended_at: r.get(10)?,
         stop_reason: r.get(11)?,
         native_tools_unrestricted: r.get::<_, i64>(12)? != 0,
+        snapshot_ref: r.get(13)?,
+        snapshot_commit: r.get(14)?,
     })
 }
 
@@ -244,11 +248,23 @@ pub fn active_runs(c: &Connection) -> rusqlite::Result<Vec<RunView>> {
     .collect()
 }
 
+pub fn lane_runs(c: &Connection, lane: &str, limit: u32) -> rusqlite::Result<Vec<RunView>> {
+    c.prepare_cached(&format!(
+        "SELECT {RUN_COLS} FROM runs WHERE lane = ?1 ORDER BY rowid DESC LIMIT ?2"
+    ))?
+    .query_map(params![lane, i64::from(limit)], run_row)?
+    .collect()
+}
+
 const INPUT_COLS: &str =
     "id, lane, origin_kind, origin_label, status, ts, payload_json, interject_applied, run_id";
 
 fn input_row(r: &Row<'_>) -> rusqlite::Result<InputView> {
     let payload: InputPayload = serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default();
+    let status = wire_parse(&r.get::<_, String>(4)?).unwrap_or(InputStatus::Failed);
+    let preview: String = payload.text.chars().take(PREVIEW_CHARS).collect();
+    let text = (status == InputStatus::Received).then(|| payload.text.clone());
+    let mode = payload.queue_only.then_some(SendMode::Queue);
     Ok(InputView {
         id: InputId(r.get::<_, i64>(0)?.to_string()),
         lane: LaneId(r.get(1)?),
@@ -256,12 +272,38 @@ fn input_row(r: &Row<'_>) -> rusqlite::Result<InputView> {
             kind: wire_parse(&r.get::<_, String>(2)?).unwrap_or(OriginKind::Other),
             label: r.get(3)?,
         },
-        status: wire_parse(&r.get::<_, String>(4)?).unwrap_or(InputStatus::Failed),
+        status,
         ts: r.get(5)?,
-        preview: payload.text.chars().take(PREVIEW_CHARS).collect(),
+        preview,
         interject_applied: r.get::<_, Option<i64>>(7)?.map(|v| v == 1),
         run_id: r.get::<_, Option<String>>(8)?.map(RunId),
+        text,
+        mode,
+        attachments: payload.attachments,
     })
+}
+
+pub fn queued_inputs(c: &Connection, lane: Option<&str>) -> rusqlite::Result<Vec<InputView>> {
+    match lane {
+        Some(lane) => c
+            .prepare_cached(&format!(
+                "SELECT {INPUT_COLS} FROM inputs
+                 WHERE lane = ?1 AND status = 'received' AND rewound_at IS NULL
+                   AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.passive') END IS NOT 1
+                 ORDER BY COALESCE(sort_key, id) ASC, id ASC LIMIT 200"
+            ))?
+            .query_map([lane], input_row)?
+            .collect(),
+        None => c
+            .prepare_cached(&format!(
+                "SELECT {INPUT_COLS} FROM inputs
+                 WHERE status = 'received' AND rewound_at IS NULL
+                   AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.passive') END IS NOT 1
+                 ORDER BY lane ASC, COALESCE(sort_key, id) ASC, id ASC LIMIT 500"
+            ))?
+            .query_map([], input_row)?
+            .collect(),
+    }
 }
 
 pub fn input(c: &Connection, id: &str) -> rusqlite::Result<Option<InputView>> {
@@ -393,7 +435,7 @@ pub fn thread_items(
     let mut all: Vec<((i64, i64, i64), TimelineItem)> = Vec::new();
     let mut stmt = c.prepare_cached(&format!(
         "SELECT {INPUT_COLS} FROM inputs
-         WHERE lane = ?1 AND (ts, 0, id) < (?2, ?3, ?4)
+         WHERE lane = ?1 AND rewound_at IS NULL AND (ts, 0, id) < (?2, ?3, ?4)
          ORDER BY ts DESC, id DESC LIMIT ?5"
     ))?;
     for row in stmt.query_map(params![lane, key.0, key.1, key.2, take], |r| {
@@ -406,7 +448,7 @@ pub fn thread_items(
     }
     let mut stmt = c.prepare_cached(&format!(
         "SELECT {ITEM_COLS} FROM run_items
-         WHERE lane = ?1 AND (ts, 1, id) < (?2, ?3, ?4)
+         WHERE lane = ?1 AND rewound_at IS NULL AND (ts, 1, id) < (?2, ?3, ?4)
          ORDER BY ts DESC, id DESC LIMIT ?5"
     ))?;
     for row in stmt.query_map(params![lane, key.0, key.1, key.2, take], |r| {

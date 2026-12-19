@@ -172,6 +172,17 @@ pub struct AgentModelOption {
     pub default_thinking: Option<String>,
 }
 
+/// 会话发送模式：默认按能力插话或排队，亦可显式插话、仅排队或停本轮立即执行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SendMode {
+    #[default]
+    Auto,
+    Steer,
+    Queue,
+    StopAndRun,
+}
+
 /// 席位上跑的是主 agent 还是兜底 agent。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

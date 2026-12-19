@@ -531,6 +531,16 @@ impl<T: HubTransport> ClientSession<T> {
         })
     }
 
+    /// Loads durable queued inputs for `lane` in server dispatch order.
+    pub fn load_lane_inputs(&mut self, lane: LaneId) -> Result<(), SessionError> {
+        self.query(Query::LaneInputs { lane })
+    }
+
+    /// Loads recent run checkpoints (with `snapshot_ref` / `snapshot_commit`) for `lane`.
+    pub fn load_lane_runs(&mut self, lane: LaneId, limit: Option<u32>) -> Result<(), SessionError> {
+        self.query(Query::LaneRuns { lane, limit })
+    }
+
     /// Loads the latest patrol status page for `project`.
     pub fn load_project_status(&mut self, project: ProjectId) -> Result<(), SessionError> {
         self.query(Query::ProjectStatus { project })
@@ -1368,6 +1378,7 @@ mod tests {
                 lane: LaneId::from("console:main"),
                 text: "离线排队发送".to_owned(),
                 attachments: Vec::new(),
+                mode: None,
             })
             .expect("enqueue offline");
         assert_eq!(session.write_queue.active_count(), 1);
@@ -1424,6 +1435,7 @@ mod tests {
                 lane: LaneId::from("console:main"),
                 text: "重启前在途写".to_owned(),
                 attachments: Vec::new(),
+                mode: None,
             })
             .expect("enqueue inflight");
         assert!(matches!(
@@ -1455,6 +1467,7 @@ mod tests {
                 lane: LaneId::from("console:main"),
                 text: "重启后新写".to_owned(),
                 attachments: Vec::new(),
+                mode: None,
             })
             .expect("enqueue op2");
         session2.connect_and_bootstrap().expect("reconnect 2");
@@ -1595,6 +1608,7 @@ mod tests {
                 lane: LaneId::from("console:main"),
                 text: "受阻期间发送".to_owned(),
                 attachments: Vec::new(),
+                mode: None,
             })
             .expect("send returns ok but hub replies unavailable");
         assert_eq!(
@@ -1800,6 +1814,7 @@ mod tests {
                     lane: LaneId::from("console:main"),
                     text: "吊销后不应发送".to_owned(),
                     attachments: Vec::new(),
+                    mode: None,
                 },
                 None,
             )

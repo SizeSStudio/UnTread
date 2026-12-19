@@ -14,7 +14,7 @@ use std::time::Duration;
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use ut_protocol::api::types::{
-    DeviceRole, Domain, LaneId, Origin, OriginKind, OutboxId, ProjectId, RoleName, RunId,
+    DeviceRole, Domain, LaneId, Origin, OriginKind, OutboxId, ProjectId, RoleName, RunId, SendMode,
 };
 use ut_protocol::api::views::{
     ChannelKind, EntityKind, EntityView, RunStatus, SeatPhase, ThreadKind, WorkdirView,
@@ -25,8 +25,9 @@ use super::devices::{audit_in_tx, create_invite, emit_device, invite_link};
 use super::{Api, WriteCtx, api_error, blobs, conflict, internal, views};
 use crate::config::roles::{RoleMode, hub_only, role_mode};
 use crate::lane::{
-    InputKind, InputPayload, LaneError, LaneEvent, LaneSpec, RunEnd, end_run, ensure_lane,
-    post_in_tx, resume_interrupted_in_tx, wire_parse, withdraw_in_tx,
+    InputKind, InputPayload, LaneError, LaneEvent, LaneSpec, RunEnd, edit_input_in_tx, end_run,
+    ensure_lane, post_in_tx, promote_input_in_tx, reorder_input_in_tx, resume_interrupted_in_tx,
+    set_queue_paused_in_tx, wire_parse, withdraw_in_tx,
 };
 use crate::node::OneShotError;
 use crate::outbox::{EditBy, OutboxError};
@@ -228,6 +229,14 @@ pub(crate) async fn write(api: &Api, ctx: WriteCtx, session_id: u64, cmd: Comman
     }
     if let Command::MemoryForget { path, line, reason } = &cmd {
         return write_memory_forget(api, &ctx, &cmd, path, line, reason).await;
+    }
+    if let Command::ThreadRewind {
+        lane,
+        run,
+        restore_files,
+    } = &cmd
+    {
+        return write_thread_rewind(api, &ctx, &cmd, lane, run, *restore_files).await;
     }
 
     let hash = request_hash(&cmd);
@@ -539,6 +548,7 @@ fn apply(
             lane,
             text,
             attachments,
+            mode,
         } => {
             let (kind, seat_lane) = lane_exists(tx, lane)?;
             if kind == ThreadKind::Feishu {
@@ -568,6 +578,7 @@ fn apply(
                     ));
                 }
             }
+            let send_mode = mode.unwrap_or(SendMode::Auto);
             let posted = post_in_tx(
                 tx,
                 &LaneEvent {
@@ -583,11 +594,31 @@ fn apply(
                     payload: InputPayload {
                         text: text.clone(),
                         attachments: attachments.clone(),
+                        queue_only: send_mode == SendMode::Queue,
                         ..InputPayload::default()
                     },
                     not_before: None,
                 },
             )?;
+            if send_mode == SendMode::StopAndRun {
+                if let Ok(input_num) = posted.input.0.parse::<i64>() {
+                    let min_key: i64 = tx.query_row(
+                        "SELECT COALESCE(MIN(COALESCE(sort_key, id)), 1) FROM inputs
+                         WHERE lane = ?1 AND status = 'received' AND rewound_at IS NULL",
+                        [&lane.0],
+                        |r| r.get(0),
+                    )?;
+                    tx.prepare_cached("UPDATE inputs SET sort_key = ?2 WHERE id = ?1")?
+                        .execute(params![input_num, min_key.saturating_sub(1)])?;
+                }
+                if let Some(run) = active_run(tx, &lane.0)? {
+                    effects.push(Effect::StopRun(run));
+                }
+            }
+            if send_mode != SendMode::Queue {
+                tx.prepare_cached("UPDATE lanes SET queue_paused = 0 WHERE id = ?1 AND queue_paused != 0")?
+                    .execute([&lane.0])?;
+            }
             tx.prepare_cached("UPDATE lanes SET last_item_at = ?2 WHERE id = ?1")?
                 .execute(params![lane.0, tx.now()])?;
             tx.prepare_cached("UPDATE lanes SET archived = 0 WHERE id = ?1 AND archived != 0")?
@@ -684,6 +715,17 @@ fn apply(
             lane_exists(tx, lane)?;
             let run = active_run(tx, &lane.0)?
                 .ok_or_else(|| WErr::Api(Box::new(conflict("nothing is running", None))))?;
+            // Pause any pending follow-up queue on manual stop so queued prompts never fire unexpectedly.
+            let has_queued: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM inputs
+                 WHERE lane = ?1 AND status = 'received' AND rewound_at IS NULL
+                   AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.passive') END IS NOT 1)",
+                [&lane.0],
+                |r| r.get(0),
+            )?;
+            if has_queued {
+                set_queue_paused_in_tx(tx, lane, true)?;
+            }
             effects.push(Effect::StopRun(run));
             WriteResult::Done
         }
@@ -708,6 +750,61 @@ fn apply(
                 ))));
             }
             WriteResult::Done
+        }
+        Command::InputEdit { input, text } => {
+            if text.trim().is_empty() {
+                return Err(err(ErrorCode::BadRequest, "empty message"));
+            }
+            if !edit_input_in_tx(tx, input, text)? {
+                let latest =
+                    views::input(tx, &input.0)?.map(ut_protocol::api::views::EntityView::Input);
+                return Err(WErr::Api(Box::new(conflict(
+                    "already taken by a run",
+                    latest,
+                ))));
+            }
+            WriteResult::Done
+        }
+        Command::InputReorder { lane, input, delta } => {
+            lane_exists(tx, lane)?;
+            if !reorder_input_in_tx(tx, lane, input, *delta)? {
+                return Err(WErr::Api(Box::new(conflict(
+                    "input is no longer queued on this lane",
+                    None,
+                ))));
+            }
+            WriteResult::Done
+        }
+        Command::InputPromote { input, mode } => {
+            let Some((_, stop_run)) = promote_input_in_tx(tx, input, *mode)? else {
+                let latest =
+                    views::input(tx, &input.0)?.map(ut_protocol::api::views::EntityView::Input);
+                return Err(WErr::Api(Box::new(conflict(
+                    "already taken by a run",
+                    latest,
+                ))));
+            };
+            if let Some(run) = stop_run {
+                effects.push(Effect::StopRun(run));
+            }
+            WriteResult::Done
+        }
+        Command::LaneQueueSetPaused { lane, paused } => {
+            lane_exists(tx, lane)?;
+            set_queue_paused_in_tx(tx, lane, *paused)?;
+            WriteResult::Done
+        }
+        Command::ThreadFork {
+            lane,
+            run,
+            title,
+            worktree,
+        } => {
+            let new_lane = fork_in_tx(tx, ctx, lane, run.as_ref(), title.as_deref(), *worktree)?;
+            WriteResult::ThreadCreated { lane: new_lane }
+        }
+        Command::ThreadRewind { .. } => {
+            return Err(err(ErrorCode::BadRequest, "unexpected"));
         }
         Command::TaskCancel { task } => {
             let lane: Option<String> = tx
@@ -1130,6 +1227,29 @@ fn handoff_in_tx(
     lane: &LaneId,
     title: Option<&str>,
 ) -> Result<LaneId, WErr> {
+    fork_or_handoff_in_tx(tx, ctx, lane, None, title, false, false)
+}
+
+fn fork_in_tx(
+    tx: &WriteTx<'_>,
+    ctx: &WriteCtx,
+    lane: &LaneId,
+    run: Option<&RunId>,
+    title: Option<&str>,
+    worktree: bool,
+) -> Result<LaneId, WErr> {
+    fork_or_handoff_in_tx(tx, ctx, lane, run, title, worktree, true)
+}
+
+fn fork_or_handoff_in_tx(
+    tx: &WriteTx<'_>,
+    ctx: &WriteCtx,
+    lane: &LaneId,
+    run: Option<&RunId>,
+    title: Option<&str>,
+    force_worktree: bool,
+    is_fork: bool,
+) -> Result<LaneId, WErr> {
     let src: Option<HandoffSource> = tx
         .prepare_cached(
             "SELECT kind, domain, title, project_id, role, agent_override_json, workdir_json
@@ -1160,21 +1280,56 @@ fn handoff_in_tx(
     if hub_only(role) || role_mode(role) == RoleMode::OneShot {
         return Err(err(ErrorCode::Forbidden, "this role cannot hold a thread"));
     }
-    let workdir: Option<WorkdirView> = workdir_json.and_then(|w| serde_json::from_str(&w).ok());
+    let mut workdir: Option<WorkdirView> = workdir_json.and_then(|w| serde_json::from_str(&w).ok());
+    let mut run_cutoff_ts: Option<i64> = None;
+    let mut fork_commit: Option<String> = None;
+    if let Some(rid) = run {
+        let row: Option<(i64, Option<i64>, Option<String>)> = tx
+            .prepare_cached(
+                "SELECT started_at, ended_at, snapshot_commit FROM runs WHERE id = ?1 AND lane = ?2",
+            )?
+            .query_row(params![rid.0, lane.0], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        let Some((started_at, ended_at, snap_commit)) = row else {
+            return Err(err(ErrorCode::NotFound, format!("no such run {rid} on {lane}")));
+        };
+        run_cutoff_ts = Some(ended_at.unwrap_or(started_at));
+        fork_commit = snap_commit;
+    }
+    if force_worktree {
+        let Some(wd) = workdir.as_mut() else {
+            return Err(err(
+                ErrorCode::BadRequest,
+                "开启独立 worktree 分叉需要工作目录",
+            ));
+        };
+        wd.worktree = true;
+        if let Some(commit) = fork_commit.clone() {
+            wd.branch = Some(commit);
+        }
+    }
     let base_title = old_title
         .clone()
         .filter(|t| !t.trim().is_empty())
         .unwrap_or_else(|| "线程".into());
+    let suffix = if is_fork { "分叉" } else { "交接" };
     let new_title: String = title
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| format!("{base_title} · 交接"))
+        .unwrap_or_else(|| format!("{base_title} · {suffix}"))
         .chars()
         .take(200)
         .collect();
 
-    let summary = handoff_summary(tx, &lane.0, &base_title, workdir.as_ref())?;
+    let summary = handoff_summary_upto(
+        tx,
+        &lane.0,
+        &base_title,
+        workdir.as_ref(),
+        run_cutoff_ts,
+        is_fork,
+    )?;
 
     // Main / task / action lanes hand off into an ordinary thread: the seat and task machinery stay
     // with the source.
@@ -1202,12 +1357,297 @@ fn handoff_in_tx(
     .execute(params![lane.0, spec.id.0, now])?;
     tx.prepare_cached(
         "INSERT INTO run_items(lane, run_id, node_item, kind, status, ts, ended_at, text)
-         VALUES (?1, NULL, 'handoff', 'assistant', 'done', ?2, ?2, ?3)",
+         VALUES (?1, NULL, ?2, 'assistant', 'done', ?3, ?3, ?4)",
     )?
-    .execute(params![spec.id.0, now, summary])?;
+    .execute(params![
+        spec.id.0,
+        if is_fork { "fork" } else { "handoff" },
+        now,
+        summary
+    ])?;
     tx.prepare_cached("UPDATE lanes SET last_item_at = ?2 WHERE id = ?1")?
         .execute(params![spec.id.0, now])?;
     Ok(spec.id)
+}
+
+async fn write_thread_rewind(
+    api: &Api,
+    ctx: &WriteCtx,
+    cmd: &Command,
+    lane: &LaneId,
+    run: &RunId,
+    restore_files: bool,
+) -> Reply {
+    let hash = request_hash(cmd);
+    let hash_check = hash.clone();
+    let device_id = ctx.device.0.clone();
+    let op_id = ctx.client_op_id.0.clone();
+    let lane_id = lane.0.clone();
+    let run_id = run.0.clone();
+
+    type RewindLookup = (
+        Option<WriteAck>,
+        Option<(i64, i64, Option<i64>, Option<String>, Option<String>, Option<WorkdirView>)>,
+    );
+    let precheck = api
+        .store()
+        .read(move |c| -> Result<RewindLookup, WErr> {
+            if !super::devices::is_active(c, &device_id)? {
+                return Err(removed());
+            }
+            let prior: Option<(String, String, i64)> = c
+                .prepare_cached(
+                    "SELECT request_hash, result_json, seq FROM client_ops
+                     WHERE device_id = ?1 AND client_op_id = ?2",
+                )?
+                .query_row(params![device_id, op_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .optional()?;
+            if let Some((h, result, seq)) = prior {
+                if h != hash_check {
+                    return Err(err(
+                        ErrorCode::ClientOpReused,
+                        "client_op_id was used for a different write",
+                    ));
+                }
+                let parsed: WriteResult = serde_json::from_str(&result)?;
+                return Ok((Some(WriteAck { seq, result: parsed }), None));
+            }
+            let lane_row: Option<(String, Option<String>)> = c
+                .prepare_cached("SELECT kind, workdir_json FROM lanes WHERE id = ?1")?
+                .query_row([&lane_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            let Some((kind_str, workdir_json)) = lane_row else {
+                return Err(err(ErrorCode::NotFound, format!("no such thread {lane_id}")));
+            };
+            if wire_parse::<ThreadKind>(&kind_str) == Some(ThreadKind::Feishu) {
+                return Err(err(ErrorCode::Forbidden, "Feishu mirrors cannot be rewound"));
+            }
+            let active: Option<String> = c
+                .prepare_cached(
+                    "SELECT id FROM runs WHERE lane = ?1 AND status IN ('starting', 'running') LIMIT 1",
+                )?
+                .query_row([&lane_id], |r| r.get(0))
+                .optional()?;
+            if active.is_some() {
+                return Err(WErr::Api(Box::new(conflict(
+                    "这一轮还在跑，请先停止后再回退",
+                    None,
+                ))));
+            }
+            type TargetRunRow = (i64, i64, Option<i64>, Option<String>, Option<String>);
+            let run_row: Option<TargetRunRow> = c
+                .prepare_cached(
+                    "SELECT rowid, started_at, ended_at, snapshot_ref, node_id
+                     FROM runs WHERE id = ?1 AND lane = ?2",
+                )?
+                .query_row(params![run_id, lane_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .optional()?;
+            let Some((target_rowid, started_at, ended_at, snapshot_ref, node_id)) = run_row else {
+                return Err(err(ErrorCode::NotFound, format!("no such run {run_id}")));
+            };
+            let workdir: Option<WorkdirView> =
+                workdir_json.and_then(|raw| serde_json::from_str(&raw).ok());
+            Ok((
+                None,
+                Some((
+                    target_rowid,
+                    started_at,
+                    ended_at,
+                    snapshot_ref,
+                    node_id,
+                    workdir,
+                )),
+            ))
+        })
+        .await;
+
+    let (target_rowid, started_at, ended_at, snapshot_ref, run_node, workdir) = match precheck {
+        Ok((Some(ack), _)) => return Reply::Written(ack),
+        Ok((None, Some(meta))) => meta,
+        Ok((None, None)) => return Reply::Error(api_error(ErrorCode::Internal, "missing rewind meta")),
+        Err(WErr::Api(e)) => return Reply::Error(*e),
+        Err(WErr::Store(e)) => return Reply::Error(internal(e)),
+    };
+
+    // Always release any live session first so subsequent turns start fresh from the rewound point.
+    let _ = api.nodes().release_lane(lane);
+
+    let backup_ref = if restore_files {
+        let Some(snap_ref) = snapshot_ref.filter(|s| !s.trim().is_empty()) else {
+            return Reply::Error(api_error(
+                ErrorCode::BadRequest,
+                "该轮次没有关联的文件快照，仅可回退对话时间线",
+            ));
+        };
+        let Some(wd) = workdir.filter(|w| !w.path.trim().is_empty()) else {
+            return Reply::Error(api_error(
+                ErrorCode::BadRequest,
+                "当前线程没有关联工作目录，无法还原文件快照",
+            ));
+        };
+        let target_node = wd.node.or_else(|| run_node.map(ut_protocol::api::types::DeviceId));
+        match api
+            .nodes()
+            .restore_snapshot(
+                target_node,
+                wd.path,
+                lane.clone(),
+                snap_ref,
+                Duration::from_secs(15),
+            )
+            .await
+        {
+            Ok(backup) => backup,
+            Err(msg) => {
+                return Reply::Error(api_error(
+                    ErrorCode::Unavailable,
+                    format!("文件快照还原失败：{msg}"),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
+    let lane_clone = lane.clone();
+    let run_clone = run.clone();
+    let backup_clone = backup_ref.clone();
+    let ctx_clone = ctx.clone();
+    let boundary_ts = ended_at.unwrap_or(started_at);
+    let committed_cmd = cmd.clone();
+
+    let res = api
+        .store()
+        .write(move |tx| -> Result<WriteAck, WErr> {
+            if !super::devices::is_active(tx, &ctx_clone.device.0)? {
+                return Err(removed());
+            }
+            if active_run(tx, &lane_clone.0)?.is_some() {
+                return Err(WErr::Api(Box::new(conflict(
+                    "这一轮还在跑，请先停止后再回退",
+                    None,
+                ))));
+            }
+            let now = tx.now();
+            let hidden_items = tx
+                .prepare_cached(
+                    "UPDATE run_items SET rewound_at = ?3
+                     WHERE lane = ?1 AND rewound_at IS NULL
+                       AND (
+                         (run_id IS NOT NULL AND run_id IN (
+                             SELECT id FROM runs WHERE lane = ?1 AND rowid > ?2
+                         ))
+                         OR (run_id IS NULL AND ts > ?4)
+                       )",
+                )?
+                .execute(params![lane_clone.0, target_rowid, now, boundary_ts])?;
+            let hidden_inputs = tx
+                .prepare_cached(
+                    "UPDATE inputs SET rewound_at = ?3,
+                                       status = CASE WHEN status = 'received' THEN 'withdrawn' ELSE status END
+                     WHERE lane = ?1 AND rewound_at IS NULL
+                       AND (
+                         (run_id IS NOT NULL AND run_id IN (
+                             SELECT id FROM runs WHERE lane = ?1 AND rowid > ?2
+                         ))
+                         OR (run_id IS NULL AND (status = 'received' OR ts > ?4))
+                       )",
+                )?
+                .execute(params![lane_clone.0, target_rowid, now, boundary_ts])?;
+
+            // Durable no_resume boundary: close any open session with `close_reason = 'rewound'`,
+            // or record a synthetic closed boundary attempt so `launch::resume_ref` never resumes
+            // an agent session containing post-rewind history.
+            let closed = tx
+                .prepare_cached(
+                    "UPDATE lane_sessions SET closed_at = ?2, close_reason = 'rewound'
+                     WHERE lane = ?1 AND closed_at IS NULL",
+                )?
+                .execute(params![lane_clone.0, now])?;
+            if closed == 0 {
+                let next_attempt: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(attempt), 0) + 1 FROM lane_sessions WHERE lane = ?1",
+                    [&lane_clone.0],
+                    |r| r.get(0),
+                )?;
+                tx.prepare_cached(
+                    "INSERT INTO lane_sessions(lane, attempt, node_id, agent_json, slot, opened_at, closed_at, close_reason)
+                     VALUES (?1, ?2, 'hub', '{\"agent\":\"rewind\"}', 'primary', ?3, ?3, 'rewound')",
+                )?
+                .execute(params![lane_clone.0, next_attempt, now])?;
+            }
+
+            let notice_text = if restore_files {
+                match &backup_clone {
+                    Some(b) => format!("已回退至检查点（文件已还原，原状态已自动备份至 {b}）"),
+                    None => "已回退至检查点（工作区文件已还原）".to_owned(),
+                }
+            } else {
+                "已回退对话时间线至检查点（工作区文件未改动）".to_owned()
+            };
+            let _ = post_in_tx(
+                tx,
+                &LaneEvent {
+                    lane: lane_clone.clone(),
+                    kind: InputKind::System,
+                    source: "rewind".into(),
+                    source_msg_id: format!("rewind:{}:{}:{}", lane_clone.0, run_clone.0, ctx_clone.client_op_id.0),
+                    origin: Origin {
+                        kind: OriginKind::System,
+                        label: "检查点回退".into(),
+                    },
+                    device: None,
+                    payload: InputPayload {
+                        text: notice_text,
+                        passive: true,
+                        data: serde_json::json!({
+                            "rewound_to_run": run_clone.0,
+                            "restore_files": restore_files,
+                            "backup_ref": backup_clone,
+                        }),
+                        ..InputPayload::default()
+                    },
+                    not_before: None,
+                },
+            )?;
+            tx.emit(EntityKind::Thread, &lane_clone.0, ChangeOp::Upsert)?;
+
+            let result = WriteResult::ThreadRewound {
+                backup_ref: backup_clone,
+                truncated_items: (hidden_items + hidden_inputs) as u32,
+            };
+            let seq: i64 =
+                tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM change_log", [], |r| {
+                    r.get(0)
+                })?;
+            tx.prepare_cached(
+                "INSERT INTO client_ops(device_id, client_op_id, request_hash, result_json, seq, ts)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?
+            .execute(params![
+                ctx_clone.device.0,
+                ctx_clone.client_op_id.0,
+                hash,
+                serde_json::to_string(&result)?,
+                seq,
+                now
+            ])?;
+            Ok(WriteAck { seq, result })
+        })
+        .await;
+
+    match res {
+        Ok(ack) => {
+            api.hooks().after_commit(&committed_cmd);
+            Reply::Written(ack)
+        }
+        Err(WErr::Api(e)) => Reply::Error(*e),
+        Err(WErr::Store(e)) => Reply::Error(internal(e)),
+    }
 }
 
 fn clip(text: &str, max_chars: usize) -> String {
@@ -1221,15 +1661,18 @@ fn clip(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// The handoff text (S21): source, workdir, progress, the last exchanges and the files its tools
-/// edited, newest exchanges kept first when the budget runs out. Deterministic: no model call.
-fn handoff_summary(
+/// The handoff/fork text: source, workdir, progress, the last exchanges (optionally bounded by
+/// `cutoff_ts` for point-in-time fork) and the files its tools edited. Deterministic: no model call.
+fn handoff_summary_upto(
     tx: &WriteTx<'_>,
     lane: &str,
     title: &str,
     workdir: Option<&WorkdirView>,
+    cutoff_ts: Option<i64>,
+    is_fork: bool,
 ) -> Result<String, WErr> {
-    let mut head = format!("交接自「{}」\n", clip(title, 80));
+    let prefix = if is_fork { "分叉自" } else { "交接自" };
+    let mut head = format!("{prefix}「{}」\n", clip(title, 80));
     if let Some(w) = workdir {
         head.push_str(&format!("目录：{}", w.path));
         if let Some(b) = &w.branch {
@@ -1251,13 +1694,15 @@ fn handoff_summary(
         }
     }
 
+    let cutoff = cutoff_ts.unwrap_or(i64::MAX);
     // Last exchanges: owner inputs and assistant replies, merged by time.
     let mut turns: Vec<(i64, i64, String)> = Vec::new();
     let mut stmt = tx.prepare_cached(
-        "SELECT ts, id, payload_json FROM inputs WHERE lane = ?1 AND kind = 'user'
+        "SELECT ts, id, payload_json FROM inputs
+         WHERE lane = ?1 AND kind = 'user' AND rewound_at IS NULL AND ts <= ?2
          ORDER BY ts DESC, id DESC LIMIT 8",
     )?;
-    for row in stmt.query_map([lane], |r| {
+    for row in stmt.query_map(params![lane, cutoff], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, i64>(1)?,
@@ -1274,11 +1719,12 @@ fn handoff_summary(
         }
     }
     let mut stmt = tx.prepare_cached(
-        "SELECT ts, id, text FROM run_items WHERE lane = ?1 AND kind = 'assistant'
-           AND text IS NOT NULL AND text <> ''
+        "SELECT ts, id, text FROM run_items
+         WHERE lane = ?1 AND kind = 'assistant' AND rewound_at IS NULL
+           AND text IS NOT NULL AND text <> '' AND ts <= ?2
          ORDER BY ts DESC, id DESC LIMIT 8",
     )?;
-    for row in stmt.query_map([lane], |r| {
+    for row in stmt.query_map(params![lane, cutoff], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, i64>(1)?,

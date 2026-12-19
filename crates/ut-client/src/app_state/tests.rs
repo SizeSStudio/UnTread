@@ -2051,6 +2051,7 @@
             lane: LaneId::from("console:main"),
             text: "仅发给主 A 的离线私密消息".to_owned(),
             attachments: Vec::new(),
+            mode: None,
         });
         assert_eq!(app.session.write_queue.active_count(), 1);
 
@@ -2132,6 +2133,7 @@
                 lane: LaneId::from("console:main"),
                 text: "解绑后禁止入队".to_owned(),
                 attachments: Vec::new(),
+                mode: None,
             }),
             Err(crate::session::SessionError::Unpaired)
         ));
@@ -2639,6 +2641,7 @@
                         context_used: None,
                         context_size: None,
                         available_commands: vec![],
+                        queue_paused: false,
                     },
                 );
             }
@@ -4262,6 +4265,8 @@
             ended_at: None,
             stop_reason: None,
             native_tools_unrestricted: false,
+            snapshot_ref: None,
+            snapshot_commit: None,
         };
         let mut run_done = run_running.clone();
         run_done.status = ut_protocol::api::views::RunStatus::Done;
@@ -4347,6 +4352,8 @@
             ended_at: None,
             stop_reason: None,
             native_tools_unrestricted: false,
+            snapshot_ref: None,
+            snapshot_commit: None,
         };
         let mut run_stopped = run_running.clone();
         run_stopped.status = ut_protocol::api::views::RunStatus::Stopped;

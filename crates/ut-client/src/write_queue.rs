@@ -169,6 +169,12 @@ impl WriteQueue {
             | Command::RunStop { .. }
             | Command::RunResume { .. }
             | Command::InputWithdraw { .. }
+            | Command::InputEdit { .. }
+            | Command::InputReorder { .. }
+            | Command::InputPromote { .. }
+            | Command::LaneQueueSetPaused { .. }
+            | Command::ThreadRewind { .. }
+            | Command::ThreadFork { .. }
             | Command::TaskCancel { .. }
             | Command::ApprovalDecide { .. }
             | Command::OutboxEdit { .. }
@@ -749,6 +755,7 @@ mod tests {
                 lane: lane.clone(),
                 text: "测试幂等".to_owned(),
                 attachments: Vec::new(),
+                mode: None,
             },
             1_700_000_000_000,
         );
@@ -901,6 +908,7 @@ mod tests {
                 lane: LaneId::from("console:main"),
                 text: "重启前失败".to_owned(),
                 attachments: Vec::new(),
+                mode: None,
             },
             1_000,
         );

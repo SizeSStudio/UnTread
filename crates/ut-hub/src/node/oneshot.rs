@@ -160,4 +160,42 @@ impl NodeHub {
             _ => None,
         }
     }
+
+    /// Asks a node to restore a working directory to a local `refs/ut/snap/...` snapshot (with an
+    /// automatic pre-rewind undo backup snapshot).
+    pub async fn restore_snapshot(
+        &self,
+        preferred_node: Option<DeviceId>,
+        path: String,
+        lane: ut_protocol::api::types::LaneId,
+        snapshot_ref: String,
+        timeout: Duration,
+    ) -> Result<Option<String>, String> {
+        let target = preferred_node
+            .filter(|n| self.online(n))
+            .or_else(|| lock(&self.inner.holder).clone().filter(|h| self.online(h)))
+            .or_else(|| lock(&self.inner.links).keys().next().cloned())
+            .ok_or_else(|| "没有在线节点可以还原快照".to_owned())?;
+        match self
+            .rpc_node_cmd(
+                &target,
+                NodeCmd::RestoreSnapshot {
+                    path,
+                    lane,
+                    snapshot_ref,
+                },
+                timeout,
+            )
+            .await
+        {
+            Some(CommandOutcome::SnapshotRestored { backup_ref }) => Ok(backup_ref),
+            Some(CommandOutcome::Failed { message, .. }) => Err(message),
+            Some(CommandOutcome::Rejected { reason }) => Err(reason),
+            Some(CommandOutcome::Unsupported { reason }) => {
+                Err(reason.unwrap_or_else(|| "当前节点版本暂不支持快照还原".to_owned()))
+            }
+            Some(other) => Err(format!("节点返回异常结果：{other:?}")),
+            None => Err("还原快照超时或节点离线".to_owned()),
+        }
+    }
 }

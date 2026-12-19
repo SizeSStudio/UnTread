@@ -288,6 +288,7 @@ fn send(lane: &str, text: &str) -> Command {
         lane: LaneId(lane.into()),
         text: text.into(),
         attachments: vec![],
+        mode: None,
     }
 }
 
@@ -2646,6 +2647,7 @@ async fn thread_archive_unarchive_guards_and_send_auto_unarchive() {
                 lane: lane.clone(),
                 text: "重新继续这条线".into(),
                 attachments: Vec::new(),
+                mode: None,
             },
         )
         .await,
@@ -3782,4 +3784,299 @@ async fn wave_a_subscribed_client_receives_live_deltas_by_default_and_respects_c
         }
         other => panic!("expected Delta for uncollapsed item 43, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn wave_c_durable_queue_edit_reorder_promote_pause_and_rewind_fork() {
+    use crate::lane::{Action, RunEnd, end_run, tick};
+    use ut_protocol::api::types::SendMode;
+    use ut_protocol::api::views::RunStatus;
+
+    let h = hub().await;
+    let (mut c, _, _) = ready(&h).await;
+    exec(
+        &h.api,
+        "INSERT INTO seat(role, epoch, phase, holder_node, slot, agent_json, since, updated_at)
+         VALUES ('main', 1, 'active', 'node_a', 'primary', '{\"agent\":\"agy\"}', 0, 0);
+         INSERT INTO projects(id, slug, name, root_path, default_role, created_at, updated_at)
+         VALUES ('pj_wc', 'wc', 'WaveC', '/work/wc', 'main', 1, 1);"
+            .into(),
+    )
+    .await;
+    let lane = match written(
+        c.write(
+            "wc-create",
+            Command::ThreadCreate {
+                project: Some(ProjectId("pj_wc".into())),
+                title: Some("Wave C 队列与检查点".into()),
+                role: None,
+                agent: None,
+                workdir: None,
+                branch: None,
+                worktree: false,
+            },
+        )
+        .await,
+    )
+    .result
+    {
+        WriteResult::ThreadCreated { lane } => lane,
+        other => panic!("expected ThreadCreated, got {other:?}"),
+    };
+
+    // 1. Start a real run so subsequent Queue-mode sends stay queued and never interject.
+    let _ = written(c.write("wc-s0", send(&lane.0, "第一轮提示")).await);
+    let mut t1 = h
+        .api
+        .store()
+        .write(|tx| tick(tx, tx.now(), &RoleTable::defaults(), &|_| true))
+        .await
+        .unwrap();
+    let Action::Start(run1) = t1.actions.pop().expect("run1 start") else {
+        panic!("expected start");
+    };
+    let r1_id = run1.run.clone();
+    // Move run1 to running state and record a session + assistant item.
+    let lane_s = lane.0.clone();
+    let r1_s = r1_id.0.clone();
+    h.api
+        .store()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE runs SET status = 'running' WHERE id = ?1",
+                [&r1_s],
+            )?;
+            tx.execute(
+                "INSERT INTO lane_sessions(lane, attempt, node_id, agent_json, slot, session_ref, opened_at)
+                 VALUES (?1, 1, 'node_a', '{\"agent\":\"agy\"}', 'primary', 'sess_before_rewind', 100)",
+                [&lane_s],
+            )?;
+            tx.execute(
+                "INSERT INTO run_items(lane, run_id, node_item, kind, status, ts, ended_at, text)
+                 VALUES (?1, ?2, 'm1', 'assistant', 'done', ?3, ?3, '第一轮回答')",
+                rusqlite::params![&lane_s, &r1_s, tx.now()],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+
+    // 2. Send two `SendMode::Queue` inputs while run1 is running: tick MUST NOT offer them as interjects!
+    let WriteResult::InputQueued { input: q1, .. } = written(
+        c.write(
+            "wc-q1",
+            Command::ThreadSend {
+                lane: lane.clone(),
+                text: "排队消息一".into(),
+                attachments: vec![],
+                mode: Some(SendMode::Queue),
+            },
+        )
+        .await,
+    )
+    .result
+    else {
+        panic!("expected InputQueued");
+    };
+    let WriteResult::InputQueued { input: q2, .. } = written(
+        c.write(
+            "wc-q2",
+            Command::ThreadSend {
+                lane: lane.clone(),
+                text: "排队消息二".into(),
+                attachments: vec![],
+                mode: Some(SendMode::Queue),
+            },
+        )
+        .await,
+    )
+    .result
+    else {
+        panic!("expected InputQueued");
+    };
+    let during_run = h
+        .api
+        .store()
+        .write(|tx| tick(tx, tx.now(), &RoleTable::defaults(), &|_| true))
+        .await
+        .unwrap();
+    assert!(
+        during_run.actions.is_empty(),
+        "queue_only inputs must not interject while run1 is running: {:?}",
+        during_run.actions
+    );
+
+    // 3. Edit q1 and reorder q2 ahead of q1; verify Query::LaneInputs + Bootstrap reflect exact order & full text.
+    written(
+        c.write(
+            "wc-edit",
+            Command::InputEdit {
+                input: q1.clone(),
+                text: "排队消息一（已编辑）".into(),
+            },
+        )
+        .await,
+    );
+    written(
+        c.write(
+            "wc-reorder",
+            Command::InputReorder {
+                lane: lane.clone(),
+                input: q2.clone(),
+                delta: -1,
+            },
+        )
+        .await,
+    );
+    let Reply::Ok {
+        result: QueryResult::LaneInputs(LaneInputsReply { inputs: queued }),
+    } = c.query(Query::LaneInputs { lane: lane.clone() }).await
+    else {
+        panic!("expected LaneInputs");
+    };
+    assert_eq!(queued.len(), 2);
+    assert_eq!(queued[0].id, q2);
+    assert_eq!(queued[1].id, q1);
+    assert_eq!(queued[1].text.as_deref(), Some("排队消息一（已编辑）"));
+
+    // 4. Manual RunStop pauses the lane queue; ending run1 must NOT auto-start queued items while paused.
+    written(c.write("wc-stop", Command::RunStop { lane: lane.clone() }).await);
+    let r1_end = r1_id.clone();
+    h.api
+        .store()
+        .write(move |tx| end_run(tx, &r1_end, &RunEnd::new(RunStatus::Done)))
+        .await
+        .unwrap();
+    let paused_tick = h
+        .api
+        .store()
+        .write(|tx| tick(tx, tx.now(), &RoleTable::defaults(), &|_| true))
+        .await
+        .unwrap();
+    assert!(
+        paused_tick.actions.is_empty(),
+        "paused lane queue must not auto-start after RunStop"
+    );
+
+    // 5. Unpause queue -> tick dispatches q2 first (our reordered front!) and takes the batch.
+    written(
+        c.write(
+            "wc-resume-q",
+            Command::LaneQueueSetPaused {
+                lane: lane.clone(),
+                paused: false,
+            },
+        )
+        .await,
+    );
+    let mut t2 = h
+        .api
+        .store()
+        .write(|tx| tick(tx, tx.now(), &RoleTable::defaults(), &|_| true))
+        .await
+        .unwrap();
+    let Action::Start(run2) = t2.actions.pop().expect("run2 start") else {
+        panic!("expected start");
+    };
+    assert_eq!(run2.inputs[0].id, q2);
+    let r2_id = run2.run.clone();
+    let lane_s2 = lane.0.clone();
+    let r2_s = r2_id.0.clone();
+    h.api
+        .store()
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO run_items(lane, run_id, node_item, kind, status, ts, ended_at, text)
+                 VALUES (?1, ?2, 'm2', 'assistant', 'done', ?3, ?3, '第二轮回答')",
+                rusqlite::params![&lane_s2, &r2_s, tx.now()],
+            )?;
+            end_run(tx, &r2_id, &RunEnd::new(RunStatus::Done))
+        })
+        .await
+        .unwrap();
+
+    // 6. Fork from run1 creates a new thread with a fork summary.
+    let WriteResult::ThreadCreated { lane: forked } = written(
+        c.write(
+            "wc-fork",
+            Command::ThreadFork {
+                lane: lane.clone(),
+                run: Some(r1_id.clone()),
+                title: Some("分叉实验".into()),
+                worktree: false,
+            },
+        )
+        .await,
+    )
+    .result
+    else {
+        panic!("expected ThreadCreated from fork");
+    };
+    assert_ne!(forked, lane);
+
+    // 7. Rewind to run1 (timeline only): hides run2 items/inputs non-destructively and sets no_resume boundary!
+    let WriteResult::ThreadRewound {
+        truncated_items, ..
+    } = written(
+        c.write(
+            "wc-rewind",
+            Command::ThreadRewind {
+                lane: lane.clone(),
+                run: r1_id.clone(),
+                restore_files: false,
+            },
+        )
+        .await,
+    )
+    .result
+    else {
+        panic!("expected ThreadRewound");
+    };
+    assert!(truncated_items >= 2, "truncated_items={truncated_items}");
+
+    let Reply::Ok {
+        result: QueryResult::ThreadItems(after_rewind),
+    } = c
+        .query(Query::ThreadItems {
+            lane: lane.clone(),
+            before: None,
+            limit: Some(50),
+        })
+        .await
+    else {
+        panic!("expected ThreadItems");
+    };
+    assert!(
+        after_rewind
+            .items
+            .iter()
+            .any(|i| i.text.as_deref() == Some("第一轮回答")),
+        "run1 output must survive rewind"
+    );
+    assert!(
+        !after_rewind
+            .items
+            .iter()
+            .any(|i| i.text.as_deref() == Some("第二轮回答")),
+        "run2 output must be hidden after rewind"
+    );
+
+    // Durable no_resume boundary: `launch::resume_ref` must return None after rewind!
+    let lane_check = lane.clone();
+    let resumed = h
+        .api
+        .store()
+        .write(move |tx| {
+            let r = crate::node::launch::resume_ref(
+                tx,
+                &lane_check,
+                &DeviceId("node_a".into()),
+                99,
+                "{\"agent\":\"agy\"}",
+            )?;
+            Ok::<_, StoreError>(r)
+        })
+        .await
+        .unwrap();
+    assert_eq!(resumed, None, "rewound session must never be resumed");
 }

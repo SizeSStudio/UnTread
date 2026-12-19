@@ -3564,6 +3564,7 @@ async fn thread_branch_attachments_context_and_compact_reach_the_node() {
             lane: lane.clone(),
             text: "x".into(),
             attachments: vec![BlobRef(format!("blob:{}", "0".repeat(64)))],
+            mode: None,
         },
     )
     .await
@@ -3578,6 +3579,7 @@ async fn thread_branch_attachments_context_and_compact_reach_the_node() {
                 lane: lane.clone(),
                 text: "see screenshot".into(),
                 attachments: vec![blob.clone(), blob.clone()],
+                mode: None,
             },
         )
         .await,

@@ -22,6 +22,7 @@ impl DesktopAppState {
                 refs: Vec<BlobRef>,
                 attachments: Vec<AttachmentMeta>,
                 skipped_empty: usize,
+                mode: Option<ut_protocol::api::types::SendMode>,
             }
             struct FailedThreadUpload {
                 lane: LaneId,
@@ -183,6 +184,7 @@ impl DesktopAppState {
                         refs,
                         attachments: upload.attachments,
                         skipped_empty: upload.skipped_empty,
+                        mode: upload.mode,
                     });
                 } else {
                     remaining.push(upload);
@@ -202,12 +204,13 @@ impl DesktopAppState {
             }
             for ready in ready_to_send {
                 self.notice = None;
-                let _ = self.send_thread_message(
+                let _ = self.send_thread_message_with_mode(
                     ready.lane,
                     ready.text,
                     ready.refs,
                     ready.attachments,
                     ready.skipped_empty,
+                    ready.mode,
                 );
                 step_did_work = true;
             }
@@ -331,6 +334,40 @@ impl DesktopAppState {
                     ) => {
                         self.select_thread(lane);
                         self.push_toast("已交接到干净新线程", ToastTone::Positive);
+                    }
+                    (Some(PendingWriteAction::ReorderQueue { lane }), _) => {
+                        let _ = self.session.query(ut_protocol::api::Query::LaneInputs { lane });
+                    }
+                    (
+                        Some(PendingWriteAction::RewindThread {
+                            lane,
+                            restore_files,
+                        }),
+                        WriteResult::ThreadRewound {
+                            backup_ref,
+                            truncated_items,
+                        },
+                    ) => {
+                        self.session.store.items_by_lane.remove(&lane);
+                        let _ = self.session.load_thread(lane.clone());
+                        let _ = self.session.load_lane_inputs(lane.clone());
+                        let _ = self.session.load_lane_runs(lane, Some(30));
+                        let msg = if restore_files {
+                            match backup_ref {
+                                Some(_) => format!("已回退至检查点并还原文件（已隐藏 {truncated_items} 条，原状态已自动备份）"),
+                                None => format!("已回退至检查点并还原文件（已隐藏 {truncated_items} 条）"),
+                            }
+                        } else {
+                            format!("已回退对话时间线至检查点（已隐藏 {truncated_items} 条）")
+                        };
+                        self.push_toast(msg, ToastTone::Positive);
+                    }
+                    (
+                        Some(PendingWriteAction::ForkThread),
+                        WriteResult::ThreadCreated { lane },
+                    ) => {
+                        self.select_thread(lane);
+                        self.push_toast("已从检查点分叉出新线程", ToastTone::Positive);
                     }
                     (Some(PendingWriteAction::StopRun), _) => {
                         self.push_toast("已发送停止指令", ToastTone::Positive);

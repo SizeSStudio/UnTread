@@ -1286,38 +1286,82 @@ impl AppStore {
         self.drive_upload_pump(wakeup);
     }
 
-    pub(crate) fn steer_queued_prompt(self, lane: LaneId, id: u64) {
+    pub(crate) fn steer_queued_prompt(
+        self,
+        lane: LaneId,
+        id: ut_protocol::api::types::InputId,
+    ) {
         let wakeup = self.mutate(|app| {
-            let _ = app.steer_queued_prompt(&lane, id);
+            let _ = app.steer_queued_prompt(&lane, &id);
             app.active_upload_wakeup()
         });
         self.drive_upload_pump(wakeup);
     }
 
-    pub(crate) fn stop_and_run_queued_prompt(self, lane: LaneId, id: u64) {
+    pub(crate) fn stop_and_run_queued_prompt(
+        self,
+        lane: LaneId,
+        id: ut_protocol::api::types::InputId,
+    ) {
         let wakeup = self.mutate(|app| {
-            let _ = app.stop_and_run_queued_prompt(&lane, id);
+            let _ = app.stop_and_run_queued_prompt(&lane, &id);
             app.active_upload_wakeup()
         });
         self.drive_upload_pump(wakeup);
     }
 
-    pub(crate) fn move_queued_prompt(self, lane: LaneId, id: u64, delta: isize) {
+    pub(crate) fn move_queued_prompt(
+        self,
+        lane: LaneId,
+        id: ut_protocol::api::types::InputId,
+        delta: isize,
+    ) {
         self.mutate(|app| {
-            let _ = app.move_queued_prompt(&lane, id, delta);
+            let _ = app.move_queued_prompt(&lane, &id, delta);
         });
     }
 
-    pub(crate) fn recall_queued_prompt(self, lane: LaneId, id: u64) {
+    pub(crate) fn recall_queued_prompt(
+        self,
+        lane: LaneId,
+        id: ut_protocol::api::types::InputId,
+    ) {
         self.composer_focus_tick.update(|t| *t = t.wrapping_add(1));
         self.mutate(|app| {
-            let _ = app.recall_queued_prompt(&lane, id);
+            let _ = app.recall_queued_prompt(&lane, &id);
         });
     }
 
-    pub(crate) fn remove_queued_prompt(self, lane: LaneId, id: u64) {
+    pub(crate) fn remove_queued_prompt(
+        self,
+        lane: LaneId,
+        id: ut_protocol::api::types::InputId,
+    ) {
         self.mutate(|app| {
-            let _ = app.remove_queued_prompt(&lane, id);
+            let _ = app.remove_queued_prompt(&lane, &id);
+        });
+    }
+
+    pub(crate) fn rewind_thread(
+        self,
+        lane: LaneId,
+        run: ut_protocol::api::types::RunId,
+        restore_files: bool,
+    ) {
+        self.mutate(|app| {
+            let _ = app.rewind_thread(lane, run, restore_files);
+        });
+    }
+
+    pub(crate) fn fork_thread(
+        self,
+        lane: LaneId,
+        run: Option<ut_protocol::api::types::RunId>,
+        title: Option<String>,
+        worktree: bool,
+    ) {
+        self.mutate(|app| {
+            let _ = app.fork_thread(lane, run, title, worktree);
         });
     }
 
