@@ -464,6 +464,7 @@ pub(crate) fn notify_delegate_parent_run_in_tx(
             attachments: Vec::new(),
             exclusive: false,
             passive: true,
+            queue_only: false,
             data: serde_json::json!({
                 "child_lane": child_lane,
                 "title": title,
@@ -538,6 +539,7 @@ pub(crate) fn notify_delegate_parent_approval_in_tx(
             attachments: Vec::new(),
             exclusive: false,
             passive: true,
+            queue_only: false,
             data: serde_json::json!({
                 "child_lane": child_lane,
                 "title": child_title,

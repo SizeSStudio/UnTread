@@ -718,6 +718,14 @@ enum PendingWriteAction {
     },
     CompactThread,
     HandoffThread,
+    ReorderQueue {
+        lane: LaneId,
+    },
+    RewindThread {
+        lane: LaneId,
+        restore_files: bool,
+    },
+    ForkThread,
     SaveOutboxEdit {
         outbox_id: OutboxId,
         base_version: u32,
@@ -870,6 +878,7 @@ struct PendingMessageUpload {
     text: String,
     attachments: Vec<AttachmentMeta>,
     skipped_empty: usize,
+    mode: Option<ut_protocol::api::types::SendMode>,
     stage: UploadStage,
 }
 
@@ -1146,9 +1155,6 @@ pub struct DesktopAppState {
     /// Target commit SHA deferred via "稍后" in the sidebar update popover (resurfaces on newer SHA).
     pub dismissed_update_sha: Option<String>,
     local_updater: Option<crate::local_updater::LocalUpdaterClient>,
-    /// Per-lane follow-up prompt queues (steer / stop-and-run / recall / auto-pause, pure in-memory).
-    pub prompt_queues: BTreeMap<LaneId, LanePromptQueue>,
-    next_queued_prompt_id: u64,
     last_observed_lane_running: BTreeMap<LaneId, bool>,
     run_started_at: BTreeMap<LaneId, TsMs>,
     run_last_activity: BTreeMap<LaneId, (usize, usize, TsMs)>,

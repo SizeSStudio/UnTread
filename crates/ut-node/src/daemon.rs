@@ -50,7 +50,7 @@ use crate::git_ops::{
     capture_workspace_snapshot_async, compute_git_diff_async, create_turn_snapshot_async,
     diff_workspace_snapshots_async, inspect_head_state_async, is_git_repo, is_scratch_dir,
     next_snapshot_seq_async, prepare_workdir_async, remove_lane_scratch_dir, remove_worktree_async,
-    sweep_scratch_dirs,
+    restore_snapshot_with_backup_async, sweep_scratch_dirs,
 };
 use crate::journal::{EventJournal, Resend};
 use crate::oneshot::{DEFAULT_ONESHOT_TIMEOUT, run_oneshot};
@@ -1313,6 +1313,23 @@ impl RuntimeInner {
                         message: e.to_string(),
                     },
                 },
+                NodeCmd::RestoreSnapshot {
+                    path,
+                    lane,
+                    snapshot_ref,
+                } => match restore_snapshot_with_backup_async(
+                    PathBuf::from(path),
+                    lane.0,
+                    snapshot_ref,
+                )
+                .await
+                {
+                    Ok(backup_ref) => CommandOutcome::SnapshotRestored { backup_ref },
+                    Err(e) => CommandOutcome::Failed {
+                        class: ProtoErrorClass::Other,
+                        message: e.to_string(),
+                    },
+                },
                 NodeCmd::ProjectWatch { root_path } => {
                     let report = read_project_file(&root_path);
                     self.watched_projects
@@ -2029,29 +2046,37 @@ impl RuntimeInner {
             // A & S: Non-blocking steer dispatch (does NOT wait for turn completion on agy),
             // and never rotates the active run's bridge token (12 §3.2).
             let handle = ml.current_handle();
-            // A steer is text only: attachments ride along as paths the agent can open.
-            let applied = match ml.turn_prompt(&input.text, attachment_blobs) {
-                Ok((text, _)) => handle.send_steer(&text).await.is_ok(),
-                Err(e) => {
-                    tracing::warn!(lane = %fence.lane.0, error = %e, "interject attachments not written");
-                    false
+            // Only attempt mid-turn steering when the agent actually supports it; otherwise report
+            // `applied: false` so the hub leaves the input queued cleanly for the next turn.
+            let applied = if !handle.steers_mid_turn() {
+                false
+            } else {
+                // A steer is text only: attachments ride along as paths the agent can open.
+                match ml.turn_prompt(&input.text, attachment_blobs) {
+                    Ok((text, _)) => handle.send_steer(&text).await.is_ok(),
+                    Err(e) => {
+                        tracing::warn!(lane = %fence.lane.0, error = %e, "interject attachments not written");
+                        false
+                    }
                 }
             };
-            let input_id = input
-                .inputs
-                .first()
-                .cloned()
-                .unwrap_or_else(|| InputId("interject".into()));
-            let seq = ml.event_seq.fetch_add(1, Ordering::SeqCst);
-            self.emit_event(AgentEventFrame {
-                fence,
-                seq,
-                ts: now_ms(),
-                event: AgentEvent::InterjectResult {
-                    input: input_id,
-                    applied,
-                },
-            });
+            let input_ids: Vec<InputId> = if input.inputs.is_empty() {
+                vec![InputId("interject".into())]
+            } else {
+                input.inputs.clone()
+            };
+            for input_id in input_ids {
+                let seq = ml.event_seq.fetch_add(1, Ordering::SeqCst);
+                self.emit_event(AgentEventFrame {
+                    fence: fence.clone(),
+                    seq,
+                    ts: now_ms(),
+                    event: AgentEvent::InterjectResult {
+                        input: input_id,
+                        applied,
+                    },
+                });
+            }
             return CommandOutcome::Ok;
         }
 
@@ -2580,6 +2605,21 @@ impl RuntimeInner {
                     });
                 }
             });
+
+            // Capture a turn-0 baseline snapshot before the very first turn mutates a git repo so
+            // pre-turn-1 state is always recoverable.
+            if ml.turn_seq.load(Ordering::SeqCst) == 0
+                && !is_scratch_dir(&me.config.cache_dir, &ml.cwd)
+                && is_git_repo_async(ml.cwd.clone()).await
+            {
+                let _ = create_turn_snapshot_async(
+                    ml.cwd.clone(),
+                    lane_id.0.clone(),
+                    fence.epoch.unwrap_or(0),
+                    0,
+                )
+                .await;
+            }
 
             let mut lane_guard = ml.lane.lock().await;
             // S: Rotate bridge token right as this run takes ownership of the lane.

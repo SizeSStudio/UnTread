@@ -100,6 +100,24 @@ pub trait NodeEntry: Send + Sync + 'static {
         false
     }
 
+    /// Ask the node holding `lane`'s live session to release its agent process (e.g. before rewind
+    /// or native CLI handoff).
+    fn release_lane(&self, _lane: &LaneId) -> bool {
+        false
+    }
+
+    /// Ask a node to restore a working directory to a local `refs/ut/snap/...` snapshot.
+    fn restore_snapshot(
+        &self,
+        _node: Option<DeviceId>,
+        _path: String,
+        _lane: LaneId,
+        _snapshot_ref: String,
+        _timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send>> {
+        Box::pin(async { Err("当前主端未连接节点".to_owned()) })
+    }
+
     /// Runs a light-role one-shot prompt on the best online node (used by `OutboxAiRevise`).
     fn one_shot(
         &self,

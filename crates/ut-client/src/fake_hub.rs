@@ -20,8 +20,8 @@ use ut_protocol::api::types::{
     ActionId, AgentCapabilities, AgentId, AgentProbe, AgentSlot, AgentSpec, ApprovalId,
     AuthChallenge, ClientOpId, CommitRange, Component, DeviceId, DeviceRole, Domain,
     HandshakeRefusal, HubId, InputId, ItemId, LaneId, Origin, OriginKind, OutboxId, PairResult,
-    ProjectId, RefusalReason, ReviewId, RoleName, RunId, SecretToken, Seq, SourceId, TaskId, TsMs,
-    VersionReport, auth_transcript,
+    ProjectId, RefusalReason, ReviewId, RoleName, RunId, SecretToken, SendMode, Seq, SourceId,
+    TaskId, TsMs, VersionReport, auth_transcript,
 };
 use ut_protocol::api::views::{
     ActionView, ApprovalKind, ApprovalOption, ApprovalOptionKind, ApprovalStatus, ApprovalView,
@@ -30,7 +30,8 @@ use ut_protocol::api::views::{
     DeviceView, DiffFileStat, DiffPayload, ElementCountView, EntityKind, EntityRef, EntityView,
     ExecSegment, ExternalSourceStatusView, FeishuObserverStatusView, FeishuSettingsView,
     FileLocation, FiveRingSlotView, FiveRingsView, GitSourceSettingView, HubDiagnosticsView,
-    HubInfo, HubSettingsView, HubStatus, Identity, ItemKind, ItemStatus, KbHitView,
+    HubInfo, HubSettingsView, HubStatus, Identity, InputStatus, InputView, ItemKind, ItemStatus,
+    KbHitView,
     KnownFeishuChatView, MailSourceSettingView, McpServerSummary, NodeView, OutboxMeta, OutboxPage,
     OutboxStatus, OutboxView, OwnerChartView, PalaceSummaryView, PatrolStatus, PatrolView,
     PluginSourceSettingView, Preflight, PreflightCheck, ProgressView, ProjectAutomationKind,
@@ -38,7 +39,8 @@ use ut_protocol::api::views::{
     ProjectEventCategory, ProjectEventView, ProjectEventsReply, ProjectStatusPage,
     ProjectStatusSnapshot, ProjectView, ProjectsPage, ReviewStatus, ReviewVerdict, ReviewView,
     ReviewsPage, RingHighlightView, RolesView, RuleCandidateView, RuleCandidatesReply,
-    RuleDecision, RuleSourceView, RunView, ScheduledJobView, SeatPhase, SeatTarget, SeatView,
+    RuleDecision, RuleSourceView, RunStatus, RunView, ScheduledJobView, SeatPhase, SeatTarget,
+    SeatView,
     SeatWait, SelfPageContentView, SelfPageSummaryView, SkillEntry, SkillsListReply, SourceRead,
     SourceView, SourcesSettingsView, SourcesStatusReply, TargetView, TaskStatus, TaskView,
     TasksPage, ThreadKind, ThreadStatus, ThreadView, ThreadsPage, TimelineItem, TodayBriefingReply,
@@ -99,6 +101,7 @@ pub struct FakeHub {
     pub threads: BTreeMap<LaneId, ThreadView>,
     pub runs: BTreeMap<RunId, RunView>,
     pub items_by_lane: BTreeMap<LaneId, Vec<TimelineItem>>,
+    pub queued_inputs: BTreeMap<LaneId, Vec<InputView>>,
     pub diffs_by_lane: BTreeMap<LaneId, DiffPayload>,
     pub progress_by_lane: BTreeMap<LaneId, ProgressView>,
     pub approvals: BTreeMap<ApprovalId, ApprovalView>,
@@ -442,6 +445,7 @@ impl FakeHub {
                 context_used: None,
                 context_size: None,
                 available_commands: vec![],
+                queue_paused: false,
             },
         );
         threads.insert(
@@ -482,6 +486,7 @@ impl FakeHub {
                     "compact".to_owned(),
                     "init".to_owned(),
                 ],
+                queue_paused: false,
             },
         );
         threads.insert(
@@ -521,6 +526,7 @@ impl FakeHub {
                 context_used: None,
                 context_size: None,
                 available_commands: vec![],
+                queue_paused: false,
             },
         );
         threads.insert(
@@ -556,6 +562,7 @@ impl FakeHub {
                 context_used: None,
                 context_size: None,
                 available_commands: vec![],
+                queue_paused: false,
             },
         );
 
@@ -1667,6 +1674,7 @@ impl FakeHub {
             threads,
             runs: BTreeMap::new(),
             items_by_lane,
+            queued_inputs: BTreeMap::new(),
             diffs_by_lane,
             progress_by_lane,
             approvals,
@@ -1849,6 +1857,178 @@ impl FakeHub {
             frames.extend(self.step_outbox_delivery(&id));
         }
         frames
+    }
+
+    fn sync_fake_queue_count(&mut self, lane: &LaneId, events: &mut Vec<HubFrame>) {
+        let qlen = self
+            .queued_inputs
+            .get(lane)
+            .map(|q| {
+                q.iter()
+                    .filter(|i| i.status == InputStatus::Received)
+                    .count() as u32
+            })
+            .unwrap_or(0);
+        if let Some(t) = self.threads.get_mut(lane) {
+            t.queued_inputs = qlen;
+            let tc = t.clone();
+            events.push(self.emit_durable(Change::Upsert {
+                data: Box::new(EntityView::Thread(tc)),
+            }));
+        }
+    }
+
+    fn execute_fake_turn(
+        &mut self,
+        lane: &LaneId,
+        input_id: InputId,
+        text: String,
+        attachments: Vec<ut_protocol::api::types::BlobRef>,
+        events: &mut Vec<HubFrame>,
+    ) {
+        let Some(thread) = self.threads.get(lane).cloned() else {
+            return;
+        };
+        let was_running = thread.status == ThreadStatus::Running || thread.current_run.is_some();
+        let ts = self.tick();
+        let user_item = TimelineItem {
+            id: ItemId(format!("in:{input_id}")),
+            lane: lane.clone(),
+            run_id: None,
+            kind: ItemKind::User,
+            status: ItemStatus::Done,
+            ts,
+            ended_at: Some(ts),
+            author: None,
+            text: Some(text.clone()),
+            truncated: false,
+            tool: None,
+            origin: Some(Origin {
+                kind: OriginKind::Owner,
+                label: "desktop".to_owned(),
+            }),
+            input: Some(input_id),
+            attachments,
+            linked_lane: None,
+            linked_status: None,
+        };
+        self.items_by_lane
+            .entry(lane.clone())
+            .or_default()
+            .push(user_item.clone());
+        events.push(self.emit_durable(Change::Upsert {
+            data: Box::new(EntityView::Item(user_item)),
+        }));
+
+        let reply_text = format!(
+            "已收到：「{text}」。当前由 {} 处理完成。",
+            self.seat.agent.agent
+        );
+        let run_seq = self.alloc_id();
+        let run_id = RunId(format!("run_{run_seq}"));
+        let agent_spec = thread
+            .agent_override
+            .clone()
+            .unwrap_or_else(|| self.seat.agent.clone());
+        let reply_ts = self.tick();
+        let run_view = RunView {
+            id: run_id.clone(),
+            lane: lane.clone(),
+            status: RunStatus::Done,
+            origin: Origin {
+                kind: OriginKind::Owner,
+                label: "desktop".to_owned(),
+            },
+            agent: agent_spec.clone(),
+            node: self.seat.holder.clone(),
+            epoch: Some(self.seat.epoch),
+            attempt: 1,
+            started_at: ts,
+            ended_at: Some(reply_ts),
+            stop_reason: Some("end_turn".to_owned()),
+            native_tools_unrestricted: false,
+            snapshot_ref: Some(format!("refs/ut/snap/{}/0/{run_seq}", lane.0)),
+            snapshot_commit: Some(format!("{run_seq:040x}")),
+        };
+        self.runs.insert(run_id.clone(), run_view.clone());
+        let reply_item = TimelineItem {
+            id: ItemId(format!("it_{}", self.alloc_id())),
+            lane: lane.clone(),
+            run_id: Some(run_id),
+            kind: ItemKind::Assistant,
+            status: ItemStatus::Done,
+            ts: reply_ts,
+            ended_at: Some(reply_ts),
+            author: Some(agent_spec),
+            text: Some(reply_text),
+            truncated: false,
+            tool: None,
+            origin: None,
+            input: None,
+            attachments: Vec::new(),
+            linked_lane: None,
+            linked_status: None,
+        };
+        self.items_by_lane
+            .entry(lane.clone())
+            .or_default()
+            .push(reply_item.clone());
+        events.push(self.emit_durable(Change::Upsert {
+            data: Box::new(EntityView::Run(run_view)),
+        }));
+        if let Some(t) = self.threads.get_mut(lane) {
+            t.last_item_at = Some(reply_ts);
+            t.queue_paused = false;
+            if !was_running {
+                t.status = ThreadStatus::Idle;
+                t.current_run = None;
+            }
+            let t_clone = t.clone();
+            events.push(self.emit_durable(Change::Upsert {
+                data: Box::new(EntityView::Thread(t_clone)),
+            }));
+        }
+        events.push(self.emit_durable(Change::Upsert {
+            data: Box::new(EntityView::Item(reply_item)),
+        }));
+    }
+
+    /// Simulates a running turn ending normally on `FakeHub`, auto-dispatching the next queued
+    /// prompt if the lane's queue is not paused (mirroring real `ut-hub::lane::dispatch`).
+    pub fn complete_running_turn(&mut self, lane: &LaneId) -> Vec<HubFrame> {
+        let mut events = Vec::new();
+        let paused = if let Some(t) = self.threads.get_mut(lane) {
+            t.status = ThreadStatus::Idle;
+            t.current_run = None;
+            let p = t.queue_paused;
+            let tc = t.clone();
+            events.push(self.emit_durable(Change::Upsert {
+                data: Box::new(EntityView::Thread(tc)),
+            }));
+            p
+        } else {
+            return events;
+        };
+        if !paused {
+            let next = self.queued_inputs.get_mut(lane).and_then(|q| {
+                q.iter()
+                    .position(|i| i.status == InputStatus::Received)
+                    .map(|pos| {
+                        let mut it = q.remove(pos);
+                        it.status = InputStatus::Done;
+                        it
+                    })
+            });
+            if let Some(inp) = next {
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Input(inp.clone())),
+                }));
+                let text = inp.text.unwrap_or(inp.preview);
+                self.execute_fake_turn(lane, inp.id, text, inp.attachments, &mut events);
+                self.sync_fake_queue_count(lane, &mut events);
+            }
+        }
+        events
     }
 
     /// Processes a single [`ClientFrame`] and returns all resulting [`HubFrame`]s.
@@ -2185,6 +2365,13 @@ impl FakeHub {
                     nodes: self.nodes.values().cloned().collect(),
                     roles: self.roles.clone(),
                     status: self.hub_status(),
+                    queued_inputs: self
+                        .queued_inputs
+                        .values()
+                        .flatten()
+                        .filter(|i| i.status == InputStatus::Received)
+                        .cloned()
+                        .collect(),
                 })),
             },
             Query::ThreadItems { lane, limit, .. } => {
@@ -2687,6 +2874,32 @@ impl FakeHub {
             Query::WeeklyWorkCheckup => Reply::Ok {
                 result: QueryResult::WeeklyWorkCheckup(self.life_workbench.weekly_checkup.clone()),
             },
+            Query::LaneInputs { lane } => Reply::Ok {
+                result: QueryResult::LaneInputs(ut_protocol::api::LaneInputsReply {
+                    inputs: self
+                        .queued_inputs
+                        .get(&lane)
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|i| i.status == InputStatus::Received)
+                        .collect(),
+                }),
+            },
+            Query::LaneRuns { lane, limit } => {
+                let cap = limit.unwrap_or(50).clamp(1, 200) as usize;
+                let mut runs: Vec<RunView> = self
+                    .runs
+                    .values()
+                    .filter(|r| r.lane == lane)
+                    .cloned()
+                    .collect();
+                runs.sort_by(|a, b| b.started_at.cmp(&a.started_at).then_with(|| b.id.cmp(&a.id)));
+                runs.truncate(cap);
+                Reply::Ok {
+                    result: QueryResult::LaneRuns(ut_protocol::api::LaneRunsReply { runs }),
+                }
+            }
         }
     }
 
@@ -3043,6 +3256,7 @@ impl FakeHub {
                     context_used: None,
                     context_size: None,
                     available_commands: vec![],
+                    queue_paused: false,
                 };
                 self.threads.insert(lane.clone(), thread.clone());
                 self.items_by_lane.entry(lane.clone()).or_default();
@@ -3055,6 +3269,7 @@ impl FakeHub {
                 lane,
                 text,
                 attachments,
+                mode,
             } => {
                 let Some(thread) = self.threads.get(&lane).cloned() else {
                     return Err(api_err(ErrorCode::NotFound, "找不到目标线程"));
@@ -3067,81 +3282,62 @@ impl FakeHub {
                         "席位受阻（主对话当前只读），待恢复后再发送",
                     ));
                 }
+                let send_mode = mode.unwrap_or(SendMode::Auto);
                 let ts = self.tick();
                 let input_id = InputId(format!("in_{}", self.alloc_id()));
-                let interjected = thread.status == ThreadStatus::Running;
-                let user_item = TimelineItem {
-                    id: ItemId(format!("in:{input_id}")),
-                    lane: lane.clone(),
-                    run_id: None,
-                    kind: ItemKind::User,
-                    status: ItemStatus::Done,
-                    ts,
-                    ended_at: Some(ts),
-                    author: None,
-                    text: Some(text.clone()),
-                    truncated: false,
-                    tool: None,
-                    origin: Some(Origin {
-                        kind: OriginKind::Owner,
-                        label: "desktop".to_owned(),
-                    }),
-                    input: Some(input_id.clone()),
-                    attachments,
-                    linked_lane: None,
-                    linked_status: None,
-                };
-                self.items_by_lane
-                    .entry(lane.clone())
-                    .or_default()
-                    .push(user_item.clone());
-                events.push(self.emit_durable(Change::Upsert {
-                    data: Box::new(EntityView::Item(user_item)),
-                }));
-
-                // Produce a realistic assistant reply immediately so FakeHub flows feel alive.
-                let reply_text = format!(
-                    "已收到：「{text}」。当前由 {} 处理完成。",
-                    self.seat.agent.agent
-                );
-                let run_id = RunId(format!("run_{}", self.alloc_id()));
-                let agent_spec = thread
-                    .agent_override
-                    .clone()
-                    .unwrap_or_else(|| self.seat.agent.clone());
-                let reply_item = TimelineItem {
-                    id: ItemId(format!("it_{}", self.alloc_id())),
-                    lane: lane.clone(),
-                    run_id: Some(run_id),
-                    kind: ItemKind::Assistant,
-                    status: ItemStatus::Done,
-                    ts: self.tick(),
-                    ended_at: Some(self.now_ms),
-                    author: Some(agent_spec),
-                    text: Some(reply_text),
-                    truncated: false,
-                    tool: None,
-                    origin: None,
-                    input: None,
-                    attachments: Vec::new(),
-                    linked_lane: None,
-                    linked_status: None,
-                };
-                self.items_by_lane
-                    .entry(lane.clone())
-                    .or_default()
-                    .push(reply_item.clone());
-                if let Some(t) = self.threads.get_mut(&lane) {
-                    t.last_item_at = Some(self.now_ms);
-                    t.status = ThreadStatus::Idle;
-                    let t_clone = t.clone();
+                let should_stay_queued = send_mode == SendMode::Queue
+                    && (thread.status == ThreadStatus::Running
+                        || thread.current_run.is_some()
+                        || thread.queue_paused
+                        || self
+                            .queued_inputs
+                            .get(&lane)
+                            .is_some_and(|q| q.iter().any(|i| i.status == InputStatus::Received)));
+                if should_stay_queued {
+                    let preview: String = text.chars().take(120).collect();
+                    let view = InputView {
+                        id: input_id.clone(),
+                        lane: lane.clone(),
+                        origin: Origin {
+                            kind: OriginKind::Owner,
+                            label: "desktop".to_owned(),
+                        },
+                        status: InputStatus::Received,
+                        ts,
+                        preview,
+                        interject_applied: None,
+                        run_id: None,
+                        text: Some(text),
+                        mode: Some(SendMode::Queue),
+                        attachments,
+                    };
+                    let q = self.queued_inputs.entry(lane.clone()).or_default();
+                    q.push(view.clone());
+                    let qlen = q
+                        .iter()
+                        .filter(|i| i.status == InputStatus::Received)
+                        .count() as u32;
                     events.push(self.emit_durable(Change::Upsert {
-                        data: Box::new(EntityView::Thread(t_clone)),
+                        data: Box::new(EntityView::Input(view)),
                     }));
+                    if let Some(t) = self.threads.get_mut(&lane) {
+                        t.queued_inputs = qlen;
+                        let tc = t.clone();
+                        events.push(self.emit_durable(Change::Upsert {
+                            data: Box::new(EntityView::Thread(tc)),
+                        }));
+                    }
+                    return Ok((
+                        WriteResult::InputQueued {
+                            input: input_id,
+                            interjected: false,
+                        },
+                        None,
+                    ));
                 }
-                events.push(self.emit_durable(Change::Upsert {
-                    data: Box::new(EntityView::Item(reply_item)),
-                }));
+                let interjected = thread.status == ThreadStatus::Running
+                    && send_mode != SendMode::StopAndRun;
+                self.execute_fake_turn(&lane, input_id.clone(), text, attachments, events);
                 Ok((
                     WriteResult::InputQueued {
                         input: input_id,
@@ -3241,6 +3437,7 @@ impl FakeHub {
                     context_used: None,
                     context_size: src.context_size,
                     available_commands: Vec::new(),
+                    queue_paused: false,
                     ..src
                 };
                 let item = TimelineItem {
@@ -3286,11 +3483,18 @@ impl FakeHub {
                 Ok((WriteResult::Done, None))
             }
             Command::RunStop { lane } => {
+                let has_queued = self
+                    .queued_inputs
+                    .get(&lane)
+                    .is_some_and(|q| q.iter().any(|i| i.status == InputStatus::Received));
                 let Some(thread) = self.threads.get_mut(&lane) else {
                     return Err(api_err(ErrorCode::NotFound, "找不到目标线程"));
                 };
                 thread.status = ThreadStatus::Idle;
                 thread.current_run = None;
+                if has_queued {
+                    thread.queue_paused = true;
+                }
                 let updated = thread.clone();
                 events.push(self.emit_durable(Change::Upsert {
                     data: Box::new(EntityView::Thread(updated)),
@@ -3308,7 +3512,247 @@ impl FakeHub {
                 }));
                 Ok((WriteResult::Done, None))
             }
-            Command::InputWithdraw { .. } | Command::TaskCancel { .. } => {
+            Command::InputWithdraw { input } => {
+                let mut found_lane = None;
+                let mut updated_input = None;
+                for (lane, q) in &mut self.queued_inputs {
+                    if let Some(it) = q
+                        .iter_mut()
+                        .find(|i| i.id == input && i.status == InputStatus::Received)
+                    {
+                        it.status = InputStatus::Withdrawn;
+                        updated_input = Some(it.clone());
+                        found_lane = Some(lane.clone());
+                        break;
+                    }
+                }
+                if let (Some(lane), Some(inp)) = (found_lane, updated_input) {
+                    events.push(self.emit_durable(Change::Upsert {
+                        data: Box::new(EntityView::Input(inp)),
+                    }));
+                    self.sync_fake_queue_count(&lane, events);
+                } else {
+                    self.seq += 1;
+                }
+                Ok((WriteResult::Done, None))
+            }
+            Command::InputEdit { input, text } => {
+                let mut found = None;
+                for (lane, q) in &mut self.queued_inputs {
+                    if let Some(it) = q
+                        .iter_mut()
+                        .find(|i| i.id == input && i.status == InputStatus::Received)
+                    {
+                        it.text = Some(text.clone());
+                        it.preview = text.chars().take(120).collect();
+                        found = Some((lane.clone(), it.clone()));
+                        break;
+                    }
+                }
+                let Some((_, inp)) = found else {
+                    return Err(api_err(ErrorCode::Conflict, "该条输入已被取出"));
+                };
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Input(inp)),
+                }));
+                Ok((WriteResult::Done, None))
+            }
+            Command::InputReorder { lane, input, delta } => {
+                let Some(q) = self.queued_inputs.get_mut(&lane) else {
+                    return Err(api_err(ErrorCode::Conflict, "队列为空"));
+                };
+                let mut received: Vec<InputView> = q
+                    .iter()
+                    .filter(|i| i.status == InputStatus::Received)
+                    .cloned()
+                    .collect();
+                let Some(pos) = received.iter().position(|i| i.id == input) else {
+                    return Err(api_err(ErrorCode::Conflict, "找不到对应排队输入"));
+                };
+                let next_pos = (pos as isize + delta as isize)
+                    .clamp(0, received.len().saturating_sub(1) as isize)
+                    as usize;
+                let moved = received.remove(pos);
+                received.insert(next_pos, moved);
+                *q = received.clone();
+                for inp in received {
+                    events.push(self.emit_durable(Change::Upsert {
+                        data: Box::new(EntityView::Input(inp)),
+                    }));
+                }
+                self.sync_fake_queue_count(&lane, events);
+                Ok((WriteResult::Done, None))
+            }
+            Command::InputPromote { input, mode } => {
+                let mut extracted = None;
+                for (lane, q) in &mut self.queued_inputs {
+                    if let Some(pos) = q
+                        .iter()
+                        .position(|i| i.id == input && i.status == InputStatus::Received)
+                    {
+                        let mut inp = q.remove(pos);
+                        inp.status = InputStatus::Done;
+                        extracted = Some((lane.clone(), inp));
+                        break;
+                    }
+                }
+                let Some((lane, inp)) = extracted else {
+                    return Err(api_err(ErrorCode::Conflict, "找不到对应排队输入"));
+                };
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Input(inp.clone())),
+                }));
+                if mode == SendMode::StopAndRun
+                    && let Some(t) = self.threads.get_mut(&lane)
+                {
+                    t.queue_paused = false;
+                }
+                let full_text = inp.text.unwrap_or(inp.preview);
+                self.execute_fake_turn(&lane, inp.id, full_text, inp.attachments, events);
+                self.sync_fake_queue_count(&lane, events);
+                Ok((WriteResult::Done, None))
+            }
+            Command::LaneQueueSetPaused { lane, paused } => {
+                let Some(thread) = self.threads.get_mut(&lane) else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到目标线程"));
+                };
+                thread.queue_paused = paused;
+                let running = thread.status == ThreadStatus::Running || thread.current_run.is_some();
+                let tc = thread.clone();
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Thread(tc)),
+                }));
+                if !paused && !running {
+                    let next = self.queued_inputs.get_mut(&lane).and_then(|q| {
+                        q.iter()
+                            .position(|i| i.status == InputStatus::Received)
+                            .map(|pos| {
+                                let mut it = q.remove(pos);
+                                it.status = InputStatus::Done;
+                                it
+                            })
+                    });
+                    if let Some(inp) = next {
+                        events.push(self.emit_durable(Change::Upsert {
+                            data: Box::new(EntityView::Input(inp.clone())),
+                        }));
+                        let text = inp.text.unwrap_or(inp.preview);
+                        self.execute_fake_turn(&lane, inp.id, text, inp.attachments, events);
+                        self.sync_fake_queue_count(&lane, events);
+                    }
+                }
+                Ok((WriteResult::Done, None))
+            }
+            Command::ThreadRewind {
+                lane,
+                run,
+                restore_files,
+            } => {
+                let Some(target_run) = self.runs.get(&run).cloned() else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到目标轮次"));
+                };
+                let cutoff = target_run.ended_at.unwrap_or(target_run.started_at);
+                let items = self.items_by_lane.entry(lane.clone()).or_default();
+                let before = items.len();
+                items.retain(|it| it.ts <= cutoff);
+                let truncated_items = (before.saturating_sub(items.len())) as u32;
+                let backup_ref = restore_files
+                    .then(|| format!("refs/ut/snap/{}/pre-rewind/{}", lane.0, self.tick()));
+                if let Some(t) = self.threads.get(&lane).cloned() {
+                    events.push(self.emit_durable(Change::Upsert {
+                        data: Box::new(EntityView::Thread(t)),
+                    }));
+                }
+                Ok((
+                    WriteResult::ThreadRewound {
+                        backup_ref,
+                        truncated_items,
+                    },
+                    None,
+                ))
+            }
+            Command::ThreadFork {
+                lane,
+                run,
+                title,
+                worktree,
+            } => {
+                let Some(src) = self.threads.get(&lane).cloned() else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到目标线程"));
+                };
+                let new_lane = LaneId(format!("th_{}", self.alloc_id()));
+                let ts = self.tick();
+                let base = src.title.clone().unwrap_or_else(|| "线程".to_owned());
+                let mut wd = src.workdir.clone();
+                if worktree && let Some(w) = wd.as_mut() {
+                    w.worktree = true;
+                    if let Some(ref r) = run
+                        && let Some(commit) = self.runs.get(r).and_then(|rv| rv.snapshot_commit.clone())
+                    {
+                        w.branch = Some(commit);
+                    }
+                }
+                let thread = ThreadView {
+                    relation: None,
+                    parent_lane: None,
+                    parent_run: None,
+                    children_summary: None,
+                    last_run_status: None,
+                    delegate_status: None,
+                    delegate_agent: None,
+                    id: new_lane.clone(),
+                    kind: ThreadKind::General,
+                    title: Some(
+                        title
+                            .filter(|t| !t.trim().is_empty())
+                            .unwrap_or_else(|| format!("{base} · 分叉")),
+                    ),
+                    status: ThreadStatus::Idle,
+                    pinned: false,
+                    created_at: ts,
+                    last_item_at: Some(ts),
+                    task_id: None,
+                    workdir: wd,
+                    current_run: None,
+                    queued_inputs: 0,
+                    context_used: None,
+                    context_size: src.context_size,
+                    available_commands: Vec::new(),
+                    queue_paused: false,
+                    ..src
+                };
+                let item = TimelineItem {
+                    id: ItemId(format!("it_{}", self.alloc_id())),
+                    lane: new_lane.clone(),
+                    run_id: None,
+                    kind: ItemKind::Assistant,
+                    status: ItemStatus::Done,
+                    ts,
+                    ended_at: Some(ts),
+                    author: None,
+                    text: Some(format!("分叉自「{base}」")),
+                    truncated: false,
+                    tool: None,
+                    origin: None,
+                    input: None,
+                    attachments: Vec::new(),
+                    linked_lane: None,
+                    linked_status: None,
+                };
+                self.threads.insert(new_lane.clone(), thread.clone());
+                self.items_by_lane
+                    .entry(new_lane.clone())
+                    .or_default()
+                    .push(item.clone());
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Thread(thread)),
+                }));
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Item(item)),
+                }));
+                Ok((WriteResult::ThreadCreated { lane: new_lane }, None))
+            }
+            Command::TaskCancel { .. } => {
                 self.seq += 1;
                 Ok((WriteResult::Done, None))
             }
@@ -4191,6 +4635,7 @@ impl FakeHub {
                     context_used: None,
                     context_size: None,
                     available_commands: vec![],
+                    queue_paused: false,
                 };
                 let item = TimelineItem {
                     id: ItemId(format!("it_{}", self.alloc_id())),

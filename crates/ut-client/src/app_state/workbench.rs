@@ -217,8 +217,6 @@ impl DesktopAppState {
             local_update_available: false,
             dismissed_update_sha: None,
             local_updater: None,
-            prompt_queues: BTreeMap::new(),
-            next_queued_prompt_id: 1,
             last_observed_lane_running: BTreeMap::new(),
             run_started_at: BTreeMap::new(),
             run_last_activity: BTreeMap::new(),
@@ -3384,7 +3382,7 @@ impl DesktopAppState {
             .map(|t| t.id.clone())
             .unwrap_or_else(|| LaneId::from("console:main"));
         self.open_main_chat();
-        self.send_thread_message(main_lane, trimmed, Vec::new(), Vec::new(), 0)
+        self.send_thread_message_with_mode(main_lane, trimmed, Vec::new(), Vec::new(), 0, None)
     }
 
     /// Sends the pending Android `ACTION_SEND` draft to the owner's `console:main` thread.
@@ -3455,6 +3453,17 @@ impl DesktopAppState {
         attachments: Vec<AttachmentMeta>,
         from_composer: bool,
     ) -> bool {
+        self.submit_payload_to_lane_with_mode(lane, text, attachments, from_composer, None)
+    }
+
+    pub(crate) fn submit_payload_to_lane_with_mode(
+        &mut self,
+        lane: LaneId,
+        text: String,
+        attachments: Vec<AttachmentMeta>,
+        from_composer: bool,
+        mode: Option<ut_protocol::api::types::SendMode>,
+    ) -> bool {
         let mut sources = Vec::new();
         let mut skipped_empty = 0usize;
         for att in &attachments {
@@ -3518,11 +3527,21 @@ impl DesktopAppState {
             return false;
         }
 
-        // Show the message in the timeline at once; uploads can take a while before `ThreadSend`.
-        self.show_optimistic_send(&lane, &text, &attachments);
+        // Show the message in the timeline at once for direct sends; queued prompts render in the
+        // queue strip instead so they never appear twice.
+        if mode != Some(ut_protocol::api::types::SendMode::Queue) {
+            self.show_optimistic_send(&lane, &text, &attachments);
+        }
 
         if sources.is_empty() {
-            return self.send_thread_message(lane, text, Vec::new(), attachments, skipped_empty);
+            return self.send_thread_message_with_mode(
+                lane,
+                text,
+                Vec::new(),
+                attachments,
+                skipped_empty,
+                mode,
+            );
         }
 
         // G3: run 64 KiB file spooling + incremental SHA-256 off the UI thread.
@@ -3558,6 +3577,7 @@ impl DesktopAppState {
             text,
             attachments,
             skipped_empty,
+            mode,
             stage: UploadStage::Spooling { rx, wakeup },
         });
         self.notice = Some(format!("正在后台分片上传 {count} 个附件…"));
@@ -3572,14 +3592,31 @@ impl DesktopAppState {
         restore_attachments: Vec<AttachmentMeta>,
         skipped_empty: usize,
     ) -> bool {
+        self.send_thread_message_with_mode(lane, text, blob_refs, restore_attachments, skipped_empty, None)
+    }
+
+    pub(crate) fn send_thread_message_with_mode(
+        &mut self,
+        lane: LaneId,
+        text: String,
+        blob_refs: Vec<BlobRef>,
+        restore_attachments: Vec<AttachmentMeta>,
+        skipped_empty: usize,
+        mode: Option<ut_protocol::api::types::SendMode>,
+    ) -> bool {
         self.session
             .write_queue
             .clear_failed_or_unknown_for_lane(&lane);
-        let optimistic = Some(self.show_optimistic_send(&lane, &text, &restore_attachments));
+        let optimistic = if mode == Some(ut_protocol::api::types::SendMode::Queue) {
+            None
+        } else {
+            Some(self.show_optimistic_send(&lane, &text, &restore_attachments))
+        };
         match self.session.send_command(Command::ThreadSend {
             lane: lane.clone(),
             text: text.clone(),
             attachments: blob_refs,
+            mode,
         }) {
             Ok(op_id) => {
                 self.pending_actions.insert(
@@ -4101,11 +4138,10 @@ impl DesktopAppState {
         }
     }
 
-    /// Stops the active run on the current thread (`Command::RunStop`) and pauses any queued
+    /// Stops the active run on the current thread (`Command::RunStop`); the hub pauses any queued
     /// follow-up prompts on that lane so nothing fires automatically after an explicit stop.
     pub fn stop_active_run(&mut self) {
         let lane = self.active_lane.clone();
-        self.pause_prompt_queue_on_stop(&lane);
         match self.session.send_command(Command::RunStop { lane }) {
             Ok(op_id) => {
                 self.pending_actions

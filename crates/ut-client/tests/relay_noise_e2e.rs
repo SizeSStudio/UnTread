@@ -175,6 +175,7 @@ async fn noise_nk_handshake_ed25519_auth_bootstrap_and_write_roundtrip() {
                 lane: LaneId::from("console:main"),
                 text: "经 Noise NK 加密通道发送".to_owned(),
                 attachments: Vec::new(),
+                mode: None,
             },
         })
         .await

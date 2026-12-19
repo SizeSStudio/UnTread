@@ -265,6 +265,16 @@ pub enum Query {
     },
     /// 周度办事体检卡（纯指标，不含提案，DESIGN §进2.4）。
     WeeklyWorkCheckup,
+    /// 读取线程当前仍在排队的非被动输入（按实际调度顺序，含完整文本供编辑/重排）。
+    LaneInputs {
+        lane: LaneId,
+    },
+    /// 读取线程最近若干轮 run（含快照引用，供逐轮回退/分叉检查点）。
+    LaneRuns {
+        lane: LaneId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -308,6 +318,22 @@ pub enum QueryResult {
     DreamHistory(Vec<DreamRunView>),
     LifeWorkbench(Box<LifeWorkbenchView>),
     WeeklyWorkCheckup(WeeklyWorkCheckupView),
+    LaneInputs(LaneInputsReply),
+    LaneRuns(LaneRunsReply),
+}
+
+/// 线程当前排队的输入列表。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LaneInputsReply {
+    #[serde(default)]
+    pub inputs: Vec<InputView>,
+}
+
+/// 线程最近若干轮 run（含快照引用）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LaneRunsReply {
+    #[serde(default)]
+    pub runs: Vec<RunView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -335,6 +361,9 @@ pub struct Bootstrap {
     pub nodes: Vec<NodeView>,
     pub roles: RolesView,
     pub status: HubStatus,
+    /// 所有线程当前尚未被取走的排队输入（服务端权威队列，重启/跨设备同步）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued_inputs: Vec<InputView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -386,6 +415,8 @@ pub enum Command {
         text: String,
         #[serde(default)]
         attachments: Vec<BlobRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<SendMode>,
     },
     ThreadUpdate {
         lane: LaneId,
@@ -425,6 +456,44 @@ pub enum Command {
     },
     InputWithdraw {
         input: InputId,
+    },
+    /// 原地修改一条仍在排队（`received`）的输入正文。
+    InputEdit {
+        input: InputId,
+        text: String,
+    },
+    /// 调整线程排队输入的顺序（`delta < 0` 上移、`delta > 0` 下移）。
+    InputReorder {
+        lane: LaneId,
+        input: InputId,
+        delta: i32,
+    },
+    /// 将排队输入提权为即时插话（`steer`）或停本轮并立即运行（`stop_and_run`）。
+    InputPromote {
+        input: InputId,
+        mode: SendMode,
+    },
+    /// 显式暂停或恢复线程的待发队列。
+    LaneQueueSetPaused {
+        lane: LaneId,
+        paused: bool,
+    },
+    /// 非破坏性回退线程到指定 `run` 检查点（软隐藏该轮之后的条目，可选同步还原工作区 `refs/ut/snap` 快照）。
+    ThreadRewind {
+        lane: LaneId,
+        run: RunId,
+        #[serde(default)]
+        restore_files: bool,
+    },
+    /// 从当前线程（或指定 `run` 检查点）分叉出一条新线程（可选创建独立 worktree）。
+    ThreadFork {
+        lane: LaneId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run: Option<RunId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default)]
+        worktree: bool,
     },
     TaskCancel {
         task: TaskId,
@@ -939,6 +1008,12 @@ pub enum WriteResult {
     DevicePushTokenUpdated {
         fcm_enabled: bool,
         registered: bool,
+    },
+    /// `Command::ThreadRewind` 回执（含回退前自动备份快照引用与软隐藏条目数）。
+    ThreadRewound {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backup_ref: Option<String>,
+        truncated_items: u32,
     },
 }
 

@@ -576,6 +576,18 @@ impl ClientStore {
             .collect();
         self.roles = Some(boot.roles);
         self.hub_status = Some(boot.status);
+        // Hydrate server-authoritative queued inputs per lane in dispatch order.
+        for list in self.inputs_by_lane.values_mut() {
+            list.retain(|i| i.status != InputStatus::Received);
+        }
+        for input in boot.queued_inputs {
+            let list = self.inputs_by_lane.entry(input.lane.clone()).or_default();
+            if let Some(existing) = list.iter_mut().find(|x| x.id == input.id) {
+                *existing = input;
+            } else {
+                list.push(input);
+            }
+        }
         Ok(())
     }
 
@@ -722,6 +734,19 @@ impl ClientStore {
             QueryResult::ReviewGet(r) => {
                 self.reviews.insert(r.id.clone(), r);
             }
+            QueryResult::LaneInputs(reply) => {
+                if let ut_protocol::api::Query::LaneInputs { lane } = query {
+                    let list = self.inputs_by_lane.entry(lane.clone()).or_default();
+                    // Keep non-received historical inputs, replace received slice in server order.
+                    list.retain(|i| i.status != InputStatus::Received);
+                    list.extend(reply.inputs);
+                }
+            }
+            QueryResult::LaneRuns(reply) => {
+                for r in reply.runs {
+                    self.runs.insert(r.id.clone(), r);
+                }
+            }
             QueryResult::BlobRead(_) => {}
             QueryResult::ProjectEvents(_)
             | QueryResult::TodayBriefing(_)
@@ -803,13 +828,16 @@ impl ClientStore {
                         *entry = i.ts;
                     }
                 }
-                self.upsert_input_fallback_item(&i);
+                let is_queue_only_received = i.status == InputStatus::Received
+                    && i.mode == Some(ut_protocol::api::types::SendMode::Queue);
+                if !is_queue_only_received {
+                    self.upsert_input_fallback_item(&i);
+                }
                 let list = self.inputs_by_lane.entry(i.lane.clone()).or_default();
                 if let Some(existing) = list.iter_mut().find(|x| x.id == i.id) {
                     *existing = i;
                 } else {
                     list.push(i);
-                    list.sort_by_key(|x| x.ts);
                 }
             }
             EntityView::Item(item) => {
@@ -970,6 +998,32 @@ impl ClientStore {
             linked_lane: None,
             linked_status: None,
         });
+    }
+
+    /// Returns server-authoritative queued (`Received`) owner inputs for `lane` in dispatch order.
+    pub fn queued_inputs_for_lane(&self, lane: &LaneId) -> Vec<&InputView> {
+        self.inputs_by_lane
+            .get(lane)
+            .map(|list| {
+                list.iter()
+                    .filter(|i| {
+                        i.status == InputStatus::Received
+                            && i.origin.kind == ut_protocol::api::types::OriginKind::Owner
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Returns runs recorded for `lane`, newest first (carrying snapshot checkpoints).
+    pub fn runs_for_lane(&self, lane: &LaneId) -> Vec<&RunView> {
+        let mut out: Vec<&RunView> = self
+            .runs
+            .values()
+            .filter(|r| &r.lane == lane)
+            .collect();
+        out.sort_by(|a, b| b.started_at.cmp(&a.started_at).then_with(|| b.id.cmp(&a.id)));
+        out
     }
 
     /// Shows the owner's message in the timeline the moment it is sent (before the hub replies).
@@ -1428,6 +1482,9 @@ mod tests {
             preview: preview.into(),
             interject_applied: None,
             run_id: None,
+            text: Some(preview.into()),
+            mode: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -1831,6 +1888,7 @@ mod tests {
                 context_used: None,
                 context_size: None,
                 available_commands: Vec::new(),
+                queue_paused: false,
             },
         );
 
@@ -1854,6 +1912,8 @@ mod tests {
             ended_at: (!matches!(status, RunStatus::Starting | RunStatus::Running)).then_some(20),
             stop_reason: (status == RunStatus::Done).then(|| "end_turn".into()),
             native_tools_unrestricted: false,
+            snapshot_ref: None,
+            snapshot_commit: None,
         };
 
         store.upsert_entity(EntityView::Run(mk_run(RunStatus::Running)));
@@ -1905,6 +1965,7 @@ mod tests {
             context_used: None,
             context_size: None,
             available_commands: Vec::new(),
+            queue_paused: false,
         };
         store.threads.insert(
             LaneId::from("th_active"),

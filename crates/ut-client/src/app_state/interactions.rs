@@ -6,14 +6,13 @@
 //! All state here is pure in-memory UI state and never written to `cache.json`.
 
 use ut_protocol::api::Command;
-use ut_protocol::api::types::{ItemId, LaneId, OriginKind, TsMs};
+use ut_protocol::api::types::{InputId, ItemId, LaneId, OriginKind, RunId, SendMode, TsMs};
 use ut_protocol::api::views::{ItemKind, ThreadStatus, ThreadView, TimelineItem};
 
 use super::{
     AssistTarget, DesktopAppState, DesktopRoute, KB_SEARCH_MIN_CHARS, PaletteItem, PaletteTarget,
     PendingWriteAction, ProjectMode, ToastTone, now_ms,
 };
-use crate::workbench::AttachmentMeta;
 
 /// Quiet threshold (seconds) before a running turn surfaces a gentle "waiting on model/tool" hint.
 pub const RUN_QUIET_STALL_SECS: u64 = 25;
@@ -21,26 +20,22 @@ pub const RUN_QUIET_STALL_SECS: u64 = 25;
 /// Maximum local transcript hits returned inside `⌘K`.
 const PALETTE_TRANSCRIPT_LIMIT: usize = 6;
 
-/// One follow-up prompt waiting in a lane's send queue.
+/// One follow-up prompt waiting in the hub-authoritative send queue (`inputs` table).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuedPromptItem {
-    pub id: u64,
+    pub id: InputId,
     pub text: String,
-    pub attachments: Vec<AttachmentMeta>,
+    pub attachments_count: usize,
     pub queued_at: TsMs,
 }
 
-/// Per-lane prompt queue state (pure in-memory, never persisted).
+/// Per-lane prompt queue projection built from `ClientStore.inputs_by_lane` and `ThreadView.queue_paused`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LanePromptQueue {
     pub items: Vec<QueuedPromptItem>,
-    /// Set automatically when a running turn stops or is interrupted, preventing cascade sends.
+    /// True when the lane's durable queue is paused on the hub (e.g. after manual stop or interruption).
     pub paused: bool,
     pub pause_reason: Option<String>,
-    /// Item explicitly chosen via "停并运行": bypasses pause once the current run stops.
-    pub pending_stop_and_run: Option<u64>,
-    /// Guards against double-dispatching the next item before the hub reports `Running`.
-    pub(crate) dispatched_waiting_run: bool,
 }
 
 impl LanePromptQueue {
@@ -166,13 +161,43 @@ pub(crate) fn transcript_match_snippet(haystack: &str, first_token: &str) -> Str
 }
 
 impl DesktopAppState {
-    // ---------------------------------------------------------------- Prompt queue & steering
+    // ---------------------------------------------------------------- Hub-truth prompt queue & checkpoints
 
-    pub fn prompt_queue_for_lane(&self, lane: &LaneId) -> Option<&LanePromptQueue> {
-        self.prompt_queues.get(lane).filter(|q| !q.is_empty())
+    pub fn prompt_queue_for_lane(&self, lane: &LaneId) -> Option<LanePromptQueue> {
+        let items: Vec<QueuedPromptItem> = self
+            .session
+            .store
+            .queued_inputs_for_lane(lane)
+            .into_iter()
+            .map(|inp| QueuedPromptItem {
+                id: inp.id.clone(),
+                text: inp.text.clone().unwrap_or_else(|| inp.preview.clone()),
+                attachments_count: inp.attachments.len(),
+                queued_at: inp.ts,
+            })
+            .collect();
+        if items.is_empty() {
+            return None;
+        }
+        let thread = self.session.store.threads.get(lane);
+        let interrupted = thread.is_some_and(|t| t.status == ThreadStatus::Interrupted);
+        let queue_paused = thread.is_some_and(|t| t.queue_paused);
+        let paused = interrupted || queue_paused;
+        let pause_reason = if interrupted {
+            Some("本轮已中断，队列已暂停".to_owned())
+        } else if queue_paused {
+            Some("已手动停止本轮，队列已暂停".to_owned())
+        } else {
+            None
+        };
+        Some(LanePromptQueue {
+            items,
+            paused,
+            pause_reason,
+        })
     }
 
-    pub fn active_prompt_queue(&self) -> Option<&LanePromptQueue> {
+    pub fn active_prompt_queue(&self) -> Option<LanePromptQueue> {
         self.prompt_queue_for_lane(&self.active_lane)
     }
 
@@ -202,7 +227,8 @@ impl DesktopAppState {
             .is_some_and(|t| self.thread_is_running(t))
     }
 
-    /// Enqueues the current composer draft behind the active turn, or sends immediately when idle.
+    /// Enqueues the current composer draft into the hub's durable `inputs` queue (`SendMode::Queue`),
+    /// or sends immediately when idle with no paused/existing queue.
     pub fn enqueue_composer_prompt(&mut self) -> bool {
         if self.is_unpaired() {
             self.notice = Some("本机已解除配对，输入已禁用，请先重新配对".to_owned());
@@ -226,305 +252,306 @@ impl DesktopAppState {
         self.draft_attachments.remove(&lane);
 
         let should_queue = self.lane_is_running(&lane)
+            || self.prompt_queue_for_lane(&lane).is_some()
             || self
-                .prompt_queues
+                .session
+                .store
+                .threads
                 .get(&lane)
-                .is_some_and(|q| !q.is_empty() || q.paused);
-        if !should_queue {
-            let sent = self.submit_payload_to_lane(
-                lane.clone(),
-                submission.text,
-                submission.attachments,
-                true,
-            );
-            if !sent && let Some(saved) = saved_mentions {
+                .is_some_and(|t| t.queue_paused);
+        let mode = if should_queue {
+            Some(SendMode::Queue)
+        } else {
+            None
+        };
+        let sent = self.submit_payload_to_lane_with_mode(
+            lane.clone(),
+            submission.text,
+            submission.attachments,
+            true,
+            mode,
+        );
+        if !sent {
+            if let Some(saved) = saved_mentions {
                 self.restore_mentions_after_failed_send(&lane, saved);
             }
-            return sent;
+            return false;
         }
-
-        let id = self.next_queued_prompt_id;
-        self.next_queued_prompt_id = self.next_queued_prompt_id.saturating_add(1);
-        let queue = self.prompt_queues.entry(lane).or_default();
-        queue.items.push(QueuedPromptItem {
-            id,
-            text: submission.text,
-            attachments: submission.attachments,
-            queued_at: now_ms(),
-        });
-        let pos = queue.items.len();
-        self.push_toast(format!("已加入待发队列（第 {pos} 条）"), ToastTone::Neutral);
+        if should_queue {
+            let pos = self
+                .prompt_queue_for_lane(&lane)
+                .map_or(1, |q| q.items.len());
+            self.push_toast(format!("已加入待发队列（第 {pos} 条）"), ToastTone::Neutral);
+        }
         true
     }
 
-    /// Removes one queued prompt and immediately steers it into the running turn.
-    pub fn steer_queued_prompt(&mut self, lane: &LaneId, id: u64) -> bool {
+    /// Promotes one queued input on the hub to steer immediately into the running turn.
+    pub fn steer_queued_prompt(&mut self, lane: &LaneId, id: &InputId) -> bool {
         if !self.lane_can_send(lane) {
             self.notice = Some("当前线程暂不可发送".to_owned());
             return false;
         }
-        let item = {
-            let Some(queue) = self.prompt_queues.get_mut(lane) else {
-                return false;
-            };
-            let Some(pos) = queue.items.iter().position(|it| it.id == id) else {
-                return false;
-            };
-            let item = queue.items.remove(pos);
-            if queue.pending_stop_and_run == Some(id) {
-                queue.pending_stop_and_run = None;
-            }
-            item
-        };
-        self.cleanup_empty_queue(lane);
-        let sent = self.submit_payload_to_lane(lane.clone(), item.text, item.attachments, false);
-        if sent {
-            self.push_toast("已作为插话立即发送", ToastTone::Neutral);
-        }
-        sent
-    }
-
-    /// Interrupts the current running turn and runs the selected queued prompt next (Mira `Stop & run`).
-    pub fn stop_and_run_queued_prompt(&mut self, lane: &LaneId, id: u64) -> bool {
-        if !self.lane_can_send(lane) {
-            self.notice = Some("当前线程暂不可发送".to_owned());
-            return false;
-        }
-        let is_running = self.lane_is_running(lane);
-        if !is_running {
-            return self.dispatch_specific_queued_item(lane, id, false);
-        }
-        {
-            let Some(queue) = self.prompt_queues.get_mut(lane) else {
-                return false;
-            };
-            let Some(pos) = queue.items.iter().position(|it| it.id == id) else {
-                return false;
-            };
-            let item = queue.items.remove(pos);
-            queue.items.insert(0, item);
-            queue.paused = false;
-            queue.pause_reason = None;
-            queue.pending_stop_and_run = Some(id);
-            queue.dispatched_waiting_run = false;
-        }
-        match self.session.send_command(Command::RunStop {
-            lane: lane.clone(),
+        match self.session.send_command(Command::InputPromote {
+            input: id.clone(),
+            mode: SendMode::Steer,
         }) {
-            Ok(op_id) => {
-                self.pending_actions
-                    .insert(op_id, PendingWriteAction::StopRun);
-                self.push_toast("正在停止本轮，随后立即发送该条", ToastTone::Neutral);
+            Ok(_) => {
+                self.push_toast("已作为插话立即发送", ToastTone::Neutral);
                 self.poll_events();
                 true
             }
             Err(err) => {
-                if let Some(queue) = self.prompt_queues.get_mut(lane)
-                    && queue.pending_stop_and_run == Some(id)
-                {
-                    queue.pending_stop_and_run = None;
-                }
                 self.notice = Some(err.to_string());
                 false
             }
         }
     }
 
-    /// Moves a queued prompt up (`delta < 0`) or down (`delta > 0`) in its lane's queue.
-    pub fn move_queued_prompt(&mut self, lane: &LaneId, id: u64, delta: isize) -> bool {
-        let Some(queue) = self.prompt_queues.get_mut(lane) else {
-            return false;
-        };
-        let Some(pos) = queue.items.iter().position(|it| it.id == id) else {
-            return false;
-        };
-        let target = (pos as isize + delta).clamp(0, queue.items.len().saturating_sub(1) as isize)
-            as usize;
-        if target == pos {
+    /// Interrupts the current running turn and runs the selected queued input next (Mira `Stop & run`).
+    pub fn stop_and_run_queued_prompt(&mut self, lane: &LaneId, id: &InputId) -> bool {
+        if !self.lane_can_send(lane) {
+            self.notice = Some("当前线程暂不可发送".to_owned());
             return false;
         }
-        let item = queue.items.remove(pos);
-        queue.items.insert(target, item);
-        true
+        match self.session.send_command(Command::InputPromote {
+            input: id.clone(),
+            mode: SendMode::StopAndRun,
+        }) {
+            Ok(_) => {
+                self.push_toast("正在停止本轮，随后立即执行该条", ToastTone::Neutral);
+                self.poll_events();
+                true
+            }
+            Err(err) => {
+                self.notice = Some(err.to_string());
+                false
+            }
+        }
     }
 
-    /// Pulls a queued prompt back into the composer for editing without losing existing draft text.
-    pub fn recall_queued_prompt(&mut self, lane: &LaneId, id: u64) -> bool {
-        let item = {
-            let Some(queue) = self.prompt_queues.get_mut(lane) else {
-                return false;
-            };
-            let Some(pos) = queue.items.iter().position(|it| it.id == id) else {
-                return false;
-            };
-            let item = queue.items.remove(pos);
-            if queue.pending_stop_and_run == Some(id) {
-                queue.pending_stop_and_run = None;
+    /// Reorders a queued input up (`delta < 0`) or down (`delta > 0`) on the hub.
+    pub fn move_queued_prompt(&mut self, lane: &LaneId, id: &InputId, delta: isize) -> bool {
+        match self.session.send_command(Command::InputReorder {
+            lane: lane.clone(),
+            input: id.clone(),
+            delta: delta as i32,
+        }) {
+            Ok(op_id) => {
+                self.pending_actions.insert(
+                    op_id,
+                    PendingWriteAction::ReorderQueue { lane: lane.clone() },
+                );
+                self.poll_events();
+                true
             }
-            item
+            Err(err) => {
+                self.notice = Some(err.to_string());
+                false
+            }
+        }
+    }
+
+    /// Edits a still-queued input's text in place on the hub.
+    pub fn edit_queued_prompt(&mut self, id: &InputId, text: String) -> bool {
+        if text.trim().is_empty() {
+            return false;
+        }
+        match self.session.send_command(Command::InputEdit {
+            input: id.clone(),
+            text,
+        }) {
+            Ok(_) => {
+                self.poll_events();
+                true
+            }
+            Err(err) => {
+                self.notice = Some(err.to_string());
+                false
+            }
+        }
+    }
+
+    /// Withdraws a queued input from the hub and pulls its full text back into the composer.
+    pub fn recall_queued_prompt(&mut self, lane: &LaneId, id: &InputId) -> bool {
+        let Some(item) = self
+            .session
+            .store
+            .queued_inputs_for_lane(lane)
+            .into_iter()
+            .find(|i| &i.id == id)
+            .cloned()
+        else {
+            return false;
         };
-        self.cleanup_empty_queue(lane);
+        let full_text = item.text.unwrap_or(item.preview);
+        if let Err(err) = self
+            .session
+            .send_command(Command::InputWithdraw { input: id.clone() })
+        {
+            self.notice = Some(err.to_string());
+            return false;
+        }
+        self.poll_events();
 
         if &self.active_lane == lane {
             let merged = if self.composer.draft.trim().is_empty() {
-                item.text
-            } else if item.text.trim().is_empty() {
+                full_text
+            } else if full_text.trim().is_empty() {
                 self.composer.draft.clone()
             } else {
-                format!("{}\n{}", item.text, self.composer.draft)
+                format!("{full_text}\n{}", self.composer.draft)
             };
             self.set_composer_draft(merged);
             self.session
                 .store
                 .set_draft(lane.clone(), self.composer.draft.clone());
-            for att in item.attachments {
-                if let Some(path) = att.path {
-                    self.composer.add_attachment_from_path(att.name, att.mime, path);
-                } else {
-                    self.composer.add_attachment_with_bytes(
-                        att.name,
-                        att.mime,
-                        att.size_bytes,
-                        att.bytes,
-                    );
-                }
-            }
             self.push_toast("已撤回到输入框，可修改后重发", ToastTone::Neutral);
         } else {
             let existing = self.session.store.draft_for_lane(lane).to_owned();
             let merged = if existing.trim().is_empty() {
-                item.text
-            } else if item.text.trim().is_empty() {
+                full_text
+            } else if full_text.trim().is_empty() {
                 existing
             } else {
-                format!("{}\n{existing}", item.text)
+                format!("{full_text}\n{existing}")
             };
             self.session.store.set_draft(lane.clone(), merged);
-            if !item.attachments.is_empty() {
-                self.draft_attachments
-                    .entry(lane.clone())
-                    .or_default()
-                    .extend(item.attachments);
-            }
         }
         true
     }
 
-    /// Removes a single queued prompt without placing it into the composer.
-    pub fn remove_queued_prompt(&mut self, lane: &LaneId, id: u64) -> bool {
-        let removed = {
-            let Some(queue) = self.prompt_queues.get_mut(lane) else {
-                return false;
-            };
-            let Some(pos) = queue.items.iter().position(|it| it.id == id) else {
-                return false;
-            };
-            queue.items.remove(pos);
-            if queue.pending_stop_and_run == Some(id) {
-                queue.pending_stop_and_run = None;
+    /// Withdraws a single queued input on the hub without placing it into the composer.
+    pub fn remove_queued_prompt(&mut self, _lane: &LaneId, id: &InputId) -> bool {
+        match self
+            .session
+            .send_command(Command::InputWithdraw { input: id.clone() })
+        {
+            Ok(_) => {
+                self.poll_events();
+                true
             }
-            true
-        };
-        if removed {
-            self.cleanup_empty_queue(lane);
+            Err(err) => {
+                self.notice = Some(err.to_string());
+                false
+            }
         }
-        removed
     }
 
-    /// Resumes a paused prompt queue and dispatches the front item if the lane is currently idle.
+    /// Resumes a paused durable queue on the hub so queued inputs begin dispatching again.
     pub fn resume_prompt_queue(&mut self, lane: &LaneId) -> bool {
-        let first_id = {
-            let Some(queue) = self.prompt_queues.get_mut(lane) else {
-                return false;
-            };
-            queue.paused = false;
-            queue.pause_reason = None;
-            queue.dispatched_waiting_run = false;
-            queue.items.first().map(|it| it.id)
-        };
-        let Some(id) = first_id else {
-            self.cleanup_empty_queue(lane);
-            return false;
-        };
-        if !self.lane_is_running(lane) && self.lane_can_send(lane) {
-            self.dispatch_specific_queued_item(lane, id, true)
-        } else {
-            self.push_toast("队列已恢复，当前轮结束后继续发送", ToastTone::Neutral);
-            true
-        }
-    }
-
-    /// Drops all queued prompts for `lane`.
-    pub fn clear_prompt_queue(&mut self, lane: &LaneId) -> bool {
-        self.prompt_queues.remove(lane).is_some()
-    }
-
-    /// Marks `lane`'s queue as paused when the user explicitly clicks `停止`.
-    pub(crate) fn pause_prompt_queue_on_stop(&mut self, lane: &LaneId) {
-        if let Some(queue) = self.prompt_queues.get_mut(lane)
-            && !queue.items.is_empty()
-        {
-            queue.paused = true;
-            queue.pause_reason = Some("已手动停止本轮，队列已暂停".to_owned());
-            queue.pending_stop_and_run = None;
-            queue.dispatched_waiting_run = false;
-        }
-    }
-
-    /// Pauses any remaining queued prompts on `lane` after a send/upload failure so later turns
-    /// never fire on top of a failed message.
-    pub(crate) fn pause_prompt_queue_on_send_failure(&mut self, lane: &LaneId) {
-        if let Some(queue) = self.prompt_queues.get_mut(lane)
-            && !queue.items.is_empty()
-        {
-            queue.paused = true;
-            queue.pause_reason = Some("上一条发送失败，队列已暂停".to_owned());
-            queue.pending_stop_and_run = None;
-            queue.dispatched_waiting_run = false;
-        }
-    }
-
-    fn cleanup_empty_queue(&mut self, lane: &LaneId) {
-        if self.prompt_queues.get(lane).is_some_and(|q| q.is_empty()) {
-            self.prompt_queues.remove(lane);
-        }
-    }
-
-    fn dispatch_specific_queued_item(&mut self, lane: &LaneId, id: u64, mark_waiting: bool) -> bool {
-        if !self.lane_can_send(lane) {
-            return false;
-        }
-        let item = {
-            let Some(queue) = self.prompt_queues.get_mut(lane) else {
-                return false;
-            };
-            let Some(pos) = queue.items.iter().position(|it| it.id == id) else {
-                return false;
-            };
-            let item = queue.items.remove(pos);
-            if queue.pending_stop_and_run == Some(id) {
-                queue.pending_stop_and_run = None;
+        match self.session.send_command(Command::LaneQueueSetPaused {
+            lane: lane.clone(),
+            paused: false,
+        }) {
+            Ok(_) => {
+                self.push_toast("队列已恢复发送", ToastTone::Neutral);
+                self.poll_events();
+                true
             }
-            queue.paused = false;
-            queue.pause_reason = None;
-            queue.dispatched_waiting_run = mark_waiting && !queue.items.is_empty();
-            item
-        };
-        self.cleanup_empty_queue(lane);
-        let sent = self.submit_payload_to_lane(lane.clone(), item.text, item.attachments, false);
-        if !sent {
-            self.pause_prompt_queue_on_send_failure(lane);
+            Err(err) => {
+                self.notice = Some(err.to_string());
+                false
+            }
         }
-        sent
     }
 
-    /// Tracks run activity timestamps and advances/pauses per-lane prompt queues on turn transitions.
+    /// Withdraws all queued inputs for `lane` on the hub and clears any paused flag.
+    pub fn clear_prompt_queue(&mut self, lane: &LaneId) -> bool {
+        let ids: Vec<InputId> = self
+            .session
+            .store
+            .queued_inputs_for_lane(lane)
+            .into_iter()
+            .map(|i| i.id.clone())
+            .collect();
+        let was_paused = self
+            .session
+            .store
+            .threads
+            .get(lane)
+            .is_some_and(|t| t.queue_paused);
+        if ids.is_empty() && !was_paused {
+            return false;
+        }
+        for id in ids {
+            let _ = self.session.send_command(Command::InputWithdraw { input: id });
+        }
+        if was_paused {
+            let _ = self.session.send_command(Command::LaneQueueSetPaused {
+                lane: lane.clone(),
+                paused: false,
+            });
+        }
+        self.poll_events();
+        true
+    }
+
+    /// Rewinds `lane` non-destructively to the checkpoint at `run` (optionally restoring repo files
+    /// from `refs/ut/snap/...` with an automatic pre-rewind undo backup).
+    pub fn rewind_thread(&mut self, lane: LaneId, run: RunId, restore_files: bool) -> bool {
+        if self.is_unpaired() {
+            self.notice = Some("本机已解除配对，无法回退检查点".to_owned());
+            return false;
+        }
+        match self.session.send_command(Command::ThreadRewind {
+            lane: lane.clone(),
+            run,
+            restore_files,
+        }) {
+            Ok(op_id) => {
+                self.pending_actions.insert(
+                    op_id,
+                    PendingWriteAction::RewindThread {
+                        lane,
+                        restore_files,
+                    },
+                );
+                self.poll_events();
+                true
+            }
+            Err(err) => {
+                self.notice = Some(err.to_string());
+                false
+            }
+        }
+    }
+
+    /// Forks a new thread from `lane` (optionally at `run`'s checkpoint & with its own worktree).
+    pub fn fork_thread(
+        &mut self,
+        lane: LaneId,
+        run: Option<RunId>,
+        title: Option<String>,
+        worktree: bool,
+    ) -> bool {
+        if self.is_unpaired() {
+            self.notice = Some("本机已解除配对，无法分叉线程".to_owned());
+            return false;
+        }
+        match self.session.send_command(Command::ThreadFork {
+            lane,
+            run,
+            title,
+            worktree,
+        }) {
+            Ok(op_id) => {
+                self.pending_actions
+                    .insert(op_id, PendingWriteAction::ForkThread);
+                self.poll_events();
+                true
+            }
+            Err(err) => {
+                self.notice = Some(err.to_string());
+                false
+            }
+        }
+    }
+
+    /// Tracks live run elapsed/quiet activity timestamps for active lanes.
     pub(crate) fn advance_prompt_queues(&mut self) -> bool {
         let now = now_ms();
-        let mut changed = false;
-
-        // 1. Update run elapsed/quiet trackers and collect status transitions.
-        let snapshot: Vec<(LaneId, ThreadStatus, bool, usize, usize, Option<TsMs>)> = self
+        let snapshot: Vec<(LaneId, bool, usize, usize, Option<TsMs>)> = self
             .session
             .store
             .threads
@@ -538,7 +565,6 @@ impl DesktopAppState {
                     .unwrap_or(0);
                 (
                     lane.clone(),
-                    thread.status,
                     running,
                     items.len(),
                     tail_len,
@@ -547,18 +573,9 @@ impl DesktopAppState {
             })
             .collect();
 
-        let mut transitions: Vec<(LaneId, bool, ThreadStatus, bool)> = Vec::new();
-        for (lane, status, running, item_count, tail_len, last_item_at) in snapshot {
-            let was_running = self
-                .last_observed_lane_running
-                .insert(lane.clone(), running)
-                .unwrap_or(false);
+        for (lane, running, item_count, tail_len, last_item_at) in snapshot {
+            self.last_observed_lane_running.insert(lane.clone(), running);
             if running {
-                if let Some(queue) = self.prompt_queues.get_mut(&lane)
-                    && queue.dispatched_waiting_run
-                {
-                    queue.dispatched_waiting_run = false;
-                }
                 self.run_started_at
                     .entry(lane.clone())
                     .or_insert_with(|| last_item_at.filter(|&t| t > 0 && t <= now).unwrap_or(now));
@@ -580,54 +597,8 @@ impl DesktopAppState {
                 self.run_started_at.remove(&lane);
                 self.run_last_activity.remove(&lane);
             }
-            transitions.push((lane, was_running, status, running));
         }
-
-        // 2. Drive queued prompts on lanes that are not running.
-        let mut to_dispatch: Vec<(LaneId, u64)> = Vec::new();
-        for (lane, was_running, status, running) in transitions {
-            if running {
-                continue;
-            }
-            let Some(queue) = self.prompt_queues.get_mut(&lane) else {
-                continue;
-            };
-            if queue.is_empty() {
-                continue;
-            }
-            if let Some(target_id) = queue.pending_stop_and_run {
-                if queue.items.iter().any(|it| it.id == target_id) {
-                    to_dispatch.push((lane, target_id));
-                } else {
-                    queue.pending_stop_and_run = None;
-                }
-                continue;
-            }
-            if status == ThreadStatus::Interrupted {
-                if !queue.paused {
-                    queue.paused = true;
-                    queue.pause_reason = Some("本轮已中断，队列已暂停".to_owned());
-                    queue.dispatched_waiting_run = false;
-                    changed = true;
-                }
-                continue;
-            }
-            if status == ThreadStatus::Idle
-                && was_running
-                && !queue.paused
-                && !queue.dispatched_waiting_run
-                && let Some(first) = queue.items.first()
-            {
-                to_dispatch.push((lane, first.id));
-            }
-        }
-
-        for (lane, id) in to_dispatch {
-            if self.dispatch_specific_queued_item(&lane, id, true) {
-                changed = true;
-            }
-        }
-        changed
+        false
     }
 
     // ---------------------------------------------------------------- Live run activity / stall
@@ -1044,7 +1015,7 @@ mod tests {
         app.open_main_chat();
         let lane = app.active_lane.clone();
 
-        // Mark lane running so prompts queue instead of firing immediately.
+        // Mark lane running so prompts queue into the hub's durable queue instead of firing immediately.
         set_thread_status(&mut app, &lane, ThreadStatus::Running, Some("run_q1"));
         app.poll_events();
 
@@ -1057,26 +1028,26 @@ mod tests {
 
         let q = app.active_prompt_queue().expect("queue populated");
         assert_eq!(q.items.len(), 3);
-        let id1 = q.items[0].id;
-        let id2 = q.items[1].id;
-        let id3 = q.items[2].id;
+        let id1 = q.items[0].id.clone();
+        let id2 = q.items[1].id.clone();
+        let id3 = q.items[2].id.clone();
 
-        // Reorder: move #2 above #1.
-        assert!(app.move_queued_prompt(&lane, id2, -1));
+        // Reorder: move #2 above #1 via Command::InputReorder.
+        assert!(app.move_queued_prompt(&lane, &id2, -1));
         assert_eq!(
             app.active_prompt_queue().unwrap().items[0].id,
             id2,
             "moved item should be at front"
         );
 
-        // Recall #3 back into composer for editing.
-        assert!(app.recall_queued_prompt(&lane, id3));
+        // Recall #3 back into composer via Command::InputWithdraw.
+        assert!(app.recall_queued_prompt(&lane, &id3));
         assert_eq!(app.composer.draft, "第三步更新文档");
         assert_eq!(app.active_prompt_queue().unwrap().items.len(), 2);
         app.set_composer_draft(String::new());
 
-        // Steer #1 immediately into the running turn.
-        assert!(app.steer_queued_prompt(&lane, id1));
+        // Steer #1 immediately into the running turn via Command::InputPromote(Steer).
+        assert!(app.steer_queued_prompt(&lane, &id1));
         assert_eq!(app.active_prompt_queue().unwrap().items.len(), 1);
         assert!(
             app.session
@@ -1086,9 +1057,20 @@ mod tests {
                 .any(|i| i.text.as_deref() == Some("第一步检查配置"))
         );
 
-        // Normal completion (Running -> Idle) auto-dispatches the remaining queued item (#2).
-        set_thread_status(&mut app, &lane, ThreadStatus::Idle, None);
-        assert!(app.poll_events());
+        // Normal completion on the hub auto-dispatches the remaining queued item (#2).
+        let frames = app
+            .session
+            .transport
+            .fake_mut()
+            .unwrap()
+            .hub
+            .complete_running_turn(&lane);
+        app.session
+            .transport
+            .fake_mut()
+            .unwrap()
+            .push_server_frames(frames);
+        app.poll_events();
         assert!(app.active_prompt_queue().is_none());
         assert!(
             app.session
@@ -1136,7 +1118,7 @@ mod tests {
                 .any(|i| i.text.as_deref() == Some("等完成后再执行"))
         );
 
-        // Manual stop also pauses any queued prompts.
+        // Manual stop also pauses any queued prompts on the hub.
         set_thread_status(&mut app, &lane, ThreadStatus::Running, Some("run_q3"));
         app.poll_events();
         app.set_composer_draft("手动停后别自动发".to_owned());
@@ -1160,13 +1142,9 @@ mod tests {
         assert!(app.enqueue_composer_prompt());
         app.set_composer_draft("高优插队任务".to_owned());
         assert!(app.enqueue_composer_prompt());
-        let target_id = app.active_prompt_queue().unwrap().items[1].id;
+        let target_id = app.active_prompt_queue().unwrap().items[1].id.clone();
 
-        assert!(app.stop_and_run_queued_prompt(&lane, target_id));
-        // Once the hub reports the stopped turn as Interrupted, the chosen item dispatches immediately.
-        set_thread_status(&mut app, &lane, ThreadStatus::Interrupted, None);
-        app.poll_events();
-
+        assert!(app.stop_and_run_queued_prompt(&lane, &target_id));
         assert!(
             app.session
                 .store
@@ -1174,10 +1152,64 @@ mod tests {
                 .iter()
                 .any(|i| i.text.as_deref() == Some("高优插队任务"))
         );
-        // Remaining item stays in queue waiting for the new run rather than dumping immediately.
+        // Remaining item stays queued on the hub rather than dumping immediately.
         let rem = app.active_prompt_queue().expect("other item stays queued");
         assert_eq!(rem.items.len(), 1);
         assert_eq!(rem.items[0].text, "普通后续");
+    }
+
+    #[test]
+    fn thread_rewind_and_fork_operate_through_hub_checkpoints() {
+        let mut app = DesktopAppState::new_connected_demo();
+        app.open_main_chat();
+        let lane = app.active_lane.clone();
+
+        app.set_composer_draft("第一轮改动".to_owned());
+        assert!(app.submit_composer());
+        let first_run = app
+            .session
+            .store
+            .runs_for_lane(&lane)
+            .first()
+            .expect("first run recorded")
+            .id
+            .clone();
+
+        app.set_composer_draft("第二轮改动".to_owned());
+        assert!(app.submit_composer());
+        assert!(
+            app.session
+                .store
+                .items_for_lane(&lane)
+                .iter()
+                .any(|i| i.text.as_deref() == Some("第二轮改动"))
+        );
+
+        // Fork from the first run opens a brand-new thread.
+        assert!(app.fork_thread(lane.clone(), Some(first_run.clone()), Some("尝试方案B".into()), false));
+        assert_ne!(app.active_lane, lane);
+        assert_eq!(
+            app.active_thread().and_then(|t| t.title.as_deref()),
+            Some("尝试方案B")
+        );
+
+        // Switch back and rewind to the first run: second-turn items vanish cleanly.
+        app.select_thread(lane.clone());
+        assert!(app.rewind_thread(lane.clone(), first_run, true));
+        assert!(
+            !app.session
+                .store
+                .items_for_lane(&lane)
+                .iter()
+                .any(|i| i.text.as_deref() == Some("第二轮改动"))
+        );
+        assert!(
+            app.session
+                .store
+                .items_for_lane(&lane)
+                .iter()
+                .any(|i| i.text.as_deref() == Some("第一轮改动"))
+        );
     }
 
     #[test]

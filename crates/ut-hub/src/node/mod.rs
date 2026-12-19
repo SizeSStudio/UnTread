@@ -1071,6 +1071,33 @@ impl NodeEntry for NodeHub {
         )
     }
 
+    fn release_lane(&self, lane: &LaneId) -> bool {
+        let Some((node, session)) = self.lane_session(lane) else {
+            return false;
+        };
+        self.send_cmd(
+            &node,
+            NodeCmd::Release {
+                fence: session.fence,
+            },
+            Pending::Other("release"),
+        )
+    }
+
+    fn restore_snapshot(
+        &self,
+        node: Option<DeviceId>,
+        path: String,
+        lane: LaneId,
+        snapshot_ref: String,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send>> {
+        let hub = self.clone();
+        Box::pin(async move {
+            NodeHub::restore_snapshot(&hub, node, path, lane, snapshot_ref, timeout).await
+        })
+    }
+
     fn kick(&self, device: &DeviceId) {
         if let Some(l) = lock(&self.inner.links).remove(device) {
             lock(&self.inner.last_seen).insert(device.clone(), l.last_heartbeat);

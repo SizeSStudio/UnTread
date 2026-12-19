@@ -1366,3 +1366,13 @@ WHERE source = 'mcp_delegate' AND status IN ('received','interrupted','processin
 UPDATE tasks SET status = 'cancelled' WHERE status = 'cancelled' AND lane IN
   (SELECT lane FROM delegate_states);
 UPDATE delegate_states SET state = state;
+
+-- @migration 19：Wave C 服务端权威待发队列（排序、暂停）与非破坏性检查点回退标记。
+PRAGMA user_version = 19;
+ALTER TABLE inputs ADD COLUMN sort_key INTEGER;
+ALTER TABLE inputs ADD COLUMN rewound_at INTEGER;
+ALTER TABLE run_items ADD COLUMN rewound_at INTEGER;
+ALTER TABLE lanes ADD COLUMN queue_paused INTEGER NOT NULL DEFAULT 0;
+DROP TRIGGER cl_lanes_u;
+CREATE TRIGGER cl_lanes_u AFTER UPDATE OF kind, domain, title, project_id, role, agent_override_json, workdir_json, task_id, pinned, archived, context_used, context_size, available_commands_json, queue_paused ON lanes BEGIN
+  INSERT INTO change_log(ts, entity, ref, op) VALUES (CAST(unixepoch('subsec') * 1000 AS INTEGER), 'thread', NEW.id, 'upsert'); END;

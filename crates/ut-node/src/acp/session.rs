@@ -208,6 +208,7 @@ pub struct Lane {
 pub struct LaneHandle {
     conn: ConnHandle,
     session_id: String,
+    steers_mid_turn: bool,
     active_steer_tx: Arc<StdMutex<Option<mpsc::UnboundedSender<SteerRequest>>>>,
 }
 
@@ -215,6 +216,11 @@ impl LaneHandle {
     /// The session this handle currently drives (updated on every swap).
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// Whether this agent supports mid-turn `session/prompt` steering.
+    pub fn steers_mid_turn(&self) -> bool {
+        self.steers_mid_turn
     }
 
     fn enqueue_steer(&self, req: SteerRequest) -> Result<(), AcpError> {
@@ -329,6 +335,7 @@ impl Lane {
         LaneHandle {
             conn: self.conn.handle(),
             session_id: self.session_id.clone(),
+            steers_mid_turn: self.patch.steers_mid_turn(&self.init),
             active_steer_tx: self.active_steer_tx.clone(),
         }
     }
@@ -747,12 +754,36 @@ impl Lane {
                     let text = sreq.text;
                     let dispatched = sreq.dispatched;
                     let reply = sreq.reply;
-                    if let Some(ack) = dispatched {
-                        let _ = ack.send(Ok(()));
-                    }
                     steers.spawn(async move {
                         let req = PromptRequest::new(sid, vec![text_block(&text)]);
-                        (idx, h.request_typed_unbounded("session/prompt", &req).await, reply)
+                        let fut = h.request_typed_unbounded("session/prompt", &req);
+                        tokio::pin!(fut);
+                        let res = if let Some(ack) = dispatched {
+                            // Agents that reject concurrent `session/prompt` reply with a JSON-RPC
+                            // error immediately, whereas `agy` keeps an accepted steer open until
+                            // turn end. Confirm acceptance only after a brief rejection window.
+                            tokio::select! {
+                                r = &mut fut => {
+                                    let outcome = match &r {
+                                        Ok(_) => Ok(()),
+                                        Err(e) => Err(AcpError::new(
+                                            e.code,
+                                            e.message.clone(),
+                                            e.data.as_deref().cloned(),
+                                        )),
+                                    };
+                                    let _ = ack.send(outcome);
+                                    r
+                                }
+                                _ = tokio::time::sleep(Duration::from_millis(80)) => {
+                                    let _ = ack.send(Ok(()));
+                                    fut.await
+                                }
+                            }
+                        } else {
+                            fut.await
+                        };
+                        (idx, res, reply)
                     });
                 }
                 Some(done) = steers.join_next(), if !steers.is_empty() => {

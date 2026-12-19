@@ -205,7 +205,6 @@ impl DesktopAppState {
         kind_label: &str,
         error: String,
     ) {
-        self.pause_prompt_queue_on_send_failure(lane);
         self.drop_optimistic_send(lane, &text);
         let same_lane = &self.active_lane == lane;
         let composer_empty = self.composer.draft.is_empty() && self.composer.attachments.is_empty();
@@ -392,6 +391,8 @@ impl DesktopAppState {
         self.close_transcript_find();
         crate::app_state::artifacts::invalidate_artifact_stat_cache();
         let _ = self.session.load_thread(lane.clone());
+        let _ = self.session.load_lane_inputs(lane.clone());
+        let _ = self.session.load_lane_runs(lane.clone(), Some(30));
         let _ = self.session.load_diff(lane.clone());
         let _ = self.session.load_progress(lane);
         self.sync_selected_diff_file();

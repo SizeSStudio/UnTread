@@ -289,6 +289,7 @@ async fn drop_redials_reauths_and_delivers_pending_write() {
                 lane: LaneId::from("console:main"),
                 text: "after the drop".into(),
                 attachments: vec![],
+                mode: None,
             })
             .expect("write");
         let log = pump_until(&mut l, Duration::from_secs(20), |s| {
@@ -505,6 +506,7 @@ async fn resume_reconciles_lost_reply_and_event_without_a_new_session() {
                 lane: LaneId::from("console:main"),
                 text: "across the blip".into(),
                 attachments: vec![],
+                mode: None,
             })
             .expect("write");
         let hub_seq = r.hub_seq.clone();

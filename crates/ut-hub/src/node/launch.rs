@@ -670,7 +670,7 @@ fn prepare(
 
 /// The newest session this node had for the lane with the same agent, before `attempt` (§5: the Mac
 /// resumes its own generation). Another agent's session id means nothing to this one.
-pub(super) fn resume_ref(
+pub(crate) fn resume_ref(
     tx: &WriteTx<'_>,
     lane: &LaneId,
     node: &DeviceId,
@@ -680,6 +680,10 @@ pub(super) fn resume_ref(
     tx.query_row(
         "SELECT session_ref FROM lane_sessions
          WHERE lane = ?1 AND node_id = ?2 AND session_ref IS NOT NULL AND attempt < ?3
+           AND attempt > COALESCE(
+               (SELECT MAX(attempt) FROM lane_sessions WHERE lane = ?1 AND close_reason = 'rewound'),
+               0
+           )
            AND json_extract(agent_json, '$.agent') = json_extract(?4, '$.agent')
          ORDER BY attempt DESC LIMIT 1",
         params![lane.0, node.0, attempt, agent_json],

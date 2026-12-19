@@ -253,6 +253,12 @@ pub enum NodeCmd {
     },
     /// 算一个工作目录的 diff（供 `Query::Diff`），回 `CommandOutcome::Diff`。
     GitDiff(DiffRequest),
+    /// 还原工作目录到指定 `refs/ut/snap/...` 快照（还原前自动先拍一份备份快照），回 `CommandOutcome::SnapshotRestored`。
+    RestoreSnapshot {
+        path: String,
+        lane: LaneId,
+        snapshot_ref: String,
+    },
     /// 读一个项目目录的 `ut-project.yaml` 并开始盯着它，回 `CommandOutcome::ProjectFile`；
     /// 之后有变化由节点主动推 `NodeFrame::ProjectFile`。
     ProjectWatch {
@@ -670,6 +676,10 @@ pub enum CommandOutcome {
         class: Option<ErrorClass>,
     },
     Diff(DiffPayload),
+    SnapshotRestored {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backup_ref: Option<String>,
+    },
     ProjectFile(ProjectFileReport),
     RulesSynced {
         hash: String,

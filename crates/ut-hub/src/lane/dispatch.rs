@@ -167,6 +167,7 @@ pub struct TickOutcome {
 
 struct Pending {
     id: i64,
+    sort_key: i64,
     kind: InputKind,
     source: String,
     origin: Origin,
@@ -178,6 +179,10 @@ struct Pending {
 }
 
 impl Pending {
+    fn order_key(&self) -> (i64, i64) {
+        (self.sort_key, self.id)
+    }
+
     fn eligible(&self, now: TsMs) -> bool {
         self.not_before.is_none_or(|t| t <= now)
     }
@@ -206,7 +211,8 @@ pub fn tick(
     let lanes: Vec<String> = tx
         .prepare_cached(
             "SELECT DISTINCT lane FROM inputs
-             WHERE status = 'received' AND (not_before IS NULL OR not_before <= ?1)
+             WHERE status = 'received' AND rewound_at IS NULL
+               AND (not_before IS NULL OR not_before <= ?1)
                AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.passive') END IS NOT 1",
         )?
         .query_map([now], |r| r.get(0))?
@@ -219,7 +225,7 @@ pub fn tick(
     }
     out.next_wake = tx
         .prepare_cached(
-            "SELECT MIN(not_before) FROM inputs WHERE status = 'received' AND not_before > ?1
+            "SELECT MIN(not_before) FROM inputs WHERE status = 'received' AND rewound_at IS NULL AND not_before > ?1
                AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.passive') END IS NOT 1",
         )?
         .query_row([now], |r| r.get(0))?;
@@ -346,28 +352,30 @@ fn lane_agent(row: &LaneRow, roles: &RoleTable) -> AgentSpec {
 
 fn pending(tx: &WriteTx<'_>, lane: &str) -> Result<Vec<Pending>, LaneError> {
     let mut stmt = tx.prepare_cached(
-        "SELECT id, kind, origin_kind, origin_label, device_id, payload_json, interject_applied,
+        "SELECT id, COALESCE(sort_key, id), kind, origin_kind, origin_label, device_id, payload_json, interject_applied,
                 not_before, ts, source
-         FROM inputs WHERE lane = ?1 AND status = 'received' ORDER BY id LIMIT 256",
+         FROM inputs WHERE lane = ?1 AND status = 'received' AND rewound_at IS NULL
+         ORDER BY COALESCE(sort_key, id) ASC, id ASC LIMIT 256",
     )?;
     let rows = stmt.query_map([lane], |r| {
         Ok((
             r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
+            r.get::<_, i64>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
-            r.get::<_, Option<String>>(4)?,
-            r.get::<_, String>(5)?,
-            r.get::<_, Option<i64>>(6)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, String>(6)?,
             r.get::<_, Option<i64>>(7)?,
-            r.get::<_, i64>(8)?,
-            r.get::<_, String>(9)?,
+            r.get::<_, Option<i64>>(8)?,
+            r.get::<_, i64>(9)?,
+            r.get::<_, String>(10)?,
         ))
     })?;
     let mut out = Vec::new();
     let mut corrupt = Vec::new();
     for row in rows {
-        let (id, kind, ok, label, device, payload, ia, nb, ts, source) = row?;
+        let (id, sort_key, kind, ok, label, device, payload, ia, nb, ts, source) = row?;
         let payload = match serde_json::from_str(&payload) {
             Ok(p) => p,
             Err(e) => {
@@ -377,6 +385,7 @@ fn pending(tx: &WriteTx<'_>, lane: &str) -> Result<Vec<Pending>, LaneError> {
         };
         out.push(Pending {
             id,
+            sort_key,
             // Unknown kinds/origins from a newer build: treat as the least privileged.
             kind: wire_parse(&kind).unwrap_or(InputKind::System),
             source,
@@ -428,8 +437,8 @@ fn tick_lane(
     let barrier = queue
         .iter()
         .find(|p| p.payload.exclusive)
-        .map(|p| p.id)
-        .unwrap_or(i64::MAX);
+        .map(Pending::order_key)
+        .unwrap_or((i64::MAX, i64::MAX));
 
     let active: Option<(String, String, Attempt, Option<i64>)> = tx
         .prepare_cached(
@@ -457,9 +466,10 @@ fn tick_lane(
         let offer: Vec<&Pending> = queue
             .iter()
             .filter(|p| {
-                p.id < barrier
+                p.order_key() < barrier
                     && p.eligible(now)
                     && !p.payload.passive
+                    && !p.payload.queue_only
                     && p.kind.interjects(p.origin.kind)
                     && p.interject_applied.is_none()
             })
@@ -483,6 +493,16 @@ fn tick_lane(
             },
             inputs: offer.iter().map(|p| p.to_start()).collect(),
         })));
+    }
+
+    let queue_paused: bool = tx
+        .prepare_cached("SELECT COALESCE(queue_paused, 0) FROM lanes WHERE id = ?1")?
+        .query_row([lane], |r| r.get::<_, i64>(0))
+        .optional()?
+        .unwrap_or(0)
+        != 0;
+    if queue_paused {
+        return Ok(None);
     }
 
     let batch = choose_batch(&queue, barrier, now);
@@ -580,37 +600,43 @@ fn tick_lane(
 /// Passive notes ([`InputPayload::passive`](super::InputPayload::passive), hub-authored `system` records)
 /// never start a run; eligible ones before the barrier ride along with a non-exclusive batch, in id order,
 /// in whatever room `MAX_BATCH` leaves.
-fn choose_batch(queue: &[Pending], barrier: i64, now: TsMs) -> Vec<&Pending> {
+fn choose_batch(queue: &[Pending], barrier: (i64, i64), now: TsMs) -> Vec<&Pending> {
     let triggers: Vec<&Pending> = queue.iter().filter(|p| !p.payload.passive).collect();
     let Some(first) = triggers.iter().copied().find(|p| p.eligible(now)) else {
         return Vec::new();
     };
-    if first.id > barrier {
+    if first.order_key() > barrier {
         return Vec::new();
     }
     if first.payload.exclusive {
-        // `first.id == barrier`; any trigger before it is deferred and must finish first.
+        // `first.order_key() == barrier`; any trigger before it is deferred and must finish first.
         return if triggers[0].id == first.id {
             vec![first]
         } else {
             Vec::new()
         };
     }
-    let mut batch: Vec<&Pending> = triggers
-        .iter()
-        .copied()
-        .filter(|p| p.id < barrier && p.eligible(now))
-        .take_while(|p| p.origin.kind == first.origin.kind)
-        .take(MAX_BATCH)
-        .collect();
+    // Explicitly queued prompts (`queue_only`) run one turn at a time in user-chosen order so later
+    // queued items remain editable, reorderable, and pausable while the head prompt executes.
+    let mut batch: Vec<&Pending> = if first.payload.queue_only {
+        vec![first]
+    } else {
+        triggers
+            .iter()
+            .copied()
+            .filter(|p| p.order_key() < barrier && p.eligible(now))
+            .take_while(|p| p.origin.kind == first.origin.kind && !p.payload.queue_only)
+            .take(MAX_BATCH)
+            .collect()
+    };
     let room = MAX_BATCH - batch.len();
     batch.extend(
         queue
             .iter()
-            .filter(|p| p.payload.passive && p.id < barrier && p.eligible(now))
+            .filter(|p| p.payload.passive && p.order_key() < barrier && p.eligible(now))
             .take(room),
     );
-    batch.sort_by_key(|p| p.id);
+    batch.sort_by_key(|p| p.order_key());
     batch
 }
 

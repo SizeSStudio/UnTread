@@ -1504,15 +1504,21 @@ fn prompt_queue_strip(store: AppStore, is_running: Memo<bool>) -> impl IntoEleme
                 )
                 .child(each(
                     queue_items,
-                    |it: &QueuedPromptItem| it.id,
+                    |it: &QueuedPromptItem| it.id.0.clone(),
                     move |item_sig, idx| {
                         let item_id = item_sig.get_untracked().id;
-                        let row_tid = format!("queue-item-{item_id}");
-                        let steer_tid = format!("queue-steer-{item_id}");
-                        let stop_run_tid = format!("queue-stop-run-{item_id}");
-                        let up_tid = format!("queue-up-{item_id}");
-                        let recall_tid = format!("queue-recall-{item_id}");
-                        let remove_tid = format!("queue-remove-{item_id}");
+                        let item_id_steer = item_id.clone();
+                        let item_id_stop = item_id.clone();
+                        let item_id_up = item_id.clone();
+                        let item_id_recall = item_id.clone();
+                        let item_id_remove = item_id.clone();
+                        let raw_id = item_id.0.clone();
+                        let row_tid = format!("queue-item-{raw_id}");
+                        let steer_tid = format!("queue-steer-{raw_id}");
+                        let stop_run_tid = format!("queue-stop-run-{raw_id}");
+                        let up_tid = format!("queue-up-{raw_id}");
+                        let recall_tid = format!("queue-recall-{raw_id}");
+                        let remove_tid = format!("queue-remove-{raw_id}");
                         view()
                             .test_id(&row_tid)
                             .flex_row()
@@ -1548,10 +1554,10 @@ fn prompt_queue_strip(store: AppStore, is_running: Memo<bool>) -> impl IntoEleme
                                                     .next()
                                                     .unwrap_or("")
                                                     .trim();
-                                                if line.is_empty() && !it.attachments.is_empty() {
+                                                if line.is_empty() && it.attachments_count > 0 {
                                                     SharedString::from(format!(
                                                         "附件 {} 个",
-                                                        it.attachments.len()
+                                                        it.attachments_count
                                                     ))
                                                 } else {
                                                     SharedString::from(line.to_owned())
@@ -1565,14 +1571,14 @@ fn prompt_queue_strip(store: AppStore, is_running: Memo<bool>) -> impl IntoEleme
                                         .text_color(ui::fg),
                                     )
                                     .child(when(
-                                        move || item_sig.with(|it| !it.attachments.is_empty()),
+                                        move || item_sig.with(|it| it.attachments_count > 0),
                                         move || {
                                             pill_badge(
                                                 move || {
                                                     item_sig.with(|it| {
                                                         SharedString::from(format!(
                                                             "附件 {}",
-                                                            it.attachments.len()
+                                                            it.attachments_count
                                                         ))
                                                     })
                                                 },
@@ -1592,6 +1598,8 @@ fn prompt_queue_strip(store: AppStore, is_running: Memo<bool>) -> impl IntoEleme
                                         move || {
                                             let steer_id = steer_tid.clone();
                                             let stop_id = stop_run_tid.clone();
+                                            let id_for_steer = item_id_steer.clone();
+                                            let id_for_stop = item_id_stop.clone();
                                             view()
                                                 .flex_row()
                                                 .items_center()
@@ -1605,7 +1613,10 @@ fn prompt_queue_strip(store: AppStore, is_running: Memo<bool>) -> impl IntoEleme
                                                         let lane = store.read_untracked(|app| {
                                                             app.active_lane.clone()
                                                         });
-                                                        store.steer_queued_prompt(lane, item_id);
+                                                        store.steer_queued_prompt(
+                                                            lane,
+                                                            id_for_steer.clone(),
+                                                        );
                                                     },
                                                 ))
                                                 .child(quiet_button(
@@ -1618,7 +1629,8 @@ fn prompt_queue_strip(store: AppStore, is_running: Memo<bool>) -> impl IntoEleme
                                                             app.active_lane.clone()
                                                         });
                                                         store.stop_and_run_queued_prompt(
-                                                            lane, item_id,
+                                                            lane,
+                                                            id_for_stop.clone(),
                                                         );
                                                     },
                                                 ))
@@ -1628,6 +1640,7 @@ fn prompt_queue_strip(store: AppStore, is_running: Memo<bool>) -> impl IntoEleme
                                         move || idx.get() > 0,
                                         move || {
                                             let up_id = up_tid.clone();
+                                            let id_for_up = item_id_up.clone();
                                             quiet_button(
                                                 &up_id,
                                                 "上移",
@@ -1637,7 +1650,11 @@ fn prompt_queue_strip(store: AppStore, is_running: Memo<bool>) -> impl IntoEleme
                                                     let lane = store.read_untracked(|app| {
                                                         app.active_lane.clone()
                                                     });
-                                                    store.move_queued_prompt(lane, item_id, -1);
+                                                    store.move_queued_prompt(
+                                                        lane,
+                                                        id_for_up.clone(),
+                                                        -1,
+                                                    );
                                                 },
                                             )
                                         },
@@ -1650,7 +1667,10 @@ fn prompt_queue_strip(store: AppStore, is_running: Memo<bool>) -> impl IntoEleme
                                         move || {
                                             let lane = store
                                                 .read_untracked(|app| app.active_lane.clone());
-                                            store.recall_queued_prompt(lane, item_id);
+                                            store.recall_queued_prompt(
+                                                lane,
+                                                item_id_recall.clone(),
+                                            );
                                         },
                                     ))
                                     .child(icon_button(
@@ -1662,7 +1682,10 @@ fn prompt_queue_strip(store: AppStore, is_running: Memo<bool>) -> impl IntoEleme
                                         move || {
                                             let lane = store
                                                 .read_untracked(|app| app.active_lane.clone());
-                                            store.remove_queued_prompt(lane, item_id);
+                                            store.remove_queued_prompt(
+                                                lane,
+                                                item_id_remove.clone(),
+                                            );
                                         },
                                     )),
                             )
@@ -1846,6 +1869,17 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
     let relation = relation_navigation(store);
     let items = computed(move || {
         store.read(|app| {
+            let queued_ids: HashSet<String> = app
+                .session
+                .store
+                .queued_inputs_for_lane(&app.active_lane)
+                .into_iter()
+                .map(|i| format!("in:{}", i.id.0))
+                .collect();
+            let visible = |it: &&TimelineItem| {
+                !(it.kind == ItemKind::User
+                    && (it.status == ItemStatus::Cancelled || queued_ids.contains(&it.id.0)))
+            };
             let all = app.session.store.items_for_lane(&app.active_lane);
             if app.transcript_find_open
                 && app.transcript_find_only_matches
@@ -1857,11 +1891,12 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                     .map(|h| h.item_id)
                     .collect();
                 all.iter()
+                    .filter(visible)
                     .filter(|it| hits.contains(&it.id))
                     .cloned()
-                    .collect()
+                    .collect::<Vec<_>>()
             } else {
-                all.to_vec()
+                all.iter().filter(visible).cloned().collect::<Vec<_>>()
             }
         })
     });
@@ -1920,6 +1955,45 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                         .or_default()
                         .extend(kids.into_iter().map(|(_, lane)| lane));
                 }
+            }
+            out
+        })
+    });
+    let checkpoint_after_item = computed(move || {
+        store.read(|app| {
+            let runs: HashMap<RunId, bool> = app
+                .session
+                .store
+                .runs_for_lane(&app.active_lane)
+                .into_iter()
+                .filter(|r| {
+                    matches!(
+                        r.status,
+                        RunStatus::Done
+                            | RunStatus::Stopped
+                            | RunStatus::Failed
+                            | RunStatus::Interrupted
+                    )
+                })
+                .map(|r| (r.id.clone(), r.snapshot_ref.is_some()))
+                .collect();
+            if runs.is_empty() {
+                return HashMap::new();
+            }
+            let mut last_for_run: HashMap<RunId, ItemId> = HashMap::new();
+            items.with(|list| {
+                for it in list {
+                    if let Some(rid) = &it.run_id
+                        && runs.contains_key(rid)
+                    {
+                        last_for_run.insert(rid.clone(), it.id.clone());
+                    }
+                }
+            });
+            let mut out: HashMap<ItemId, (RunId, bool)> = HashMap::new();
+            for (rid, item_id) in last_for_run {
+                let has_snap = runs.get(&rid).copied().unwrap_or(false);
+                out.insert(item_id, (rid, has_snap));
             }
             out
         })
@@ -2069,6 +2143,7 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                             let id_match = it.get_untracked().id;
                             let id_active = id_match.clone();
                             let id_spawn = id_match.clone();
+                            let id_checkpoint = id_match.clone();
                             let is_matched =
                                 computed(move || find_hit_ids.with(|s| s.contains(&id_match)));
                             let is_active_hit = computed(move || {
@@ -2078,6 +2153,9 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                                 spawned_after_item.with(|m| {
                                     m.get(&id_spawn).cloned().unwrap_or_default()
                                 })
+                            });
+                            let checkpoint_info = computed(move || {
+                                checkpoint_after_item.with(|m| m.get(&id_checkpoint).cloned())
                             });
                             view()
                                 .gap_2()
@@ -2109,6 +2187,15 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                                     },
                                 ))
                                 .child(timeline_item_card(store, it))
+                                .child(when(
+                                    move || !is_running.get() && checkpoint_info.with(Option::is_some),
+                                    move || {
+                                        let (run_id, has_snap) = checkpoint_info
+                                            .get_untracked()
+                                            .unwrap_or_else(|| (RunId::from(""), false));
+                                        turn_checkpoint_bar(store, run_id, has_snap)
+                                    },
+                                ))
                                 .child(when(
                                     move || spawned_lanes.with(|l| !l.is_empty()),
                                     move || inline_spawned_children_strip(store, spawned_lanes),
@@ -2621,6 +2708,83 @@ fn child_status_color(status: &str) -> AdaptiveColor {
     }
 }
 
+fn turn_checkpoint_bar(store: AppStore, run_id: RunId, has_snapshot: bool) -> impl IntoElement {
+    let raw = run_id.0.clone();
+    let bar_id = format!("turn-checkpoint-{raw}");
+    let rewind_files_id = format!("checkpoint-rewind-files-{raw}");
+    let rewind_chat_id = format!("checkpoint-rewind-chat-{raw}");
+    let fork_id = format!("checkpoint-fork-{raw}");
+    let diff_id = format!("checkpoint-diff-{raw}");
+    let run_for_files = run_id.clone();
+    let run_for_chat = run_id.clone();
+    let run_for_fork = run_id;
+    let unpaired = move || store.read(|app| app.is_unpaired());
+
+    view()
+        .test_id(&bar_id)
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap_1()
+        .child(when(
+            move || has_snapshot,
+            move || {
+                let rid = run_for_files.clone();
+                let tid = rewind_files_id.clone();
+                quiet_button(
+                    &tid,
+                    "回退到此轮（含文件）",
+                    || false,
+                    unpaired,
+                    move || {
+                        let lane = store.read_untracked(|app| app.active_lane.clone());
+                        store.rewind_thread(lane, rid.clone(), true);
+                    },
+                )
+            },
+        ))
+        .child(quiet_button(
+            &rewind_chat_id,
+            if has_snapshot { "仅回退对话" } else { "回退到此轮" },
+            || false,
+            unpaired,
+            move || {
+                let lane = store.read_untracked(|app| app.active_lane.clone());
+                store.rewind_thread(lane, run_for_chat.clone(), false);
+            },
+        ))
+        .child(quiet_button(
+            &fork_id,
+            "从此分叉",
+            || false,
+            unpaired,
+            move || {
+                let (lane, has_workdir) = store.read_untracked(|app| {
+                    (
+                        app.active_lane.clone(),
+                        app.active_thread()
+                            .and_then(|t| t.workdir.as_ref())
+                            .is_some(),
+                    )
+                });
+                store.fork_thread(lane, Some(run_for_fork.clone()), None, has_workdir);
+            },
+        ))
+        .child(when(
+            move || has_snapshot,
+            move || {
+                quiet_button(
+                    &diff_id,
+                    "看 Diff",
+                    || false,
+                    || false,
+                    move || store.open_diff_inspector(None),
+                )
+            },
+        ))
+}
+
 fn inline_spawned_children_strip(
     store: AppStore,
     lanes: Memo<Vec<LaneId>>,
@@ -3030,23 +3194,26 @@ mod tests {
         app.wait_for("id:run-activity-strip")?;
         app.wait_for("id:composer-queue-btn")?;
 
-        // Queue two follow-up prompts while running.
+        // Queue two follow-up prompts while running (backed by hub durable queue).
         app.type_text("id:composer-input", "队列任务一")?;
         app.press("id:composer-queue-btn")?;
         app.wait_for("id:prompt-queue-strip")?;
-        app.wait_for("id:queue-item-1 >> text:队列任务一")?;
+        app.wait_for("text:队列任务一")?;
 
         app.type_text("id:composer-input", "队列任务二")?;
         app.press("id:composer-queue-btn")?;
-        app.wait_for("id:queue-item-2 >> text:队列任务二")?;
+        app.wait_for("text:队列任务二")?;
 
-        // Move item 2 up, then recall item 1 into the composer.
-        app.press("id:queue-up-2")?;
-        app.press("id:queue-recall-1")?;
-        assert_eq!(app.screen().input_text("id:composer-input")?, Some("队列任务一"));
-        assert!(!app.screen().matches("id:queue-item-1")?);
+        // Move item 2 up, then recall the head item into the composer.
+        app.press("text:上移")?;
+        app.press("text:撤回 >> nth=0")?;
+        assert_eq!(
+            app.screen().input_text("id:composer-input")?,
+            Some("队列任务二"),
+            "moved-up prompt should be at index 0 and recall into composer"
+        );
 
-        // Clicking stop pauses the remaining queue item cleanly instead of auto-sending.
+        // Clicking stop pauses the remaining queue item cleanly on the hub instead of auto-sending.
         app.press("id:stop-run-btn")?;
         app.wait_for("id:queue-resume-btn")?;
         app.press("id:queue-clear-btn")?;
@@ -3163,6 +3330,131 @@ mod tests {
         app.wait_for("id:thread-parent-back")?;
         assert!(!app.screen().shows("早报"));
         assert!(app.screen().shows("排查流式推送"));
+        Ok(())
+    }
+
+    #[component]
+    fn CheckpointTestApp() -> impl IntoElement {
+        let mut state = DesktopAppState::new_connected_demo();
+        state.open_main_chat();
+        let lane = state.active_lane.clone();
+        let run1 = RunId::from("run_cp_1");
+        let run2 = RunId::from("run_cp_2");
+        let r1_view = ut_protocol::api::views::RunView {
+            id: run1.clone(),
+            lane: lane.clone(),
+            status: RunStatus::Done,
+            origin: Origin {
+                kind: OriginKind::Owner,
+                label: "我".into(),
+            },
+            agent: AgentSpec {
+                agent: ut_protocol::api::types::AgentId::from("agy"),
+                model: None,
+                thinking: None,
+            },
+            node: None,
+            epoch: None,
+            attempt: 1,
+            started_at: 100,
+            ended_at: Some(150),
+            stop_reason: None,
+            native_tools_unrestricted: false,
+            snapshot_ref: Some("refs/ut-snapshots/run_cp_1".into()),
+            snapshot_commit: Some("abc1234".into()),
+        };
+        let r2_view = ut_protocol::api::views::RunView {
+            id: run2.clone(),
+            lane: lane.clone(),
+            status: RunStatus::Done,
+            origin: Origin {
+                kind: OriginKind::Owner,
+                label: "我".into(),
+            },
+            agent: AgentSpec {
+                agent: ut_protocol::api::types::AgentId::from("agy"),
+                model: None,
+                thinking: None,
+            },
+            node: None,
+            epoch: None,
+            attempt: 1,
+            started_at: 200,
+            ended_at: Some(250),
+            stop_reason: None,
+            native_tools_unrestricted: false,
+            snapshot_ref: None,
+            snapshot_commit: None,
+        };
+        let cp_items = vec![
+            TimelineItem {
+                id: ItemId::from("cp_m1"),
+                lane: lane.clone(),
+                run_id: Some(run1.clone()),
+                kind: ItemKind::Assistant,
+                status: ItemStatus::Done,
+                ts: 140,
+                ended_at: Some(150),
+                author: None,
+                text: Some("检查点一回答".into()),
+                truncated: false,
+                tool: None,
+                origin: None,
+                input: None,
+                attachments: Vec::new(),
+                linked_lane: None,
+                linked_status: None,
+            },
+            TimelineItem {
+                id: ItemId::from("cp_m2"),
+                lane: lane.clone(),
+                run_id: Some(run2.clone()),
+                kind: ItemKind::Assistant,
+                status: ItemStatus::Done,
+                ts: 240,
+                ended_at: Some(250),
+                author: None,
+                text: Some("检查点二回答".into()),
+                truncated: false,
+                tool: None,
+                origin: None,
+                input: None,
+                attachments: Vec::new(),
+                linked_lane: None,
+                linked_status: None,
+            },
+        ];
+        if let Some(fake) = state.session.transport.fake_mut() {
+            fake.hub.runs.insert(run1.clone(), r1_view.clone());
+            fake.hub.runs.insert(run2.clone(), r2_view.clone());
+            fake.hub.items_by_lane.insert(lane.clone(), cp_items.clone());
+        }
+        state.session.store.runs.insert(run1, r1_view);
+        state.session.store.runs.insert(run2, r2_view);
+        state.session.store.items_by_lane.insert(lane, cp_items);
+        let store = AppStore::from_state(state);
+        provide_context(store);
+        lane_conversation_view(store)
+    }
+
+    #[test]
+    fn turn_checkpoint_bar_renders_rewind_and_fork_actions_and_truncates_on_rewind()
+    -> Result<(), String> {
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(Points(960.0), Points(900.0)),
+            ..EngineConfig::new(Root::of::<CheckpointTestApp>())
+        })
+        .expect("checkpoint fixture");
+
+        app.wait_for("id:turn-checkpoint-run_cp_1")?;
+        app.wait_for("id:checkpoint-rewind-files-run_cp_1")?;
+        app.wait_for("id:checkpoint-rewind-chat-run_cp_1")?;
+        app.wait_for("id:checkpoint-fork-run_cp_1")?;
+        assert!(app.screen().shows("检查点二回答"));
+
+        app.press("id:checkpoint-rewind-chat-run_cp_1")?;
+        assert!(app.screen().shows("检查点一回答"));
+        assert!(!app.screen().shows("检查点二回答"));
         Ok(())
     }
 }
