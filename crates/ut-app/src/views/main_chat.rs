@@ -7,11 +7,28 @@ use crate::store::AppStore;
 use crate::ui;
 use crate::ui::controls::{action_button, disclosure, pill_badge, quiet_button};
 use crate::views::thread::{inspector_toggle_button, lane_conversation_view};
+use crate::views::waiting::thread_inline_waiting_strip;
 use ut_client::app_state::{format_clock, format_day_label, local_day};
+use ut_protocol::api::policy::MAIN_LANE_ID;
 
 /// Global `主对话` route (`console:main`).
 pub(crate) fn main_chat_view(store: AppStore) -> impl IntoElement {
     let show_briefing = signal(false);
+    let is_main_lane = computed(move || store.read(|app| app.active_lane.0 == MAIN_LANE_ID));
+    let header_title = computed(move || {
+        store.read(|app| {
+            if app.active_lane.0 == MAIN_LANE_ID {
+                return SharedString::from("主对话");
+            }
+            let title = app
+                .active_thread()
+                .and_then(|t| t.title.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&app.active_lane.0);
+            SharedString::from(title.to_owned())
+        })
+    });
     let is_archived = computed(move || {
         store.read(|app| {
             app.active_thread()
@@ -30,7 +47,7 @@ pub(crate) fn main_chat_view(store: AppStore) -> impl IntoElement {
         .min_w(px(0.0))
         .bg(ui::surface_bg)
         .child(disclosure(
-            move || show_briefing.get(),
+            move || is_main_lane.get() && show_briefing.get(),
             view()
                 .flex_row()
                 .items_center()
@@ -51,7 +68,7 @@ pub(crate) fn main_chat_view(store: AppStore) -> impl IntoElement {
                         .items_center()
                         .gap_2()
                         .child(
-                            text("主对话")
+                            text(move || header_title.get())
                                 .test_id("route-title")
                                 .flex_shrink_0()
                                 .text_lg()
@@ -100,23 +117,29 @@ pub(crate) fn main_chat_view(store: AppStore) -> impl IntoElement {
                                 )
                             },
                         ))
-                        .child(quiet_button(
-                            "main-briefing-toggle",
+                        .child(when(
+                            move || is_main_lane.get(),
                             move || {
-                                SharedString::from(if show_briefing.get() {
-                                    "收起早报"
-                                } else {
-                                    "早报"
-                                })
+                                quiet_button(
+                                    "main-briefing-toggle",
+                                    move || {
+                                        SharedString::from(if show_briefing.get() {
+                                            "收起早报"
+                                        } else {
+                                            "早报"
+                                        })
+                                    },
+                                    move || show_briefing.get(),
+                                    || false,
+                                    move || show_briefing.update(|v| *v = !*v),
+                                )
                             },
-                            move || show_briefing.get(),
-                            || false,
-                            move || show_briefing.update(|v| *v = !*v),
                         ))
                         .child(inspector_toggle_button(store, "main-chat-inspector-toggle")),
                 ),
             briefing_panel(store),
         ))
+        .child(thread_inline_waiting_strip(store))
         .child(lane_conversation_view(store))
 }
 

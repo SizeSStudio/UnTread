@@ -22,7 +22,7 @@ pub mod seat;
 
 pub(crate) mod blob_in;
 mod events;
-mod launch;
+pub(crate) mod launch;
 mod oneshot;
 mod review;
 mod warm;

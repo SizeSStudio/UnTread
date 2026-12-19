@@ -13700,6 +13700,24 @@
         "lane": {
           "$ref": "#/$defs/LaneId"
         },
+        "linked_lane": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LaneId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "关联子线程（例如委派子任务完工/失败/待确认被动回流到父线程时的目标 lane）。"
+        },
+        "linked_status": {
+          "description": "关联子线程当时的状态标签（`done` | `failed` | `interrupted` | `waiting`）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "origin": {
           "anyOf": [
             {

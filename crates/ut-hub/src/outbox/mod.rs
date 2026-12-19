@@ -1651,6 +1651,7 @@ pub(crate) fn enqueue_in_tx(
     let mut approval_id = None;
     if confirm {
         let ap = ids::new_id("ap");
+        let title = approval_title(req.identity, req.channel, &target_display);
         tx.prepare_cached(
             "INSERT INTO approvals(id, kind, status, origin_lane, run_id, outbox_id, draft_version, attempt,
                                    title, detail, options_json, expires_at, trigger_msg_ref, created_at)
@@ -1662,7 +1663,7 @@ pub(crate) fn enqueue_in_tx(
             req.origin_lane,
             req.origin_run,
             id,
-            approval_title(req.identity, req.channel, &target_display),
+            title,
             approval_detail(&req.meta, reply.as_ref(), &req.body),
             serde_json::to_string(&send_options())?,
             req.send_by,
@@ -1673,6 +1674,7 @@ pub(crate) fn enqueue_in_tx(
             "UPDATE outbox SET approval_id = ?2 WHERE id = ?1",
             params![id, ap],
         )?;
+        let _ = crate::lane::notify_delegate_parent_approval_in_tx(tx, &req.origin_lane, &ap, &title);
         approval_id = Some(ap);
     }
     Ok(SendReceipt {

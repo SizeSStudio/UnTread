@@ -581,6 +581,8 @@ impl FakeHub {
                     }),
                     input: Some(InputId::from("in_main_1")),
                     attachments: Vec::new(),
+                    linked_lane: None,
+                    linked_status: None,
                 },
                 TimelineItem {
                     id: ItemId::from("it_main_2"),
@@ -606,6 +608,8 @@ impl FakeHub {
                     }),
                     input: None,
                     attachments: Vec::new(),
+                    linked_lane: None,
+                    linked_status: None,
                 },
             ],
         );
@@ -665,6 +669,8 @@ impl FakeHub {
                     }),
                     input: Some(InputId::from("in_sched_1")),
                     attachments: Vec::new(),
+                    linked_lane: None,
+                    linked_status: None,
                 },
                 TimelineItem {
                     id: ItemId::from("it_sched_1t"),
@@ -688,6 +694,8 @@ impl FakeHub {
                     origin: None,
                     input: None,
                     attachments: Vec::new(),
+                    linked_lane: None,
+                    linked_status: None,
                 },
                 TimelineItem {
                     id: ItemId::from("it_sched_2"),
@@ -718,6 +726,8 @@ impl FakeHub {
                     origin: None,
                     input: None,
                     attachments: Vec::new(),
+                    linked_lane: None,
+                    linked_status: None,
                 },
                 TimelineItem {
                     id: ItemId::from("it_sched_3"),
@@ -740,6 +750,8 @@ impl FakeHub {
                     origin: None,
                     input: None,
                     attachments: Vec::new(),
+                    linked_lane: None,
+                    linked_status: None,
                 },
             ],
         );
@@ -765,6 +777,8 @@ impl FakeHub {
                 origin: None,
                 input: None,
                 attachments: Vec::new(),
+                linked_lane: None,
+                linked_status: None,
             }],
         );
 
@@ -789,6 +803,8 @@ impl FakeHub {
                 origin: None,
                 input: None,
                 attachments: Vec::new(),
+                linked_lane: None,
+                linked_status: None,
             }],
         );
 
@@ -2102,6 +2118,8 @@ impl FakeHub {
             origin: None,
             input: None,
             attachments: Vec::new(),
+            linked_lane: None,
+            linked_status: None,
         };
         frames.push(self.emit_durable(Change::Upsert {
             data: Box::new(EntityView::Item(item.clone())),
@@ -3070,6 +3088,8 @@ impl FakeHub {
                     }),
                     input: Some(input_id.clone()),
                     attachments,
+                    linked_lane: None,
+                    linked_status: None,
                 };
                 self.items_by_lane
                     .entry(lane.clone())
@@ -3104,6 +3124,8 @@ impl FakeHub {
                     origin: None,
                     input: None,
                     attachments: Vec::new(),
+                    linked_lane: None,
+                    linked_status: None,
                 };
                 self.items_by_lane
                     .entry(lane.clone())
@@ -3236,6 +3258,8 @@ impl FakeHub {
                     origin: None,
                     input: None,
                     attachments: Vec::new(),
+                    linked_lane: None,
+                    linked_status: None,
                 };
                 self.threads.insert(new_lane.clone(), thread.clone());
                 self.items_by_lane
@@ -4189,6 +4213,8 @@ impl FakeHub {
                     }),
                     input: None,
                     attachments: Vec::new(),
+                    linked_lane: None,
+                    linked_status: None,
                 };
                 self.threads.insert(lane.clone(), thread.clone());
                 self.items_by_lane.insert(lane.clone(), vec![item.clone()]);

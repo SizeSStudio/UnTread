@@ -3,7 +3,7 @@
 //! `活页`, D26 native `<WebView>` HTML preview with OS-browser fallback, and the floating composer
 //! whose bar carries attach, the agent / model picker, `进度` / `Diff`, and stop / send.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use nsh_core::{element::ScrollEvent, keymap::When, platform::Os, prelude::*};
@@ -15,7 +15,7 @@ use ut_client::app_state::{
 };
 use ut_client::diff_parser::extract_html_paths;
 use ut_client::store::OPTIMISTIC_ITEM_PREFIX;
-use ut_protocol::api::types::{AgentSpec, ItemId, LaneId, OriginKind};
+use ut_protocol::api::types::{AgentSpec, ItemId, LaneId, OriginKind, RunId};
 use ut_protocol::api::views::{
     ChildrenSummary, ItemKind, ItemStatus, RunStatus, TaskStatus, ThreadRelation, ThreadStatus,
     ThreadView, TimelineItem,
@@ -444,6 +444,76 @@ pub(crate) fn timeline_item_card(
     };
 
     if kind == ItemKind::User {
+        let linked_lane = item.with_untracked(|i| i.linked_lane.clone());
+        if let Some(child_lane) = linked_lane {
+            let raw_item_id = item.get_untracked().id.0;
+            let banner_id = format!("delegate-return-{raw_item_id}");
+            let open_id = format!("delegate-return-open-{raw_item_id}");
+            let child_for_open = child_lane.clone();
+            let clock = move || {
+                let offset = store.read(|app| app.timeline_utc_offset_minutes);
+                item.with(|i| SharedString::from(format_clock(i.ts, offset)))
+            };
+            return view()
+                .test_id(&banner_id)
+                .w_full()
+                .px_3p5()
+                .py_2p5()
+                .gap_1p5()
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(ui::border_color)
+                .bg(ui::card_bg)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(status_dot(move || {
+                                    item.with(|i| match i.linked_status.as_deref() {
+                                        Some("done") => ui::status_online_color(),
+                                        Some("waiting") => ui::status_pending_color(),
+                                        Some("failed" | "interrupted") => ui::status_danger_color(),
+                                        _ => ui::muted_fg(),
+                                    })
+                                }))
+                                .child(
+                                    text(header_label)
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ui::muted_fg),
+                                )
+                                .child(text(clock).text_xs().text_color(ui::muted_fg)),
+                        )
+                        .child(quiet_button(
+                            &open_id,
+                            "进入会话 →",
+                            || false,
+                            || false,
+                            move || store.select_thread(child_for_open.clone()),
+                        )),
+                )
+                .child(when(
+                    move || item.with(|i| i.text.as_ref().is_some_and(|t| !t.is_empty())),
+                    move || {
+                        text(move || {
+                            item.with(|i| SharedString::from(i.text.clone().unwrap_or_default()))
+                        })
+                        .text_sm()
+                        .line_height(px(20.0))
+                        .text_color(ui::fg)
+                    },
+                ))
+                .into_element();
+        }
         let mine = item.with_untracked(owner_input);
         let raw_item_id = item.get_untracked().id.0;
         let prefix = if mine { "user-msg" } else { "source-msg" };
@@ -1816,6 +1886,44 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                 .is_some_and(|t| t.current_run.is_some() || t.status == ThreadStatus::Running)
         })
     });
+    let spawned_after_item = computed(move || {
+        store.read(|app| {
+            let parent_lane = &app.active_lane;
+            let mut by_run: HashMap<RunId, Vec<(i64, LaneId)>> = HashMap::new();
+            for thread in app.session.store.threads.values() {
+                if thread.relation == Some(ThreadRelation::Delegate)
+                    && thread.parent_lane.as_ref() == Some(parent_lane)
+                    && let Some(prun) = &thread.parent_run
+                {
+                    by_run
+                        .entry(prun.clone())
+                        .or_default()
+                        .push((thread.created_at, thread.id.clone()));
+                }
+            }
+            if by_run.is_empty() {
+                return HashMap::new();
+            }
+            let mut last_item_for_run: HashMap<RunId, ItemId> = HashMap::new();
+            items.with(|list| {
+                for it in list {
+                    if let Some(rid) = &it.run_id {
+                        last_item_for_run.insert(rid.clone(), it.id.clone());
+                    }
+                }
+            });
+            let mut out: HashMap<ItemId, Vec<LaneId>> = HashMap::new();
+            for (rid, mut kids) in by_run {
+                kids.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                if let Some(item_id) = last_item_for_run.get(&rid) {
+                    out.entry(item_id.clone())
+                        .or_default()
+                        .extend(kids.into_iter().map(|(_, lane)| lane));
+                }
+            }
+            out
+        })
+    });
 
     // `⌥Enter` (`Alt+Enter`): enqueue follow-up prompt behind the running turn.
     on_key_with(
@@ -1960,12 +2068,19 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                         move |it, _| {
                             let id_match = it.get_untracked().id;
                             let id_active = id_match.clone();
+                            let id_spawn = id_match.clone();
                             let is_matched =
                                 computed(move || find_hit_ids.with(|s| s.contains(&id_match)));
                             let is_active_hit = computed(move || {
                                 active_find_id.with(|a| a.as_ref() == Some(&id_active))
                             });
+                            let spawned_lanes = computed(move || {
+                                spawned_after_item.with(|m| {
+                                    m.get(&id_spawn).cloned().unwrap_or_default()
+                                })
+                            });
                             view()
+                                .gap_2()
                                 .style_when(
                                     move || is_matched.get(),
                                     |s| {
@@ -1994,6 +2109,10 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                                     },
                                 ))
                                 .child(timeline_item_card(store, it))
+                                .child(when(
+                                    move || spawned_lanes.with(|l| !l.is_empty()),
+                                    move || inline_spawned_children_strip(store, spawned_lanes),
+                                ))
                         },
                     ))
                     .child(each(
@@ -2502,6 +2621,178 @@ fn child_status_color(status: &str) -> AdaptiveColor {
     }
 }
 
+fn inline_spawned_children_strip(
+    store: AppStore,
+    lanes: Memo<Vec<LaneId>>,
+) -> impl IntoElement {
+    view().gap_1p5().child(each(
+        lanes,
+        |lane: &LaneId| lane.0.clone(),
+        move |lane_sig, _| {
+            let lane = lane_sig.get_untracked();
+            let card_id = format!("inline-delegate-card-{}", lane.0);
+            let open_id = format!("inline-delegate-open-{}", lane.0);
+            let lane_for_meta = lane.clone();
+            let lane_for_open = lane.clone();
+            let meta = computed(move || {
+                store.read(|app| {
+                    let thread = app.session.store.threads.get(&lane_for_meta)?;
+                    let title = thread
+                        .title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&thread.id.0)
+                        .to_owned();
+                    let status = child_relation_status(thread);
+                    let agent = thread
+                        .current_run
+                        .as_ref()
+                        .and_then(|run_id| app.session.store.runs.get(run_id))
+                        .map(|run| agent_spec_label(Some(&run.agent)))
+                        .or_else(|| {
+                            thread
+                                .delegate_agent
+                                .as_ref()
+                                .map(|a| agent_spec_label(Some(a)))
+                        });
+                    let hint = app
+                        .session
+                        .store
+                        .progress_by_lane
+                        .get(&lane_for_meta)
+                        .and_then(|p| {
+                            [&p.done, &p.next, &p.goal]
+                                .into_iter()
+                                .map(|s| s.trim())
+                                .find(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        });
+                    Some((title, status, agent, hint))
+                })
+            });
+            when(
+                move || meta.with(Option::is_some),
+                move || {
+                    let card_id = card_id.clone();
+                    let open_id = open_id.clone();
+                    let lane_open = lane_for_open.clone();
+                    view()
+                        .test_id(&card_id)
+                        .px_3()
+                        .py_2()
+                        .gap_1()
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_color(ui::border_color)
+                        .bg(ui::card_bg)
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(status_dot(move || {
+                                            meta.with(|m| {
+                                                m.as_ref()
+                                                    .map(|(_, s, _, _)| child_status_color(s))
+                                                    .unwrap_or_else(ui::muted_fg)
+                                            })
+                                        }))
+                                        .child(
+                                            text(move || {
+                                                meta.with(|m| {
+                                                    SharedString::from(
+                                                        m.as_ref()
+                                                            .map(|(t, _, _, _)| t.clone())
+                                                            .unwrap_or_default(),
+                                                    )
+                                                })
+                                            })
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .number_of_lines(1)
+                                            .text_color(ui::fg),
+                                        )
+                                        .child(pill_badge(
+                                            move || {
+                                                meta.with(|m| {
+                                                    SharedString::from(
+                                                        m.as_ref()
+                                                            .map(|(_, s, _, _)| s.clone())
+                                                            .unwrap_or_default(),
+                                                    )
+                                                })
+                                            },
+                                            false,
+                                        ))
+                                        .child(when(
+                                            move || {
+                                                meta.with(|m| {
+                                                    m.as_ref()
+                                                        .and_then(|(_, _, a, _)| a.as_ref())
+                                                        .is_some()
+                                                })
+                                            },
+                                            move || {
+                                                text(move || {
+                                                    meta.with(|m| {
+                                                        SharedString::from(
+                                                            m.as_ref()
+                                                                .and_then(|(_, _, a, _)| a.clone())
+                                                                .unwrap_or_default(),
+                                                        )
+                                                    })
+                                                })
+                                                .text_xs()
+                                                .text_color(ui::muted_fg)
+                                            },
+                                        )),
+                                )
+                                .child(quiet_button(
+                                    &open_id,
+                                    "进入会话 →",
+                                    || false,
+                                    || false,
+                                    move || store.select_thread(lane_open.clone()),
+                                )),
+                        )
+                        .child(when(
+                            move || {
+                                meta.with(|m| {
+                                    m.as_ref().and_then(|(_, _, _, h)| h.as_ref()).is_some()
+                                })
+                            },
+                            move || {
+                                text(move || {
+                                    meta.with(|m| {
+                                        SharedString::from(
+                                            m.as_ref()
+                                                .and_then(|(_, _, _, h)| h.clone())
+                                                .unwrap_or_default(),
+                                        )
+                                    })
+                                })
+                                .text_xs()
+                                .number_of_lines(2)
+                                .text_color(ui::muted_fg)
+                            },
+                        ))
+                },
+            )
+        },
+    ))
+}
+
 /// Project thread body under the single `<项目> / <线程>` header (`renderThreadWorkbench`): the
 /// inline pending strip and the conversation; thread controls live in the composer bar.
 pub(crate) fn thread_workspace_view(store: AppStore) -> impl IntoElement {
@@ -2547,6 +2838,8 @@ mod tests {
             origin: kind.map(|kind| Origin { kind, label: "示例".into() }),
             input: None,
             attachments: vec![BlobRef::from("blob:example")],
+            linked_lane: None,
+            linked_status: None,
         })
         .collect();
         state.session.store.items_by_lane.insert(lane, inputs);
@@ -2758,6 +3051,118 @@ mod tests {
         app.wait_for("id:queue-resume-btn")?;
         app.press("id:queue-clear-btn")?;
         assert!(!app.screen().matches("id:prompt-queue-strip")?);
+        Ok(())
+    }
+
+    #[component]
+    fn DelegateLoopTestApp() -> impl IntoElement {
+        let mut state = DesktopAppState::new_connected_demo();
+        state.open_main_chat();
+        let main_lane = state.active_lane.clone();
+        let child_lane = LaneId::from("task:t_child");
+        let spawn_run = RunId::from("run_spawn_1");
+
+        let mut child_thread = state
+            .session
+            .store
+            .threads
+            .get(&main_lane)
+            .expect("main thread")
+            .clone();
+        child_thread.id = child_lane.clone();
+        child_thread.kind = ut_protocol::api::views::ThreadKind::Task;
+        child_thread.title = Some("排查流式推送".into());
+        child_thread.project_id = None;
+        child_thread.task_id = Some(ut_protocol::api::types::TaskId::from("t_child"));
+        child_thread.role = ut_protocol::api::types::RoleName::Main;
+        child_thread.status = ThreadStatus::Idle;
+        child_thread.current_run = None;
+        child_thread.agent_override = None;
+        child_thread.last_item_at = Some(200);
+        child_thread.created_at = 100;
+        child_thread.relation = Some(ThreadRelation::Delegate);
+        child_thread.parent_lane = Some(main_lane.clone());
+        child_thread.parent_run = Some(spawn_run.clone());
+        child_thread.children_summary = None;
+        child_thread.last_run_status = Some(RunStatus::Done);
+        child_thread.delegate_status = Some(TaskStatus::Done);
+        child_thread.delegate_agent = Some(AgentSpec {
+            agent: ut_protocol::api::types::AgentId::from("claude"),
+            model: Some("sonnet".into()),
+            thinking: None,
+        });
+        state
+            .session
+            .store
+            .threads
+            .insert(child_lane.clone(), child_thread);
+        state.session.store.items_by_lane.insert(
+            main_lane.clone(),
+            vec![
+                TimelineItem {
+                    id: ItemId::from("it_spawn_1"),
+                    lane: main_lane.clone(),
+                    run_id: Some(spawn_run),
+                    kind: ItemKind::Assistant,
+                    status: ItemStatus::Done,
+                    ts: 110,
+                    ended_at: Some(120),
+                    author: None,
+                    text: Some("已派发子任务处理流式问题。".into()),
+                    truncated: false,
+                    tool: None,
+                    origin: None,
+                    input: None,
+                    attachments: Vec::new(),
+                    linked_lane: None,
+                    linked_status: None,
+                },
+                TimelineItem {
+                    id: ItemId::from("in:ret_1"),
+                    lane: main_lane.clone(),
+                    run_id: None,
+                    kind: ItemKind::User,
+                    status: ItemStatus::Done,
+                    ts: 210,
+                    ended_at: None,
+                    author: None,
+                    text: Some("子任务「排查流式推送」已完成：已修复 Delta 过滤".into()),
+                    truncated: false,
+                    tool: None,
+                    origin: Some(Origin {
+                        kind: OriginKind::System,
+                        label: "子任务回流".into(),
+                    }),
+                    input: None,
+                    attachments: Vec::new(),
+                    linked_lane: Some(child_lane),
+                    linked_status: Some("done".into()),
+                },
+            ],
+        );
+        let store = AppStore::from_state(state);
+        provide_context(store);
+        crate::views::main_chat::main_chat_view(store)
+    }
+
+    #[test]
+    fn delegate_inline_card_and_passive_return_banner_navigate_to_child() -> Result<(), String> {
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(Points(960.0), Points(900.0)),
+            ..EngineConfig::new(Root::of::<DelegateLoopTestApp>())
+        })
+        .expect("delegate loop fixture");
+
+        app.wait_for("id:route-title")?;
+        assert!(app.screen().shows("主对话"));
+        app.wait_for("id:inline-delegate-card-task:t_child >> text:排查流式推送")?;
+        app.wait_for("id:delegate-return-in:ret_1 >> text:/已修复 Delta 过滤/")?;
+
+        app.press("id:delegate-return-open-in:ret_1")?;
+        // Project-less child thread uses its own title instead of hardcoded "主对话".
+        app.wait_for("id:thread-parent-back")?;
+        assert!(!app.screen().shows("早报"));
+        assert!(app.screen().shows("排查流式推送"));
         Ok(())
     }
 }

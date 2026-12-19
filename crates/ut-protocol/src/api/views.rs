@@ -349,6 +349,12 @@ pub struct TimelineItem {
     pub input: Option<InputId>,
     #[serde(default)]
     pub attachments: Vec<BlobRef>,
+    /// 关联子线程（例如委派子任务完工/失败/待确认被动回流到父线程时的目标 lane）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_lane: Option<LaneId>,
+    /// 关联子线程当时的状态标签（`done` | `failed` | `interrupted` | `waiting`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_status: Option<String>,
 }
 
 // ---------------------------------------------------------------- 审批与发件箱

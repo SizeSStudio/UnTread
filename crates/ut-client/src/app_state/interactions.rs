@@ -1204,6 +1204,8 @@ mod tests {
             }),
             input: None,
             attachments: Vec::new(),
+            linked_lane: None,
+            linked_status: None,
         };
         app.session.store.items_by_lane.insert(
             lane.clone(),
@@ -1262,6 +1264,8 @@ mod tests {
                     origin: None,
                     input: None,
                     attachments: Vec::new(),
+                    linked_lane: None,
+                    linked_status: None,
                 },
                 TimelineItem {
                     id: ItemId::from("t1"),
@@ -1285,6 +1289,8 @@ mod tests {
                     origin: None,
                     input: None,
                     attachments: Vec::new(),
+                    linked_lane: None,
+                    linked_status: None,
                 },
             ],
         );
@@ -1332,6 +1338,8 @@ mod tests {
                 origin: None,
                 input: None,
                 attachments: Vec::new(),
+                linked_lane: None,
+                linked_status: None,
             }],
         );
 
