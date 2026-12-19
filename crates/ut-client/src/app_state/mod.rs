@@ -726,6 +726,8 @@ enum PendingWriteAction {
         restore_files: bool,
     },
     ForkThread,
+    ReleaseThread,
+    AttachExternalSession,
     SaveOutboxEdit {
         outbox_id: OutboxId,
         base_version: u32,
@@ -1118,6 +1120,19 @@ pub struct DesktopAppState {
     pub browser_mcp_loading: bool,
     /// S3 collapsible bottom embedded PTY terminal drawer (`⌘J`).
     pub terminal_open: bool,
+    /// Wave D: pending shell handoff command & cwd queued by the Native CLI Escape Hatch.
+    pub terminal_launch_nonce: u64,
+    pub terminal_pending_cwd: Option<std::path::PathBuf>,
+    pub terminal_pending_command: Option<String>,
+    /// Wave D: opt-in external native CLI session discovery & attach sheet.
+    pub external_sessions_open: bool,
+    pub external_sessions: Vec<ut_protocol::api::views::ExternalSessionSummary>,
+    pub external_sessions_loading: bool,
+    pub external_sessions_error: Option<String>,
+    /// Wave D: 2-pane split stage (secondary conversation pane side-by-side with primary stage).
+    pub secondary_lane: Option<LaneId>,
+    pub split_ratio: f32,
+    pub secondary_composer_draft: String,
     /// Issue #464: loaded HTML content for the currently inspected `html_file` project view.
     pub project_view_content: Option<ut_protocol::api::views::ProjectViewContentView>,
     pub project_view_loading: bool,

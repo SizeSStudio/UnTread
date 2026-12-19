@@ -187,6 +187,36 @@ pub struct ThreadView {
     /// 线程待发队列是否处于暂停状态（手动停本轮后自动暂停，等确认继续发送）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queue_paused: bool,
+    /// 最近一次未回退的外部 agent session id（用于原生 CLI 逃生舱 `--resume` 接管）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_ref: Option<String>,
+    /// 持有上述 `session_ref` 的节点设备 id。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_node: Option<DeviceId>,
+    /// 上述 `session_ref` 对应的 agent id（`agy` / `claude` / `codex` 等）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_agent: Option<AgentId>,
+    /// 该 session 实际运行的工作目录（对 worktree 线程为真实的 worktree 路径）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_cwd: Option<String>,
+}
+
+/// 节点上发现的外部原生 CLI 会话摘要（只读扫描且已脱敏，供主人按需导入接管）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExternalSessionSummary {
+    pub agent: AgentId,
+    pub session_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<TsMs>,
+    /// 发现来源（如 `claude_jsonl` / `codex_jsonl` / `acp_list`）。
+    pub source: String,
+    /// 所属节点（主填充）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<DeviceId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

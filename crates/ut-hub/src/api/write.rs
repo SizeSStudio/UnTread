@@ -48,6 +48,8 @@ pub(crate) enum Effect {
         lane: LaneId,
         instructions: Option<String>,
     },
+    /// Releases the live ACP child process for `lane` while preserving its `session_ref`.
+    ReleaseLane(LaneId),
 }
 
 /// Longest compaction instruction passed to the agent (chars).
@@ -368,6 +370,9 @@ async fn run_effects(api: &Api, effects: Vec<Effect>) {
                 if !api.nodes().compact_lane(&lane, instructions) {
                     tracing::info!(lane = %lane.0, "compaction not sent: the session's node is gone");
                 }
+            }
+            Effect::ReleaseLane(lane) => {
+                let _ = api.nodes().release_lane(&lane);
             }
         }
     }
@@ -805,6 +810,138 @@ fn apply(
         }
         Command::ThreadRewind { .. } => {
             return Err(err(ErrorCode::BadRequest, "unexpected"));
+        }
+        Command::ThreadRelease { lane } => {
+            lane_exists(tx, lane)?;
+            if active_run(tx, &lane.0)?.is_some() {
+                return Err(WErr::Api(Box::new(conflict(
+                    "这一轮还在跑，请先停止后再释放进程",
+                    None,
+                ))));
+            }
+            effects.push(Effect::ReleaseLane(lane.clone()));
+            WriteResult::Done
+        }
+        Command::ThreadAttachSession {
+            project,
+            title,
+            agent,
+            session_ref,
+            workdir,
+            node,
+        } => {
+            let trimmed_ref = session_ref.trim();
+            if trimmed_ref.is_empty()
+                || trimmed_ref.len() > 256
+                || trimmed_ref.chars().any(char::is_control)
+            {
+                return Err(err(ErrorCode::BadRequest, "invalid session_ref"));
+            }
+            let proj: Option<(Option<String>, String, String)> = match project {
+                Some(p) => Some(
+                    tx.prepare_cached(
+                        "SELECT node_id, root_path, default_role FROM projects
+                         WHERE id = ?1 AND archived_at IS NULL",
+                    )?
+                    .query_row([&p.0], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .optional()?
+                    .ok_or_else(|| err(ErrorCode::NotFound, "no such project"))?,
+                ),
+                None => None,
+            };
+            let role = proj
+                .as_ref()
+                .and_then(|p| wire_parse(&p.2))
+                .unwrap_or(RoleName::Main);
+            let resolved_path = workdir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| proj.as_ref().map(|p| p.1.clone()));
+            let target_node = node
+                .as_ref()
+                .map(|n| n.0.clone())
+                .or_else(|| proj.as_ref().and_then(|p| p.0.clone()))
+                .or_else(|| {
+                    tx.prepare_cached(
+                        "SELECT holder_node FROM seat WHERE role = 'main' AND holder_node IS NOT NULL",
+                    )
+                    .ok()?
+                    .query_row([], |r| r.get::<_, String>(0))
+                    .optional()
+                    .ok()
+                    .flatten()
+                })
+                .or_else(|| {
+                    tx.prepare_cached(
+                        "SELECT id FROM devices WHERE role = 'node' AND revoked_at IS NULL
+                         ORDER BY last_seen DESC LIMIT 1",
+                    )
+                    .ok()?
+                    .query_row([], |r| r.get::<_, String>(0))
+                    .optional()
+                    .ok()
+                    .flatten()
+                })
+                .unwrap_or_else(|| "local".to_owned());
+
+            let mut spec = LaneSpec::new(
+                ids::new_thread_lane(),
+                ThreadKind::General,
+                if project.is_some() {
+                    Domain::Work
+                } else {
+                    Domain::Personal
+                },
+                role,
+            );
+            spec.title = title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(|t| t.chars().take(200).collect())
+                .or_else(|| Some(format!("外部会话 · {}", agent.agent.0)));
+            spec.project_id = project.clone();
+            spec.workdir = resolved_path.clone().map(|path| WorkdirView {
+                node: Some(ut_protocol::api::types::DeviceId(target_node.clone())),
+                path,
+                branch: None,
+                worktree: false,
+            });
+            spec.created_by_device = Some(ctx.device.clone());
+            ensure_lane(tx, &spec)?;
+            let agent_json = serde_json::to_string(agent)?;
+            tx.prepare_cached("UPDATE lanes SET agent_override_json = ?2 WHERE id = ?1")?
+                .execute(params![spec.id.0, &agent_json])?;
+            let now = tx.now();
+            // Seed attempt = 1 so `open_session` starts at attempt 2 and `launch::resume_ref`
+            // (which checks `attempt < current AND attempt > rewound_max`) immediately resumes it.
+            tx.prepare_cached(
+                "INSERT INTO lane_sessions
+                    (lane, attempt, node_id, agent_json, slot, session_ref, resolved_cwd, opened_at, closed_at, close_reason)
+                 VALUES (?1, 1, ?2, ?3, 'primary', ?4, ?5, ?6, ?6, 'attached')",
+            )?
+            .execute(params![
+                spec.id.0,
+                target_node,
+                agent_json,
+                trimmed_ref,
+                resolved_path,
+                now,
+            ])?;
+            let notice = format!(
+                "已导入外部 {} 会话（{}）；发送下一条消息即可直接续接。",
+                agent.agent.0, trimmed_ref
+            );
+            tx.prepare_cached(
+                "INSERT INTO run_items(lane, run_id, node_item, kind, status, ts, ended_at, text)
+                 VALUES (?1, NULL, 'attach', 'notice', 'done', ?2, ?2, ?3)",
+            )?
+            .execute(params![spec.id.0, now, notice])?;
+            tx.prepare_cached("UPDATE lanes SET last_item_at = ?2 WHERE id = ?1")?
+                .execute(params![spec.id.0, now])?;
+            WriteResult::ThreadCreated { lane: spec.id }
         }
         Command::TaskCancel { task } => {
             let lane: Option<String> = tx

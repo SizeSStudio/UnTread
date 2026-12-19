@@ -175,6 +175,8 @@ impl WriteQueue {
             | Command::LaneQueueSetPaused { .. }
             | Command::ThreadRewind { .. }
             | Command::ThreadFork { .. }
+            | Command::ThreadRelease { .. }
+            | Command::ThreadAttachSession { .. }
             | Command::TaskCancel { .. }
             | Command::ApprovalDecide { .. }
             | Command::OutboxEdit { .. }

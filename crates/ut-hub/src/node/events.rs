@@ -523,8 +523,12 @@ fn apply(
     }
     let mut after = After::default();
     match &ev.event {
-        AgentEvent::SessionStarted { session_ref, .. } => {
-            set_session_ref(tx, &ev.fence, session_ref)?;
+        AgentEvent::SessionStarted {
+            session_ref,
+            resolved_cwd,
+            ..
+        } => {
+            set_session_ref(tx, &ev.fence, session_ref, resolved_cwd.as_deref())?;
         }
         AgentEvent::MessageChunk { item, text } => {
             let (id, created_new) = upsert_item(

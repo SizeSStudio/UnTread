@@ -755,6 +755,80 @@ impl AppStore {
         self.read_untracked(DesktopAppState::active_terminal_cwd)
     }
 
+    // ---------------------------------------------------------------- Wave D: CLI escape hatch, external sessions & 2-pane split
+
+    pub(crate) fn cli_resume_command_for_lane(self, lane: &LaneId) -> Option<String> {
+        self.read_untracked(|app| app.cli_resume_command_for_lane(lane))
+    }
+
+    pub(crate) fn release_thread_session(self, lane: LaneId) {
+        self.mutate(|app| {
+            let _ = app.release_thread_session(lane);
+        });
+    }
+
+    pub(crate) fn handoff_thread_to_terminal(self, lane: LaneId) {
+        self.mutate(|app| {
+            let _ = app.handoff_thread_to_terminal(lane);
+        });
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn take_pending_terminal_command(self) -> Option<(Option<std::path::PathBuf>, String)> {
+        let mut out = None;
+        self.mutate(|app| {
+            out = app.take_pending_terminal_command();
+        });
+        out
+    }
+
+    pub(crate) fn open_external_sessions_modal(self, cwd_filter: Option<String>) {
+        self.mutate(|app| app.open_external_sessions_modal(cwd_filter));
+    }
+
+    pub(crate) fn close_external_sessions_modal(self) {
+        self.mutate(DesktopAppState::close_external_sessions_modal);
+    }
+
+    pub(crate) fn refresh_external_sessions(self, cwd_filter: Option<String>) {
+        self.mutate(|app| app.refresh_external_sessions(cwd_filter));
+    }
+
+    pub(crate) fn attach_external_session(
+        self,
+        session: ut_protocol::api::views::ExternalSessionSummary,
+    ) {
+        self.mutate(|app| {
+            let _ = app.attach_external_session(&session);
+        });
+    }
+
+    pub(crate) fn open_in_secondary_pane(self, lane: LaneId) {
+        self.mutate(|app| app.open_in_secondary_pane(lane));
+    }
+
+    pub(crate) fn close_secondary_pane(self) {
+        self.mutate(DesktopAppState::close_secondary_pane);
+    }
+
+    pub(crate) fn swap_split_panes(self) {
+        self.mutate(DesktopAppState::swap_split_panes);
+    }
+
+    pub(crate) fn set_split_ratio(self, ratio: f32) {
+        self.mutate(|app| app.set_split_ratio(ratio));
+    }
+
+    pub(crate) fn set_secondary_composer_draft(self, draft: String) {
+        self.mutate(|app| app.set_secondary_composer_draft(draft));
+    }
+
+    pub(crate) fn send_secondary_composer(self) {
+        self.mutate(|app| {
+            let _ = app.send_secondary_composer();
+        });
+    }
+
     // ---------------------------------------------------------------- High-concurrency sidebar & Today board
 
     pub(crate) fn set_sidebar_filter(self, filter: String) {

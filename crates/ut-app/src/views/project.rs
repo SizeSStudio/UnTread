@@ -37,7 +37,7 @@ use crate::ui::{
     markdown::streaming_markdown_view,
 };
 use crate::views::assist::{assist_buttons, assist_popovers, mention_chips};
-use crate::views::thread::{inspector_toggle_button, thread_workspace_view};
+use crate::views::thread::{cli_escape_menu, inspector_toggle_button, thread_workspace_view};
 
 /// Group picker values: an existing group, none, or "make a new one".
 const GROUP_VALUE_PREFIX: &str = "group:";
@@ -2478,6 +2478,7 @@ fn thread_workbench_view(store: AppStore) -> impl IntoElement {
                 )
             },
         ))
+        .child(cli_escape_menu(store))
         .child(inspector_toggle_button(store, "thread-inspector-toggle"));
     view()
         .test_id("thread-workbench")

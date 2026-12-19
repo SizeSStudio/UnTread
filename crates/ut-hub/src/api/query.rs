@@ -179,6 +179,26 @@ pub(crate) async fn query(api: &Api, q: Query) -> Reply {
             result: QueryResult::Diff(tool_diff),
         };
     }
+    if let Query::NodeExternalSessions {
+        node,
+        agent,
+        cwd,
+        limit: lim,
+    } = q
+    {
+        return match api
+            .nodes()
+            .list_external_sessions(node, agent, cwd, lim, Duration::from_secs(5))
+            .await
+        {
+            Ok(sessions) => Reply::Ok {
+                result: QueryResult::NodeExternalSessions(
+                    ut_protocol::api::ExternalSessionsReply { sessions },
+                ),
+            },
+            Err(msg) => Reply::Error(api_error(ErrorCode::Unavailable, msg)),
+        };
+    }
     if matches!(q, Query::SourcesStatus) {
         return Reply::Ok {
             result: QueryResult::SourcesStatus(sources_status_reply(api).await),
@@ -1109,7 +1129,8 @@ fn run(
         | Query::BrowserMcpStatus
         | Query::HubSettings
         | Query::ProjectViewContent { .. }
-        | Query::ProjectViewHealth { .. } => {
+        | Query::ProjectViewHealth { .. }
+        | Query::NodeExternalSessions { .. } => {
             return Err(QErr::Api(Box::new(api_error(
                 ErrorCode::BadRequest,
                 "unexpected",

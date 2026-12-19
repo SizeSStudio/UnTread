@@ -35,7 +35,7 @@ ut-client = { path = "crates/ut-client" }
 
 # longbridge/nsh v0.8.1 (pinned by commit SHA; crates.io `nsh` is an unrelated crate).
 nsh-core = { git = "https://github.com/longbridge/nsh.git", rev = "98b97b1cca7ee1a316e22747458d11c112b44c47", features = ["svg"] }
-nsh-base = { git = "https://github.com/longbridge/nsh.git", rev = "98b97b1cca7ee1a316e22747458d11c112b44c47", default-features = false, features = ["editor", "highlight"] }
+nsh-base = { git = "https://github.com/longbridge/nsh.git", rev = "98b97b1cca7ee1a316e22747458d11c112b44c47", default-features = false, features = ["editor", "highlight", "term"] }
 nsh-platform-macos = { git = "https://github.com/longbridge/nsh.git", rev = "98b97b1cca7ee1a316e22747458d11c112b44c47", default-features = false, features = ["editor", "highlight", "svg"] }
 nsh-platform-linux = { git = "https://github.com/longbridge/nsh.git", rev = "98b97b1cca7ee1a316e22747458d11c112b44c47", default-features = false, features = ["editor", "highlight", "svg"] }
 nsh-platform-windows = { git = "https://github.com/longbridge/nsh.git", rev = "98b97b1cca7ee1a316e22747458d11c112b44c47", default-features = false, features = ["editor", "highlight", "svg"] }

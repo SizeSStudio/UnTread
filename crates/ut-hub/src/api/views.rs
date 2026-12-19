@@ -77,6 +77,38 @@ fn children_summary(c: &Connection, parent: &str) -> rusqlite::Result<Option<Chi
     Ok((summary.total > 0).then_some(summary))
 }
 
+type LatestSessionInfo = (
+    Option<String>,
+    Option<DeviceId>,
+    Option<AgentId>,
+    Option<String>,
+);
+
+fn latest_session_info(c: &Connection, lane: &str) -> rusqlite::Result<LatestSessionInfo> {
+    let row: Option<(String, String, String, Option<String>)> = c
+        .prepare_cached(
+            "SELECT session_ref, node_id, agent_json, resolved_cwd
+             FROM lane_sessions
+             WHERE lane = ?1 AND session_ref IS NOT NULL
+               AND attempt > COALESCE(
+                   (SELECT MAX(attempt) FROM lane_sessions WHERE lane = ?1 AND close_reason = 'rewound'),
+                   0
+               )
+             ORDER BY attempt DESC LIMIT 1",
+        )?
+        .query_row([lane], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .optional()?;
+    match row {
+        Some((session_ref, node_id, agent_json, resolved_cwd)) => {
+            let agent = serde_json::from_str::<AgentSpec>(&agent_json)
+                .ok()
+                .map(|spec| spec.agent);
+            Ok((Some(session_ref), Some(DeviceId(node_id)), agent, resolved_cwd))
+        }
+        None => Ok((None, None, None, None)),
+    }
+}
+
 fn thread_row(c: &Connection, r: &Row<'_>) -> rusqlite::Result<ThreadView> {
     let kind = wire_parse(&r.get::<_, String>(1)?).unwrap_or(ThreadKind::General);
     let archived: bool = r.get(8)?;
@@ -90,6 +122,7 @@ fn thread_row(c: &Connection, r: &Row<'_>) -> rusqlite::Result<ThreadView> {
     let parent_run = r.get::<_, Option<String>>(22)?.map(RunId);
     let last_run_status = r.get::<_, Option<String>>(23)?.and_then(|s| wire_parse(&s));
     let children_summary = children_summary(c, &id.0)?;
+    let (session_ref, session_node, session_agent, resolved_cwd) = latest_session_info(c, &id.0)?;
     let delegate_status = r.get::<_, Option<String>>(24)?.and_then(|s| wire_parse(&s));
     let status = if archived {
         ThreadStatus::Archived
@@ -135,6 +168,10 @@ fn thread_row(c: &Connection, r: &Row<'_>) -> rusqlite::Result<ThreadView> {
         context_size: r.get::<_, Option<i64>>(18)?.map(|v| v.max(0) as u64),
         available_commands: json(r.get(19)?).unwrap_or_default(),
         queue_paused: r.get::<_, i64>(26)? != 0,
+        session_ref,
+        session_node,
+        session_agent,
+        resolved_cwd,
     })
 }
 

@@ -446,6 +446,10 @@ impl FakeHub {
                 context_size: None,
                 available_commands: vec![],
                 queue_paused: false,
+                session_ref: Some("sess_demo_main_1".to_owned()),
+                session_node: Some(mac_node.clone()),
+                session_agent: Some(AgentId::from("agy")),
+                resolved_cwd: Some("/workspace/harbor-roster".to_owned()),
             },
         );
         threads.insert(
@@ -487,6 +491,10 @@ impl FakeHub {
                     "init".to_owned(),
                 ],
                 queue_paused: false,
+                session_ref: Some("sess_demo_harbor_sched".to_owned()),
+                session_node: Some(mac_node.clone()),
+                session_agent: Some(AgentId::from("claude")),
+                resolved_cwd: Some("/workspace/harbor-roster/.ut-worktrees/fix-overnight-shift".to_owned()),
             },
         );
         threads.insert(
@@ -527,6 +535,10 @@ impl FakeHub {
                 context_size: None,
                 available_commands: vec![],
                 queue_paused: false,
+                session_ref: Some("sess_demo_harbor_api".to_owned()),
+                session_node: Some(mac_node.clone()),
+                session_agent: Some(AgentId::from("claude")),
+                resolved_cwd: Some("/workspace/harbor-roster/.ut-worktrees/vendor-v2".to_owned()),
             },
         );
         threads.insert(
@@ -563,6 +575,10 @@ impl FakeHub {
                 context_size: None,
                 available_commands: vec![],
                 queue_paused: false,
+                session_ref: None,
+                session_node: None,
+                session_agent: None,
+                resolved_cwd: None,
             },
         );
 
@@ -2900,6 +2916,56 @@ impl FakeHub {
                     result: QueryResult::LaneRuns(ut_protocol::api::LaneRunsReply { runs }),
                 }
             }
+            Query::NodeExternalSessions {
+                node,
+                agent,
+                cwd,
+                limit,
+            } => {
+                let cap = limit.unwrap_or(30).clamp(1, 100) as usize;
+                let mut sessions = vec![
+                    ut_protocol::api::views::ExternalSessionSummary {
+                        agent: AgentId::from("claude"),
+                        session_ref: "ext-claude-demo-01".to_owned(),
+                        cwd: Some("/workspace/harbor-roster".to_owned()),
+                        title: Some("排查夜班排班边界条件并补充单测".to_owned()),
+                        updated_at: Some(self.now_ms - 180_000),
+                        source: "claude_jsonl".to_owned(),
+                        node: Some(DeviceId::from("node_mac_studio")),
+                    },
+                    ut_protocol::api::views::ExternalSessionSummary {
+                        agent: AgentId::from("codex"),
+                        session_ref: "ext-codex-demo-02".to_owned(),
+                        cwd: Some("/workspace/ops-handbook".to_owned()),
+                        title: Some("整理 Q4 发布回滚演练清单".to_owned()),
+                        updated_at: Some(self.now_ms - 900_000),
+                        source: "codex_jsonl".to_owned(),
+                        node: Some(DeviceId::from("node_mac_studio")),
+                    },
+                ];
+                if let Some(ref n) = node {
+                    sessions.retain(|s| s.node.as_ref() == Some(n));
+                }
+                if let Some(ref a) = agent {
+                    sessions.retain(|s| s.agent.0.eq_ignore_ascii_case(&a.0));
+                }
+                if let Some(ref c) = cwd {
+                    let norm = c.trim().trim_end_matches('/');
+                    if !norm.is_empty() {
+                        sessions.retain(|s| {
+                            s.cwd
+                                .as_deref()
+                                .is_some_and(|p| p == norm || p.starts_with(&format!("{norm}/")))
+                        });
+                    }
+                }
+                sessions.truncate(cap);
+                Reply::Ok {
+                    result: QueryResult::NodeExternalSessions(
+                        ut_protocol::api::ExternalSessionsReply { sessions },
+                    ),
+                }
+            }
         }
     }
 
@@ -3257,6 +3323,10 @@ impl FakeHub {
                     context_size: None,
                     available_commands: vec![],
                     queue_paused: false,
+                    session_ref: None,
+                    session_node: None,
+                    session_agent: None,
+                    resolved_cwd: None,
                 };
                 self.threads.insert(lane.clone(), thread.clone());
                 self.items_by_lane.entry(lane.clone()).or_default();
@@ -3438,6 +3508,10 @@ impl FakeHub {
                     context_size: src.context_size,
                     available_commands: Vec::new(),
                     queue_paused: false,
+                    session_ref: None,
+                    session_node: None,
+                    session_agent: None,
+                    resolved_cwd: None,
                     ..src
                 };
                 let item = TimelineItem {
@@ -3719,6 +3793,10 @@ impl FakeHub {
                     context_size: src.context_size,
                     available_commands: Vec::new(),
                     queue_paused: false,
+                    session_ref: None,
+                    session_node: None,
+                    session_agent: None,
+                    resolved_cwd: None,
                     ..src
                 };
                 let item = TimelineItem {
@@ -3751,6 +3829,123 @@ impl FakeHub {
                     data: Box::new(EntityView::Item(item)),
                 }));
                 Ok((WriteResult::ThreadCreated { lane: new_lane }, None))
+            }
+            Command::ThreadRelease { lane } => {
+                let Some(thread) = self.threads.get(&lane) else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到目标线程"));
+                };
+                if thread.current_run.is_some() || thread.status == ThreadStatus::Running {
+                    return Err(api_err(
+                        ErrorCode::Conflict,
+                        "这一轮还在跑，请先停止后再释放进程",
+                    ));
+                }
+                Ok((WriteResult::Done, None))
+            }
+            Command::ThreadAttachSession {
+                project,
+                title,
+                agent,
+                session_ref,
+                workdir,
+                node,
+            } => {
+                let trimmed_ref = session_ref.trim();
+                if trimmed_ref.is_empty() {
+                    return Err(api_err(ErrorCode::BadRequest, "session_ref 不能为空"));
+                }
+                let lane = LaneId(format!("th_{}", self.alloc_id()));
+                let ts = self.tick();
+                let target_node = node
+                    .or_else(|| self.seat.holder.clone())
+                    .unwrap_or_else(|| DeviceId::from("node_mac_studio"));
+                let resolved_path = workdir
+                    .filter(|w| !w.trim().is_empty())
+                    .or_else(|| {
+                        project
+                            .as_ref()
+                            .and_then(|pid| self.projects.get(pid))
+                            .and_then(|p| p.dirs.first())
+                            .map(|d| d.path.clone())
+                    });
+                let thread = ThreadView {
+                    relation: None,
+                    parent_lane: None,
+                    parent_run: None,
+                    children_summary: None,
+                    last_run_status: None,
+                    delegate_status: None,
+                    delegate_agent: None,
+                    id: lane.clone(),
+                    kind: ThreadKind::General,
+                    domain: if project.is_some() {
+                        Domain::Work
+                    } else {
+                        Domain::Personal
+                    },
+                    title: Some(
+                        title
+                            .filter(|t| !t.trim().is_empty())
+                            .unwrap_or_else(|| format!("外部会话 · {}", agent.agent.0)),
+                    ),
+                    project_id: project,
+                    role: RoleName::Main,
+                    agent_override: Some(agent.clone()),
+                    status: ThreadStatus::Idle,
+                    pinned: false,
+                    created_at: ts,
+                    last_item_at: Some(ts),
+                    task_id: None,
+                    workdir: resolved_path.clone().map(|path| WorkdirView {
+                        node: Some(target_node.clone()),
+                        path,
+                        branch: None,
+                        worktree: false,
+                    }),
+                    current_run: None,
+                    queued_inputs: 0,
+                    context_used: None,
+                    context_size: None,
+                    available_commands: vec![],
+                    queue_paused: false,
+                    session_ref: Some(trimmed_ref.to_owned()),
+                    session_node: Some(target_node),
+                    session_agent: Some(agent.agent.clone()),
+                    resolved_cwd: resolved_path,
+                };
+                let item = TimelineItem {
+                    id: ItemId(format!("it_{}", self.alloc_id())),
+                    lane: lane.clone(),
+                    run_id: None,
+                    kind: ItemKind::Notice,
+                    status: ItemStatus::Done,
+                    ts,
+                    ended_at: Some(ts),
+                    author: None,
+                    text: Some(format!(
+                        "已导入外部 {} 会话（{}）；发送下一条消息即可直接续接。",
+                        agent.agent.0, trimmed_ref
+                    )),
+                    truncated: false,
+                    tool: None,
+                    origin: None,
+                    input: None,
+                    attachments: Vec::new(),
+                    linked_lane: None,
+                    linked_status: None,
+                };
+                self.threads.insert(lane.clone(), thread.clone());
+                self.items_by_lane
+                    .entry(lane.clone())
+                    .or_default()
+                    .push(item.clone());
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Thread(thread)),
+                }));
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Item(item)),
+                }));
+                Ok((WriteResult::ThreadCreated { lane }, None))
             }
             Command::TaskCancel { .. } => {
                 self.seq += 1;
@@ -4636,6 +4831,10 @@ impl FakeHub {
                     context_size: None,
                     available_commands: vec![],
                     queue_paused: false,
+                    session_ref: None,
+                    session_node: None,
+                    session_agent: None,
+                    resolved_cwd: None,
                 };
                 let item = TimelineItem {
                     id: ItemId(format!("it_{}", self.alloc_id())),

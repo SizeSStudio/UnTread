@@ -404,6 +404,14 @@ impl DesktopAppState {
             (Query::FiveRingsSummary, QueryResult::FiveRingsSummary(rings)) => {
                 self.apply_five_rings_reply(rings);
             }
+            (
+                Query::NodeExternalSessions { .. },
+                QueryResult::NodeExternalSessions(reply),
+            ) => {
+                self.external_sessions_loading = false;
+                self.external_sessions_error = None;
+                self.external_sessions = reply.sessions;
+            }
             (Query::BrowserMcpStatus, QueryResult::BrowserMcpStatus(status)) => {
                 self.apply_browser_mcp_status_reply(status);
             }
@@ -518,6 +526,10 @@ impl DesktopAppState {
             Query::FiveRingsSummary => {
                 self.five_rings_loading = false;
                 self.five_rings_error = Some(message);
+            }
+            Query::NodeExternalSessions { .. } => {
+                self.external_sessions_loading = false;
+                self.external_sessions_error = Some(message);
             }
             Query::BrowserMcpStatus => {
                 self.browser_mcp_loading = false;

@@ -6,7 +6,7 @@ use ut_protocol::api::views::ThreadStatus;
 use crate::store::AppStore;
 use crate::ui;
 use crate::ui::controls::{action_button, disclosure, pill_badge, quiet_button};
-use crate::views::thread::{inspector_toggle_button, lane_conversation_view};
+use crate::views::thread::{cli_escape_menu, inspector_toggle_button, lane_conversation_view};
 use crate::views::waiting::thread_inline_waiting_strip;
 use ut_client::app_state::{format_clock, format_day_label, local_day};
 use ut_protocol::api::policy::MAIN_LANE_ID;
@@ -135,6 +135,7 @@ pub(crate) fn main_chat_view(store: AppStore) -> impl IntoElement {
                                 )
                             },
                         ))
+                        .child(cli_escape_menu(store))
                         .child(inspector_toggle_button(store, "main-chat-inspector-toggle")),
                 ),
             briefing_panel(store),

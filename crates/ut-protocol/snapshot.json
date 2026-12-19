@@ -168,6 +168,13 @@
               "const": "session_started",
               "type": "string"
             },
+            "resolved_cwd": {
+              "description": "节点实际启动/续接会话的工作目录（含 worktree 路径，用于原生 CLI 逃生舱）。",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "resumed": {
               "description": "true = 续接上了旧 session；false = 开了新的。",
               "type": "boolean"
@@ -3979,6 +3986,76 @@
             "summary"
           ],
           "type": "object"
+        },
+        {
+          "description": "释放线程在节点上的活 ACP 进程（保留 `session_ref`），便于用户在原生 CLI / 内置终端安全接管。",
+          "properties": {
+            "cmd": {
+              "const": "thread_release",
+              "type": "string"
+            },
+            "lane": {
+              "$ref": "#/$defs/LaneId"
+            }
+          },
+          "required": [
+            "cmd",
+            "lane"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "主人显式导入一条节点上已有的外部原生 CLI 会话为新线程（后续发消息直接续接该 session）。",
+          "properties": {
+            "agent": {
+              "$ref": "#/$defs/AgentSpec"
+            },
+            "cmd": {
+              "const": "thread_attach_session",
+              "type": "string"
+            },
+            "node": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DeviceId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "project": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "session_ref": {
+              "type": "string"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "workdir": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "cmd",
+            "agent",
+            "session_ref"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -4193,6 +4270,26 @@
                 "string",
                 "null"
               ]
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "回 `NodeCmd::ListExternalSessions`：节点本地发现的外部原生 CLI 会话摘要。",
+          "properties": {
+            "sessions": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/ExternalSessionSummary"
+              },
+              "type": "array"
+            },
+            "status": {
+              "const": "external_sessions",
+              "type": "string"
             }
           },
           "required": [
@@ -5300,6 +5397,70 @@
         "attempt",
         "started_at"
       ],
+      "type": "object"
+    },
+    "ExternalSessionSummary": {
+      "description": "节点上发现的外部原生 CLI 会话摘要（只读扫描且已脱敏，供主人按需导入接管）。",
+      "properties": {
+        "agent": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "cwd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "node": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeviceId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "所属节点（主填充）。"
+        },
+        "session_ref": {
+          "type": "string"
+        },
+        "source": {
+          "description": "发现来源（如 `claude_jsonl` / `codex_jsonl` / `acp_list`）。",
+          "type": "string"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "updated_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "agent",
+        "session_ref",
+        "source"
+      ],
+      "type": "object"
+    },
+    "ExternalSessionsReply": {
+      "description": "节点上发现的外部原生 CLI 会话列表。",
+      "properties": {
+        "sessions": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ExternalSessionSummary"
+          },
+          "type": "array"
+        }
+      },
       "type": "object"
     },
     "ExternalSourceStatusView": {
@@ -7870,6 +8031,43 @@
             "cmd": {
               "const": "rules_sync",
               "type": "string"
+            }
+          },
+          "required": [
+            "cmd"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "只读发现节点本地原生 CLI 会话列表（脱敏摘要，绝不读取凭证），回 `CommandOutcome::ExternalSessions`。",
+          "properties": {
+            "agent": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AgentId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "cmd": {
+              "const": "list_external_sessions",
+              "type": "string"
+            },
+            "cwd": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             }
           },
           "required": [
@@ -11145,6 +11343,53 @@
             "lane"
           ],
           "type": "object"
+        },
+        {
+          "description": "只读列出节点上可导入的外部原生 CLI 会话（主人显式触发，不自动入库）。",
+          "properties": {
+            "agent": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AgentId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "cwd": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "node": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DeviceId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "q": {
+              "const": "node_external_sessions",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -11666,6 +11911,19 @@
           "properties": {
             "q": {
               "const": "lane_runs",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ExternalSessionsReply",
+          "properties": {
+            "q": {
+              "const": "node_external_sessions",
               "type": "string"
             }
           },
@@ -13946,8 +14204,44 @@
             }
           ]
         },
+        "resolved_cwd": {
+          "description": "该 session 实际运行的工作目录（对 worktree 线程为真实的 worktree 路径）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "role": {
           "$ref": "#/$defs/RoleName"
+        },
+        "session_agent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "上述 `session_ref` 对应的 agent id（`agy` / `claude` / `codex` 等）。"
+        },
+        "session_node": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeviceId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "持有上述 `session_ref` 的节点设备 id。"
+        },
+        "session_ref": {
+          "description": "最近一次未回退的外部 agent session id（用于原生 CLI 逃生舱 `--resume` 接管）。",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "status": {
           "$ref": "#/$defs/ThreadStatus"

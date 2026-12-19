@@ -285,6 +285,7 @@ pub const fn is_view_query(query: &Query) -> bool {
             | Query::OwnerSelfPage { .. }
             | Query::FiveRingsSummary
             | Query::BrowserMcpStatus
+            | Query::NodeExternalSessions { .. }
             | Query::HubSettings
             | Query::ProjectViewContent { .. }
             | Query::ProjectViewHealth { .. }
@@ -539,6 +540,22 @@ impl<T: HubTransport> ClientSession<T> {
     /// Loads recent run checkpoints (with `snapshot_ref` / `snapshot_commit`) for `lane`.
     pub fn load_lane_runs(&mut self, lane: LaneId, limit: Option<u32>) -> Result<(), SessionError> {
         self.query(Query::LaneRuns { lane, limit })
+    }
+
+    /// Discovers read-only redacted local native CLI sessions on connected node(s).
+    pub fn load_external_sessions(
+        &mut self,
+        node: Option<DeviceId>,
+        agent: Option<ut_protocol::api::types::AgentId>,
+        cwd: Option<String>,
+        limit: Option<u32>,
+    ) -> Result<(), SessionError> {
+        self.query(Query::NodeExternalSessions {
+            node,
+            agent,
+            cwd,
+            limit,
+        })
     }
 
     /// Loads the latest patrol status page for `project`.

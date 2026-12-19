@@ -118,6 +118,23 @@ pub trait NodeEntry: Send + Sync + 'static {
         Box::pin(async { Err("当前主端未连接节点".to_owned()) })
     }
 
+    /// Ask connected node(s) for read-only redacted summaries of local native CLI sessions.
+    fn list_external_sessions(
+        &self,
+        _node: Option<DeviceId>,
+        _agent: Option<ut_protocol::api::types::AgentId>,
+        _cwd: Option<String>,
+        _limit: Option<u32>,
+        _timeout: Duration,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<Vec<ut_protocol::api::views::ExternalSessionSummary>, String>>
+                + Send,
+        >,
+    > {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     /// Runs a light-role one-shot prompt on the best online node (used by `OutboxAiRevise`).
     fn one_shot(
         &self,

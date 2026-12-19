@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::BlobChunk;
 use crate::api::types::*;
-use crate::api::views::{DiffPayload, FileLocation, ProgressView};
+use crate::api::views::{DiffPayload, ExternalSessionSummary, FileLocation, ProgressView};
 
 // ---------------------------------------------------------------- 帧
 
@@ -269,6 +269,15 @@ pub enum NodeCmd {
     },
     /// 把长期规则写进各 agent 用户级规则文件里 UT 管理的那一段（标记包住，只改这一段；12 §4.3）。
     RulesSync(ManagedRules),
+    /// 只读发现节点本地原生 CLI 会话列表（脱敏摘要，绝不读取凭证），回 `CommandOutcome::ExternalSessions`。
+    ListExternalSessions {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<AgentId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
 }
 
 /// `GitDiff` 的参数。`base` 为空 = 相对 HEAD 的工作区改动；`head` 为空 = 工作区。
@@ -521,6 +530,9 @@ pub enum AgentEvent {
         session_ref: String,
         /// true = 续接上了旧 session；false = 开了新的。
         resumed: bool,
+        /// 节点实际启动/续接会话的工作目录（含 worktree 路径，用于原生 CLI 逃生舱）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_cwd: Option<String>,
     },
     MessageChunk {
         item: String,
@@ -696,6 +708,11 @@ pub enum CommandOutcome {
         /// `session/compact`、`/compact` 或 `rollover`（开新会话接着做）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         via: Option<String>,
+    },
+    /// 回 `NodeCmd::ListExternalSessions`：节点本地发现的外部原生 CLI 会话摘要。
+    ExternalSessions {
+        #[serde(default)]
+        sessions: Vec<ExternalSessionSummary>,
     },
     /// 节点不认识这条命令（比它新的主发来的新变体）；主按「这台做不了」处理，不重发。
     Unsupported {

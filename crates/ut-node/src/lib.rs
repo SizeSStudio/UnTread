@@ -9,6 +9,7 @@ pub mod attachments;
 pub mod bridge;
 mod command_cache;
 pub mod daemon;
+pub mod external_sessions;
 pub mod fallback;
 pub mod git_ops;
 pub mod journal;

@@ -369,6 +369,17 @@ impl DesktopAppState {
                         self.select_thread(lane);
                         self.push_toast("已从检查点分叉出新线程", ToastTone::Positive);
                     }
+                    (Some(PendingWriteAction::ReleaseThread), _) => {
+                        self.push_toast("已释放后台进程，可在原生 CLI 安全接管", ToastTone::Positive);
+                    }
+                    (
+                        Some(PendingWriteAction::AttachExternalSession),
+                        WriteResult::ThreadCreated { lane },
+                    ) => {
+                        self.external_sessions_open = false;
+                        self.select_thread(lane);
+                        self.push_toast("已导入外部 CLI 会话，下条消息将直接续接", ToastTone::Positive);
+                    }
                     (Some(PendingWriteAction::StopRun), _) => {
                         self.push_toast("已发送停止指令", ToastTone::Positive);
                     }
