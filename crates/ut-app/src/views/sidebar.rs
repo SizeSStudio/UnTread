@@ -7,13 +7,13 @@
 //! - `项目 N` header + `● 运行中 M` quick-jump popover + `+` native folder picker
 //! - IME-safe keyword filter + `仅看活跃` toggle
 //! - Collapsible project groups with independently expandable 4-thread-capped project trees
-//! - Persistent bottom seat & connection capsule (opens Settings → 席位与健康), `配对` (the
-//!   `席位 · 配对 · 规则` modal) and `设置` (`⌘,`)
+//! - Persistent bottom seat & connection capsule (opens Settings → 席位与健康), `配对` (opens
+//!   Settings → 配对与设备 or unpaired onboarding) and `设置` (`⌘,`)
 
 use nsh_core::prelude::*;
 use ut_client::app_state::{
-    DesktopAppState, DesktopRoute, PINNED_PROJECT_LABEL, ProjectMode, SeatModalTab,
-    SettingsSection, format_seat_badge,
+    DesktopAppState, DesktopRoute, PINNED_PROJECT_LABEL, ProjectMode, SettingsSection,
+    format_seat_badge,
 };
 use ut_client::local_updater::{LocalUpdateCommit, LocalUpdatePhase, short_sha};
 use ut_protocol::api::types::AgentSlot;
@@ -1762,20 +1762,31 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                         .child(quiet_button_with_tooltip(
                             "nav-pairing",
                             "配对",
-                            "配对、规则与技能",
+                            "配对与设备",
                             move || {
                                 store.read(|app| {
-                                    app.seat_modal_open && app.seat_modal_tab == SeatModalTab::Pairing
+                                    matches!(
+                                        app.route,
+                                        DesktopRoute::Pairing
+                                            | DesktopRoute::Settings(SettingsSection::Pairing)
+                                    )
                                 })
                             },
                             || false,
-                            move || store.open_seat_modal(SeatModalTab::Pairing),
+                            move || store.open_pairing(),
                         ))
                         .child(quiet_button_with_tooltip(
                             "nav-settings",
                             "设置",
                             "设置（⌘,）",
-                            move || store.read(|app| matches!(app.route, DesktopRoute::Settings(_))),
+                            move || {
+                                store.read(|app| {
+                                    matches!(
+                                        app.route,
+                                        DesktopRoute::Settings(sec) if sec != SettingsSection::Pairing
+                                    )
+                                })
+                            },
                             || false,
                             move || store.open_settings(SettingsSection::General),
                         )),

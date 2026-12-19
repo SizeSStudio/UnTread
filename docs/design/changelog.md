@@ -2,6 +2,10 @@
 
 从新到旧。设计变了，同一个 PR 里改对应文件、`../DESIGN.md` 的索引和这里。旧条目照当时写的留着，不改口吻和编号；v0.26 之前的纯数字号查 `renumber-v026.md`。
 
+### v0.30 Wave E 信息架构收口与「今日」全局态势驾驶舱（2026-12-19）
+- **收拢重复的席位 / 配对 / 规则 / 技能与外发壳子**：移除 `workbench.rs` 中重复的 `seat_modal_overlay` 浮窗与只读 `rules_panel`；已配对状态下 `open_seat`、`open_pairing` 与侧栏「配对」统一路由至权威 `Settings` 分栏（未配对时继续保留独立的首次配对引导页 `DesktopRoute::Pairing`），`Settings → 技能` 自动继承进入前所处项目的技能范围并在点选后返回原页面填入草稿；`waiting.rs` 中重复的外发只读详情改为紧凑摘要 + 一键打开权威右侧「活页」外发编辑器。
+- **升级「今日」页为更高洞察的 Bigger Picture 驾驶舱**：在 `今日` 顶栏下方新增可点击的 4 格态势脉冲（阻塞与待决 / 推进势能 / 紧迫截止 / 项目健康），直接汇总审批、超时/无异议截止、受阻委派与各项目风险态势并支持一键直达；新增按紧急度排序的「委派进展」条，展示委派子任务最新 `progress` 结论并提供一键「分屏」或「进入 →」。
+
 ### v0.30 Wave D 原生 CLI 逃生舱、外部会话导入、双栏分屏与交互式 PTY 终端（2026-12-19）
 - **原生 CLI 逃生舱（零锁死）**：`ut.db` 迁移 20 为 `lane_sessions` 补齐 `resolved_cwd`（worktree 线程记录真实 worktree 路径）；`/node/v1` `AgentEvent::SessionStarted` 携带 `resolved_cwd`，`/api/v1` `ThreadView` 透出最新未回退会话的 `session_ref` / `session_node` / `session_agent` / `resolved_cwd` 并新增 `Command::ThreadRelease`；线程顶栏提供「接管」菜单，支持一键「复制 CLI 恢复命令」（安全单引号转义 `cd <cwd> && claude --resume / agy --resume / codex resume`）、「释放并在内置终端接管」与「仅释放后台进程」。
 - **主人按需导入外部原生 CLI 会话**：`ut-node` 新增 `NodeCmd::ListExternalSessions` 与只读扫描器 `external_sessions.rs`（仅扫描 `~/.claude/projects` 与 `~/.codex/sessions` JSONL 摘要，全量经 `Redactor` 脱敏，严守 12 §2.2 绝不触碰任何凭证或 `agy` 账号文件）；`/api/v1` 新增 `Query::NodeExternalSessions` 与 `Command::ThreadAttachSession`（导入为新线程并预置可续接 `lane_sessions`），客户端提供按需「导入外部 CLI 会话」浮层。

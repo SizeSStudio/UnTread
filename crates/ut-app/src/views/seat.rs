@@ -59,12 +59,7 @@ fn node_slug(device: &str) -> String {
         .collect()
 }
 
-/// Renders the global seat & node status page.
-pub(crate) fn seat_view(store: AppStore) -> impl IntoElement {
-    seat_panel(store, false)
-}
-
-/// The page body; `embedded` drops the page title for the `席位 · 配对 · 规则` modal's tab.
+/// The seat & node status body embedded inside canonical `Settings → 席位与节点`.
 pub(crate) fn seat_panel(store: AppStore, embedded: bool) -> impl IntoElement {
     let nodes = computed(move || {
         store.read(|app| {

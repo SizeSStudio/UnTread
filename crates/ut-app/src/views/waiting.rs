@@ -644,6 +644,8 @@ pub(crate) fn approval_detail_card(store: AppStore, approval_id: ApprovalId) -> 
         ))
 }
 
+/// Compact summary card for an outbox waiting item that delegates full editing/preflight/history
+/// to the canonical `InspectorState::Outbox` panel while keeping 1-click retry/discard triage.
 fn outbox_waiting_detail(store: AppStore, outbox_id: OutboxId) -> impl IntoElement {
     let ob_info = outbox_id.clone();
     let ob_title = outbox_id.clone();
@@ -651,19 +653,10 @@ fn outbox_waiting_detail(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
         store.read(|app| app.session.store.outbox.get(&ob_title).map(|ob| ob.status))
     });
     let ob_dis = outbox_id.clone();
-    let ob_offline = outbox_id.clone();
-    let ob_inflight = outbox_id.clone();
-    let ob_failed = outbox_id.clone();
     let ob_discard = outbox_id.clone();
     let ob_discard_dis = outbox_id.clone();
+    let ob_inspect = outbox_id.clone();
     let ob_retry = outbox_id;
-
-    let is_queued_offline =
-        computed(move || store.read(|app| app.is_outbox_retry_queued_offline(&ob_offline)));
-    let is_in_flight =
-        computed(move || store.read(|app| app.is_outbox_retry_in_flight(&ob_inflight)));
-    let failed_write =
-        computed(move || store.read(|app| app.failed_or_unknown_write_for_outbox(&ob_failed)));
 
     view()
         .p_5()
@@ -683,62 +676,19 @@ fn outbox_waiting_detail(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                         Some(OutboxStatus::Unknown) => "可能已发出，请先核实对方是否收到",
                         Some(OutboxStatus::AwaitingAuth) => "授权已过期",
                         Some(OutboxStatus::Failed) => "发送失败",
-                        _ => "发送详情",
+                        _ => "外发待核对",
                     })
                     .text_lg()
                     .font_weight(FontWeight::BOLD)
                     .text_color(ui::fg),
                 )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(when(
-                            move || is_queued_offline.get(),
-                            || pill_badge("待联网后发出", true),
-                        ))
-                        .child(when(
-                            move || is_in_flight.get(),
-                            || pill_badge("提交中…", true),
-                        ))
-                        .child(when(
-                            move || failed_write.with(Option::is_some),
-                            move || {
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(pill_badge(
-                                        move || {
-                                            failed_write.with(|fw| match fw {
-                                                Some((_, true, _)) => {
-                                                    SharedString::from("结果不明")
-                                                }
-                                                Some((_, false, _)) => {
-                                                    SharedString::from("重试失败")
-                                                }
-                                                None => SharedString::default(),
-                                            })
-                                        },
-                                        true,
-                                    ))
-                                    .child(action_button(
-                                        "dismiss-failed-outbox-btn",
-                                        "清除提示",
-                                        false,
-                                        || false,
-                                        move || {
-                                            if let Some((op_id, _, _)) =
-                                                failed_write.get_untracked()
-                                            {
-                                                store.dismiss_failed_write(op_id);
-                                            }
-                                        },
-                                    ))
-                            },
-                        )),
-                ),
+                .child(action_button(
+                    "waiting-open-outbox-inspector-btn",
+                    "在活页核对并编辑 →",
+                    true,
+                    || false,
+                    move || store.open_outbox_inspector(ob_inspect.clone()),
+                )),
         )
         .child(
             text(move || {

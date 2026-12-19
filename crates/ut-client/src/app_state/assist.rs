@@ -770,11 +770,21 @@ impl DesktopAppState {
     // ---------------------------------------------------------------- Skills & MCP
 
     fn skills_key(&self) -> Option<ProjectId> {
-        self.active_project_id().or_else(|| {
-            self.active_thread()
-                .filter(|_| matches!(self.route, DesktopRoute::Project { .. }))
-                .and_then(|t| t.project_id.clone())
-        })
+        self.active_project_id()
+            .or_else(|| {
+                if matches!(self.route, DesktopRoute::Settings(_))
+                    && let Some(DesktopRoute::Project { project_id, .. }) =
+                        &self.route_before_settings
+                {
+                    return Some(project_id.clone());
+                }
+                None
+            })
+            .or_else(|| {
+                self.active_thread()
+                    .filter(|_| matches!(self.route, DesktopRoute::Project { .. }))
+                    .and_then(|t| t.project_id.clone())
+            })
     }
 
     /// Skills for the active project (else the no-project list).
