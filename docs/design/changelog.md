@@ -2,6 +2,11 @@
 
 从新到旧。设计变了，同一个 PR 里改对应文件、`../DESIGN.md` 的索引和这里。旧条目照当时写的留着，不改口吻和编号；v0.26 之前的纯数字号查 `renumber-v026.md`。
 
+### v0.30 Wave B 主对话管家—子会话委派回流与联动闭环（2026-12-19）
+- **子会话完成/失败/中断/等待审批的被动回流（不破坏主对话暖会话）**：`ut-hub` 在委派子线程 `end_run`（`Done | Failed | Interrupted`，非 requeue）与审批/外发卡片挂起（`card()`、`outbox::enqueue`）时，向 `parent_lane` 投递去重的 `passive: true` 摘要输入（`InputKind::TaskDone` / `InputKind::Approval`），不推进父线程 `last_item_at`、不唤醒 System 轮次拆掉主对话暖会话，在用户下一次与主对话互动时自动随上下文带入；同时终态触发 `PushCategory::OwnerTaskTerminal` 提醒。
+- **主对话管家态势注入与 `thread_read` 进度**：`ut-hub` 强化 `console:main` 管家委派指引，并在父线程每轮上下文前缀注入紧凑的实时委派态势摘要（≤ 8 项 / ≤ 1200 B，按等待/中断/失败/运行/排队/近期完成排序并附最新 `progress`，经 `last_anchor_hash` 去重且严格不向工作域泄露 `self/`）；`thread_read` 同步返回子线程最新 `progress`。
+- **客户端对话内子卡片、可点击回流横幅与 `主对话` 协作板**：`/api/v1` 纯加法为 `TimelineItem` 增加 `linked_lane` / `linked_status`；`ut-app` 在触发委派的助手轮次下方嵌入实时状态子卡片，在父线程时间流中将回流条目渲染为可一键「进入会话 →」的横幅；`main_chat_view` 补挂内联待确认条并在进入无项目子线程时显示子线程真实标题；右侧活页「协作」板对 `console:main` 展示直接委派子任务列表。
+
 ### v0.30 Wave A 底座流式、会话复用、活页 Diff 与客户端响应性能修复（2026-12-19）
 - **实时流式 `Delta` 修复（含 `ThoughtChunk`）**：`ut-hub` 订阅连接改为默认推送实时 `Delta`（仅在客户端显式发送 `Expand { expanded: false }` 时折叠抑制），发送 `Delta` 前确保初始 `Durable(Item)` 先入线，断线 `Snapshot` 带上实时的未刷盘文本与 `chunk_seq`；`ThoughtChunk` 同步走实时 `Delta` 并显示思考流式指示；`ut-client` 防止周期性 SQLite 刷盘 `Durable` 倒卷超前的本地 `Delta`。
 - **移除 UI 线程同步 `fsync` 与全窗口按键重算风暴**：`ut-client` 新增后台防抖合并写盘器 `AsyncCacheWriter`（`Beat` 心跳不再写盘，`unpair` 前先取消并排空后台写盘防竞态）；`ut-app` 拆分 `composer_rev` 信号使输入框按键不再触发侧栏与全量历史消息气泡重算，本地路径 `stat()` 加 2 s 缓存，工作区 `@` 文件扫描移入后台线程，事件泵提速至 16 ms。

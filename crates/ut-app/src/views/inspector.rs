@@ -28,7 +28,8 @@ use ut_client::workbench::DiffViewMode;
 use ut_protocol::api::types::{ActionId, ApprovalId, LaneId, OutboxId, ProjectId};
 use ut_protocol::api::views::{
     ChannelKind, Identity, KbHitView, OutboxRevisionView, OutboxStatus, OutboxView, ProgressView,
-    ProjectEventCategory, ProjectEventView, ProjectView, ProjectViewKind, ThreadStatus,
+    ProjectEventCategory, ProjectEventView, ProjectView, ProjectViewKind, ThreadRelation,
+    ThreadStatus, ThreadView,
 };
 
 use crate::store::AppStore;
@@ -1555,9 +1556,7 @@ enum SiblingSignal {
 }
 
 fn siblings(app: &DesktopAppState) -> Vec<Sibling> {
-    let Some(pid) = app.active_thread().and_then(|t| t.project_id.as_ref()) else {
-        return vec![];
-    };
+    let active_thread = app.active_thread();
     let active: std::collections::HashSet<_> = app
         .running_and_review_threads()
         .into_iter()
@@ -1565,9 +1564,42 @@ fn siblings(app: &DesktopAppState) -> Vec<Sibling> {
         .collect();
     let now = app.timeline_now_ms();
     let data = &app.session.store;
-    data.threads_for_project(pid)
+    let threads: Vec<&ThreadView> = if let Some(pid) = active_thread.and_then(|t| t.project_id.as_ref()) {
+        data.threads_for_project(pid)
+            .into_iter()
+            .filter(|t| t.id != app.active_lane)
+            .collect()
+    } else {
+        let mut children: Vec<&ThreadView> = data
+            .threads
+            .values()
+            .filter(|t| {
+                t.relation == Some(ThreadRelation::Delegate)
+                    && t.parent_lane.as_ref() == Some(&app.active_lane)
+            })
+            .collect();
+        if children.is_empty()
+            && let Some(parent_lane) = active_thread.and_then(|t| t.parent_lane.as_ref())
+        {
+            if let Some(parent) = data.threads.get(parent_lane) {
+                children.push(parent);
+            }
+            children.extend(data.threads.values().filter(|t| {
+                t.id != app.active_lane
+                    && t.relation == Some(ThreadRelation::Delegate)
+                    && t.parent_lane.as_ref() == Some(parent_lane)
+            }));
+        }
+        children.sort_by(|a, b| {
+            b.last_item_at
+                .unwrap_or(b.created_at)
+                .cmp(&a.last_item_at.unwrap_or(a.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        children
+    };
+    threads
         .into_iter()
-        .filter(|t| t.id != app.active_lane)
         .map(|t| {
             let (signal, status) = if t.current_run.is_some() || t.status == ThreadStatus::Running {
                 (SiblingSignal::Running, "运行中")
@@ -1723,15 +1755,24 @@ fn progress_board(store: AppStore) -> impl IntoElement {
                 .cloned()
         })
     });
+    let is_project_thread = computed(move || {
+        store.read(|app| app.active_thread().is_some_and(|t| t.project_id.is_some()))
+    });
     let board = when(
-        move || store.read(|app| app.active_thread().is_some_and(|t| t.project_id.is_some())),
+        move || is_project_thread.get() || rows.with(|r| !r.is_empty()),
         move || {
             view()
                 .test_id("project-siblings")
                 .gap_1()
-                .child(section_label("项目线程协作板"))
+                .child(section_label(move || {
+                    if is_project_thread.get() {
+                        SharedString::from("项目线程协作板")
+                    } else {
+                        SharedString::from("委派子任务协作板")
+                    }
+                }))
                 .child(when(
-                    move || rows.with(Vec::is_empty),
+                    move || is_project_thread.get() && rows.with(Vec::is_empty),
                     || {
                         text("这个项目只有当前线程。到项目页点「新线程」即可并行处理其他工作。")
                             .text_sm()
@@ -3208,5 +3249,43 @@ mod tests {
         app.wait_for("text:/已批待发/")?;
         assert!(!app.screen().matches(send)?);
         Ok(())
+    }
+
+    #[test]
+    fn console_main_siblings_board_lists_delegated_children() {
+        let mut state = DesktopAppState::new_connected_demo();
+        state.open_main_chat();
+        let main_lane = state.active_lane.clone();
+        let child_lane = LaneId::from("task:t_sib_1");
+        let mut child = state
+            .session
+            .store
+            .threads
+            .get(&main_lane)
+            .expect("main thread")
+            .clone();
+        child.id = child_lane.clone();
+        child.kind = ut_protocol::api::views::ThreadKind::Task;
+        child.title = Some("代码审查子任务".into());
+        child.project_id = None;
+        child.task_id = Some(ut_protocol::api::types::TaskId::from("t_sib_1"));
+        child.role = ut_protocol::api::types::RoleName::Main;
+        child.status = ThreadStatus::Running;
+        child.current_run = None;
+        child.agent_override = None;
+        child.last_item_at = Some(500);
+        child.created_at = 400;
+        child.relation = Some(ThreadRelation::Delegate);
+        child.parent_lane = Some(main_lane);
+        child.parent_run = None;
+        child.children_summary = None;
+        child.last_run_status = None;
+        child.delegate_status = Some(ut_protocol::api::views::TaskStatus::Running);
+        child.delegate_agent = None;
+        state.session.store.threads.insert(child_lane.clone(), child);
+        let rows = siblings(&state);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, child_lane);
+        assert_eq!(rows[0].title, "代码审查子任务");
     }
 }

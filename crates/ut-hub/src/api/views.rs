@@ -294,6 +294,8 @@ fn item_row(r: &Row<'_>) -> rusqlite::Result<TimelineItem> {
         origin: None,
         input: None,
         attachments: Vec::new(),
+        linked_lane: None,
+        linked_status: None,
     })
 }
 
@@ -302,6 +304,18 @@ fn input_item_row(r: &Row<'_>) -> rusqlite::Result<TimelineItem> {
     let id: i64 = r.get(0)?;
     let payload: InputPayload = serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default();
     let status: String = r.get(4)?;
+    let linked_lane = payload
+        .data
+        .get("child_lane")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| LaneId(s.to_owned()));
+    let linked_status = payload
+        .data
+        .get("status")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     Ok(TimelineItem {
         id: ItemId(format!("in:{id}")),
         lane: LaneId(r.get(1)?),
@@ -324,6 +338,8 @@ fn input_item_row(r: &Row<'_>) -> rusqlite::Result<TimelineItem> {
         }),
         input: Some(InputId(id.to_string())),
         attachments: payload.attachments,
+        linked_lane,
+        linked_status,
     })
 }
 

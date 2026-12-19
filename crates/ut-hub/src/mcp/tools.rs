@@ -1471,6 +1471,7 @@ pub(crate) async fn exec_thread_read(
             }
             let (items, more) =
                 crate::api::views::thread_items(c, &lane, before.as_deref(), limit)?;
+            let progress = crate::api::views::progress(c, &lane)?;
             let serialized_items: Vec<Value> = items
                 .into_iter()
                 .map(|item| serde_json::to_value(item).unwrap_or(Value::Null))
@@ -1495,6 +1496,7 @@ pub(crate) async fn exec_thread_read(
                     "queued_inputs": thread.queued_inputs,
                     "last_item_at": thread.last_item_at,
                     "workdir": thread.workdir,
+                    "progress": progress,
                 },
                 "more": more,
                 "count": serialized_items.len(),

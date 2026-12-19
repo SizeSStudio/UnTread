@@ -978,23 +978,31 @@ fn card(
     if exists {
         return Ok(());
     }
+    let ap_id = ids::new_id("ap");
+    let clipped_title: String = title.chars().take(200).collect();
     tx.execute(
         "INSERT INTO approvals(id, kind, status, origin_lane, run_id, request_id, attempt, title, detail,
                                options_json, created_at)
          VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
-            ids::new_id("ap"),
+            ap_id,
             kind,
             ev.fence.lane.0,
             ev.fence.run.0,
             request_id,
             ev.fence.attempt,
-            title.chars().take(200).collect::<String>(),
+            clipped_title,
             detail,
             serde_json::to_string(opts)?,
             tx.now()
         ],
     )?;
+    let _ = crate::lane::notify_delegate_parent_approval_in_tx(
+        tx,
+        &ev.fence.lane.0,
+        &ap_id,
+        &clipped_title,
+    );
     Ok(())
 }
 

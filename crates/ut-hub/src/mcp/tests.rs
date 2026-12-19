@@ -4482,3 +4482,234 @@ async fn delegate_denies_forged_scope_and_rolls_back_failed_input() {
     assert_eq!(fx.count("SELECT count(*) FROM inputs").await, 0);
     assert_eq!(fx.count("SELECT side_effects FROM runs WHERE id='r_test_d'").await, 0);
 }
+
+#[tokio::test]
+async fn delegate_passive_return_and_steward_digest_loop() {
+    use crate::api::views;
+    use crate::lane::{
+        Action, InputKind, InputPayload, LaneEvent, RunEnd, end_run,
+        notify_delegate_parent_approval_in_tx, post_in_tx, tick,
+    };
+    use crate::node::launch::load_live_delegates_block;
+    use ut_protocol::api::policy::MAIN_LANE_ID;
+    use ut_protocol::api::views::RunStatus;
+
+    let fx = TestFixture::new();
+    fx.sql(
+        "INSERT OR REPLACE INTO seat(role, epoch, phase, holder_node, slot, agent_json, since, updated_at)
+         VALUES ('main', 1, 'active', ?1, 'primary', '{\"agent\":\"agy\"}', 1, 1)",
+        vec![node().0.into()],
+    )
+    .await;
+    fx.seed_run(MAIN_LANE_ID, "main", "personal", "r_main_1", OriginKind::Owner, None)
+        .await;
+    let owner = fx
+        .issue_on(MAIN_LANE_ID, "r_main_1", OriginKind::Owner, None)
+        .await;
+
+    let launch = fx
+        .call(
+            &owner,
+            "thread_launch",
+            json!({
+                "delegate": true,
+                "title": "重构解析器",
+                "message": "检查并重构协议解析逻辑",
+                "client_request_id": "wave-b-1"
+            }),
+        )
+        .await;
+    assert!(launch.ok, "{launch:?}");
+    let child_lane = launch.result["lane"].as_str().unwrap().to_owned();
+
+    // Finish the parent owner run so console:main is idle.
+    fx.store
+        .write(|tx| end_run(tx, &RunId::from("r_main_1"), &RunEnd::new(RunStatus::Done)))
+        .await
+        .unwrap();
+
+    // Start the delegated child run.
+    let mut ticked = fx
+        .store
+        .write(|tx| tick(tx, tx.now(), &RoleTable::defaults(), &|_| true))
+        .await
+        .unwrap();
+    let Action::Start(child_start) = ticked.actions.pop().expect("expected child run start") else {
+        panic!("expected Action::Start for child");
+    };
+    assert_eq!(child_start.lane.id.0, child_lane);
+
+    // Record progress on the child lane so both thread_read and steward digest pick it up.
+    let child_tok = fx
+        .tokens
+        .issue(IssueTokenRequest {
+            lane: LaneId(child_lane.clone()),
+            run_id: child_start.run.clone(),
+            origin_kind: OriginKind::System,
+            venue: None,
+            epoch: None,
+            attempt: child_start.attempt,
+            node_id: node(),
+            ttl_ms: None,
+        })
+        .await
+        .unwrap()
+        .token;
+    let prog = fx
+        .call(
+            &child_tok,
+            "progress_update",
+            json!({
+                "goal": "重构解析器",
+                "done": "已完成词法切分模块",
+                "next": "等待确认边界行为"
+            }),
+        )
+        .await;
+    assert!(prog.ok, "{prog:?}");
+
+    // Child enters waiting approval: posts passive waiting return to console:main.
+    let child_for_ap = child_lane.clone();
+    let child_run_for_ap = child_start.run.0.clone();
+    fx.store
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO approvals(id,kind,status,origin_lane,run_id,title,detail,options_json,created_at)
+                 VALUES ('ap_wait_1','ask','pending',?1,?2,'确认接口变更','是否兼容旧参数','[]',100)",
+                rusqlite::params![&child_for_ap, &child_run_for_ap],
+            )?;
+            notify_delegate_parent_approval_in_tx(tx, &child_for_ap, "ap_wait_1", "确认接口变更")?;
+            Ok::<_, crate::lane::LaneError>(())
+        })
+        .await
+        .unwrap();
+
+    // Steward digest includes the waiting delegate and its progress hint.
+    let digest = fx
+        .store
+        .read(|c| {
+            Ok::<_, StoreError>(load_live_delegates_block(
+                c,
+                MAIN_LANE_ID,
+                crate::store::now_ms(),
+            ))
+        })
+        .await
+        .unwrap()
+        .expect("expected live delegates digest");
+    assert!(digest.contains("重构解析器"), "digest: {digest}");
+    assert!(digest.contains("等你确认"), "digest: {digest}");
+    assert!(digest.contains("已完成词法切分模块"), "digest: {digest}");
+
+    // End the child run as Done: posts passive TaskDone return + OwnerTaskTerminal push_queue row,
+    // without advancing parent last_item_at or waking a System run on console:main.
+    fx.store
+        .write(move |tx| end_run(tx, &child_start.run, &RunEnd::new(RunStatus::Done)))
+        .await
+        .unwrap();
+
+    // Ticking after passive returns MUST NOT start a System run on console:main.
+    let after_return = fx
+        .store
+        .write(|tx| tick(tx, tx.now(), &RoleTable::defaults(), &|_| true))
+        .await
+        .unwrap();
+    assert!(
+        after_return.actions.is_empty(),
+        "passive return must not wake a System run on console:main: {:?}",
+        after_return.actions
+    );
+
+    let child_for_check = child_lane.clone();
+    fx.store
+        .read(move |c| {
+            let parent = views::thread(c, MAIN_LANE_ID)?.unwrap();
+            assert_eq!(parent.last_item_at, None);
+            let (items, _) = views::thread_items(c, MAIN_LANE_ID, None, 20)?;
+            let waiting_item = items
+                .iter()
+                .find(|i| i.linked_status.as_deref() == Some("waiting"))
+                .expect("expected passive waiting return item");
+            assert_eq!(waiting_item.linked_lane.as_ref().map(|l| l.0.as_str()), Some(child_for_check.as_str()));
+            let done_item = items
+                .iter()
+                .find(|i| i.linked_status.as_deref() == Some("done"))
+                .expect("expected passive done return item");
+            assert_eq!(done_item.linked_lane.as_ref().map(|l| l.0.as_str()), Some(child_for_check.as_str()));
+            assert!(
+                done_item.text.as_deref().unwrap_or("").contains("已完成词法切分模块"),
+                "done item text: {:?}",
+                done_item.text
+            );
+            let pushes: i64 = c.query_row(
+                "SELECT count(*) FROM push_queue WHERE category = 'owner_task_terminal'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(pushes, 1);
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+
+    // When the owner next messages console:main, the passive returns ride along inside the Owner run!
+    fx.store
+        .write(|tx| {
+            let ev = LaneEvent {
+                lane: ut_protocol::api::types::LaneId(MAIN_LANE_ID.into()),
+                kind: InputKind::User,
+                source: "client".into(),
+                source_msg_id: "owner-followup-1".into(),
+                origin: ut_protocol::api::types::Origin {
+                    kind: OriginKind::Owner,
+                    label: "owner".into(),
+                },
+                device: None,
+                payload: InputPayload {
+                    text: "汇总一下刚才的子任务结果".into(),
+                    ..Default::default()
+                },
+                not_before: None,
+            };
+            post_in_tx(tx, &ev)?;
+            Ok::<_, crate::lane::LaneError>(())
+        })
+        .await
+        .unwrap();
+    let mut owner_tick = fx
+        .store
+        .write(|tx| tick(tx, tx.now(), &RoleTable::defaults(), &|_| true))
+        .await
+        .unwrap();
+    let Action::Start(main_start) = owner_tick.actions.pop().expect("expected owner run on console:main") else {
+        panic!("expected Action::Start");
+    };
+    assert_eq!(main_start.origin.kind, OriginKind::Owner);
+    assert!(
+        main_start.inputs.len() >= 3,
+        "passive waiting + done returns should ride along with owner turn: {:?}",
+        main_start.inputs
+    );
+
+    // thread_read exposes child's progress directly.
+    let main_tok = fx
+        .tokens
+        .issue(IssueTokenRequest {
+            lane: LaneId::from(MAIN_LANE_ID),
+            run_id: main_start.run.clone(),
+            origin_kind: OriginKind::Owner,
+            venue: None,
+            epoch: main_start.epoch,
+            attempt: main_start.attempt,
+            node_id: main_start.node.unwrap_or_else(node),
+            ttl_ms: None,
+        })
+        .await
+        .unwrap()
+        .token;
+    let read = fx
+        .call(&main_tok, "thread_read", json!({ "lane": child_lane }))
+        .await;
+    assert!(read.ok, "{read:?}");
+    assert_eq!(read.result["thread"]["progress"]["done"], "已完成词法切分模块");
+}

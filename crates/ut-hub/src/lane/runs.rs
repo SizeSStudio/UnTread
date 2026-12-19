@@ -355,7 +355,201 @@ pub fn end_run(tx: &WriteTx<'_>, run: &RunId, end: &RunEnd) -> Result<bool, Lane
     }
     // Push the refreshed `ThreadView` so clients clear `current_run` / `Running` as soon as the turn settles.
     tx.emit(EntityKind::Thread, &lane, ChangeOp::Upsert)?;
+    // Wave B: when a delegated child thread reaches a terminal/interrupted outcome without automatic
+    // requeue, post a passive `TaskDone` return note to `parent_lane` (never waking a System run on
+    // `console:main`, so warm personal sessions stay intact) and evaluate `OwnerTaskTerminal` push.
+    if end.requeue.is_none()
+        && matches!(
+            status,
+            RunStatus::Done | RunStatus::Failed | RunStatus::Interrupted
+        )
+    {
+        let _ = notify_delegate_parent_run_in_tx(tx, &lane, run, status);
+    }
     Ok(true)
+}
+
+fn truncate_summary(raw: &str, max_chars: usize) -> String {
+    let single: String = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut out = String::new();
+    for (i, ch) in single.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Posts a passive `InputKind::TaskDone` return note to a delegated thread's `parent_lane` and
+/// records an `OwnerTaskTerminal` push evaluation when the child completes, fails, or interrupts.
+pub(crate) fn notify_delegate_parent_run_in_tx(
+    tx: &WriteTx<'_>,
+    child_lane: &str,
+    run: &RunId,
+    status: RunStatus,
+) -> Result<(), LaneError> {
+    let meta: Option<(Option<String>, Option<String>, String)> = tx
+        .prepare_cached(
+            "SELECT parent_lane, title, relationship FROM lanes WHERE id = ?1",
+        )?
+        .query_row([child_lane], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    let Some((Some(parent_lane), title, relationship)) = meta else {
+        return Ok(());
+    };
+    if relationship != "delegate" || parent_lane.is_empty() || parent_lane == child_lane {
+        return Ok(());
+    }
+    let title = title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(child_lane)
+        .to_owned();
+    let progress_line: Option<String> = tx
+        .prepare_cached(
+            "SELECT done, next FROM progress WHERE lane = ?1 ORDER BY version DESC LIMIT 1",
+        )?
+        .query_row([child_lane], |r| {
+            let done: String = r.get(0)?;
+            let next: String = r.get(1)?;
+            Ok(if !done.trim().is_empty() { done } else { next })
+        })
+        .optional()?;
+    let assistant_line: Option<String> = if progress_line.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        tx.prepare_cached(
+            "SELECT text FROM run_items
+             WHERE run_id = ?1 AND kind = 'assistant' AND text IS NOT NULL AND trim(text) <> ''
+             ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row([&run.0], |r| r.get(0))
+        .optional()?
+    } else {
+        None
+    };
+    let summary = progress_line
+        .filter(|s| !s.trim().is_empty())
+        .or(assistant_line)
+        .map(|s| truncate_summary(&s, 200))
+        .unwrap_or_default();
+
+    let (status_key, status_zh) = match status {
+        RunStatus::Done => ("done", "已完成"),
+        RunStatus::Failed => ("failed", "执行失败"),
+        RunStatus::Interrupted => ("interrupted", "已中断，待处理"),
+        _ => return Ok(()),
+    };
+    let text = if summary.is_empty() {
+        format!("子任务「{title}」{status_zh}")
+    } else {
+        format!("子任务「{title}」{status_zh}：{summary}")
+    };
+    let ev = super::LaneEvent {
+        lane: ut_protocol::api::types::LaneId(parent_lane.clone()),
+        kind: super::InputKind::TaskDone,
+        source: "delegate_return".into(),
+        source_msg_id: format!("delegate:{child_lane}:run:{}:{status_key}", run.0),
+        origin: ut_protocol::api::types::Origin {
+            kind: ut_protocol::api::types::OriginKind::System,
+            label: "子任务回流".into(),
+        },
+        device: None,
+        payload: super::InputPayload {
+            text: text.clone(),
+            attachments: Vec::new(),
+            exclusive: false,
+            passive: true,
+            data: serde_json::json!({
+                "child_lane": child_lane,
+                "title": title,
+                "run_id": run.0,
+                "status": status_key,
+                "summary": summary,
+            }),
+        },
+        not_before: None,
+    };
+    let posted = super::inbox::post_in_tx(tx, &ev)?;
+    tx.emit(EntityKind::Thread, &parent_lane, ChangeOp::Upsert)?;
+    if !posted.duplicate {
+        let tz = crate::soul::owner_timezone();
+        let has_fcm = crate::soul::has_active_fcm_token(tx);
+        let _ = crate::soul::evaluate_and_record_push_in_tx(
+            tx,
+            crate::push::PushCategory::OwnerTaskTerminal,
+            Some(&format!("thread:{child_lane}")),
+            &format!("{title} · {status_zh}"),
+            &text,
+            Some(&parent_lane),
+            None,
+            None,
+            has_fcm,
+            &tz,
+        );
+    }
+    Ok(())
+}
+
+/// Posts a passive `InputKind::Approval` notice to a delegated thread's `parent_lane` when the
+/// child pauses on an approval/question/outbox card, and refreshes thread views for both lanes.
+pub(crate) fn notify_delegate_parent_approval_in_tx(
+    tx: &WriteTx<'_>,
+    child_lane: &str,
+    approval_id: &str,
+    approval_title: &str,
+) -> Result<(), LaneError> {
+    tx.emit(EntityKind::Thread, child_lane, ChangeOp::Upsert)?;
+    let meta: Option<(Option<String>, Option<String>, String)> = tx
+        .prepare_cached(
+            "SELECT parent_lane, title, relationship FROM lanes WHERE id = ?1",
+        )?
+        .query_row([child_lane], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    let Some((Some(parent_lane), title, relationship)) = meta else {
+        return Ok(());
+    };
+    if relationship != "delegate" || parent_lane.is_empty() || parent_lane == child_lane {
+        return Ok(());
+    }
+    let child_title = title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(child_lane);
+    let prompt_title = truncate_summary(approval_title, 120);
+    let text = format!("子任务「{child_title}」等待确认：{prompt_title}");
+    let ev = super::LaneEvent {
+        lane: ut_protocol::api::types::LaneId(parent_lane.clone()),
+        kind: super::InputKind::Approval,
+        source: "delegate_return".into(),
+        source_msg_id: format!("delegate:{child_lane}:ap:{approval_id}"),
+        origin: ut_protocol::api::types::Origin {
+            kind: ut_protocol::api::types::OriginKind::System,
+            label: "子任务等待确认".into(),
+        },
+        device: None,
+        payload: super::InputPayload {
+            text,
+            attachments: Vec::new(),
+            exclusive: false,
+            passive: true,
+            data: serde_json::json!({
+                "child_lane": child_lane,
+                "title": child_title,
+                "approval_id": approval_id,
+                "status": "waiting",
+            }),
+        },
+        not_before: None,
+    };
+    let _ = super::inbox::post_in_tx(tx, &ev)?;
+    tx.emit(EntityKind::Thread, &parent_lane, ChangeOp::Upsert)?;
+    Ok(())
 }
 
 /// Closes out a finished run's inputs.

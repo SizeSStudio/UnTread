@@ -639,6 +639,8 @@ impl ClientStore {
                 origin: Some(run.origin),
                 input: None,
                 attachments: Vec::new(),
+                linked_lane: None,
+                linked_status: None,
             };
             self.upsert_timeline_item(item);
         }
@@ -965,6 +967,8 @@ impl ClientStore {
             origin: Some(i.origin.clone()),
             input: Some(i.id.clone()),
             attachments: Vec::new(),
+            linked_lane: None,
+            linked_status: None,
         });
     }
 
@@ -1003,6 +1007,8 @@ impl ClientStore {
             }),
             input: None,
             attachments: Vec::new(),
+            linked_lane: None,
+            linked_status: None,
         });
         id
     }
@@ -1443,6 +1449,8 @@ mod tests {
                 id.trim_start_matches("in:").into(),
             )),
             attachments: Vec::new(),
+            linked_lane: None,
+            linked_status: None,
         }
     }
 
@@ -1704,6 +1712,8 @@ mod tests {
             origin: None,
             input: None,
             attachments: Vec::new(),
+            linked_lane: None,
+            linked_status: None,
         });
 
         assert_eq!(
@@ -1952,6 +1962,8 @@ mod tests {
                     origin: None,
                     input: None,
                     attachments: Vec::new(),
+                    linked_lane: None,
+                    linked_status: None,
                 })),
             },
         });
@@ -1996,6 +2008,8 @@ mod tests {
                     origin: None,
                     input: None,
                     attachments: Vec::new(),
+                    linked_lane: None,
+                    linked_status: None,
                 })),
             },
         });
@@ -2025,6 +2039,8 @@ mod tests {
                     origin: None,
                     input: None,
                     attachments: Vec::new(),
+                    linked_lane: None,
+                    linked_status: None,
                 })),
             },
         });

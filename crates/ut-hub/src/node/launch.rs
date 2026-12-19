@@ -336,65 +336,174 @@ pub(super) async fn start(hub: NodeHub, run: RunStart) {
     );
 }
 
-/// Builds optional Wave 2 per-turn owner anchor context (never `system`, DESIGN §读1.2 / §读1.3):
-/// Owner dynamic anchors (`self/practice.md`, `VOICE.md`, outlooks, rest-day line, last night's
-/// `USER.md`/`MEMORY.md` dream diff) — STRICTLY when `self_scope == Full` AND `Domain::Personal`
-/// (never for work lanes, timers, tasks, approvals, or other people).
+/// Compact live status block of direct delegated child threads for an owner lane (≤ 8 rows,
+/// budget-capped), so the steward (`console:main` or a parent project thread) immediately sees
+/// running, waiting, failed, and recently-finished delegated work without wasting a tool call.
+pub(crate) fn load_live_delegates_block(c: &rusqlite::Connection, parent_lane: &str, now: i64) -> Option<String> {
+    const RECENT_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
+    const MAX_ROWS: usize = 8;
+    const MAX_BYTES: usize = 1200;
+
+    let mut stmt = c
+        .prepare_cached(
+            "SELECT l.id, COALESCE(NULLIF(trim(l.title), ''), l.id), ds.state,
+                    (SELECT CASE WHEN trim(p.done) <> '' THEN p.done ELSE p.next END
+                     FROM progress p WHERE p.lane = l.id ORDER BY p.version DESC LIMIT 1),
+                    COALESCE(l.last_item_at, l.created_at) AS ts
+             FROM lanes l
+             JOIN delegate_states ds ON ds.lane = l.id
+             WHERE l.parent_lane = ?1 AND l.relationship = 'delegate' AND l.archived = 0
+               AND (ds.state IN ('waiting', 'interrupted', 'running', 'queued', 'failed')
+                    OR COALESCE(l.last_item_at, l.created_at) >= ?2)
+             ORDER BY CASE ds.state
+                 WHEN 'waiting' THEN 0
+                 WHEN 'interrupted' THEN 1
+                 WHEN 'failed' THEN 2
+                 WHEN 'running' THEN 3
+                 WHEN 'queued' THEN 4
+                 ELSE 5
+             END, ts DESC
+             LIMIT ?3",
+        )
+        .ok()?;
+    let rows: Vec<(String, String, String, Option<String>)> = stmt
+        .query_map(
+            params![parent_lane, now - RECENT_WINDOW_MS, MAX_ROWS as i64],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .ok()?
+        .filter_map(Result::ok)
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let mut out = String::from("【当前委派子任务态势】\n");
+    for (lane, title, state, hint) in rows {
+        let state_zh = match state.as_str() {
+            "waiting" => "等你确认",
+            "interrupted" => "已中断",
+            "failed" => "失败",
+            "running" => "运行中",
+            "queued" => "排队中",
+            "done" => "已完成",
+            "stopped" => "已停止",
+            other => other,
+        };
+        let hint_str = hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let compact: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                let clipped: String = compact.chars().take(80).collect();
+                format!(" · {clipped}")
+            })
+            .unwrap_or_default();
+        let line = format!("- [{state_zh}] {title} ({lane}){hint_str}\n");
+        if out.len() + line.len() > MAX_BYTES {
+            break;
+        }
+        out.push_str(&line);
+    }
+    Some(out.trim_end().to_owned())
+}
+
+/// Builds optional per-turn owner context prefix (never `system`, DESIGN §读1.2 / §读1.3):
+/// - Owner personal anchors (`self/practice.md`, `VOICE.md`, outlooks, rest-day line, dream diff)
+///   STRICTLY when `self_scope == Full` AND `Domain::Personal` (never for work lanes, timers, tasks,
+///   approvals, or other people).
+/// - Live delegated child-task status summary (`【当前委派子任务态势】`) for any owner-typed turn
+///   whose lane has active or recent delegated children.
 ///
-/// Deduplicated per `(lane, attempt)` while reusing a live session so unchanged ~2 KB anchors are
-/// not re-sent on every consecutive owner turn, while still refreshing immediately if water level,
-/// `self/practice.md`, `VOICE.md`, outlooks, or dream diff change.
+/// Deduplicated per `(lane, attempt)` while reusing a live session so unchanged prefixes cost 0 B.
 async fn build_turn_context_prefix(
     hub: &NodeHub,
     run: &RunStart,
     reuse_live: bool,
 ) -> Option<(String, String)> {
-    use ut_protocol::api::types::{Domain, SelfScope};
+    use ut_protocol::api::types::{Domain, OriginKind, SelfScope};
 
-    let scope = self_scope(run.origin.kind, run.venue);
-    if scope != SelfScope::Full || run.lane.domain != Domain::Personal {
+    if run.origin.kind != OriginKind::Owner {
         return None;
     }
-    let memory = hub.mcp().and_then(|m| m.memory().cloned())?;
-    let tz = hub
-        .api()
-        .map(crate::api::Api::timezone)
-        .unwrap_or_else(crate::soul::owner_timezone);
+    let scope = self_scope(run.origin.kind, run.venue);
+    let include_personal_anchors = scope == SelfScope::Full && run.lane.domain == Domain::Personal;
     let now = now_ms();
-    let (water_level, latest_dream, live_anchors) = hub
-        .store()
-        .read(move |c| {
-            Ok::<_, crate::store::StoreError>((
-                crate::soul::get_water_level(c),
-                crate::soul::latest_active_dream_diff(c, now),
-                crate::memory::anchors::load_live_owner_anchors(c),
-            ))
-        })
-        .await
-        .unwrap_or((
-            crate::push::WaterLevel::Normal,
-            None,
-            crate::memory::anchors::LiveOwnerAnchors::default(),
-        ));
-    let block = match crate::memory::anchors::build_owner_anchors_live(
-        &memory,
-        crate::memory::anchors::AnchorScope::OwnerPersonal,
-        &water_level,
-        latest_dream.as_ref(),
-        Some(&live_anchors),
-        now,
-        &tz,
-        &crate::memory::anchors::AnchorLimits::default(),
-    )
-    .await
-    {
-        Ok(Some(b)) if !b.trim().is_empty() => b,
-        Ok(_) => return None,
-        Err(e) => {
-            tracing::warn!(run = %run.run, error = %e, "building owner anchors failed");
-            return None;
+    let lane_id = run.lane.id.0.clone();
+
+    let mut sections: Vec<String> = Vec::new();
+    let delegate_block: Option<String>;
+
+    if include_personal_anchors {
+        if let Some(memory) = hub.mcp().and_then(|m| m.memory().cloned()) {
+            let tz = hub
+                .api()
+                .map(crate::api::Api::timezone)
+                .unwrap_or_else(crate::soul::owner_timezone);
+            let (water_level, latest_dream, live_anchors, delegates) = hub
+                .store()
+                .read(move |c| {
+                    Ok::<_, crate::store::StoreError>((
+                        crate::soul::get_water_level(c),
+                        crate::soul::latest_active_dream_diff(c, now),
+                        crate::memory::anchors::load_live_owner_anchors(c),
+                        load_live_delegates_block(c, &lane_id, now),
+                    ))
+                })
+                .await
+                .unwrap_or((
+                    crate::push::WaterLevel::Normal,
+                    None,
+                    crate::memory::anchors::LiveOwnerAnchors::default(),
+                    None,
+                ));
+            delegate_block = delegates;
+            match crate::memory::anchors::build_owner_anchors_live(
+                &memory,
+                crate::memory::anchors::AnchorScope::OwnerPersonal,
+                &water_level,
+                latest_dream.as_ref(),
+                Some(&live_anchors),
+                now,
+                &tz,
+                &crate::memory::anchors::AnchorLimits::default(),
+            )
+            .await
+            {
+                Ok(Some(b)) if !b.trim().is_empty() => sections.push(b),
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(run = %run.run, error = %e, "building owner anchors failed");
+                }
+            }
+        } else {
+            delegate_block = hub
+                .store()
+                .read(move |c| {
+                    Ok::<_, crate::store::StoreError>(load_live_delegates_block(c, &lane_id, now))
+                })
+                .await
+                .ok()
+                .flatten();
         }
-    };
+    } else {
+        delegate_block = hub
+            .store()
+            .read(move |c| {
+                Ok::<_, crate::store::StoreError>(load_live_delegates_block(c, &lane_id, now))
+            })
+            .await
+            .ok()
+            .flatten();
+    }
+
+    if let Some(d) = delegate_block {
+        sections.push(d);
+    }
+    if sections.is_empty() {
+        return None;
+    }
+    let block = sections.join("\n\n");
     let hash = hex::encode(Sha256::digest(block.as_bytes()));
     if reuse_live {
         let cache = lock(&hub.inner.last_anchor_hash);
@@ -729,6 +838,15 @@ fn is_preferred(tx: &WriteTx<'_>, node: &DeviceId) -> rusqlite::Result<bool> {
 }
 
 fn persona(role: RoleName, lane: &str) -> String {
+    if lane == crate::lane::MAIN_LANE && role == RoleName::Main {
+        return "UnTread lane console:main, role main (owner steward & companion). \
+                You can do work directly or delegate parallel/isolated subtasks via untread MCP \
+                `thread_launch` (`delegate: true`), inspect them with `thread_list`/`thread_read`, \
+                and steer them with `thread_send`; completed or waiting delegates report back passively. \
+                Messages to other people go through the untread MCP `send` tool; they queue for approval \
+                and are not sent yet when it returns."
+            .to_owned();
+    }
     format!(
         "UnTread lane {lane}, role {}. Messages to other people go through the untread MCP `send` tool; \
          they queue for approval and are not sent yet when it returns.",
