@@ -166,6 +166,10 @@ impl DesktopAppState {
             hub_settings_loading: false,
             hub_settings_saving: false,
             hub_settings_error: None,
+            bot_outbound_rules: Vec::new(),
+            bot_outbound_rules_loading: false,
+            bot_outbound_rules_saving: false,
+            bot_outbound_rules_error: None,
             job_running: BTreeSet::new(),
             role_saving: None,
             node_settings_saving: BTreeSet::new(),
@@ -1311,6 +1315,7 @@ impl DesktopAppState {
                         outbox_id,
                         draft_version,
                         auto_approve_after_preflight: Some(approval_id),
+                        allow_future_bot,
                     } => self.session.store.outbox.get(outbox_id).map(|outbox| {
                         PendingActionSnapshot {
                             op_id: op_id.0.clone(),
@@ -1319,6 +1324,7 @@ impl DesktopAppState {
                                 draft_version: *draft_version,
                                 content_hash: outbox.content_hash.clone(),
                                 approval_id: approval_id.clone(),
+                                allow_future_bot: *allow_future_bot,
                             },
                             created_at: now_ms(),
                         }
@@ -1326,6 +1332,7 @@ impl DesktopAppState {
                     PendingWriteAction::DecideApproval {
                         approval_id,
                         is_send_approve: true,
+                        ..
                     } => self
                         .session
                         .store

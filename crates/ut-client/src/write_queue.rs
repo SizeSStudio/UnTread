@@ -207,6 +207,9 @@ impl WriteQueue {
             | Command::ProjectPin { .. }
             | Command::SourcesSync { .. }
             | Command::HubSettingsUpdate { .. }
+            | Command::BotOutboundRuleAdd { .. }
+            | Command::BotOutboundRuleToggle { .. }
+            | Command::BotOutboundRuleDelete { .. }
             | Command::JobToggle { .. }
             | Command::JobRunNow { .. }
             | Command::RoleBindingUpdate { .. }

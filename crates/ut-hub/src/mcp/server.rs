@@ -987,6 +987,10 @@ impl UntreadMcp {
                 let ctx = SendContext {
                     lane_project: lane_project.map(ProjectId),
                     full: run.self_scope == SelfScope::Full,
+                    allow_bot_whitelist: identity == Identity::Bot
+                        && params.confirm_required != Some(true)
+                        && run.origin_kind != ut_protocol::api::types::OriginKind::Other,
+                    owner_ref: outbox.owner_ref().map(str::to_owned),
                 };
                 let target =
                     resolve_target(tx, &params, identity, &ctx).map_err(SendError::Refused)?;
@@ -1056,7 +1060,7 @@ impl UntreadMcp {
             })
             .await
             .map_err(|e| e.to_string())?;
-        if sighting_cards_changed {
+        if sighting_cards_changed || !enqueued.confirm_required {
             self.outbox.notify_cards_changed();
         }
 

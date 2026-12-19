@@ -438,6 +438,16 @@ impl DesktopAppState {
                         self.owner_chart_save_seq = self.owner_chart_save_seq.wrapping_add(1);
                         self.push_toast("出生信息已保存并完成命盘重算", ToastTone::Positive);
                     }
+                    (Some(PendingWriteAction::UpdateBotOutboundRules { notice }), result) => {
+                        self.bot_outbound_rules_saving = false;
+                        self.bot_outbound_rules_error = None;
+                        if let WriteResult::BotOutboundRules(reply) = result {
+                            self.apply_bot_outbound_rules_reply(reply);
+                        } else {
+                            self.refresh_bot_outbound_rules();
+                        }
+                        self.push_toast(notice, ToastTone::Positive);
+                    }
                     (Some(PendingWriteAction::UpdateHubSettings), result) => {
                         self.hub_settings_saving = self.has_pending_hub_settings_write();
                         if let WriteResult::HubSettings(view) = result {
@@ -536,6 +546,7 @@ impl DesktopAppState {
                             outbox_id,
                             draft_version,
                             auto_approve_after_preflight,
+                            allow_future_bot,
                         }),
                         WriteResult::Preflight(pf),
                     ) => {
@@ -559,7 +570,13 @@ impl DesktopAppState {
                                         ToastTone::Danger,
                                     );
                                 } else {
-                                    self.finish_outbox_preflight(outbox_id, aid, draft_version, &pf);
+                                    self.finish_outbox_preflight(
+                                        outbox_id,
+                                        aid,
+                                        draft_version,
+                                        &pf,
+                                        allow_future_bot,
+                                    );
                                 }
                             } else {
                                 self.push_toast("预检通过，可批准发送", ToastTone::Positive);
@@ -859,6 +876,7 @@ impl DesktopAppState {
                         Some(PendingWriteAction::DecideApproval {
                             approval_id,
                             is_send_approve,
+                            allow_future_bot,
                         }),
                         _,
                     ) => {
@@ -866,8 +884,13 @@ impl DesktopAppState {
                         self.stale_approval_banners.remove(&approval_id);
                         self.approval_reply_drafts.remove(&approval_id);
                         self.approval_reject_reasons.remove(&approval_id);
+                        if allow_future_bot {
+                            self.refresh_bot_outbound_rules();
+                        }
                         self.push_toast(
-                            if is_send_approve {
+                            if allow_future_bot {
+                                "已批准发送，后续以机器人名义发往此目标将免批直发"
+                            } else if is_send_approve {
                                 "已批准，等待发送"
                             } else {
                                 "已处理该卡"
@@ -1214,6 +1237,14 @@ impl DesktopAppState {
                     self.owner_chart_error = Some(error.message.clone());
                     self.push_toast(
                         format!("保存出生信息失败：{}", error.message),
+                        ToastTone::Danger,
+                    );
+                }
+                Some(PendingWriteAction::UpdateBotOutboundRules { .. }) => {
+                    self.bot_outbound_rules_saving = false;
+                    self.bot_outbound_rules_error = Some(error.message.clone());
+                    self.push_toast(
+                        format!("更新 Bot 免批规则失败：{}", error.message),
                         ToastTone::Danger,
                     );
                 }

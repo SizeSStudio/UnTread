@@ -114,6 +114,7 @@ pub struct FakeHub {
     pub nodes: BTreeMap<DeviceId, NodeView>,
     pub roles: RolesView,
     pub hub_settings: HubSettingsView,
+    pub bot_outbound_rules: Vec<ut_protocol::api::views::BotOutboundRuleView>,
     pub components: Vec<ComponentStatus>,
     /// Project timelines and unassigned events (`project_id == None`), Direction A v8 folio.
     pub project_events: Vec<ProjectEventView>,
@@ -1703,6 +1704,15 @@ impl FakeHub {
             nodes,
             roles,
             hub_settings,
+            bot_outbound_rules: vec![ut_protocol::api::views::BotOutboundRuleView {
+                id: "bot_0102030405060708".to_owned(),
+                channel: ChannelKind::FeishuChat,
+                target_display: "巡检同步群".to_owned(),
+                enabled: true,
+                granted_via: "approval_card".to_owned(),
+                updated_at: base_ts - 3_600_000,
+                blocked_missing_bot_creds: false,
+            }],
             components,
             project_events,
             project_status_snapshots,
@@ -2748,6 +2758,13 @@ impl FakeHub {
             },
             Query::HubSettings => Reply::Ok {
                 result: QueryResult::HubSettings(Box::new(self.hub_settings.clone())),
+            },
+            Query::BotOutboundRules => Reply::Ok {
+                result: QueryResult::BotOutboundRules(
+                    ut_protocol::api::views::BotOutboundRulesReply {
+                        rules: self.bot_outbound_rules.clone(),
+                    },
+                ),
             },
             Query::ProjectViewContent { project, view_id } => {
                 let Some(proj) = self.projects.get(&project) else {
@@ -3984,9 +4001,25 @@ impl FakeHub {
                 updated.decided_at = Some(ts);
                 updated.decided_via = Some("desktop".to_owned());
 
+                let allow_bot = decision.allows_future_bot();
                 match decision {
-                    Decision::Approve { text } => {
+                    Decision::Approve { text } | Decision::ApproveAndAllowBot { text } => {
+                        if allow_bot {
+                            let is_bot_send = updated.kind == ApprovalKind::Send
+                                && updated
+                                    .outbox_id
+                                    .as_ref()
+                                    .and_then(|id| self.outbox.get(id))
+                                    .is_some_and(|o| o.identity == Identity::Bot);
+                            if !is_bot_send {
+                                return Err(api_err(
+                                    ErrorCode::BadRequest,
+                                    "仅以机器人名义发出的外发审批卡支持加入免批白名单",
+                                ));
+                            }
+                        }
                         updated.status = ApprovalStatus::Approved;
+                        let mut granted_bot: Option<(ChannelKind, String)> = None;
                         if let Some(ob_id) = updated.outbox_id.clone()
                             && let Some(ob) = self.outbox.get_mut(&ob_id)
                         {
@@ -4003,6 +4036,9 @@ impl FakeHub {
                                 updated.draft_version = ob.draft_version;
                                 updated.detail = ob.text.clone();
                             }
+                            if allow_bot && ob.identity == Identity::Bot {
+                                granted_bot = Some((ob.channel, ob.target.display.clone()));
+                            }
                             // Transition to Approved (NOT Sent): real delivery runs
                             // Approved -> Sending -> Sent/Failed/Unknown via step_outbox_delivery.
                             ob.status = OutboxStatus::Approved;
@@ -4011,6 +4047,9 @@ impl FakeHub {
                             events.push(self.emit_durable(Change::Upsert {
                                 data: Box::new(EntityView::Outbox(ob_clone)),
                             }));
+                        }
+                        if let Some((channel, display)) = granted_bot {
+                            self.upsert_bot_outbound_rule(channel, &display, "approval_card", ts);
                         }
                     }
                     Decision::Reject { .. } => {
@@ -5266,6 +5305,64 @@ impl FakeHub {
                     None,
                 ))
             }
+            Command::BotOutboundRuleAdd { channel, target } => {
+                if channel == ChannelKind::Email {
+                    return Err(api_err(
+                        ErrorCode::Forbidden,
+                        "机器人名义不支持发送邮件，请改用飞书或 Git 评论渠道",
+                    ));
+                }
+                let trimmed = target.trim();
+                if trimmed.is_empty() {
+                    return Err(api_err(ErrorCode::BadRequest, "目标名称不能为空"));
+                }
+                let ts = self.tick();
+                self.upsert_bot_outbound_rule(channel, trimmed, "settings", ts);
+                Ok((
+                    WriteResult::BotOutboundRules(
+                        ut_protocol::api::views::BotOutboundRulesReply {
+                            rules: self.bot_outbound_rules.clone(),
+                        },
+                    ),
+                    None,
+                ))
+            }
+            Command::BotOutboundRuleToggle { rule_id, enabled } => {
+                let ts = self.tick();
+                let Some(rule) = self
+                    .bot_outbound_rules
+                    .iter_mut()
+                    .find(|r| r.id == rule_id)
+                else {
+                    return Err(api_err(ErrorCode::NotFound, format!("找不到规则：{rule_id}")));
+                };
+                rule.enabled = enabled;
+                rule.updated_at = ts;
+                Ok((
+                    WriteResult::BotOutboundRules(
+                        ut_protocol::api::views::BotOutboundRulesReply {
+                            rules: self.bot_outbound_rules.clone(),
+                        },
+                    ),
+                    None,
+                ))
+            }
+            Command::BotOutboundRuleDelete { rule_id } => {
+                let before = self.bot_outbound_rules.len();
+                self.bot_outbound_rules.retain(|r| r.id != rule_id);
+                if self.bot_outbound_rules.len() == before {
+                    return Err(api_err(ErrorCode::NotFound, format!("找不到规则：{rule_id}")));
+                }
+                self.tick();
+                Ok((
+                    WriteResult::BotOutboundRules(
+                        ut_protocol::api::views::BotOutboundRulesReply {
+                            rules: self.bot_outbound_rules.clone(),
+                        },
+                    ),
+                    None,
+                ))
+            }
             Command::JobToggle { name, enabled } => {
                 let now = self.tick();
                 let Some(job) = self.hub_settings.jobs.iter_mut().find(|j| j.name == name) else {
@@ -6492,6 +6589,62 @@ impl FakeHub {
     fn tick(&mut self) -> TsMs {
         self.now_ms += 1_000;
         self.now_ms
+    }
+
+    fn upsert_bot_outbound_rule(
+        &mut self,
+        channel: ChannelKind,
+        target: &str,
+        granted_via: &str,
+        ts: TsMs,
+    ) {
+        let normalized = match channel {
+            ChannelKind::GithubComment | ChannelKind::GitlabComment => {
+                let without_hash = target.trim().split_once('#').map_or(target.trim(), |(l, _)| l);
+                without_hash
+                    .split_once('!')
+                    .map_or(without_hash, |(l, _)| l)
+                    .trim()
+                    .trim_end_matches('/')
+                    .to_ascii_lowercase()
+            }
+            _ => target.trim().to_owned(),
+        };
+        if let Some(existing) = self
+            .bot_outbound_rules
+            .iter_mut()
+            .find(|r| r.channel == channel && r.target_display == normalized)
+        {
+            existing.enabled = true;
+            existing.granted_via = granted_via.to_owned();
+            existing.updated_at = ts;
+            return;
+        }
+        let mut h = Sha256::new();
+        h.update(format!("{channel:?}\n{normalized}").as_bytes());
+        let digest = h.finalize();
+        let mut hex_prefix = String::with_capacity(16);
+        for b in &digest[..8] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex_prefix, "{b:02x}");
+        }
+        let id = format!("bot_{hex_prefix}");
+        let blocked_missing_bot_creds = matches!(
+            channel,
+            ChannelKind::GithubComment | ChannelKind::GitlabComment
+        );
+        self.bot_outbound_rules.insert(
+            0,
+            ut_protocol::api::views::BotOutboundRuleView {
+                id,
+                channel,
+                target_display: normalized,
+                enabled: true,
+                granted_via: granted_via.to_owned(),
+                updated_at: ts,
+                blocked_missing_bot_creds,
+            },
+        );
     }
 }
 

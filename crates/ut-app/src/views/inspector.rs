@@ -831,6 +831,7 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                     .gap_2()
                                     .child(when(is_pending_send, move || {
                                         let isnd = id_send.clone();
+                                        let isnd_allow = id_send.clone();
                                         let isv = id_save.clone();
                                         let ipf = id_pf.clone();
                                         let isim_outer = id_sim.clone();
@@ -862,6 +863,37 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                         || !can_send.get() || store.read(|app| app.is_unpaired())
                                                 },
                                                 move || store.one_click_send_outbox(isnd.clone()),
+                                            ))
+                                            .child(when(
+                                                move || {
+                                                    ob_memo.with(|opt| {
+                                                        opt.as_ref().is_some_and(|o| {
+                                                            o.identity == Identity::Bot
+                                                        })
+                                                    })
+                                                },
+                                                move || {
+                                                    let isnd_allow = isnd_allow.clone();
+                                                    action_button(
+                                                        "outbox-approve-and-allow-bot",
+                                                        "发送并此后免批",
+                                                        false,
+                                                        move || {
+                                                            is_busy.get()
+                                                                || is_stale.get()
+                                                                || ai_pending.get()
+                                                                || !can_send.get()
+                                                                || store
+                                                                    .read(|app| app.is_unpaired())
+                                                        },
+                                                        move || {
+                                                            store.one_click_send_outbox_with_allow_bot(
+                                                                isnd_allow.clone(),
+                                                                true,
+                                                            )
+                                                        },
+                                                    )
+                                                },
                                             ))
                                             .child(when(
                                                 move || has_unsaved.get(),

@@ -1754,6 +1754,7 @@
             PendingWriteAction::DecideApproval {
                 approval_id: appr_id.clone(),
                 is_send_approve: true,
+                allow_future_bot: false,
             },
         );
         app.handle_write_outcome(WriteOutcome::Failed {
@@ -1979,6 +1980,7 @@
             PendingWriteAction::DecideApproval {
                 approval_id: appr_id.clone(),
                 is_send_approve: true,
+                allow_future_bot: false,
             },
         );
         app.handle_write_outcome(WriteOutcome::Failed {
@@ -2012,6 +2014,7 @@
             PendingWriteAction::DecideApproval {
                 approval_id: appr_id.clone(),
                 is_send_approve: true,
+                allow_future_bot: false,
             },
         );
         app.handle_write_outcome(WriteOutcome::Failed {
@@ -2978,6 +2981,7 @@
                 draft_version: version,
                 content_hash: hash.clone(),
                 approval_id,
+                allow_future_bot: false,
             },
             created_at: 1_000,
         }]);
@@ -2989,6 +2993,7 @@
             draft_version: version,
             content_hash: hash,
             approval_id: ApprovalId::from("appr_demo"),
+            allow_future_bot: false,
         });
     }
 
@@ -3014,6 +3019,7 @@
                 draft_version,
                 content_hash: original_hash,
                 approval_id,
+                allow_future_bot: false,
             },
             created_at: 1_000,
         }]);

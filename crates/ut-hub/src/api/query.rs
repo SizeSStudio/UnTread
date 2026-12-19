@@ -1118,6 +1118,11 @@ fn run(
                 runs: views::lane_runs(c, &lane.0, limit(lim))?,
             })
         }
+        Query::BotOutboundRules => QueryResult::BotOutboundRules(
+            ut_protocol::api::views::BotOutboundRulesReply {
+                rules: crate::outbox::bot_allow::list_rules(c)?,
+            },
+        ),
         // Handled before the read transaction.
         Query::BlobRead { .. }
         | Query::SkillsList { .. }

@@ -146,10 +146,26 @@ impl DesktopAppState {
 
     /// The inspector can save edits, but never sends them before a second review.
     pub fn one_click_send_outbox(&mut self, outbox_id: OutboxId) -> bool {
+        self.one_click_send_outbox_with_allow_bot(outbox_id, false)
+    }
+
+    /// One-click outbox send with optional `allow_future_bot` (strictly for `Identity::Bot` cards).
+    pub fn one_click_send_outbox_with_allow_bot(
+        &mut self,
+        outbox_id: OutboxId,
+        allow_future_bot: bool,
+    ) -> bool {
         let Some(ob) = self.session.store.outbox.get(&outbox_id).cloned() else {
             self.push_toast("找不到该发件箱草稿", ToastTone::Danger);
             return false;
         };
+        if allow_future_bot && ob.identity != Identity::Bot {
+            self.push_toast(
+                "以我名义外发始终需逐条审批，仅机器人名义支持免批放宽",
+                ToastTone::Danger,
+            );
+            return false;
+        }
         let Some(approval_id) = ob.approval_id.clone() else {
             self.push_toast("该草稿没有待决审批卡", ToastTone::Danger);
             return false;
@@ -220,7 +236,13 @@ impl DesktopAppState {
             .as_ref()
             .filter(|p| Self::preflight_matches(&ob, p))
         {
-            return self.finish_outbox_preflight(outbox_id, approval_id, rendered_version, pf);
+            return self.finish_outbox_preflight(
+                outbox_id,
+                approval_id,
+                rendered_version,
+                pf,
+                allow_future_bot,
+            );
         }
 
         // Step 4: not preflighted yet -> run dry-run preflight and auto-chain ApprovalDecide on ok.
@@ -244,6 +266,7 @@ impl DesktopAppState {
                         outbox_id: outbox_id.clone(),
                         draft_version: rendered_version,
                         auto_approve_after_preflight: Some(approval_id.clone()),
+                        allow_future_bot,
                     },
                 );
                 self.persist_pending_action_intents();
@@ -279,6 +302,7 @@ impl DesktopAppState {
         approval_id: ApprovalId,
         draft_version: u32,
         preflight: &Preflight,
+        allow_future_bot: bool,
     ) -> bool {
         if self
             .session
@@ -306,11 +330,12 @@ impl DesktopAppState {
             );
             return false;
         }
-        self.decide_approval_command(
-            approval_id.clone(),
-            Decision::Approve { text: None },
-            draft_version,
-        );
+        let decision = if allow_future_bot {
+            Decision::ApproveAndAllowBot { text: None }
+        } else {
+            Decision::Approve { text: None }
+        };
+        self.decide_approval_command(approval_id.clone(), decision, draft_version);
         self.is_approval_busy(&approval_id)
             || self
                 .session
@@ -378,6 +403,15 @@ impl DesktopAppState {
 
     /// Approves an outbox card using the EXACT version displayed in its editor buffer.
     pub fn approve_outbox(&mut self, outbox_id: &OutboxId) -> bool {
+        self.approve_outbox_with_allow_bot(outbox_id, false)
+    }
+
+    /// Approves an outbox card, optionally granting Bot auto-send for its target (`Identity::Bot` only).
+    pub fn approve_outbox_with_allow_bot(
+        &mut self,
+        outbox_id: &OutboxId,
+        allow_future_bot: bool,
+    ) -> bool {
         let Some(ob) = self.session.store.outbox.get(outbox_id) else {
             return false;
         };
@@ -399,7 +433,7 @@ impl DesktopAppState {
             self.notice = Some("当前编辑框有未保存的改稿，请先「保存改稿」后再批准发送".to_owned());
             return false;
         }
-        self.one_click_send_outbox(outbox_id.clone())
+        self.one_click_send_outbox_with_allow_bot(outbox_id.clone(), allow_future_bot)
     }
 
     /// Retries sending an outbox item whose status satisfies [`ut_protocol::api::policy::outbox_retryable`]

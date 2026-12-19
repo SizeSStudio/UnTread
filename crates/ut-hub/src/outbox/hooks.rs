@@ -10,13 +10,13 @@
 //! After commit the hub's one [`Outbox`] wakes its card loop and its sender, so a client approval goes out
 //! at once (not at the next sender tick) whether or not Feishu cards are on.
 
-use ut_protocol::api::views::EntityView;
+use ut_protocol::api::views::{BotOutboundRulesReply, EntityView};
 use ut_protocol::api::{ApiError, Command, ErrorCode, WriteResult};
 
 use super::{
-    Click, DecideOutcome, EditBy, NotApplied, Outbox, OutboxError, Surface, decide_in_tx,
-    discard_in_tx, edit_with_meta_in_tx, load_outbox, preflight_in_tx, restore_revision_in_tx,
-    retry_in_tx,
+    Click, DecideOutcome, EditBy, NotApplied, Outbox, OutboxError, Surface, bot_allow,
+    decide_in_tx, discard_in_tx, edit_with_meta_in_tx, load_outbox, preflight_in_tx,
+    restore_revision_in_tx, retry_in_tx,
 };
 use crate::api::{CommandHooks, WriteCtx, api_error, conflict, views};
 use crate::store::WriteTx;
@@ -134,6 +134,31 @@ impl CommandHooks for OutboxHooks {
                     .map(|_| WriteResult::Done)
                     .map_err(|e| to_api_with_latest(tx, &outbox.0, e))
             }
+            Command::BotOutboundRuleAdd { channel, target } => {
+                let owner_ref = self.outbox.as_ref().and_then(Outbox::owner_ref);
+                bot_allow::add_by_target_in_tx(tx, *channel, target, owner_ref)
+                    .and_then(|_| bot_allow::list_rules(tx).map_err(OutboxError::Store))
+                    .map(|rules| WriteResult::BotOutboundRules(BotOutboundRulesReply { rules }))
+                    .map_err(to_api)
+            }
+            Command::BotOutboundRuleToggle { rule_id, enabled } => {
+                bot_allow::set_enabled_in_tx(tx, rule_id, *enabled)
+                    .and_then(|opt| {
+                        opt.ok_or_else(|| OutboxError::NotFound(rule_id.clone()))?;
+                        bot_allow::list_rules(tx).map_err(OutboxError::Store)
+                    })
+                    .map(|rules| WriteResult::BotOutboundRules(BotOutboundRulesReply { rules }))
+                    .map_err(to_api)
+            }
+            Command::BotOutboundRuleDelete { rule_id } => bot_allow::delete_in_tx(tx, rule_id)
+                .and_then(|deleted| {
+                    if !deleted {
+                        return Err(OutboxError::NotFound(rule_id.clone()));
+                    }
+                    bot_allow::list_rules(tx).map_err(OutboxError::Store)
+                })
+                .map(|rules| WriteResult::BotOutboundRules(BotOutboundRulesReply { rules }))
+                .map_err(to_api),
             _ => return None,
         };
         Some(r)

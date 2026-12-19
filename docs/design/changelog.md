@@ -2,6 +2,12 @@
 
 从新到旧。设计变了，同一个 PR 里改对应文件、`../DESIGN.md` 的索引和这里。旧条目照当时写的留着，不改口吻和编号；v0.26 之前的纯数字号查 `renumber-v026.md`。
 
+### v0.30 Bot 名义外发免批白名单与审批卡一键升白（2026-12-19，主人亲自决定放宽）
+- **Bot 目标级免批白名单（无需手写 `ut-project.yaml`）**：按主人拍板，放宽 `Identity::Bot` 外发路径（`DESIGN §底3.5`）。新增 `ut.db` `kv` 权威存储 `bot_outbound_allow:<rule_id>`（仅主人审批决策或配对设备设置指令可写，Agent 无任何写入途径；协议与 UI 仅暴露不透明 `bot_<16hex>` ID 与实时脱敏显示名，飞书群改名不失效）。
+- **三端审批卡一键升白**：`/api/v1` 新增 `Decision::ApproveAndAllowBot`，桌面端活页（「发送并此后免批」）、待你定夺（「批准并此后免批」）及飞书互动卡片（「批准并此后免批」）在 Bot 外发卡上支持批准本次并同步加入白名单；`untread.send` 命中启用规则后直接免批入队并即时唤醒发送器。
+- **设置页统一管理**：`/api/v1` 新增 `Query::BotOutboundRules` 与 `Command::BotOutboundRuleAdd` / `Toggle` / `Delete`，在 `设置 → 角色与规则` 新增「Bot 免批外发白名单」卡片，支持开关启停、移除、已知飞书群一键添加及按渠道新增。
+- **硬保底不放宽**：以我名义（`Identity::Owner`）仍 100% 走审批卡（且拒绝 `ApproveAndAllowBot`）；飞书 `@all` 群广播、未配独立 Bot 凭证的 GitHub/GitLab 评论、他人会话（`OriginKind::Other`）以及 Agent 主动 `confirm_required: true` 均保持强制审批/拦截不变。
+
 ### v0.30 Wave E 信息架构收口与「今日」全局态势驾驶舱（2026-12-19）
 - **收拢重复的席位 / 配对 / 规则 / 技能与外发壳子**：移除 `workbench.rs` 中重复的 `seat_modal_overlay` 浮窗与只读 `rules_panel`；已配对状态下 `open_seat`、`open_pairing` 与侧栏「配对」统一路由至权威 `Settings` 分栏（未配对时继续保留独立的首次配对引导页 `DesktopRoute::Pairing`），`Settings → 技能` 自动继承进入前所处项目的技能范围并在点选后返回原页面填入草稿；`waiting.rs` 中重复的外发只读详情改为紧凑摘要 + 一键打开权威右侧「活页」外发编辑器。
 - **升级「今日」页为更高洞察的 Bigger Picture 驾驶舱**：在 `今日` 顶栏下方新增可点击的 4 格态势脉冲（阻塞与待决 / 推进势能 / 紧迫截止 / 项目健康），直接汇总审批、超时/无异议截止、受阻委派与各项目风险态势并支持一键直达；新增按紧急度排序的「委派进展」条，展示委派子任务最新 `progress` 结论并提供一键「分屏」或「进入 →」。

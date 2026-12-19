@@ -18,10 +18,10 @@ use ut_protocol::api::project::{NodeKeyword, NodeSel};
 use ut_protocol::api::roles::{AgentChoice, RoleBinding};
 use ut_protocol::api::types::{LaneId, ProjectId, RoleName};
 use ut_protocol::api::views::{
-    BrowserMcpEntryView, BrowserMcpStatusView, DreamRunView, ExternalSourceStatusView,
-    FeishuObserverStatusView, FeishuSettingsView, GitSourcePatch, GitSourceSettingView,
-    GitlabRepoView, HubSettingsPatch, HubSettingsView, KnownFeishuChatView, LearnedItemView,
-    LearnedKindView, LearnedStatusView, LearningDomainView, MailAccountPatch,
+    BotOutboundRuleView, BrowserMcpEntryView, BrowserMcpStatusView, ChannelKind, DreamRunView,
+    ExternalSourceStatusView, FeishuObserverStatusView, FeishuSettingsView, GitSourcePatch,
+    GitSourceSettingView, GitlabRepoView, HubSettingsPatch, HubSettingsView, KnownFeishuChatView,
+    LearnedItemView, LearnedKindView, LearnedStatusView, LearningDomainView, MailAccountPatch,
     MailSourceSettingView, PluginSourcePatch, PluginSourceSettingView, RuleCandidateView,
     RuleDecision, ScheduledJobView, WaterLevelMode, WaterLevelView,
 };
@@ -1958,6 +1958,369 @@ fn rules_section(store: AppStore) -> impl IntoElement {
                 )
             },
         ))
+        .child(view().h(px(12.0)))
+        .child(bot_outbound_rules_card(store))
+}
+
+const BOT_RULE_CHANNEL_CHOICES: [(ChannelKind, &str); 4] = [
+    (ChannelKind::FeishuChat, "飞书群"),
+    (ChannelKind::FeishuDm, "飞书私聊"),
+    (ChannelKind::GithubComment, "GitHub 评论"),
+    (ChannelKind::GitlabComment, "GitLab 评论"),
+];
+
+fn bot_channel_label(channel: ChannelKind) -> &'static str {
+    match channel {
+        ChannelKind::FeishuChat => "飞书群",
+        ChannelKind::FeishuDm => "飞书私聊",
+        ChannelKind::GithubComment => "GitHub 评论",
+        ChannelKind::GitlabComment => "GitLab 评论",
+        ChannelKind::Email => "邮件",
+    }
+}
+
+fn bot_channel_key(channel: ChannelKind) -> &'static str {
+    match channel {
+        ChannelKind::FeishuChat => "feishu_chat",
+        ChannelKind::FeishuDm => "feishu_dm",
+        ChannelKind::GithubComment => "github_comment",
+        ChannelKind::GitlabComment => "gitlab_comment",
+        ChannelKind::Email => "email",
+    }
+}
+
+fn bot_channel_from_key(key: &str) -> ChannelKind {
+    match key {
+        "feishu_dm" => ChannelKind::FeishuDm,
+        "github_comment" => ChannelKind::GithubComment,
+        "gitlab_comment" => ChannelKind::GitlabComment,
+        _ => ChannelKind::FeishuChat,
+    }
+}
+
+fn bot_outbound_rules_card(store: AppStore) -> impl IntoElement {
+    let rules = computed(move || store.read(|app| app.bot_outbound_rules.clone()));
+    let saving = computed(move || store.read(|app| app.bot_outbound_rules_saving));
+    let selected_channel: Signal<ChannelKind> = signal(ChannelKind::FeishuChat);
+    let target_draft: Signal<String> = signal(String::new());
+
+    let quick_chats = computed(move || {
+        store.read(|app| {
+            let existing: std::collections::BTreeSet<String> = app
+                .bot_outbound_rules
+                .iter()
+                .filter(|r| r.channel == ChannelKind::FeishuChat && r.enabled)
+                .map(|r| r.target_display.clone())
+                .collect();
+            app.hub_settings
+                .as_ref()
+                .map(|h| {
+                    h.feishu
+                        .known_chats
+                        .iter()
+                        .filter(|c| c.chat_type != "p2p")
+                        .filter(|c| {
+                            let label = chat_display_name(c);
+                            !label.is_empty()
+                                && label != "未命名会话"
+                                && !existing.contains(&label)
+                        })
+                        .take(6)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+    });
+
+    view()
+        .test_id("settings-bot-outbound-rules")
+        .gap_3()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px_1()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            text("Bot 免批外发白名单")
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ui::muted_fg),
+                        )
+                        .child(pill_badge(
+                            move || {
+                                rules.with(|list| {
+                                    let enabled = list.iter().filter(|r| r.enabled).count();
+                                    SharedString::from(format!(
+                                        "{} 条 · {} 启用",
+                                        list.len(),
+                                        enabled
+                                    ))
+                                })
+                            },
+                            false,
+                        )),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(when(
+                            move || saving.get(),
+                            || pill_badge("保存中…", false),
+                        ))
+                        .child(quiet_button(
+                            "bot-rules-refresh-btn",
+                            "刷新",
+                            || false,
+                            move || {
+                                store.read(|app| {
+                                    app.bot_outbound_rules_loading
+                                        || !app.session.connection.state().is_connected()
+                                })
+                            },
+                            move || store.refresh_bot_outbound_rules(),
+                        )),
+                ),
+        )
+        .child(calm_banner(
+            "settings-bot-rules-boundary",
+            "仅对「以机器人名义」发往以下目标免批直发，无需再手写 ut-project.yaml；「以我名义」始终逐条审批，飞书 @all 群广播与未配独立 Bot 凭证的 Git 评论仍强制审批。",
+        ))
+        .child(when(
+            move || store.read(|app| app.bot_outbound_rules_error.is_some()),
+            move || {
+                notice_banner("settings-bot-rules-error", move || {
+                    store.read(|app| {
+                        SharedString::from(format!(
+                            "Bot 免批规则未能生效：{}",
+                            calm_error(&redact_ids(
+                                app.bot_outbound_rules_error.as_deref().unwrap_or("")
+                            ))
+                        ))
+                    })
+                })
+            },
+        ))
+        .child(when(
+            move || rules.with(Vec::is_empty),
+            || empty_state("尚未添加 Bot 免批目标；可在机器人审批卡上点「批准并此后免批」或在下方直接添加"),
+        ))
+        .child(when(
+            move || rules.with(|r| !r.is_empty()),
+            move || {
+                list_card(
+                    "settings-bot-rules-list",
+                    each(
+                        rules,
+                        |r: &BotOutboundRuleView| r.id.clone(),
+                        move |r, _| bot_rule_row(store, r, saving),
+                    ),
+                )
+            },
+        ))
+        .child(when(
+            move || quick_chats.with(|q| !q.is_empty()),
+            move || {
+                view()
+                    .test_id("bot-rules-quick-chats")
+                    .gap_1p5()
+                    .px_1()
+                    .child(
+                        text("快捷添加已知飞书群（一键免批）")
+                            .text_xs()
+                            .text_color(ui::muted_fg),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .child(each(
+                                quick_chats,
+                                |c: &KnownFeishuChatView| c.key.clone(),
+                                move |c, _| {
+                                    let chat = c.get_untracked();
+                                    let label = chat_display_name(&chat);
+                                    let slug = chat_slug(&chat);
+                                    let target = label.clone();
+                                    quiet_button(
+                                        &format!("bot-rule-quick-chat-{slug}"),
+                                        format!("+ {label}"),
+                                        || false,
+                                        move || {
+                                            saving.get() || store.read(|app| app.is_unpaired())
+                                        },
+                                        move || {
+                                            let _ = store.add_bot_outbound_rule(
+                                                ChannelKind::FeishuChat,
+                                                target.clone(),
+                                            );
+                                        },
+                                    )
+                                },
+                            )),
+                    )
+            },
+        ))
+        .child(
+            view()
+                .test_id("bot-rules-add-form")
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap_2()
+                .p_3()
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(ui::border_color)
+                .bg(ui::card_bg)
+                .child(menu_select(
+                    "bot-rule-channel-select",
+                    "选择 Bot 免批渠道",
+                    move || SharedString::from(bot_channel_label(selected_channel.get())),
+                    136.0,
+                    move || {
+                        BOT_RULE_CHANNEL_CHOICES
+                            .iter()
+                            .map(|(ch, label)| MenuOption::new(bot_channel_key(*ch), *label))
+                            .collect()
+                    },
+                    move || Some(bot_channel_key(selected_channel.get()).to_owned()),
+                    move || saving.get() || store.read(|app| app.is_unpaired()),
+                    move |val| selected_channel.set(bot_channel_from_key(val)),
+                ))
+                .child(
+                    view().flex_1().min_w(px(180.0)).child(ime_input_field(
+                        "bot-rule-target-input",
+                        "输入飞书群名 / 人名，或 GitHub/GitLab 仓库（owner/repo）…",
+                        move || saving.get() || store.read(|app| app.is_unpaired()),
+                        move || target_draft.get(),
+                        move |v| target_draft.set(v.to_owned()),
+                        move |_| {
+                            let val = target_draft.get_untracked();
+                            if store.add_bot_outbound_rule(selected_channel.get_untracked(), val) {
+                                target_draft.set(String::new());
+                            }
+                        },
+                    )),
+                )
+                .child(action_button(
+                    "bot-rule-add-btn",
+                    "添加免批",
+                    true,
+                    move || {
+                        saving.get()
+                            || target_draft.with(|s| s.trim().is_empty())
+                            || store.read(|app| app.is_unpaired())
+                    },
+                    move || {
+                        let val = target_draft.get_untracked();
+                        if store.add_bot_outbound_rule(selected_channel.get_untracked(), val) {
+                            target_draft.set(String::new());
+                        }
+                    },
+                )),
+        )
+}
+
+fn bot_rule_row(
+    store: AppStore,
+    rule: ReadSignal<BotOutboundRuleView>,
+    saving: Memo<bool>,
+) -> impl IntoElement {
+    let id = rule.with_untracked(|r| r.id.clone());
+    let id_toggle = id.clone();
+    let id_delete = id.clone();
+    let row_test_id = format!("bot-rule-row-{id}");
+    let toggle_test_id = format!("bot-rule-toggle-{id}");
+    let delete_test_id = format!("bot-rule-delete-{id}");
+
+    view()
+        .test_id(&row_test_id)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .px_4()
+        .py_3()
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap_1()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(pill_badge(
+                            move || {
+                                rule.with(|r| SharedString::from(bot_channel_label(r.channel)))
+                            },
+                            false,
+                        ))
+                        .child(
+                            text(move || {
+                                rule.with(|r| SharedString::from(redact_ids(&r.target_display)))
+                            })
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ui::fg),
+                        )
+                        .child(when(
+                            move || rule.with(|r| r.blocked_missing_bot_creds),
+                            || pill_badge("缺独立 Bot 凭证，仍需审批", false),
+                        )),
+                )
+                .child(
+                    text(move || {
+                        rule.with(|r| {
+                            let via = match r.granted_via.as_str() {
+                                "approval_card" => "来自审批卡一键放宽",
+                                "settings" => "来自设置页添加",
+                                _ => "主人已放宽",
+                            };
+                            let state = if r.enabled {
+                                "已启用免批"
+                            } else {
+                                "已暂停（恢复审批）"
+                            };
+                            SharedString::from(format!("{state} · {via}"))
+                        })
+                    })
+                    .text_xs()
+                    .text_color(ui::muted_fg),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .flex_shrink_0()
+                .child(toggle_switch(
+                    &toggle_test_id,
+                    "启用该目标的 Bot 免批外发",
+                    move || rule.with(|r| r.enabled),
+                    move |on| store.toggle_bot_outbound_rule(id_toggle.clone(), on),
+                ))
+                .child(quiet_button(
+                    &delete_test_id,
+                    "移除",
+                    || false,
+                    move || saving.get() || store.read(|app| app.is_unpaired()),
+                    move || store.delete_bot_outbound_rule(id_delete.clone()),
+                )),
+        )
 }
 
 fn role_row(store: AppStore, row: ReadSignal<RoleRow>) -> impl IntoElement {

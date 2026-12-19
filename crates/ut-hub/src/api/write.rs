@@ -1335,12 +1335,44 @@ fn apply(
         // Approvals and outbox, projects and actions: owned by their packages (CommandHooks).
         other => match api.hooks().write_in_tx(tx, ctx, other) {
             Some(r) => r?,
-            None => {
-                return Err(err(
-                    ErrorCode::Unavailable,
-                    format!("{} is not available on this hub yet", command_name(other)),
-                ));
-            }
+            None => match other {
+                Command::BotOutboundRuleAdd { channel, target } => {
+                    crate::outbox::bot_allow::add_by_target_in_tx(tx, *channel, target, None)
+                        .map_err(crate::outbox::hooks::to_api)?;
+                    let rules = crate::outbox::bot_allow::list_rules(tx)?;
+                    WriteResult::BotOutboundRules(ut_protocol::api::views::BotOutboundRulesReply {
+                        rules,
+                    })
+                }
+                Command::BotOutboundRuleToggle { rule_id, enabled } => {
+                    let found = crate::outbox::bot_allow::set_enabled_in_tx(tx, rule_id, *enabled)
+                        .map_err(crate::outbox::hooks::to_api)?;
+                    if found.is_none() {
+                        return Err(err(ErrorCode::NotFound, format!("rule {rule_id} not found")));
+                    }
+                    let rules = crate::outbox::bot_allow::list_rules(tx)?;
+                    WriteResult::BotOutboundRules(ut_protocol::api::views::BotOutboundRulesReply {
+                        rules,
+                    })
+                }
+                Command::BotOutboundRuleDelete { rule_id } => {
+                    let deleted = crate::outbox::bot_allow::delete_in_tx(tx, rule_id)
+                        .map_err(crate::outbox::hooks::to_api)?;
+                    if !deleted {
+                        return Err(err(ErrorCode::NotFound, format!("rule {rule_id} not found")));
+                    }
+                    let rules = crate::outbox::bot_allow::list_rules(tx)?;
+                    WriteResult::BotOutboundRules(ut_protocol::api::views::BotOutboundRulesReply {
+                        rules,
+                    })
+                }
+                _ => {
+                    return Err(err(
+                        ErrorCode::Unavailable,
+                        format!("{} is not available on this hub yet", command_name(other)),
+                    ));
+                }
+            },
         },
     })
 }

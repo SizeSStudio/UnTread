@@ -688,6 +688,7 @@ impl DesktopAppState {
                         outbox_id,
                         draft_version: base_version,
                         auto_approve_after_preflight: None,
+                        allow_future_bot: false,
                     },
                 );
                 self.poll_events();
@@ -946,12 +947,14 @@ impl DesktopAppState {
         if let Some(send) = card.filter(|a| a.kind == ApprovalKind::Send)
             && !matches!(decision, Decision::Reject { .. })
         {
-            if matches!(decision, Decision::Approve { text: None })
-                && self.approval_rendered_version(&approval_id) == Some(version)
+            if matches!(
+                decision,
+                Decision::Approve { text: None } | Decision::ApproveAndAllowBot { text: None }
+            ) && self.approval_rendered_version(&approval_id) == Some(version)
                 && let Some(id) = send.outbox_id.clone()
                 && self.session.store.outbox.get(&id).and_then(|o| o.approval_id.as_ref()) == Some(&approval_id)
             {
-                self.approve_outbox(&id);
+                self.approve_outbox_with_allow_bot(&id, decision.allows_future_bot());
             } else {
                 let msg = "请在发件箱核对当前已保存的草稿和版本后再批准发送";
                 self.notice = Some(msg.to_owned());
@@ -959,9 +962,10 @@ impl DesktopAppState {
             }
             return;
         }
-        if matches!(decision, Decision::Approve { .. })
+        if decision.is_approve()
             && card.is_none_or(|a| {
                 a.kind != ApprovalKind::Plan || a.outbox_id.is_some()
+                    || decision.allows_future_bot()
                     || a.status != ApprovalStatus::Pending || a.draft_version != version
                     || self.approval_rendered_version(&approval_id) != Some(version)
                     || self.conflict_notice.as_ref().is_some_and(|c| c.approval_id == approval_id)
@@ -986,7 +990,8 @@ impl DesktopAppState {
             self.push_toast(msg, ToastTone::Pending);
             return;
         }
-        let is_send_approve = matches!(decision, Decision::Approve { .. })
+        let allow_future_bot = decision.allows_future_bot();
+        let is_send_approve = decision.is_approve()
             && self.session.store.approvals.get(&approval_id)
                 .is_some_and(|a| a.kind == ApprovalKind::Send);
         let is_offline = !self.session.connection.state().is_connected();
@@ -1010,6 +1015,7 @@ impl DesktopAppState {
                     PendingWriteAction::DecideApproval {
                         approval_id,
                         is_send_approve,
+                        allow_future_bot,
                     },
                 );
                 self.persist_pending_action_intents();

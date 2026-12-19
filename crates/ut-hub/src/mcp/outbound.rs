@@ -65,6 +65,11 @@ pub(crate) struct SendContext {
     pub lane_project: Option<ProjectId>,
     /// `SelfScope::Full`: the owner in the client or DM may use any project's outbound.
     pub full: bool,
+    /// `true` when the hub-wide owner-managed Bot allowlist (`bot_outbound_allow:*`) may skip
+    /// confirmation: only for `Identity::Bot`, not tightened by caller, and never `OriginKind::Other`.
+    pub allow_bot_whitelist: bool,
+    /// Owner's Feishu `open_id`, used when resolving `feishu_dm` `"owner"` aliases.
+    pub owner_ref: Option<String>,
 }
 
 /// Where a registered outbound points once its display name is bound (round 3 #1, #2). Part of
@@ -244,8 +249,31 @@ pub(crate) fn resolve_target(
         .map(str::to_owned);
 
     let Some(outbound_id) = args.outbound_id.clone() else {
-        // Not registered: always ask; the outbox resolves the name.
+        // Not registered in `ut-project.yaml`: still check the owner-managed hub-wide Bot
+        // allowlist (`bot_outbound_allow:*`) after safely resolving the target ref.
+        // Baseline 1 (`Owner`), `@all`, missing Bot Git creds, and `OriginKind::Other` stay locked.
         let name = target_arg.ok_or("target is required when no outbound_id is given")?;
+        if identity == Identity::Bot
+            && !tighten
+            && ctx.allow_bot_whitelist
+            && let Ok(resolved_ref) = crate::outbox::port::resolve_target_ref_in_tx(
+                conn,
+                args.channel,
+                &OutboxTarget::Name(name.clone()),
+                ctx.owner_ref.as_deref(),
+            )
+            && crate::outbox::bot_allow::is_allowed(conn, args.channel, &resolved_ref)
+                .map_err(|e| format!("store: {e}"))?
+        {
+            return Ok(ResolvedTarget {
+                project_id: args.project_id.clone().or_else(|| ctx.lane_project.clone()),
+                outbound_id: None,
+                target: OutboxTarget::Ref(resolved_ref),
+                confirm_required: false,
+                unconfirmed: None,
+                strict_entry: None,
+            });
+        }
         return Ok(ResolvedTarget {
             project_id: args.project_id.clone().or_else(|| ctx.lane_project.clone()),
             outbound_id: None,
@@ -302,8 +330,17 @@ pub(crate) fn resolve_target(
     };
 
     // ※ N2: `confirm: false` counts only once the owner confirmed this exact entry and destination.
+    // An active owner-managed hub-wide Bot allowlist rule for this resolved target also satisfies
+    // confirmation for `Identity::Bot` (without needing a separate glance card).
+    let bot_whitelisted = identity == Identity::Bot
+        && !tighten
+        && ctx.allow_bot_whitelist
+        && crate::outbox::bot_allow::is_allowed(conn, entry.channel, &target_ref)
+            .map_err(|e| format!("store: {e}"))?;
     let mut unconfirmed = None;
-    let file_confirm = if entry.file_confirm {
+    let file_confirm = if bot_whitelisted {
+        false
+    } else if entry.file_confirm {
         true
     } else if confirmed_spec_hash(conn, &project_id, &outbound_id)?.as_deref() == Some(&entry.hash)
     {
@@ -320,8 +357,10 @@ pub(crate) fn resolve_target(
     };
     let strict_entry = (entry.identity == Identity::Bot && entry.file_confirm)
         .then(|| (project_id.clone(), outbound_id.clone()));
-    // ※ N5: outside `Full`, another project's outbound always asks.
-    let cross_project = !ctx.full && ctx.lane_project.as_ref() != Some(&project_id);
+    // ※ N5: outside `Full`, another project's outbound always asks unless the owner explicitly
+    // whitelisted this target in the hub-wide Bot allowlist.
+    let cross_project =
+        !bot_whitelisted && !ctx.full && ctx.lane_project.as_ref() != Some(&project_id);
 
     Ok(ResolvedTarget {
         project_id: Some(project_id),
@@ -355,8 +394,13 @@ pub(crate) fn resolve_script_outbound(
 ) -> Result<ScriptOutboundResolved, String> {
     let entry = load_entry(conn, project_id, file, spec).map_err(ResolveError::into_message)?;
     let outbound_id = outbound_spec_id(spec);
-    let confirmed_ok = !entry.file_confirm
-        && confirmed_spec_hash(conn, project_id, outbound_id)?.as_deref() == Some(&entry.hash);
+    let bot_whitelisted = entry.identity == Identity::Bot
+        && crate::outbox::bot_allow::is_allowed(conn, entry.channel, &entry.dest.target_ref)
+            .map_err(|e| format!("store: {e}"))?;
+    let confirmed_ok = bot_whitelisted
+        || (!entry.file_confirm
+            && confirmed_spec_hash(conn, project_id, outbound_id)?.as_deref()
+                == Some(&entry.hash));
     // Security bottom line:
     // - Owner sends ALWAYS require approval.
     // - Bot git comments require approval unless a dedicated bot git credential is configured

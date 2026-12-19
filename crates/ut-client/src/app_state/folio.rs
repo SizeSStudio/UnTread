@@ -418,6 +418,9 @@ impl DesktopAppState {
             (Query::HubSettings, QueryResult::HubSettings(view)) => {
                 self.apply_hub_settings_reply(*view);
             }
+            (Query::BotOutboundRules, QueryResult::BotOutboundRules(reply)) => {
+                self.apply_bot_outbound_rules_reply(reply);
+            }
             (Query::ProjectViewContent { .. }, QueryResult::ProjectViewContent(view)) => {
                 if matches!(
                     &self.inspector,
@@ -537,6 +540,10 @@ impl DesktopAppState {
             Query::HubSettings => {
                 self.hub_settings_loading = false;
                 self.hub_settings_error = Some(message);
+            }
+            Query::BotOutboundRules => {
+                self.bot_outbound_rules_loading = false;
+                self.bot_outbound_rules_error = Some(message);
             }
             Query::ProjectViewContent { project, view_id } => {
                 if matches!(

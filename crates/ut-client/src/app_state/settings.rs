@@ -159,6 +159,7 @@ impl SettingsSection {
             ],
             Self::Rules => &[
                 "规则", "角色", "roles", "原生工具", "映射", "模型", "rules", "prompt", "model",
+                "bot", "机器人", "外发", "免批", "直发", "自动发", "白名单", "放宽",
             ],
             Self::Jobs => &[
                 "定时", "任务", "早报", "复盘", "调度", "计划", "立即运行", "cron", "jobs",
@@ -409,10 +410,13 @@ impl DesktopAppState {
         match section {
             SettingsSection::General
             | SettingsSection::Seat
-            | SettingsSection::Rules
             | SettingsSection::Jobs
             | SettingsSection::Feishu => {
                 self.refresh_hub_settings();
+            }
+            SettingsSection::Rules => {
+                self.refresh_hub_settings();
+                self.refresh_bot_outbound_rules();
             }
             SettingsSection::Skills => {
                 self.refresh_skills();
@@ -755,6 +759,122 @@ impl DesktopAppState {
         }
     }
 
+    /// Requests the owner-managed Bot auto-send outbound allowlist (`Query::BotOutboundRules`).
+    pub fn refresh_bot_outbound_rules(&mut self) {
+        if !self.session.connection.state().is_connected() {
+            return;
+        }
+        self.bot_outbound_rules_loading = true;
+        self.bot_outbound_rules_error = None;
+        if let Err(err) = self.session.load_bot_outbound_rules() {
+            self.bot_outbound_rules_loading = false;
+            self.bot_outbound_rules_error = Some(err.to_string());
+        } else {
+            self.poll_events();
+        }
+    }
+
+    /// Adds or re-enables one target in the owner-managed Bot auto-send allowlist.
+    pub fn add_bot_outbound_rule(
+        &mut self,
+        channel: ut_protocol::api::views::ChannelKind,
+        target: impl Into<String>,
+    ) -> bool {
+        if !self.require_paired_for_write() {
+            return false;
+        }
+        let target = target.into();
+        let trimmed = target.trim().to_owned();
+        if trimmed.is_empty() {
+            self.bot_outbound_rules_error = Some("请输入目标群名、人名或仓库路径".to_owned());
+            self.push_toast("请输入目标群名、人名或仓库路径", ToastTone::Danger);
+            return false;
+        }
+        match self.session.send_command(Command::BotOutboundRuleAdd {
+            channel,
+            target: trimmed,
+        }) {
+            Ok(op_id) => {
+                self.bot_outbound_rules_saving = true;
+                self.bot_outbound_rules_error = None;
+                self.pending_actions.insert(
+                    op_id,
+                    PendingWriteAction::UpdateBotOutboundRules {
+                        notice: "已加入 Bot 免批白名单",
+                    },
+                );
+                self.poll_events();
+                true
+            }
+            Err(err) => {
+                self.bot_outbound_rules_error = Some(err.to_string());
+                self.push_toast(format!("新增 Bot 免批规则失败：{err}"), ToastTone::Danger);
+                false
+            }
+        }
+    }
+
+    /// Enables or pauses one Bot auto-send rule without deleting it.
+    pub fn toggle_bot_outbound_rule(&mut self, rule_id: impl Into<String>, enabled: bool) -> bool {
+        if !self.require_paired_for_write() {
+            return false;
+        }
+        match self.session.send_command(Command::BotOutboundRuleToggle {
+            rule_id: rule_id.into(),
+            enabled,
+        }) {
+            Ok(op_id) => {
+                self.bot_outbound_rules_saving = true;
+                self.bot_outbound_rules_error = None;
+                self.pending_actions.insert(
+                    op_id,
+                    PendingWriteAction::UpdateBotOutboundRules {
+                        notice: if enabled {
+                            "已开启该目标的 Bot 免批直发"
+                        } else {
+                            "已暂停免批，后续发往该目标恢复审批"
+                        },
+                    },
+                );
+                self.poll_events();
+                true
+            }
+            Err(err) => {
+                self.bot_outbound_rules_error = Some(err.to_string());
+                self.push_toast(format!("切换 Bot 免批规则失败：{err}"), ToastTone::Danger);
+                false
+            }
+        }
+    }
+
+    /// Removes one Bot auto-send rule permanently.
+    pub fn delete_bot_outbound_rule(&mut self, rule_id: impl Into<String>) -> bool {
+        if !self.require_paired_for_write() {
+            return false;
+        }
+        match self.session.send_command(Command::BotOutboundRuleDelete {
+            rule_id: rule_id.into(),
+        }) {
+            Ok(op_id) => {
+                self.bot_outbound_rules_saving = true;
+                self.bot_outbound_rules_error = None;
+                self.pending_actions.insert(
+                    op_id,
+                    PendingWriteAction::UpdateBotOutboundRules {
+                        notice: "已移除该 Bot 免批规则",
+                    },
+                );
+                self.poll_events();
+                true
+            }
+            Err(err) => {
+                self.bot_outbound_rules_error = Some(err.to_string());
+                self.push_toast(format!("移除 Bot 免批规则失败：{err}"), ToastTone::Danger);
+                false
+            }
+        }
+    }
+
     /// Persists safe operational hub settings (`Command::HubSettingsUpdate`) with zero-restart hot reload.
     pub fn update_hub_settings(&mut self, patch: HubSettingsPatch) -> bool {
         if !self.require_paired_for_write() {
@@ -1090,6 +1210,15 @@ impl DesktopAppState {
         self.hub_settings = Some(view);
         self.hub_settings_loading = false;
         self.hub_settings_error = None;
+    }
+
+    pub(crate) fn apply_bot_outbound_rules_reply(
+        &mut self,
+        reply: ut_protocol::api::views::BotOutboundRulesReply,
+    ) {
+        self.bot_outbound_rules = reply.rules;
+        self.bot_outbound_rules_loading = false;
+        self.bot_outbound_rules_error = None;
     }
 
     pub(crate) fn apply_archived_projects_reply(
