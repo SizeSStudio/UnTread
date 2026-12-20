@@ -236,6 +236,7 @@ fn hub_reply_roundtrips() {
 #[test]
 fn every_folio_query_result_roundtrips_through_internal_tags() {
     let event = ProjectEventView {
+        can_reassign: false,
         id: "evt_1".into(),
         project_id: Some(ProjectId::from("proj_1")),
         category: ProjectEventCategory::Note,

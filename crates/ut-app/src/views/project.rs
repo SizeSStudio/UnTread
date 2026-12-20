@@ -2475,7 +2475,7 @@ fn thread_workbench_view(store: AppStore) -> impl IntoElement {
         .items_center()
         .gap_2()
         .style_when(is_mobile, |s| s.flex_wrap())
-        .style_when(!is_mobile, |s| s.flex_1())
+        .style_when(!is_mobile, |s| s.flex_1().basis(px(0.0)).overflow_hidden())
         .min_w(px(0.0))
         .child(when(
             move || !is_mobile,

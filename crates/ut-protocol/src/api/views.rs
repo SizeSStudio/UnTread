@@ -1059,6 +1059,8 @@ pub enum ProjectEventCategory {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectEventView {
+    #[serde(default)]
+    pub can_reassign: bool,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<ProjectId>,

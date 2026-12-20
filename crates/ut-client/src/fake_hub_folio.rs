@@ -29,6 +29,7 @@ fn event(
     quote: Option<&str>,
 ) -> ProjectEventView {
     ProjectEventView {
+        can_reassign: source.starts_with("飞书") && outbox.is_none(),
         id: id.to_owned(),
         project_id: project.cloned(),
         category,

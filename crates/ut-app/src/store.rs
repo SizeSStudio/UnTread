@@ -371,6 +371,17 @@ impl AppStore {
         });
     }
 
+    pub(crate) fn reassign_misc_event(
+        self,
+        event_id: String,
+        from_project_id: ProjectId,
+        project_id: ProjectId,
+    ) {
+        self.mutate(|app| {
+            let _ = app.reassign_misc_event(event_id, from_project_id, project_id);
+        });
+    }
+
     pub(crate) fn resolve_mail_event(self, event_id: i64, state: impl Into<String>) {
         let state = state.into();
         self.mutate(|app| {

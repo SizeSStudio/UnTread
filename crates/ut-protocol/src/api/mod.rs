@@ -656,6 +656,13 @@ pub enum Command {
         event_id: String,
         project: ProjectId,
     },
+    /// Refile an already-assigned event to the project confirmed by the owner.
+    MiscEventReassign {
+        event_id: String,
+        /// Project currently shown to the user; the hub rejects stale corrections.
+        from_project: ProjectId,
+        project: ProjectId,
+    },
     /// Dismiss an unassigned event as belonging to no project (hides it from the unassigned list
     /// without deleting the underlying ledger record).
     MiscEventDismiss {

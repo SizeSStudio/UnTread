@@ -3152,6 +3152,32 @@
           "type": "object"
         },
         {
+          "description": "Refile an already-assigned event to the project confirmed by the owner.",
+          "properties": {
+            "cmd": {
+              "const": "misc_event_reassign",
+              "type": "string"
+            },
+            "event_id": {
+              "type": "string"
+            },
+            "from_project": {
+              "$ref": "#/$defs/ProjectId",
+              "description": "Project currently shown to the user; the hub rejects stale corrections."
+            },
+            "project": {
+              "$ref": "#/$defs/ProjectId"
+            }
+          },
+          "required": [
+            "cmd",
+            "event_id",
+            "from_project",
+            "project"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Dismiss an unassigned event as belonging to no project (hides it from the unassigned list\nwithout deleting the underlying ledger record).",
           "properties": {
             "cmd": {
@@ -9858,6 +9884,10 @@
     },
     "ProjectEventView": {
       "properties": {
+        "can_reassign": {
+          "default": false,
+          "type": "boolean"
+        },
         "category": {
           "$ref": "#/$defs/ProjectEventCategory"
         },

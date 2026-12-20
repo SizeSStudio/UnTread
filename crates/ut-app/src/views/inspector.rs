@@ -2038,6 +2038,112 @@ fn event_inspector_body(store: AppStore, event: ReadSignal<ProjectEventView>) ->
                     )
                 },
             ))
+            .child(when(
+                move || {
+                    event
+                        .with(|e| e.can_reassign && e.project_id.is_some() && e.outbox_id.is_none())
+                },
+                move || {
+                    let target = signal(None::<ProjectId>);
+                    view()
+                        .gap_2()
+                        .child(menu_select(
+                            "inspector-event-reassign-menu",
+                            "更正归项",
+                            move || {
+                                let selected = target.get();
+                                store.read(|app| {
+                                    SharedString::from(
+                                        selected
+                                            .and_then(|id| app.session.store.projects.get(&id))
+                                            .map_or_else(
+                                                || "更正归项…".to_owned(),
+                                                |p| p.name.clone(),
+                                            ),
+                                    )
+                                })
+                            },
+                            210.0,
+                            move || {
+                                let current = event.with(|e| e.project_id.clone());
+                                store.read(|app| {
+                                    app.all_project_groups()
+                                        .into_iter()
+                                        .flat_map(|(group, list)| {
+                                            list.into_iter()
+                                                .filter(|p| {
+                                                    !p.archived && Some(&p.id) != current.as_ref()
+                                                })
+                                                .map(move |p| {
+                                                    MenuOption::new(p.id.0.clone(), p.name.clone())
+                                                        .group(group.clone())
+                                                })
+                                        })
+                                        .collect()
+                                })
+                            },
+                            move || target.get().map(|id| id.0),
+                            move || store.read(|app| app.is_unpaired()),
+                            move |pid: &str| target.set(Some(ProjectId::from(pid))),
+                        ))
+                        .child(when(
+                            move || target.get().is_some(),
+                            move || {
+                                view()
+                                    .gap_1()
+                                    .child(
+                                        text(move || {
+                                            let selected = target.get();
+                                            store.read(|app| {
+                                                SharedString::from(format!(
+                                                    "仅将这条消息移至「{}」，保留原文和出处。",
+                                                    selected
+                                                        .as_ref()
+                                                        .and_then(|id| app
+                                                            .session
+                                                            .store
+                                                            .projects
+                                                            .get(id))
+                                                        .map_or("", |p| p.name.as_str())
+                                                ))
+                                            })
+                                        })
+                                        .text_sm()
+                                        .text_color(ui::fg),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .gap_2()
+                                            .child(quiet_button(
+                                                "inspector-event-confirm-move",
+                                                "确认更正",
+                                                || false,
+                                                move || store.read(|app| app.is_unpaired()),
+                                                move || {
+                                                    let (id, from) = event.with_untracked(|e| {
+                                                        (e.id.clone(), e.project_id.clone())
+                                                    });
+                                                    if let (Some(from), Some(to)) =
+                                                        (from, target.get_untracked())
+                                                    {
+                                                        target.set(None);
+                                                        store.reassign_misc_event(id, from, to);
+                                                    }
+                                                },
+                                            ))
+                                            .child(quiet_button(
+                                                "inspector-event-cancel-move",
+                                                "取消",
+                                                || false,
+                                                || false,
+                                                move || target.set(None),
+                                            )),
+                                    )
+                            },
+                        ))
+                },
+            ))
             // Footer only when it has an action, so no orphan divider is drawn.
             .child(when(
                 move || {
@@ -2301,16 +2407,18 @@ fn project_view_inspector_body(
     });
     let pid_t = project_id.clone();
     let triggers = computed(move || {
-        store.read(|app| {
-            let Some(p) = app.session.store.projects.get(&pid_t) else {
+        entry.with(|e| {
+            let Some(e) = e else {
                 return (None, None);
             };
-            entry.with(|e| match e {
-                Some(e) => (
+            store.read(|app| {
+                let Some(p) = app.session.store.projects.get(&pid_t) else {
+                    return (None, None);
+                };
+                (
                     resolve_view_trigger(p, e.refresh_action.as_deref()),
                     resolve_view_trigger(p, e.start_action.as_deref()),
-                ),
-                None => (None, None),
+                )
             })
         })
     });

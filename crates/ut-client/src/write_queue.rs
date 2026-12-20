@@ -203,6 +203,7 @@ impl WriteQueue {
             | Command::ProjectDefinitionSet { .. }
             | Command::ProjectNoteAdd { .. }
             | Command::MiscEventAssign { .. }
+            | Command::MiscEventReassign { .. }
             | Command::MiscEventDismiss { .. }
             | Command::BriefingRefresh
             | Command::EventResolve { .. }

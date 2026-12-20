@@ -951,6 +951,7 @@ impl DesktopAppState {
                             | PendingWriteAction::SaveProjectDefinition { .. }
                             | PendingWriteAction::AddProjectNote { .. }
                             | PendingWriteAction::AssignMiscEvent { .. }
+                            | PendingWriteAction::ReassignMiscEvent { .. }
                             | PendingWriteAction::DismissMiscEvent { .. }
                             | PendingWriteAction::ResolveMailEvent { .. }
                             | PendingWriteAction::PromoteEventProject { .. }),
