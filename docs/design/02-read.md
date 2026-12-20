@@ -32,7 +32,7 @@ agent-home/            # = llm-wiki 的 wiki 层（§读1.5）
 | 用户指令 | AGENTS.md + SOUL.md；VOICE.md | 每个 run（owner 会话全文；他人会话用精简版）；VOICE.md 只在我在的会话（§寸7） |
 | 用户笔记 | USER.md + MEMORY.md（索引）→ people / projects 正文 | 索引每个 run 都加载，正文按需读 |
 | 已经说过的话 | `outbox` 表 | 定时器和 follow-up 起的 run 自动附上"最近 24h 已经告诉过我的事"，避免重复提醒 |
-| 任务进度 | `tasks/<id>/progress.md` | 任务续跑时加载 |
+| 任务进度 | Hub 的任务记录；`tasks/<id>/progress.md` 是导出或交接缓存 | 任务续跑时先加载 Hub 记录，必要时再读缓存 |
 | 原始聊天 | `messages` 表（FTS5） | 只能检索，不加载 |
 | 事 | `matters/<id>.md` | 这件事的 lane 里起 run 时加载 |
 | 功课 | `self/practice.md`（几行以内，这一阶段的主轴，§觉1） | owner 会话每个 run 都加载 |

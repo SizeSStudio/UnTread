@@ -244,7 +244,7 @@ impl Fake {
                 "currentValue": shared.config.get("effort").cloned().unwrap_or_else(|| "medium".into()),
                 "options": [{ "value": "low", "name": "Low" }, { "value": "medium", "name": "Medium" },
                             { "value": "high", "name": "High" }] }],
-            "models": { "currentModelId": "fake-fast", "availableModels": [
+            "models": { "currentModelId": shared.config.get("model").cloned().unwrap_or_else(|| "fake-fast".into()), "availableModels": [
                 { "modelId": "fake-fast", "name": "Fake Fast" }, { "modelId": "fake-deep", "name": "Fake Deep" } ] },
         })
     }
@@ -388,6 +388,24 @@ impl Fake {
                 self.send(reply(&id, state));
             }
             "session/set_config_option" => {
+                let key = params
+                    .get("configId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let val = params
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if self.script.get("reject_config_id").and_then(Value::as_str) == Some(key)
+                    && self
+                        .script
+                        .get("reject_config_value")
+                        .and_then(Value::as_str)
+                        .is_none_or(|expected| expected == val)
+                {
+                    self.send(fail(&id, -32603, "fake: configuration rejected", None));
+                    return;
+                }
                 let mut sh = self.shared.lock().await;
                 let key = params
                     .get("configId")
@@ -558,6 +576,31 @@ impl Fake {
                     stop = "cancelled".into();
                     break;
                 }
+            } else if let Some(a) = step.get("ask") {
+                let rid = self.next_req.fetch_add(1, Ordering::SeqCst);
+                let (tx, rx) = oneshot::channel();
+                self.shared.lock().await.pending.insert(rid, tx);
+                let options = a.get("options").cloned().unwrap_or_else(|| {
+                    json!([
+                        { "id": "yes", "label": "Yes" },
+                        { "id": "no", "label": "No" }
+                    ])
+                });
+                self.send(json!({ "jsonrpc": "2.0", "id": rid, "method": "session/ask", "params": {
+                    "sessionId": session,
+                    "question": a.get("question").and_then(Value::as_str).unwrap_or("Continue?"),
+                    "options": options,
+                }}));
+                let answer = rx.await.unwrap_or(Value::Null);
+                let text_answer = answer
+                    .pointer("/answers/answer")
+                    .and_then(Value::as_str)
+                    .or_else(|| answer.pointer("/content/answer").and_then(Value::as_str))
+                    .or_else(|| answer.get("answer").and_then(Value::as_str))
+                    .unwrap_or("cancelled");
+                let t = format!("ask:{text_answer}");
+                said.push_str(&t);
+                self.send(chunk(&session, "agent_message_chunk", &t));
             } else if let Some(p) = step.get("permission") {
                 let rid = self.next_req.fetch_add(1, Ordering::SeqCst);
                 let (tx, rx) = oneshot::channel();

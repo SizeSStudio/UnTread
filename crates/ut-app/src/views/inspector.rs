@@ -85,10 +85,12 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
 
     let is_stale = computed(move || store.read(|app| app.outbox_is_stale(&id_stale)));
     let has_unsaved = computed(move || store.read(|app| app.outbox_has_unsaved_edits(&id_dirty)));
-    let ai_pending =
-        computed(move || store.read(|app| app.outbox_rewrite_busy(&id_ai_pending)));
+    let ai_pending = computed(move || store.read(|app| app.outbox_rewrite_busy(&id_ai_pending)));
     let can_send = computed(move || {
-        ob_memo.with(|o| o.as_ref().is_some_and(|ob| store.read(|app| app.can_approve_outbox(&ob.id))))
+        ob_memo.with(|o| {
+            o.as_ref()
+                .is_some_and(|ob| store.read(|app| app.can_approve_outbox(&ob.id)))
+        })
     });
     let is_queued_offline = computed(move || {
         store.read(|app| {
@@ -122,8 +124,9 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
     let id_live_hash = outbox_id.clone();
     let is_feishu_channel = computed(move || {
         ob_memo.with(|opt| {
-            opt.as_ref()
-                .is_some_and(|ob| matches!(ob.channel, ChannelKind::FeishuChat | ChannelKind::FeishuDm))
+            opt.as_ref().is_some_and(|ob| {
+                matches!(ob.channel, ChannelKind::FeishuChat | ChannelKind::FeishuDm)
+            })
         })
     });
     let feishu_card = computed(move || {
@@ -1389,9 +1392,8 @@ fn thread_artifact_inspector_body(store: AppStore) -> impl IntoElement {
                     .child(when(
                         move || html_content.with(Option::is_some),
                         move || {
-                            let pages = computed(move || {
-                                vec![(html_path.get(), html_suffix.get())]
-                            });
+                            let pages =
+                                computed(move || vec![(html_path.get(), html_suffix.get())]);
                             view().flex_1().min_h(px(280.0)).child(each(
                                 pages,
                                 |(p, s): &(String, Option<String>)| {
@@ -1399,8 +1401,8 @@ fn thread_artifact_inspector_body(store: AppStore) -> impl IntoElement {
                                 },
                                 move |p_sig, _| {
                                     let (p, suffix) = p_sig.get_untracked();
-                                    let ctx_root =
-                                        store.read_untracked(|app| app.artifact_browser.root.clone());
+                                    let ctx_root = store
+                                        .read_untracked(|app| app.artifact_browser.root.clone());
                                     html_artifact_webview_for_path(
                                         (!p.is_empty()).then_some(p),
                                         suffix,
@@ -1564,40 +1566,41 @@ fn siblings(app: &DesktopAppState) -> Vec<Sibling> {
         .collect();
     let now = app.timeline_now_ms();
     let data = &app.session.store;
-    let threads: Vec<&ThreadView> = if let Some(pid) = active_thread.and_then(|t| t.project_id.as_ref()) {
-        data.threads_for_project(pid)
-            .into_iter()
-            .filter(|t| t.id != app.active_lane)
-            .collect()
-    } else {
-        let mut children: Vec<&ThreadView> = data
-            .threads
-            .values()
-            .filter(|t| {
-                t.relation == Some(ThreadRelation::Delegate)
-                    && t.parent_lane.as_ref() == Some(&app.active_lane)
-            })
-            .collect();
-        if children.is_empty()
-            && let Some(parent_lane) = active_thread.and_then(|t| t.parent_lane.as_ref())
-        {
-            if let Some(parent) = data.threads.get(parent_lane) {
-                children.push(parent);
+    let threads: Vec<&ThreadView> =
+        if let Some(pid) = active_thread.and_then(|t| t.project_id.as_ref()) {
+            data.threads_for_project(pid)
+                .into_iter()
+                .filter(|t| t.id != app.active_lane)
+                .collect()
+        } else {
+            let mut children: Vec<&ThreadView> = data
+                .threads
+                .values()
+                .filter(|t| {
+                    t.relation == Some(ThreadRelation::Delegate)
+                        && t.parent_lane.as_ref() == Some(&app.active_lane)
+                })
+                .collect();
+            if children.is_empty()
+                && let Some(parent_lane) = active_thread.and_then(|t| t.parent_lane.as_ref())
+            {
+                if let Some(parent) = data.threads.get(parent_lane) {
+                    children.push(parent);
+                }
+                children.extend(data.threads.values().filter(|t| {
+                    t.id != app.active_lane
+                        && t.relation == Some(ThreadRelation::Delegate)
+                        && t.parent_lane.as_ref() == Some(parent_lane)
+                }));
             }
-            children.extend(data.threads.values().filter(|t| {
-                t.id != app.active_lane
-                    && t.relation == Some(ThreadRelation::Delegate)
-                    && t.parent_lane.as_ref() == Some(parent_lane)
-            }));
-        }
-        children.sort_by(|a, b| {
-            b.last_item_at
-                .unwrap_or(b.created_at)
-                .cmp(&a.last_item_at.unwrap_or(a.created_at))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        children
-    };
+            children.sort_by(|a, b| {
+                b.last_item_at
+                    .unwrap_or(b.created_at)
+                    .cmp(&a.last_item_at.unwrap_or(a.created_at))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            children
+        };
     threads
         .into_iter()
         .map(|t| {
@@ -1858,6 +1861,7 @@ fn event_inspector_body(store: AppStore, event: ReadSignal<ProjectEventView>) ->
             .child(
                 view()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .child(status_dot(move || {
@@ -1910,52 +1914,13 @@ fn event_inspector_body(store: AppStore, event: ReadSignal<ProjectEventView>) ->
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(ui::fg),
             )
-            .child(when(
-                move || event.with(|e| event_distinct_summary(e).is_some()),
-                move || {
-                    view().gap_1().child(section_label("内容摘要")).child(
-                        text(move || {
-                            event.with(|e| {
-                                SharedString::from(
-                                    event_distinct_summary(e).unwrap_or_default().to_owned(),
-                                )
-                            })
-                        })
-                        .test_id("inspector-event-summary")
-                        .text_sm()
-                        .line_height(px(22.0))
-                        .text_color(ui::fg),
-                    )
-                },
-            ))
-            .child(when(
-                move || event.with(|e| e.quote.as_deref().is_some_and(|q| !q.trim().is_empty())),
-                move || {
-                    view()
-                        .test_id("inspector-event-quote")
-                        .gap_1p5()
-                        .child(section_label("正文摘录"))
-                        .child(
-                            view()
-                                .p_3()
-                                .rounded(ui::radius)
-                                .border_1()
-                                .border_color(ui::border_color)
-                                .bg(ui::card_bg)
-                                .child(streaming_markdown_view(
-                                    move || event.with(|e| e.quote.clone().unwrap_or_default()),
-                                    || false,
-                                )),
-                        )
-                },
-            ))
             .child(
                 view()
                     .flex_row()
                     .items_center()
                     .flex_wrap()
                     .gap_2()
-                    .child(section_label("出处"))
+                    .child(section_label("出处与归项"))
                     .child(
                         text(move || {
                             event.with(|e| {
@@ -1965,6 +1930,27 @@ fn event_inspector_body(store: AppStore, event: ReadSignal<ProjectEventView>) ->
                         .test_id("inspector-event-source")
                         .text_xs()
                         .text_color(ui::muted_fg),
+                    )
+                    .child(
+                        text(move || {
+                            event.with(|e| {
+                                SharedString::from(if e.project_id.is_some() {
+                                    "已归项 · 见上方项目名"
+                                } else {
+                                    "归项待确认"
+                                })
+                            })
+                        })
+                        .test_id("inspector-event-assignment")
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if event.with(|e| e.project_id.is_some()) {
+                                ui::muted_fg()
+                            } else {
+                                ui::status_pending_color()
+                            }
+                        }),
                     )
                     .child(when(
                         move || event.with(|e| e.source_path.is_some()),
@@ -2123,6 +2109,45 @@ fn event_inspector_body(store: AppStore, event: ReadSignal<ProjectEventView>) ->
                                 )
                             },
                         ))
+                },
+            ))
+            .child(when(
+                move || event.with(|e| event_distinct_summary(e).is_some()),
+                move || {
+                    view().gap_1().child(section_label("内容摘要")).child(
+                        text(move || {
+                            event.with(|e| {
+                                SharedString::from(
+                                    event_distinct_summary(e).unwrap_or_default().to_owned(),
+                                )
+                            })
+                        })
+                        .test_id("inspector-event-summary")
+                        .text_sm()
+                        .line_height(px(22.0))
+                        .text_color(ui::fg),
+                    )
+                },
+            ))
+            .child(when(
+                move || event.with(|e| e.quote.as_deref().is_some_and(|q| !q.trim().is_empty())),
+                move || {
+                    view()
+                        .test_id("inspector-event-quote")
+                        .gap_1p5()
+                        .child(section_label("正文摘录"))
+                        .child(
+                            view()
+                                .p_3()
+                                .rounded(ui::radius)
+                                .border_1()
+                                .border_color(ui::border_color)
+                                .bg(ui::card_bg)
+                                .child(streaming_markdown_view(
+                                    move || event.with(|e| e.quote.clone().unwrap_or_default()),
+                                    || false,
+                                )),
+                        )
                 },
             )),
     )
@@ -2769,6 +2794,8 @@ fn inspector_panel_inner(store: AppStore, mobile: bool) -> impl IntoElement {
     });
 
     let custom_width = computed(move || store.read(|app| app.inspector_custom_width));
+    // Leave the conversation at its normal width behind the folio on small screens.
+    let overlay = computed(move || !mobile && (1.0..840.0).contains(&store.stage_width.get()));
     let root = if mobile {
         view()
             .test_id("right-inspector")
@@ -2779,8 +2806,15 @@ fn inspector_panel_inner(store: AppStore, mobile: bool) -> impl IntoElement {
     } else {
         view()
             .test_id("right-inspector")
+            .style_when(
+                move || overlay.get(),
+                |s| s.absolute().inset(px(0.0)).z_index(2),
+            )
             // Share of the stage, as the prototype's 55% / 70% presets, or the width it was dragged to.
             .w(move || -> Length {
+                if overlay.get() {
+                    return relative(1.0).into();
+                }
                 match custom_width.get() {
                     Some(w) => px(clamp_inspector_width(w, store.stage_width.get())).into(),
                     None => relative(width_preset.get().fraction()).into(),
@@ -2892,7 +2926,7 @@ fn inspector_panel_inner(store: AppStore, mobile: bool) -> impl IntoElement {
                             },
                         ))
                         .child(when(
-                            move || !mobile,
+                            move || !mobile && !overlay.get(),
                             move || {
                                 view()
                                     .flex_row()
@@ -3282,7 +3316,11 @@ mod tests {
         child.last_run_status = None;
         child.delegate_status = Some(ut_protocol::api::views::TaskStatus::Running);
         child.delegate_agent = None;
-        state.session.store.threads.insert(child_lane.clone(), child);
+        state
+            .session
+            .store
+            .threads
+            .insert(child_lane.clone(), child);
         let rows = siblings(&state);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, child_lane);

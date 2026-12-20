@@ -258,7 +258,9 @@ fn normalize_aliases(raw: &[String]) -> Result<Vec<String>, Box<ApiError>> {
             continue;
         }
         if trimmed.chars().any(char::is_control) {
-            return Err(bad_request("project aliases cannot contain control characters"));
+            return Err(bad_request(
+                "project aliases cannot contain control characters",
+            ));
         }
         if looks_like_internal_id(trimmed) {
             return Err(bad_request(
@@ -266,7 +268,10 @@ fn normalize_aliases(raw: &[String]) -> Result<Vec<String>, Box<ApiError>> {
             ));
         }
         let capped: String = trimmed.chars().take(MAX_NAME_CHARS).collect();
-        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&capped)) {
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&capped))
+        {
             out.push(capped);
         }
     }
@@ -630,9 +635,9 @@ fn event_resolve_in_tx(
     .execute(params![event_id, next, now])
     .map_err(internal_err)?;
     if matches!(next, "done" | "dropped")
-        && let Some(meta) = meta_raw
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<crate::sources::mail_lifecycle::MailEventMeta>(s).ok())
+        && let Some(meta) = meta_raw.as_deref().and_then(|s| {
+            serde_json::from_str::<crate::sources::mail_lifecycle::MailEventMeta>(s).ok()
+        })
     {
         let mut pe_ids: Vec<String> = Vec::new();
         if let Some(pe_id) = meta.unassigned_event_id {
@@ -659,8 +664,12 @@ fn event_resolve_in_tx(
             );
         }
     }
-    tx.emit(EntityKind::Waiting, &format!("event:{event_id}"), ChangeOp::Delete)
-        .map_err(internal_err)?;
+    tx.emit(
+        EntityKind::Waiting,
+        &format!("event:{event_id}"),
+        ChangeOp::Delete,
+    )
+    .map_err(internal_err)?;
     Ok(WriteResult::Done)
 }
 
@@ -751,8 +760,12 @@ fn event_promote_project_in_tx(
     }
     tx.emit(EntityKind::Project, &id, ChangeOp::Upsert)
         .map_err(internal_err)?;
-    tx.emit(EntityKind::Waiting, &format!("event:{event_id}"), ChangeOp::Upsert)
-        .map_err(internal_err)?;
+    tx.emit(
+        EntityKind::Waiting,
+        &format!("event:{event_id}"),
+        ChangeOp::Upsert,
+    )
+    .map_err(internal_err)?;
     Ok(WriteResult::ProjectAdded {
         project: ProjectId(id),
     })
@@ -2260,7 +2273,11 @@ actions:
             .await
             .unwrap();
         let ids2: Vec<String> = unassigned2.iter().map(|e| e.id.clone()).collect();
-        assert_eq!(ids2.len(), 2, "only open ledger + undismissed pe_ should appear: {ids2:?}");
+        assert_eq!(
+            ids2.len(),
+            2,
+            "only open ledger + undismissed pe_ should appear: {ids2:?}"
+        );
         assert!(!ids2.iter().any(|i| i.starts_with("outbox:")), "{ids2:?}");
         assert!(ids2.contains(&"pe_misc_dismiss".to_owned()), "{ids2:?}");
 
@@ -2340,7 +2357,9 @@ actions:
             from_addr: "lin@localhost".into(),
             to: vec!["alex.chen@localhost".into()],
             cc: vec![],
-            subject: "【合同预评审】【请于 [12月16日18点] 前回复】【星海机场20台无人驾驶牵引车项目】".into(),
+            subject:
+                "【合同预评审】【请于 [12月16日18点] 前回复】【星海机场20台无人驾驶牵引车项目】"
+                    .into(),
             body: "超期未收到将视为无异议。".into(),
             ts_ms: 1_797_228_776_000,
             attachments: vec!["合同.docx".into()],
@@ -2404,8 +2423,7 @@ actions:
             },
         )
         .await
-        .unwrap()
-        else {
+        .unwrap() else {
             panic!("expected ProjectAdded");
         };
 

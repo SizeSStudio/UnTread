@@ -126,10 +126,7 @@ fn count_query_matches(haystack: &str, tokens: &[String]) -> usize {
 
 /// Extracts a compact UTF-8-safe single-line snippet centered around the first matching token.
 pub(crate) fn transcript_match_snippet(haystack: &str, first_token: &str) -> String {
-    let collapsed: String = haystack
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let collapsed: String = haystack.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
         return String::new();
     }
@@ -475,7 +472,9 @@ impl DesktopAppState {
             return false;
         }
         for id in ids {
-            let _ = self.session.send_command(Command::InputWithdraw { input: id });
+            let _ = self
+                .session
+                .send_command(Command::InputWithdraw { input: id });
         }
         if was_paused {
             let _ = self.session.send_command(Command::LaneQueueSetPaused {
@@ -584,10 +583,7 @@ impl DesktopAppState {
             self.notice = Some("本机已解除配对，无法释放进程".to_owned());
             return false;
         }
-        match self
-            .session
-            .send_command(Command::ThreadRelease { lane })
-        {
+        match self.session.send_command(Command::ThreadRelease { lane }) {
             Ok(op_id) => {
                 self.pending_actions
                     .insert(op_id, PendingWriteAction::ReleaseThread);
@@ -639,7 +635,9 @@ impl DesktopAppState {
     }
 
     /// Consumes a queued terminal handoff `(cwd, command)` scheduled by `handoff_thread_to_terminal`.
-    pub fn take_pending_terminal_command(&mut self) -> Option<(Option<std::path::PathBuf>, String)> {
+    pub fn take_pending_terminal_command(
+        &mut self,
+    ) -> Option<(Option<std::path::PathBuf>, String)> {
         let cmd = self.terminal_pending_command.take()?;
         let cwd = self.terminal_pending_cwd.take();
         Some((cwd, cmd))
@@ -686,11 +684,13 @@ impl DesktopAppState {
         let project = session.cwd.as_deref().and_then(|cwd| {
             let norm = cwd.trim().trim_end_matches('/');
             self.session.store.projects.values().find_map(|p| {
-                p.dirs.iter().any(|d| {
-                    let root = d.path.trim().trim_end_matches('/');
-                    !root.is_empty() && (norm == root || norm.starts_with(&format!("{root}/")))
-                })
-                .then(|| p.id.clone())
+                p.dirs
+                    .iter()
+                    .any(|d| {
+                        let root = d.path.trim().trim_end_matches('/');
+                        !root.is_empty() && (norm == root || norm.starts_with(&format!("{root}/")))
+                    })
+                    .then(|| p.id.clone())
             })
         });
         match self.session.send_command(Command::ThreadAttachSession {
@@ -815,7 +815,8 @@ impl DesktopAppState {
             .collect();
 
         for (lane, running, item_count, tail_len, last_item_at) in snapshot {
-            self.last_observed_lane_running.insert(lane.clone(), running);
+            self.last_observed_lane_running
+                .insert(lane.clone(), running);
             if running {
                 self.run_started_at
                     .entry(lane.clone())
@@ -876,7 +877,11 @@ impl DesktopAppState {
     }
 
     pub fn active_run_activity(&self) -> Option<RunActivitySnapshot> {
-        self.run_activity_for_lane(&self.active_lane, now_ms())
+        let now = match &self.session.transport {
+            crate::hub_link::DesktopTransport::Fake(fake) => fake.hub.now_ms,
+            _ => now_ms(),
+        };
+        self.run_activity_for_lane(&self.active_lane, now)
     }
 
     // ---------------------------------------------------------------- Prompt history recall & reuse
@@ -962,9 +967,7 @@ impl DesktopAppState {
             self.composer_history_cursor = Some(next_idx);
             let text = history[next_idx].clone();
             self.composer.set_draft(text.clone());
-            self.session
-                .store
-                .set_draft(self.active_lane.clone(), text);
+            self.session.store.set_draft(self.active_lane.clone(), text);
             true
         } else {
             match self.composer_history_cursor {
@@ -983,9 +986,7 @@ impl DesktopAppState {
                     self.composer_history_cursor = Some(next_idx);
                     let text = history[next_idx].clone();
                     self.composer.set_draft(text.clone());
-                    self.session
-                        .store
-                        .set_draft(self.active_lane.clone(), text);
+                    self.session.store.set_draft(self.active_lane.clone(), text);
                     true
                 }
             }
@@ -1182,10 +1183,7 @@ impl DesktopAppState {
             let Some((ts, hay)) = matched else {
                 continue;
             };
-            let title = thread
-                .title
-                .clone()
-                .unwrap_or_else(|| lane.0.clone());
+            let title = thread.title.clone().unwrap_or_else(|| lane.0.clone());
             let snippet = transcript_match_snippet(&hay, &tokens[0]);
             hits.push((
                 ts,
@@ -1392,7 +1390,12 @@ mod tests {
         app.stop_active_run();
         let q2 = app.active_prompt_queue().expect("paused after stop");
         assert!(q2.paused);
-        assert!(q2.pause_reason.as_deref().unwrap_or("").contains("手动停止"));
+        assert!(
+            q2.pause_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("手动停止")
+        );
     }
 
     #[test]
@@ -1452,7 +1455,12 @@ mod tests {
         );
 
         // Fork from the first run opens a brand-new thread.
-        assert!(app.fork_thread(lane.clone(), Some(first_run.clone()), Some("尝试方案B".into()), false));
+        assert!(app.fork_thread(
+            lane.clone(),
+            Some(first_run.clone()),
+            Some("尝试方案B".into()),
+            false
+        ));
         assert_ne!(app.active_lane, lane);
         assert_eq!(
             app.active_thread().and_then(|t| t.title.as_deref()),
@@ -1612,13 +1620,7 @@ mod tests {
     #[test]
     fn palette_orders_urgent_threads_first_and_searches_local_transcripts() {
         let mut app = DesktopAppState::new_connected_demo();
-        let lane_main = app
-            .session
-            .store
-            .main_thread()
-            .expect("main")
-            .id
-            .clone();
+        let lane_main = app.session.store.main_thread().expect("main").id.clone();
         app.session.store.items_by_lane.insert(
             lane_main.clone(),
             vec![TimelineItem {

@@ -179,7 +179,10 @@ fn settings_learned_and_dream_sections_veto_rollback_and_forget() -> Result<(), 
     assert!(!app.screen().matches("text:/ob_harbor_vendor_2/")?);
     app.press("id:settings-learned-filter-personal")?;
     app.wait_for("id:settings-learned-empty")?;
-    assert!(app.screen().selected("id:settings-learned-filter-personal")?);
+    assert!(
+        app.screen()
+            .selected("id:settings-learned-filter-personal")?
+    );
     app.press("id:settings-learned-filter-work")?;
     app.wait_for("id:settings-learned-ln_demo_style_1")?;
     app.press("id:settings-learned-filter-all")?;
@@ -192,7 +195,10 @@ fn settings_learned_and_dream_sections_veto_rollback_and_forget() -> Result<(), 
     app.wait_for("id:settings-dream-dream_demo_1 >> text:/USER.md \\+1 \\/ -0/")?;
     app.press("id:settings-dream-rollback-dream_demo_1")?;
     app.wait_for("id:settings-dream-rolled-dream_demo_1 >> text:已回滚")?;
-    assert!(!app.screen().matches("id:settings-dream-rollback-dream_demo_1")?);
+    assert!(
+        !app.screen()
+            .matches("id:settings-dream-rollback-dream_demo_1")?
+    );
 
     // 显式遗忘: needs a file and a line; the fields clear after submit.
     assert!(!app.screen().enabled("id:settings-forget-submit")?);

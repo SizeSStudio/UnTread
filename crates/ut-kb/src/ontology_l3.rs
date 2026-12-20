@@ -231,10 +231,7 @@ struct RawWorkArtifact {
 
 /// Builds deterministic, entity-coherent L3 context packs across all eligible work artifacts.
 /// Private/study/DM records and duplicate repo worktree clones are excluded.
-pub fn build_l3_packs(
-    pool: &ReadPool,
-    opts: &PackBuildOptions,
-) -> Result<Vec<L3Pack>, StoreError> {
+pub fn build_l3_packs(pool: &ReadPool, opts: &PackBuildOptions) -> Result<Vec<L3Pack>, StoreError> {
     pool.with_connection(|conn| build_l3_packs_conn(conn, opts))
 }
 
@@ -524,7 +521,10 @@ fn apply_l3_extraction_tx(
         }
 
         let mut meta = serde_json::Map::new();
-        meta.insert("source".into(), serde_json::Value::String("l3_semantic".into()));
+        meta.insert(
+            "source".into(),
+            serde_json::Value::String("l3_semantic".into()),
+        );
         meta.insert(
             "pack_key".into(),
             serde_json::Value::String(payload.pack_key.clone()),
@@ -578,8 +578,7 @@ fn apply_l3_extraction_tx(
             report.rejected_invalid += 1;
             continue;
         };
-        let Some(canon_id) =
-            resolve_endpoint_id(tx, &id_remap, &name_index, &merge.canonical_id)?
+        let Some(canon_id) = resolve_endpoint_id(tx, &id_remap, &name_index, &merge.canonical_id)?
         else {
             report.rejected_invalid += 1;
             continue;
@@ -742,7 +741,10 @@ pub fn verify_quote_grounding(quote: &str, artifact_text: &str) -> bool {
     if tokens.is_empty() {
         return false;
     }
-    let hits = tokens.iter().filter(|t| norm_text.contains(t.as_str())).count();
+    let hits = tokens
+        .iter()
+        .filter(|t| norm_text.contains(t.as_str()))
+        .count();
     (hits as f64) / (tokens.len() as f64) >= 0.65
 }
 
@@ -927,7 +929,9 @@ fn compute_pack_fp(batch: &[(RawWorkArtifact, String)]) -> String {
     hex::encode(h.finalize())[..24].to_owned()
 }
 
-fn load_completed_l3_runs(conn: &Connection) -> Result<HashMap<String, (String, String)>, StoreError> {
+fn load_completed_l3_runs(
+    conn: &Connection,
+) -> Result<HashMap<String, (String, String)>, StoreError> {
     let exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ontology_l3_runs')",
         [],
@@ -936,7 +940,8 @@ fn load_completed_l3_runs(conn: &Connection) -> Result<HashMap<String, (String, 
     if !exists {
         return Ok(HashMap::new());
     }
-    let mut stmt = conn.prepare("SELECT pack_key, content_fp, prompt_version FROM ontology_l3_runs")?;
+    let mut stmt =
+        conn.prepare("SELECT pack_key, content_fp, prompt_version FROM ontology_l3_runs")?;
     let mut out = HashMap::new();
     for row in stmt.query_map([], |r| {
         Ok((
@@ -1271,7 +1276,10 @@ fn resolve_or_upsert_l3_entity(
                 })
             })
     } else {
-        index.by_kind_name.get(&(kind.to_owned(), nl.clone())).cloned()
+        index
+            .by_kind_name
+            .get(&(kind.to_owned(), nl.clone()))
+            .cloned()
     };
 
     let clean_aliases: Vec<String> = prop

@@ -151,6 +151,62 @@ async fn d21_auto_allows_always_with_audit_log_and_no_card() {
 }
 
 #[tokio::test]
+async fn ask_waits_for_external_answer_and_resumes_same_turn() {
+    common::run_bounded(
+        "ask_waits_for_external_answer_and_resumes_same_turn",
+        async move {
+            let dir = TempDir::new().unwrap();
+            let script = json!({"turns": [[
+                {"ask": {"question": "Continue?", "options": [{"id": "yes", "label": "Yes"}]}},
+                {"chunk": "done"}
+            ]]});
+            let mut lane = Lane::connect(fake(script), dir.path()).await.unwrap();
+            lane.new_session(&SessionSpec {
+                cwd: dir.path().to_path_buf(),
+                mcp_servers: vec![],
+                persona: None,
+            })
+            .await
+            .unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let policy = SharedPermissionPolicy::new(PermissionPolicy::AutoAllowAlways);
+            let redactor = Redactor::new();
+            let waits = lane.handle().waits();
+            let task = tokio::spawn(async move {
+                lane.prompt_streamed(
+                    vec![agent_client_protocol::v1::schema::ContentBlock::Text(
+                        agent_client_protocol::v1::schema::TextContent::new("go"),
+                    )],
+                    &policy,
+                    Duration::from_secs(10),
+                    Some(&tx),
+                    &redactor,
+                )
+                .await
+            });
+            let request_id = loop {
+                if let Some(AgentEvent::Ask { request_id, .. }) = rx.recv().await {
+                    break request_id;
+                }
+            };
+            assert!(waits.is_pending());
+            waits
+                .answer(
+                    &request_id,
+                    &ut_protocol::node::WaitAnswer::Option {
+                        option: "yes".into(),
+                    },
+                )
+                .unwrap();
+            let out = task.await.unwrap();
+            assert!(out.error.is_none(), "{:?}", out.error);
+            assert_eq!(out.text, "ask:yesdone");
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn read_only_policy_allows_reads_and_rejects_mutations() {
     common::run_bounded(
         "read_only_policy_allows_reads_and_rejects_mutations",

@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
-use ut_client::app_state::{DesktopAppState, DesktopRoute, InspectorState, ProjectMode, SettingsSection};
+use ut_client::app_state::{
+    DesktopAppState, DesktopRoute, InspectorState, ProjectMode, SettingsSection,
+};
 use ut_protocol::api::types::{LaneId, ProjectId};
 use ut_protocol::api::views::ThreadStatus;
 
@@ -250,7 +252,8 @@ impl CtlServer {
             };
             let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
             let (tx, rx) =
-                std::sync::mpsc::channel::<(CtlRequest, std::sync::mpsc::SyncSender<CtlResponse>)>();
+                std::sync::mpsc::channel::<(CtlRequest, std::sync::mpsc::SyncSender<CtlResponse>)>(
+                );
             let _ = std::thread::Builder::new()
                 .name("ut-app-ctl".to_owned())
                 .spawn(move || {

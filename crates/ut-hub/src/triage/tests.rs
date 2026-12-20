@@ -2944,6 +2944,41 @@ async fn a_unique_alias_assigns_and_an_ambiguous_one_falls_through_to_the_model(
     assert_eq!(got, vec![some("pj_harbor"), some("pj_crane"), None, None]);
 }
 
+/// A short Chinese project alias inside a real @name is not project evidence. The model's same
+/// project guess must not be allowed to reintroduce that rejected attribution in tier 4.
+#[tokio::test]
+async fn at_name_alias_does_not_assign_or_fall_back_to_model_project() {
+    let r = rig().await;
+    r.project(
+        "pj_morning_star",
+        "Morning Star",
+        json!({ "version": 1, "name": "Morning Star", "aliases": ["晨星"] }),
+        false,
+    )
+    .await;
+    r.send(
+        "om_fake_at_name",
+        NEW_CHAT,
+        ALEX,
+        T0,
+        "@_user_1，布里斯班日报已发，请看附件",
+        Rel {
+            mentions: vec![("ou_fake_lin", "林晨星")],
+            ..Rel::default()
+        },
+    )
+    .await;
+    let agent = Scripted::fixed(json!({ "events": [{
+        "msgs": [0], "kind": "progress", "level": "watch",
+        "summary": "布里斯班日报已发", "domain": "work", "project": "pj_morning_star"
+    }] }));
+    r.triage(agent).run_once().await.unwrap();
+    assert_eq!(
+        r.event_projects(),
+        vec![("布里斯班日报已发".to_owned(), None)]
+    );
+}
+
 /// Tier 4: with no binding and no alias, the model's project counts for work events naming an active
 /// project; invented ids, archived projects, non-string values and personal events get none. The
 /// catalog it read lists active projects by name with their aliases and no internal ids, and an id the

@@ -279,7 +279,11 @@ fn native_router_exposes_ontology_entity_graph_and_people() {
         .unwrap();
     assert!(work_card["data"].get("private_profile").is_none());
     let non_sens_people = scoped_router
-        .call(KbScope::NonSensitive, "kb_people", &json!({"query": "Alice"}))
+        .call(
+            KbScope::NonSensitive,
+            "kb_people",
+            &json!({"query": "Alice"}),
+        )
         .unwrap();
     assert!(non_sens_people["data"][0].get("private_profile").is_none());
 

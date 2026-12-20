@@ -53,7 +53,7 @@ use tracing::{info, warn};
 use ut_protocol::api::types::RoleName;
 use ut_protocol::api::views::EntityKind;
 
-use crate::config::project::{mentions_alias, project_aliases};
+use crate::config::project::{mentions_alias, mentions_alias_outside_at_name, project_aliases};
 use crate::config::roles::{ResolvedRole, RolesHandle};
 use crate::feishu::internal_id::{contains_internal_id, replace_internal_ids};
 use crate::feishu::message::MENTION_ALL;
@@ -135,7 +135,12 @@ pub struct ChatMsg {
 ///   the asker has not said anything in that chat after `o` (speaking again means it is not settled).
 /// - Merely speaking later in a busy group never counts.
 pub fn answered_by(o: &ChatMsg, x: &ChatMsg, chat: &[ChatMsg]) -> bool {
-    if !o.from_owner || x.from_owner || o.surface != x.surface || o.chat_ref != x.chat_ref || o.ts <= x.ts {
+    if !o.from_owner
+        || x.from_owner
+        || o.surface != x.surface
+        || o.chat_ref != x.chat_ref
+        || o.ts <= x.ts
+    {
         return false;
     }
     if o.parent_ref.as_deref() == Some(x.msg_ref.as_str()) {
@@ -1725,6 +1730,9 @@ struct ProjectResolver {
     chats: HashMap<String, Option<String>>,
     /// `(project id, aliases)` of active projects, loaded on first need.
     aliases: Option<Vec<(String, Vec<String>)>>,
+    /// Events where a project alias appeared only inside an @name token. Tier 4 must not reinsert the
+    /// same model guess after the deterministic pass rejected that weak evidence.
+    at_name_only: HashSet<String>,
 }
 
 impl ProjectResolver {
@@ -1733,6 +1741,16 @@ impl ProjectResolver {
     /// [`crate::config::bindings::project_for_chat`]. Tier 3, for work events: the one project whose
     /// alias the summary, the cited messages or the chat name mention. Several projects claiming an
     /// event is no answer: tier 4 (the model) decides.
+    fn event_text(batch: &[BatchMessage], e: &ProposedEvent) -> String {
+        let first = &batch[e.msgs[0]];
+        let mut text = format!("{}\n{}", e.summary, first.chat);
+        for i in &e.msgs {
+            text.push('\n');
+            text.push_str(&batch[*i].text);
+        }
+        text
+    }
+
     fn deterministic(
         &mut self,
         tx: &WriteTx<'_>,
@@ -1758,16 +1776,19 @@ impl ProjectResolver {
         if aliases.is_empty() {
             return Ok(None);
         }
-        let mut text = format!("{}\n{}", e.summary, first.chat);
-        for i in &e.msgs {
-            text.push('\n');
-            text.push_str(&batch[*i].text);
-        }
+        let text = Self::event_text(batch, e);
         let hits: Vec<&String> = aliases
             .iter()
-            .filter(|(_, al)| al.iter().any(|a| mentions_alias(&text, a)))
+            .filter(|(_, al)| al.iter().any(|a| mentions_alias_outside_at_name(&text, a)))
             .map(|(id, _)| id)
             .collect();
+        if hits.is_empty() {
+            for (id, al) in aliases {
+                if al.iter().any(|a| mentions_alias(&text, a)) {
+                    self.at_name_only.insert(id.clone());
+                }
+            }
+        }
         Ok(match hits.as_slice() {
             [one] => Some((*one).clone()),
             _ => None,
@@ -1812,7 +1833,13 @@ fn write_results(
             Some(p) => Some(p),
             // Tier 4: the model's reading of the conversation, for work only and only a live project.
             None => match e.project.as_deref() {
-                Some(p) if e.domain == "work" && active_project(tx, p)? => Some(p.to_owned()),
+                Some(p)
+                    if e.domain == "work"
+                        && !resolver.at_name_only.contains(p)
+                        && active_project(tx, p)? =>
+                {
+                    Some(p.to_owned())
+                }
                 _ => None,
             },
         };

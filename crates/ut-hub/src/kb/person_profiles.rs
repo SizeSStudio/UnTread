@@ -94,7 +94,8 @@ pub fn people_profiles_path(home: &Path) -> PathBuf {
 /// Returns an empty list if the file is missing or unreadable (fail-quiet, never logs birth data).
 pub fn load_owner_profiles(home: &Path) -> Vec<(String, RawProfileIndex)> {
     let path = people_profiles_path(home);
-    let Ok(Some(file)) = crate::boot::private_file::read_regular_bounded(&path, MAX_PEOPLE_YAML_BYTES)
+    let Ok(Some(file)) =
+        crate::boot::private_file::read_regular_bounded(&path, MAX_PEOPLE_YAML_BYTES)
     else {
         return Vec::new();
     };
@@ -174,8 +175,14 @@ fn build_private_profile(raw: &RawPersonProfile) -> Option<PrivatePersonProfile>
         let hour_known = birth_time.is_some();
         let time_str = birth_time.as_deref().unwrap_or("12:00");
         let gender = raw.gender.as_deref().unwrap_or("male");
-        let bp = validate_birth_input(d, time_str, gender, raw.timezone.as_deref(), place.as_deref())
-            .ok()?;
+        let bp = validate_birth_input(
+            d,
+            time_str,
+            gender,
+            raw.timezone.as_deref(),
+            place.as_deref(),
+        )
+        .ok()?;
         let chart = compute_bazi(&bp);
         let pillars: Vec<String> = chart
             .pillars
@@ -281,8 +288,8 @@ people:
         assert_eq!(alex.comm_style.as_deref(), Some("先给结论和事实依据"));
 
         // Match by Chinese alias even if entity_id differs.
-        let alex_by_alias = match_profile(&profiles, "ent:person:other", "林亚历", &[])
-            .expect("matched by alias");
+        let alex_by_alias =
+            match_profile(&profiles, "ent:person:other", "林亚历", &[]).expect("matched by alias");
         assert_eq!(alex_by_alias.birth_date.as_deref(), Some("1990-05-12"));
 
         // Date-only profile computes 3 pillars without inventing hour pillar.

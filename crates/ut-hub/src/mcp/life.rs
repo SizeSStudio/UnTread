@@ -354,8 +354,7 @@ pub(crate) async fn exec_noticing_record(
         None,
     )
     .await?;
-    let thresholds =
-        crate::life::load_measure_thresholds(memory.map(|m| m.root()));
+    let thresholds = crate::life::load_measure_thresholds(memory.map(|m| m.root()));
     let (noticing, item_status) = store
         .write(move |tx| {
             crate::life::record_noticing_in_tx(
@@ -556,10 +555,18 @@ pub(crate) async fn exec_followup_set(
     if text.is_empty() {
         return Err("follow-up text cannot be empty".into());
     }
-    let target_lane = match (access, args.lane.as_deref().map(str::trim).filter(|s| !s.is_empty())) {
+    let target_lane = match (
+        access,
+        args.lane
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
         (ToolAccess::Full, Some(l)) => l.to_owned(),
         (ToolAccess::Scoped, Some(l)) if l != run.lane.0 => {
-            return Err("denied: scoped owner session may only schedule follow-ups on its own lane".into());
+            return Err(
+                "denied: scoped owner session may only schedule follow-ups on its own lane".into(),
+            );
         }
         _ => run.lane.0.clone(),
     };

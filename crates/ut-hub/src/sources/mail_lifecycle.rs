@@ -260,7 +260,8 @@ fn detect_contract_review(subject: &str, body: &str) -> bool {
     if STRONG_SUBJECT.iter().any(|k| subject.contains(k)) {
         return true;
     }
-    let has_contract = subject.contains("合同") || subject.contains("协议") || body.contains("待评审合同");
+    let has_contract =
+        subject.contains("合同") || subject.contains("协议") || body.contains("待评审合同");
     let has_review = body.contains("发起内部预评审")
         || body.contains("书面评审意见")
         || body.contains("合同审核意见")
@@ -367,7 +368,11 @@ pub fn extract_project_name(subject: &str, body: &str) -> Option<String> {
             if raw.is_empty() || is_meta_bracket(raw) {
                 continue;
             }
-            if raw.contains("项目") || raw.contains("协议") || raw.contains("工程") || raw.chars().count() >= 5 {
+            if raw.contains("项目")
+                || raw.contains("协议")
+                || raw.contains("工程")
+                || raw.chars().count() >= 5
+            {
                 best = Some(clean_spaces(raw));
             }
         }
@@ -420,14 +425,25 @@ pub fn derive_project_aliases(project_name: &str) -> Vec<String> {
             break;
         }
     }
-    for kw in ["无人驾驶", "无人集卡", "自动驾驶", "采购项目", "代运营", "项目", "合同", "协议"] {
+    for kw in [
+        "无人驾驶",
+        "无人集卡",
+        "自动驾驶",
+        "采购项目",
+        "代运营",
+        "项目",
+        "合同",
+        "协议",
+    ] {
         if let Some(pos) = cleaned.find(kw)
             && pos > 0
         {
             cut = cut.min(pos);
         }
     }
-    let short = cleaned[..cut].trim().trim_end_matches(['-', '_', '（', '(', '·']);
+    let short = cleaned[..cut]
+        .trim()
+        .trim_end_matches(['-', '_', '（', '(', '·']);
     if short.chars().count() >= 3 && short != cleaned {
         out.push(short.to_owned());
     }
@@ -556,11 +572,7 @@ fn find_cn_md_hm(text: &str) -> Option<(i32, i32, i32, i32)> {
     let mut search = text;
     while let Some(m_pos) = search.find('月') {
         let prefix = search[..m_pos].trim_end();
-        let m_digits = prefix
-            .bytes()
-            .rev()
-            .take_while(u8::is_ascii_digit)
-            .count();
+        let m_digits = prefix.bytes().rev().take_while(u8::is_ascii_digit).count();
         if (1..=2).contains(&m_digits) {
             let m: i32 = prefix[prefix.len() - m_digits..].parse().ok()?;
             let after_m = &search[m_pos + '月'.len_utf8()..];
@@ -608,10 +620,7 @@ fn parse_time_tail(tail: &str) -> Option<(i32, i32)> {
             return Some((h, min));
         }
     }
-    if let Some(after_dian) = rest
-        .strip_prefix('点')
-        .or_else(|| rest.strip_prefix('时'))
-    {
+    if let Some(after_dian) = rest.strip_prefix('点').or_else(|| rest.strip_prefix('时')) {
         if after_dian.starts_with('半') {
             return Some((h, 30));
         }
@@ -694,7 +703,13 @@ enum IncomingOutcome {
     Ignored,
 }
 
-fn emit_change(c: &Connection, now: i64, entity: EntityKind, id: &str, op: ChangeOp) -> rusqlite::Result<()> {
+fn emit_change(
+    c: &Connection,
+    now: i64,
+    entity: EntityKind,
+    id: &str,
+    op: ChangeOp,
+) -> rusqlite::Result<()> {
     let op_str = match op {
         ChangeOp::Upsert => "upsert",
         ChangeOp::Delete => "delete",
@@ -897,8 +912,7 @@ pub fn heal_replied_mail_blockers(c: &Connection, now: i64) -> rusqlite::Result<
         let Ok(meta) = serde_json::from_str::<MailEventMeta>(&meta_raw) else {
             continue;
         };
-        let (n, _) =
-            sync_mail_project_event_blocker(c, &meta, project_id.as_deref(), false, now)?;
+        let (n, _) = sync_mail_project_event_blocker(c, &meta, project_id.as_deref(), false, now)?;
         healed += n;
     }
     Ok(healed)
@@ -934,7 +948,11 @@ pub fn has_stuck_replied_mail_blockers(c: &Connection) -> rusqlite::Result<bool>
     Ok(false)
 }
 
-fn transition_on_owner_reply(c: &Connection, mail: &MailRecord, now: i64) -> rusqlite::Result<bool> {
+fn transition_on_owner_reply(
+    c: &Connection,
+    mail: &MailRecord,
+    now: i64,
+) -> rusqlite::Result<bool> {
     let Some(ExistingMailEvent {
         id,
         state,
@@ -991,7 +1009,13 @@ fn transition_on_owner_reply(c: &Connection, mail: &MailRecord, now: i64) -> rus
             emit_change(c, now, EntityKind::Project, &pid, ChangeOp::Upsert)?;
         }
     }
-    emit_change(c, now, EntityKind::Waiting, &format!("event:{id}"), ChangeOp::Delete)?;
+    emit_change(
+        c,
+        now,
+        EntityKind::Waiting,
+        &format!("event:{id}"),
+        ChangeOp::Delete,
+    )?;
     Ok(true)
 }
 
@@ -1078,7 +1102,13 @@ fn upsert_incoming_mail(
                     now,
                 )?;
             }
-            emit_change(c, now, EntityKind::Waiting, &format!("event:{id}"), ChangeOp::Upsert)?;
+            emit_change(
+                c,
+                now,
+                EntityKind::Waiting,
+                &format!("event:{id}"),
+                ChangeOp::Upsert,
+            )?;
             return Ok(IncomingOutcome::Reopened);
         }
 
@@ -1088,7 +1118,13 @@ fn upsert_incoming_mail(
             params![id, meta_json],
         )?;
         if state == "open" && matches!(level.as_str(), "reply" | "decide") {
-            emit_change(c, now, EntityKind::Waiting, &format!("event:{id}"), ChangeOp::Upsert)?;
+            emit_change(
+                c,
+                now,
+                EntityKind::Waiting,
+                &format!("event:{id}"),
+                ChangeOp::Upsert,
+            )?;
         }
         return Ok(IncomingOutcome::Updated);
     }
@@ -1200,8 +1236,9 @@ fn upsert_incoming_mail(
                  WHERE source = 'email' AND state = 'open' AND meta_json IS NULL
                    AND (chat_ref = ?1 OR thread_ref = ?2)",
             )?;
-            for r in stmt.query_map(params![norm_chat, mail.thread_id], |row| row.get::<_, i64>(0))?
-            {
+            for r in stmt.query_map(params![norm_chat, mail.thread_id], |row| {
+                row.get::<_, i64>(0)
+            })? {
                 stale_ids.push(r?);
             }
         }
@@ -1211,9 +1248,21 @@ fn upsert_incoming_mail(
                  WHERE id = ?1",
                 params![stale_id, now],
             )?;
-            emit_change(c, now, EntityKind::Waiting, &format!("event:{stale_id}"), ChangeOp::Delete)?;
+            emit_change(
+                c,
+                now,
+                EntityKind::Waiting,
+                &format!("event:{stale_id}"),
+                ChangeOp::Delete,
+            )?;
         }
-        emit_change(c, now, EntityKind::Waiting, &format!("event:{id}"), ChangeOp::Upsert)?;
+        emit_change(
+            c,
+            now,
+            EntityKind::Waiting,
+            &format!("event:{id}"),
+            ChangeOp::Upsert,
+        )?;
         Ok(IncomingOutcome::Created)
     } else {
         Ok(IncomingOutcome::Ignored)
@@ -1293,8 +1342,20 @@ fn clean_mail_subject(subject: &str) -> String {
     let mut s = subject.trim();
     loop {
         let next = [
-            "Re:", "RE:", "re:", "Fw:", "FW:", "fw:", "Fwd:", "FWD:", "回复：", "回复:",
-            "答复：", "答复:", "转发：", "转发:",
+            "Re:",
+            "RE:",
+            "re:",
+            "Fw:",
+            "FW:",
+            "fw:",
+            "Fwd:",
+            "FWD:",
+            "回复：",
+            "回复:",
+            "答复：",
+            "答复:",
+            "转发：",
+            "转发:",
         ]
         .iter()
         .find_map(|p| s.strip_prefix(p).map(str::trim_start));
@@ -1593,8 +1654,20 @@ pub(crate) fn canonical_subject_thread_key(subject: &str, fallback_id: &str) -> 
     let mut s = subject.trim();
     loop {
         let next = [
-            "Re:", "RE:", "re:", "Fw:", "FW:", "fw:", "Fwd:", "FWD:", "回复：", "回复:",
-            "答复：", "答复:", "转发：", "转发:",
+            "Re:",
+            "RE:",
+            "re:",
+            "Fw:",
+            "FW:",
+            "fw:",
+            "Fwd:",
+            "FWD:",
+            "回复：",
+            "回复:",
+            "答复：",
+            "答复:",
+            "转发：",
+            "转发:",
         ]
         .iter()
         .find_map(|p| s.strip_prefix(p).map(str::trim_start));
@@ -1604,9 +1677,7 @@ pub(crate) fn canonical_subject_thread_key(subject: &str, fallback_id: &str) -> 
         }
     }
     let norm = clean_spaces(s);
-    if norm.chars().count() < 4
-        || norm.eq_ignore_ascii_case("(no subject)")
-        || norm == "无主题"
+    if norm.chars().count() < 4 || norm.eq_ignore_ascii_case("(no subject)") || norm == "无主题"
     {
         return fallback_id.to_owned();
     }
@@ -1744,8 +1815,12 @@ mod tests {
             from_addr: "lin@localhost".into(),
             to: vec!["alex.chen@localhost".into()],
             cc: vec![],
-            subject: "【合同预评审】【请于 [12月16日18点] 前回复】【星海机场20台无人驾驶牵引车项目】".into(),
-            body: "本项目进入签约阶段，若超期未收到贵部门的修改意见，商务部将视为对该版合同无异议。".into(),
+            subject:
+                "【合同预评审】【请于 [12月16日18点] 前回复】【星海机场20台无人驾驶牵引车项目】"
+                    .into(),
+            body:
+                "本项目进入签约阶段，若超期未收到贵部门的修改意见，商务部将视为对该版合同无异议。"
+                    .into(),
             ts_ms: ts,
             attachments: vec!["星海机场采购合同.docx".into()],
             unread: true,
@@ -1797,7 +1872,8 @@ mod tests {
             from_addr: "lin@localhost".into(),
             to: vec!["other@localhost".into()],
             cc: vec!["alex.chen@localhost".into()],
-            subject: "【合同预评审】【请于 [12月4日18点] 前回复】【海湾码头16台车代运营项目】".into(),
+            subject: "【合同预评审】【请于 [12月4日18点] 前回复】【海湾码头16台车代运营项目】"
+                .into(),
             body: "第四条 安全生产 交付部、ALEX；超期未收到修改意见视为无异议。".into(),
             ts_ms: ts,
             attachments: vec!["海湾码头合同模板.docx".into()],
@@ -1826,7 +1902,9 @@ mod tests {
             from_addr: "lin@localhost".into(),
             to: vec!["alex.chen@localhost".into()],
             cc: vec![],
-            subject: "【合同预评审】【请于 [12月16日18点] 前回复】【星海机场20台无人驾驶牵引车项目】".into(),
+            subject:
+                "【合同预评审】【请于 [12月16日18点] 前回复】【星海机场20台无人驾驶牵引车项目】"
+                    .into(),
             body: "正式发起内部预评审，超期未收到将视为无异议。".into(),
             ts_ms: t0,
             attachments: vec!["星海机场合同v1.docx".into()],
@@ -1842,7 +1920,13 @@ mod tests {
             .unwrap();
         assert_eq!(r1.created, 1);
 
-        let (ev_id, level, silent, project_id, meta_str): (i64, String, i64, Option<String>, String) = {
+        let (ev_id, level, silent, project_id, meta_str): (
+            i64,
+            String,
+            i64,
+            Option<String>,
+            String,
+        ) = {
             let h = hub.clone();
             tokio::task::spawn_blocking(move || {
                 h.read(|c| {
@@ -1875,7 +1959,9 @@ mod tests {
             from_addr: "zhou@localhost".into(),
             to: vec!["lin@localhost".into(), "alex.chen@localhost".into()],
             cc: vec![],
-            subject: "Re: 【合同预评审】【请于 [12月16日18点] 前回复】【星海机场20台无人驾驶牵引车项目】".into(),
+            subject:
+                "Re: 【合同预评审】【请于 [12月16日18点] 前回复】【星海机场20台无人驾驶牵引车项目】"
+                    .into(),
             body: "第九条违约金比例过高，建议降至合同总额5%封顶。".into(),
             ts_ms: t0 + 3_600_000,
             attachments: vec![],
@@ -1885,10 +1971,11 @@ mod tests {
         let h2 = hub.clone();
         let o2 = owner.clone();
         let tz2 = tz.clone();
-        let r2 = tokio::task::spawn_blocking(move || ingest_mail_records(&h2, &[colleague], &o2, &tz2))
-            .await
-            .unwrap()
-            .unwrap();
+        let r2 =
+            tokio::task::spawn_blocking(move || ingest_mail_records(&h2, &[colleague], &o2, &tz2))
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(r2.updated, 1);
 
         // 3. Owner replies in SENT -> transitions `reply -> watch`, stays open for convergence!
@@ -1900,7 +1987,9 @@ mod tests {
             from_addr: "alex.chen@localhost".into(),
             to: vec!["lin@localhost".into()],
             cc: vec![],
-            subject: "Re: 【合同预评审】【请于 [12月16日18点] 前回复】【星海机场20台无人驾驶牵引车项目】".into(),
+            subject:
+                "Re: 【合同预评审】【请于 [12月16日18点] 前回复】【星海机场20台无人驾驶牵引车项目】"
+                    .into(),
             body: "附件1技术指标和第7.3条保修金需修改。".into(),
             ts_ms: t0 + 7_200_000,
             attachments: vec![],
@@ -1910,10 +1999,11 @@ mod tests {
         let h3 = hub.clone();
         let o3 = owner.clone();
         let tz3 = tz.clone();
-        let r3 = tokio::task::spawn_blocking(move || ingest_mail_records(&h3, &[my_reply], &o3, &tz3))
-            .await
-            .unwrap()
-            .unwrap();
+        let r3 =
+            tokio::task::spawn_blocking(move || ingest_mail_records(&h3, &[my_reply], &o3, &tz3))
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(r3.transitioned_watch, 1);
         let (state, level): (String, String) = {
             let h = hub.clone();
@@ -1941,7 +2031,9 @@ mod tests {
             from_addr: "lin@localhost".into(),
             to: vec!["alex.chen@localhost".into()],
             cc: vec![],
-            subject: "Re: 【合同预评审】【请于 [12月17日18点] 前回复】【星海机场20台无人驾驶牵引车项目】".into(),
+            subject:
+                "Re: 【合同预评审】【请于 [12月17日18点] 前回复】【星海机场20台无人驾驶牵引车项目】"
+                    .into(),
             body: "已按各方意见修订 v2，请于12月17日18点前最终确认。".into(),
             ts_ms: t0 + 86_400_000,
             attachments: vec!["星海机场合同v2.docx".into()],
@@ -1959,7 +2051,11 @@ mod tests {
         let level_after: String = {
             let h = hub.clone();
             tokio::task::spawn_blocking(move || {
-                h.read(move |c| c.query_row("SELECT level FROM events WHERE id = ?1", [ev_id], |r| r.get(0)))
+                h.read(move |c| {
+                    c.query_row("SELECT level FROM events WHERE id = ?1", [ev_id], |r| {
+                        r.get(0)
+                    })
+                })
             })
             .await
             .unwrap()
@@ -2051,7 +2147,9 @@ mod tests {
             from_addr: "lin@localhost".into(),
             to: vec!["alex.chen@localhost".into()],
             cc: vec![],
-            subject: "回复：【合同预评审】【请于 [12月16日18点] 前回复】【海湾码头16台车代运营项目】".into(),
+            subject:
+                "回复：【合同预评审】【请于 [12月16日18点] 前回复】【海湾码头16台车代运营项目】"
+                    .into(),
             body: "请于12月16日18点前回复，超期未回视为无异议。".into(),
             ts_ms: t0,
             attachments: vec!["海湾合同v1.docx".into()],
@@ -2066,7 +2164,8 @@ mod tests {
             from_addr: "zhou@localhost".into(),
             to: vec!["alex.chen@localhost".into()],
             cc: vec![],
-            subject: "Re: 【合同预评审】【请于 [12月16日18点] 前回复】【海湾码头16台车代运营项目】".into(),
+            subject: "Re: 【合同预评审】【请于 [12月16日18点] 前回复】【海湾码头16台车代运营项目】"
+                .into(),
             body: "已补充法务条款意见，请知悉。".into(),
             ts_ms: t0 + 1_800_000,
             attachments: vec![],
@@ -2081,7 +2180,8 @@ mod tests {
             from_addr: "alex.chen@localhost".into(),
             to: vec!["lin@localhost".into()],
             cc: vec![],
-            subject: "Re: 【合同预评审】【请于 [12月16日18点] 前回复】【海湾码头16台车代运营项目】".into(),
+            subject: "Re: 【合同预评审】【请于 [12月16日18点] 前回复】【海湾码头16台车代运营项目】"
+                .into(),
             body: "同意法务修订方案。".into(),
             ts_ms: t0 + 3_600_000,
             attachments: vec![],
@@ -2104,22 +2204,32 @@ mod tests {
         let count: i64 = {
             let h = hub.clone();
             tokio::task::spawn_blocking(move || {
-                h.read(|c| c.query_row("SELECT COUNT(*) FROM events WHERE source = 'email'", [], |r| r.get(0)))
+                h.read(|c| {
+                    c.query_row(
+                        "SELECT COUNT(*) FROM events WHERE source = 'email'",
+                        [],
+                        |r| r.get(0),
+                    )
+                })
             })
             .await
             .unwrap()
             .unwrap()
         };
-        assert_eq!(count, 1, "replies with Re:/回复： prefixes must share one mail event");
+        assert_eq!(
+            count, 1,
+            "replies with Re:/回复： prefixes must share one mail event"
+        );
 
         // Owner reply without matching thread_id also transitions the single event to watch.
         let h2 = hub.clone();
         let o2 = owner.clone();
         let tz2 = tz.clone();
-        let r2 = tokio::task::spawn_blocking(move || ingest_mail_records(&h2, &[my_reply], &o2, &tz2))
-            .await
-            .unwrap()
-            .unwrap();
+        let r2 =
+            tokio::task::spawn_blocking(move || ingest_mail_records(&h2, &[my_reply], &o2, &tz2))
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(r2.transitioned_watch, 1);
     }
 
@@ -2148,10 +2258,11 @@ mod tests {
         let h1 = hub.clone();
         let o1 = owner.clone();
         let tz1 = tz.clone();
-        let r1 = tokio::task::spawn_blocking(move || ingest_mail_records(&h1, &[incoming], &o1, &tz1))
-            .await
-            .unwrap()
-            .unwrap();
+        let r1 =
+            tokio::task::spawn_blocking(move || ingest_mail_records(&h1, &[incoming], &o1, &tz1))
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(r1.created, 1);
 
         let pe_id = project_event_id("feishu:mail:m-blk-1");
@@ -2190,7 +2301,8 @@ mod tests {
             from_addr: "alex.chen@localhost".into(),
             to: vec!["lin@localhost".into()],
             cc: vec![],
-            subject: "Re: 【合同预评审】【请于 [12月16日18点] 前回复】【云帆空港12台车项目】".into(),
+            subject: "Re: 【合同预评审】【请于 [12月16日18点] 前回复】【云帆空港12台车项目】"
+                .into(),
             body: "已反馈软件与数据安全修改建议。".into(),
             ts_ms: t0 + 3_600_000,
             attachments: vec![],
@@ -2248,7 +2360,8 @@ mod tests {
             from_addr: "lin@localhost".into(),
             to: vec!["alex.chen@localhost".into()],
             cc: vec![],
-            subject: "Re: 【合同预评审】【请于 [12月17日18点] 前回复】【云帆空港12台车项目】".into(),
+            subject: "Re: 【合同预评审】【请于 [12月17日18点] 前回复】【云帆空港12台车项目】"
+                .into(),
             body: "已更新第二版，请于12月17日18点前确认。".into(),
             ts_ms: t0 + 86_400_000,
             attachments: vec!["云帆空港合同v2.docx".into()],

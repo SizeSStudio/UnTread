@@ -91,7 +91,9 @@ impl TailscaleDirectMode {
             .unwrap_or(trimmed);
         if let Ok(ip) = ip_str.parse::<IpAddr>() {
             if trimmed.starts_with('[') && !ip.is_ipv6() {
-                return Err(format!("`{trimmed}`: brackets are only valid for IPv6 addresses"));
+                return Err(format!(
+                    "`{trimmed}`: brackets are only valid for IPv6 addresses"
+                ));
             }
             if !is_tailscale_bind_ip(ip) {
                 return Err(format!(
@@ -243,11 +245,17 @@ fn serve_listener(
                 }
             };
             if !allow_peer(peer) {
-                tracing::debug!(entry = label, "dropped direct connection from disallowed peer");
+                tracing::debug!(
+                    entry = label,
+                    "dropped direct connection from disallowed peer"
+                );
                 continue;
             }
             let Ok(permit) = conn_slots.clone().try_acquire_owned() else {
-                tracing::debug!(entry = label, "direct connection cap reached; dropping incoming socket");
+                tracing::debug!(
+                    entry = label,
+                    "direct connection cap reached; dropping incoming socket"
+                );
                 continue;
             };
             let api = api.clone();

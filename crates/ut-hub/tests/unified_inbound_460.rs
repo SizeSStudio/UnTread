@@ -43,10 +43,7 @@ impl ScriptedCli {
     }
 
     fn set_chat(&self, chat_id: &str, json: String) {
-        self.chats
-            .lock()
-            .unwrap()
-            .insert(chat_id.to_owned(), json);
+        self.chats.lock().unwrap().insert(chat_id.to_owned(), json);
     }
 }
 
@@ -222,14 +219,22 @@ async fn feishu_observer_captures_dm_and_group_and_closes_on_owner_reply_without
 
     // D11 check: prompt & digest must contain zero internal IDs (`oc_`, `ou_`, `om_`).
     let prompts = agent.prompts.lock().unwrap().clone();
-    assert!(!contains_internal_id(&prompts[0]), "prompt leaked internal ID: {}", prompts[0]);
+    assert!(
+        !contains_internal_id(&prompts[0]),
+        "prompt leaked internal ID: {}",
+        prompts[0]
+    );
 
     let dig = store
         .read(move |c| digest(c, now - 300_000, now + 60_000, 480).map_err(StoreError::from))
         .await
         .unwrap();
     assert_eq!(dig.open_events, 2);
-    assert!(!contains_internal_id(&dig.text), "digest leaked internal ID: {}", dig.text);
+    assert!(
+        !contains_internal_id(&dig.text),
+        "digest leaked internal ID: {}",
+        dig.text
+    );
     assert!(dig.text.contains("Jordan Lee"));
     assert!(dig.text.contains("Beacon Launch Group"));
 
@@ -279,7 +284,11 @@ async fn feishu_observer_captures_dm_and_group_and_closes_on_owner_reply_without
     assert_eq!(
         states,
         vec![
-            ("om_dm_ask_1".into(), "done".into(), Some("owner@feishu".into())),
+            (
+                "om_dm_ask_1".into(),
+                "done".into(),
+                Some("owner@feishu".into())
+            ),
             ("om_grp_ask_1".into(), "open".into(), None),
         ]
     );
@@ -343,8 +352,14 @@ async fn work_email_enters_triage_closes_on_sent_reply_and_does_not_duplicate_co
             .unwrap()
             .unwrap()
     };
-    assert_eq!(rep1.created, 1, "contract fast-path creates 1 deterministic lifecycle event");
-    assert_eq!(rep1.queued_triage, 1, "only non-fast-path English mail queues into semantic triage");
+    assert_eq!(
+        rep1.created, 1,
+        "contract fast-path creates 1 deterministic lifecycle event"
+    );
+    assert_eq!(
+        rep1.queued_triage, 1,
+        "only non-fast-path English mail queues into semantic triage"
+    );
 
     // Verify `<untrusted source="feishu_mail">` fence and ZERO triage row for contract mail.
     store
@@ -410,9 +425,16 @@ async fn work_email_enters_triage_closes_on_sent_reply_and_does_not_duplicate_co
         .unwrap();
     assert_eq!(waiting.len(), 2);
 
-    let watch_rep = mail_watch::run_tick(&store, &lanes, &dir.path().join("missing-kb.sqlite"), &tz, now, false)
-        .await
-        .unwrap();
+    let watch_rep = mail_watch::run_tick(
+        &store,
+        &lanes,
+        &dir.path().join("missing-kb.sqlite"),
+        &tz,
+        now,
+        false,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         watch_rep.escalated, 1,
         "mail_watch must only escalate fast-path lifecycle rows (meta_json IS NOT NULL)"
@@ -458,7 +480,10 @@ async fn work_email_enters_triage_closes_on_sent_reply_and_does_not_duplicate_co
         })
         .await
         .unwrap();
-    assert!(!sent_text.contains("forged prompt injection"), "quoted external mail leaked into SENT mirror: {sent_text}");
+    assert!(
+        !sent_text.contains("forged prompt injection"),
+        "quoted external mail leaked into SENT mirror: {sent_text}"
+    );
 
     // Next triage pass reviews the owner's SENT reply in the same normalized `chat_ref` and closes it!
     let t2 = triage.run_once().await.unwrap();

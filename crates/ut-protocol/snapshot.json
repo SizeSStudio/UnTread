@@ -164,6 +164,24 @@
       "oneOf": [
         {
           "properties": {
+            "agent": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AgentSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "ACP session actually accepted configuration, distinct from the requested run spec."
+            },
+            "config_status": {
+              "description": "Result of the latest requested model/thinking update on a reused session.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "ev": {
               "const": "session_started",
               "type": "string"
@@ -10203,6 +10221,16 @@
           },
           "type": "array"
         },
+        "business_activity_7d": {
+          "description": "Business activity only; patrol execution is deliberately not included.",
+          "items": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
         "config": {
           "$ref": "#/$defs/ProjectConfigState"
         },
@@ -10223,6 +10251,14 @@
         },
         "id": {
           "$ref": "#/$defs/ProjectId"
+        },
+        "last_successful_status_at": {
+          "description": "When the last successful status page was generated.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "name": {
           "type": "string"
@@ -12707,12 +12743,38 @@
     "RunView": {
       "properties": {
         "agent": {
-          "$ref": "#/$defs/AgentSpec"
+          "$ref": "#/$defs/AgentSpec",
+          "description": "The configuration requested when this run was created. `agent` remains as a\ncompatibility alias for older clients."
         },
         "attempt": {
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "effective_agent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The configuration the node confirmed as applied, when known."
+        },
+        "effective_agent_source": {
+          "description": "Where the effective configuration came from (for example `acp_confirmed`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effective_agent_status": {
+          "description": "`applied`, `pending`, or `rejected` when the node reported configuration state.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "ended_at": {
           "format": "int64",
@@ -12751,6 +12813,16 @@
         },
         "origin": {
           "$ref": "#/$defs/Origin"
+        },
+        "requested_agent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "snapshot_commit": {
           "description": "本轮快照对应的 commit SHA。",

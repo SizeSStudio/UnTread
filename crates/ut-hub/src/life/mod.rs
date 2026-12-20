@@ -761,7 +761,16 @@ pub fn revisit_crosscheck_in_tx(
     if words.is_empty() {
         return Err("回看请写一句你自己的判断或事实".into());
     }
-    type RawXcRow = (String, String, String, String, String, String, String, String);
+    type RawXcRow = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    );
     let raw: Option<RawXcRow> = tx
         .prepare_cached(
             "SELECT kind, question, sources_json, agreements, divergences, blind_spots, suggestion,
@@ -1147,8 +1156,7 @@ pub fn submit_personal_review_in_tx(
                 PersonalReviewStatusView::InDialogue
             }
         });
-        let delivery = if next_refl.is_some()
-            || next_status == PersonalReviewStatusView::InDialogue
+        let delivery = if next_refl.is_some() || next_status == PersonalReviewStatusView::InDialogue
         {
             Some("replied")
         } else {
@@ -1789,9 +1797,8 @@ pub fn get_self_item(conn: &Connection, id: &str) -> rusqlite::Result<Option<Sel
 }
 
 pub fn list_self_items(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<SelfItemView>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT id FROM self_items ORDER BY updated_at DESC, id DESC LIMIT ?1",
-    )?;
+    let mut stmt = conn
+        .prepare_cached("SELECT id FROM self_items ORDER BY updated_at DESC, id DESC LIMIT ?1")?;
     let ids: Vec<String> = stmt
         .query_map([limit as i64], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
@@ -1984,8 +1991,8 @@ pub fn add_body_entry_in_tx(
         if is_rest {
             let _ = kv_delete(tx, KV_BODY_REST_HINT_PENDING);
         } else if let Some(episode_end) = consecutive_body_decline_episode(&recent) {
-            let prev_episode = kv_get_string(tx, KV_BODY_REST_HINT_EPISODE)
-                .and_then(|s| s.parse::<Date>().ok());
+            let prev_episode =
+                kv_get_string(tx, KV_BODY_REST_HINT_EPISODE).and_then(|s| s.parse::<Date>().ok());
             let is_new_episode = match prev_episode {
                 None => true,
                 Some(prev) => {
@@ -2114,7 +2121,10 @@ pub fn pending_body_decline_hint(conn: &Connection, entries: &[BodyEntryView]) -
     if episode_end.to_string() != pending_date {
         return None;
     }
-    Some("最近连续 3 天精力或睡眠偏低，这几天要不要先切到「省心」模式？不回复就保持原样。".to_owned())
+    Some(
+        "最近连续 3 天精力或睡眠偏低，这几天要不要先切到「省心」模式？不回复就保持原样。"
+            .to_owned(),
+    )
 }
 
 // ---------------------------------------------------------------- Timeline & Weekly Checkup
@@ -2191,11 +2201,7 @@ pub fn personal_timeline(
 }
 
 /// Pure 7-day operational health checkup card (metrics only, no auto-proposals, DESIGN §进2.4).
-pub fn weekly_work_checkup(
-    conn: &Connection,
-    now_ms: i64,
-    tz: &TimeZone,
-) -> WeeklyWorkCheckupView {
+pub fn weekly_work_checkup(conn: &Connection, now_ms: i64, tz: &TimeZone) -> WeeklyWorkCheckupView {
     let week_ago = now_ms.saturating_sub(7 * 24 * 3600 * 1000);
     let q_u32 = |label: &'static str, sql: &str, arg: Option<i64>| -> u32 {
         let res: rusqlite::Result<i64> = match arg {

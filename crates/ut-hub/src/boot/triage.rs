@@ -65,15 +65,17 @@ pub struct NodeTriageAgent {
     timeout: Duration,
 }
 
-/// The agent a role resolves to (first candidate for `other_than_producer`; same rule as the dispatcher).
+/// Resolve a role while keeping `other_than_producer` away from the producer.
 fn agent_of(role: &ResolvedRole) -> AgentSpec {
     AgentSpec {
         agent: match &role.agent {
             AgentChoice::Fixed(a) => a.clone(),
             AgentChoice::OtherThanProducer(o) => o
                 .other_than_producer
-                .first()
+                .iter()
+                .find(|candidate| candidate.0 != "agy")
                 .cloned()
+                .or_else(|| o.other_than_producer.first().cloned())
                 .unwrap_or_else(|| "agy".into()),
         },
         model: role.model.clone(),

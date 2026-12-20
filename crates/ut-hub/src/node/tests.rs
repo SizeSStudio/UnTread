@@ -1087,6 +1087,8 @@ async fn node_gets_seat_runs_turns_and_reconnects_across_epochs() {
             session_ref: "sess-1".into(),
             resumed: false,
             resolved_cwd: None,
+            agent: None,
+            config_status: None,
         },
     )
     .await;
@@ -1440,6 +1442,8 @@ async fn dropped_and_idle_runs_are_settled_and_resync_sends_cursors() {
             session_ref: "sess".into(),
             resumed: false,
             resolved_cwd: None,
+            agent: None,
+            config_status: None,
         },
     )
     .await;
@@ -1489,6 +1493,8 @@ async fn dropped_and_idle_runs_are_settled_and_resync_sends_cursors() {
             session_ref: "sess2".into(),
             resumed: false,
             resolved_cwd: None,
+            agent: None,
+            config_status: None,
         },
     )
     .await;
@@ -2232,6 +2238,8 @@ async fn resync_resends_unanswered_commands_and_welcome_carries_cursors() {
             session_ref: "sess".into(),
             resumed: false,
             resolved_cwd: None,
+            agent: None,
+            config_status: None,
         },
     )
     .await;
@@ -3008,6 +3016,8 @@ async fn queued_after_turn_end(stop: StopReason) -> (StartSession, NodeCmd) {
             session_ref: "sess-1".into(),
             resumed: false,
             resolved_cwd: None,
+            agent: None,
+            config_status: None,
         },
     )
     .await;
@@ -3325,6 +3335,8 @@ async fn the_main_lane_is_warmed_after_a_grant_and_the_first_run_reuses_it() {
             session_ref: "sess-warm".into(),
             resumed: false,
             resolved_cwd: None,
+            agent: None,
+            config_status: None,
         },
     )
     .await;
@@ -3940,7 +3952,10 @@ async fn wave_a_live_deltas_cover_thought_without_duplicating_chunk_one_and_pres
                     added: 2,
                     removed: 1,
                 }],
-                unified: Some("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1,2 @@\n-old\n+new\n+line2\n".into()),
+                unified: Some(
+                    "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1,2 @@\n-old\n+new\n+line2\n"
+                        .into(),
+                ),
                 blob: None,
             }),
         },
@@ -3961,9 +3976,7 @@ async fn wave_a_live_deltas_cover_thought_without_duplicating_chunk_one_and_pres
         .unwrap();
     assert_eq!(diff.files.len(), 1);
     assert!(
-        diff.unified
-            .as_deref()
-            .is_some_and(|u| u.contains("+new")),
+        diff.unified.as_deref().is_some_and(|u| u.contains("+new")),
         "inline tool unified diff must be preserved: {diff:?}"
     );
 }
@@ -3994,6 +4007,8 @@ async fn wave_a_warm_session_passes_updated_model_and_switches_agent_cleanly() {
             session_ref: "s1".into(),
             resumed: false,
             resolved_cwd: None,
+            agent: None,
+            config_status: None,
         },
     )
     .await;
@@ -4023,7 +4038,10 @@ async fn wave_a_warm_session_passes_updated_model_and_switches_agent_cleanly() {
         .await
         .unwrap();
 
-    r.lanes.post(user("m2", "turn 2 with new model")).await.unwrap();
+    r.lanes
+        .post(user("m2", "turn 2 with new model"))
+        .await
+        .unwrap();
     let cmd2 = node.command().await;
     let NodeCmd::Prompt {
         fence: fence2,
@@ -4032,7 +4050,10 @@ async fn wave_a_warm_session_passes_updated_model_and_switches_agent_cleanly() {
         ..
     } = cmd2.cmd
     else {
-        panic!("expected warm Prompt with updated model, got {:?}", cmd2.cmd);
+        panic!(
+            "expected warm Prompt with updated model, got {:?}",
+            cmd2.cmd
+        );
     };
     assert_eq!(prompt_agent.map(|b| *b), Some(updated_agy));
     node.event(&fence2, 1, turn_end_ev()).await;
@@ -4064,8 +4085,14 @@ async fn wave_a_warm_session_passes_updated_model_and_switches_agent_cleanly() {
     r.lanes.post(user("m3", "turn 3 on claude")).await.unwrap();
     let cmd3 = node.command().await;
     let NodeCmd::StartSession(start3) = cmd3.cmd else {
-        panic!("switching agent binary must open StartSession, got {:?}", cmd3.cmd);
+        panic!(
+            "switching agent binary must open StartSession, got {:?}",
+            cmd3.cmd
+        );
     };
     assert_eq!(start3.agent, claude_spec);
-    assert!(start3.resume.is_none(), "different agent must not resume agy session_ref");
+    assert!(
+        start3.resume.is_none(),
+        "different agent must not resume agy session_ref"
+    );
 }

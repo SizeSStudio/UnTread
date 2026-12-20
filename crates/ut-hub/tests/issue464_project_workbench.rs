@@ -297,12 +297,17 @@ outbound:
                 "SELECT outbound_id, target_ref, confirm_required, approval_id IS NOT NULL
                  FROM outbox ORDER BY outbound_id",
             )?;
-            let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            let mapped =
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
             Ok(mapped.collect::<rusqlite::Result<_>>()?)
         })
         .await
         .unwrap();
-    assert_eq!(rows.len(), 2, "both drafts must be queued behind approvals: {rows:?}");
+    assert_eq!(
+        rows.len(),
+        2,
+        "both drafts must be queued behind approvals: {rows:?}"
+    );
     assert_eq!(rows[0].0, "bot_chat");
     assert_eq!(rows[0].2, 1, "stale spec_hash MUST require approval");
     assert!(rows[0].3);
@@ -311,6 +316,9 @@ outbound:
         rows[1].1, "gitlab-internal/team/app",
         "dotless self-hosted GitLab host must be preserved"
     );
-    assert_eq!(rows[1].2, 1, "uncredentialed bot git comment MUST require approval");
+    assert_eq!(
+        rows[1].2, 1,
+        "uncredentialed bot git comment MUST require approval"
+    );
     assert!(rows[1].3);
 }

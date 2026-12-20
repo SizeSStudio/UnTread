@@ -255,9 +255,7 @@ pub(super) async fn start(hub: NodeHub, run: RunStart) {
                     s.fence.lane == run.lane.id
                         && s.fence.attempt == run.attempt
                         && !s.busy
-                        && s.agent
-                            .as_ref()
-                            .is_none_or(|a| a.agent == run.agent.agent)
+                        && s.agent.as_ref().is_none_or(|a| a.agent == run.agent.agent)
                 })
         });
     let ttl = hub.inner.opts.bridge_ttl_ms;
@@ -339,7 +337,11 @@ pub(super) async fn start(hub: NodeHub, run: RunStart) {
 /// Compact live status block of direct delegated child threads for an owner lane (≤ 8 rows,
 /// budget-capped), so the steward (`console:main` or a parent project thread) immediately sees
 /// running, waiting, failed, and recently-finished delegated work without wasting a tool call.
-pub(crate) fn load_live_delegates_block(c: &rusqlite::Connection, parent_lane: &str, now: i64) -> Option<String> {
+pub(crate) fn load_live_delegates_block(
+    c: &rusqlite::Connection,
+    parent_lane: &str,
+    now: i64,
+) -> Option<String> {
     const RECENT_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
     const MAX_ROWS: usize = 8;
     const MAX_BYTES: usize = 1200;

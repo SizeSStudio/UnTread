@@ -418,6 +418,15 @@ impl KbRouter {
         self.home.as_deref()
     }
 
+    /// The native `ut-kb.sqlite`, when this hub has one configured and readable.
+    /// Callers that need native-only tables must use this instead of bypassing router health.
+    pub fn readable_native_path(&self, scope: KbScope) -> Option<&Path> {
+        self.native
+            .as_ref()
+            .filter(|native| native.status(scope).available)
+            .map(|native| native.path())
+    }
+
     /// The native `ut-kb.sqlite`, when this hub has one configured.
     pub fn native_path(&self) -> Option<&Path> {
         self.native.as_ref().map(|n| n.path())

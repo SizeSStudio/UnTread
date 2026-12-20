@@ -36,9 +36,7 @@ use crate::ui::{
     },
     icons::{Icon, icon},
 };
-use crate::views::{
-    assist::skills_panel_with_footer, pairing::pairing_panel, seat::seat_panel,
-};
+use crate::views::{assist::skills_panel_with_footer, pairing::pairing_panel, seat::seat_panel};
 
 /// Width of the settings rail (T3 Code's settings sidebar is ~220 pt).
 const RAIL_WIDTH: f32 = 220.0;
@@ -388,7 +386,13 @@ fn settings_body(store: AppStore, section: Memo<SettingsSection>) -> impl IntoEl
         .child(when(is(SettingsSection::Skills), move || {
             skills_panel_with_footer(
                 store,
-                Some(view().pt_3().pb_4().child(browser_mcp_group(store)).into_element()),
+                Some(
+                    view()
+                        .pt_3()
+                        .pb_4()
+                        .child(browser_mcp_group(store))
+                        .into_element(),
+                ),
             )
         }))
         .child(when(
@@ -593,7 +597,11 @@ fn water_level_of(app: &ut_client::app_state::DesktopAppState) -> Option<WaterLe
     app.soul_status
         .as_ref()
         .map(|s| s.water_level.clone())
-        .or_else(|| app.today_briefing.as_ref().and_then(|b| b.water_level.clone()))
+        .or_else(|| {
+            app.today_briefing
+                .as_ref()
+                .and_then(|b| b.water_level.clone())
+        })
 }
 
 fn water_level_label(level: Option<&WaterLevelView>) -> String {
@@ -627,7 +635,8 @@ fn soul_groups(store: AppStore) -> impl IntoElement {
 
 fn water_level_group(store: AppStore) -> impl IntoElement {
     let level = computed(move || store.read(water_level_of));
-    let is_rest = move || level.with(|l| l.as_ref().is_some_and(|l| l.mode == WaterLevelMode::Rest));
+    let is_rest =
+        move || level.with(|l| l.as_ref().is_some_and(|l| l.mode == WaterLevelMode::Rest));
     settings_group(
         "settings-water-level-section",
         "水位与提醒节奏",
@@ -638,7 +647,13 @@ fn water_level_group(store: AppStore) -> impl IntoElement {
                 "省心时只推待回复与告警，其余攒到次日晨报",
                 action_button(
                     "settings-water-level-toggle",
-                    move || SharedString::from(if is_rest() { "恢复常态" } else { "切至省心" }),
+                    move || {
+                        SharedString::from(if is_rest() {
+                            "恢复常态"
+                        } else {
+                            "切至省心"
+                        })
+                    },
                     false,
                     move || level.with(Option::is_none) || store.read(|app| app.is_unpaired()),
                     move || store.set_water_level(!is_rest()),
@@ -1206,7 +1221,11 @@ fn forget_form(store: AppStore) -> impl IntoElement {
             return;
         }
         let r = reason.get_untracked().trim().to_owned();
-        let r = if r.is_empty() { "主动遗忘".to_owned() } else { r };
+        let r = if r.is_empty() {
+            "主动遗忘".to_owned()
+        } else {
+            r
+        };
         path.set(String::new());
         line.set(String::new());
         reason.set(String::new());
@@ -1483,12 +1502,22 @@ fn preview_swatch(
 fn agent_options(catalog: &[AgentModelGroup], current: Option<&str>) -> Vec<MenuOption> {
     let mut options = vec![MenuOption::new(AGENT_PRESET_DEFAULT, "默认（跟随角色）").group("角色")];
     for g in catalog {
+        let group = if g.reported {
+            g.label.clone()
+        } else {
+            format!("{} · 未验证候选", g.label)
+        };
         options.push(
             MenuOption::new(g.agent.0.clone(), format!("{} · 默认模型", g.agent.0))
-                .group(g.label.clone()),
+                .group(group.clone()),
         );
         for m in &g.models {
-            options.push(MenuOption::new(m.value(), m.label.clone()).group(g.label.clone()));
+            let label = if g.reported {
+                m.label.clone()
+            } else {
+                format!("{} · 未验证", m.label)
+            };
+            options.push(MenuOption::new(m.value(), label).group(group.clone()));
         }
     }
     if let Some(c) = current
@@ -1507,10 +1536,21 @@ fn agent_label(catalog: &[AgentModelGroup], current: Option<&str>) -> String {
         Some(model) => catalog
             .iter()
             .find(|g| g.agent == spec.agent)
-            .and_then(|g| g.models.iter().find(|m| m.model == model))
+            .and_then(|g| {
+                g.models
+                    .iter()
+                    .find(|m| m.model == model)
+                    .map(|m| (m.label.clone(), g.reported))
+            })
             .map_or_else(
                 || format!("{} · {model}", spec.agent.0),
-                |m| m.label.clone(),
+                |(label, reported)| {
+                    if reported {
+                        label
+                    } else {
+                        format!("{label} · 未验证")
+                    }
+                },
             ),
         None => format!("{} · 默认模型", spec.agent.0),
     }
@@ -1822,7 +1862,8 @@ fn role_agent_options(role: RoleName, current: &str) -> Vec<MenuOption> {
         .collect();
     if role == RoleName::Review {
         options.push(
-            MenuOption::new(AGENT_OTHER_THAN_PRODUCER, "与产出方不同（交叉复核）").group("复核策略"),
+            MenuOption::new(AGENT_OTHER_THAN_PRODUCER, "与产出方不同（交叉复核）")
+                .group("复核策略"),
         );
     }
     let current = current.trim();
@@ -1976,15 +2017,19 @@ fn role_row(store: AppStore, row: ReadSignal<RoleRow>) -> impl IntoElement {
 
     let current_agent =
         move || row.with(|r| r.1.as_ref().map(binding_agent_value).unwrap_or_default());
-    let current_model =
-        move || row.with(|r| r.1.as_ref().and_then(|b| b.model.clone()).unwrap_or_default());
+    let current_model = move || {
+        row.with(|r| {
+            r.1.as_ref()
+                .and_then(|b| b.model.clone())
+                .unwrap_or_default()
+        })
+    };
     let current_node = move || row.with(|r| binding_node_value(r.1.as_ref()));
     effect(move || {
         let live = (current_agent(), current_model(), current_node());
         let matched = last_submitted.with(|s| {
-            s.as_ref().is_some_and(|(a, m, n)| {
-                live.0 == *a && live.1 == *m && (hub_only || live.2 == *n)
-            })
+            s.as_ref()
+                .is_some_and(|(a, m, n)| live.0 == *a && live.1 == *m && (hub_only || live.2 == *n))
         });
         if matched {
             agent_draft.set(None);
@@ -2239,7 +2284,10 @@ fn browser_mcp_summary(status: Option<&BrowserMcpStatusView>, loading: bool) -> 
                 .filter(|e| e.kind == "mcp" && e.enabled)
                 .map(|e| e.name.as_str())
                 .collect();
-            format!("代理配置已接入 {}（节点端主动注入单独控制）", names.join("、"))
+            format!(
+                "代理配置已接入 {}（节点端主动注入单独控制）",
+                names.join("、")
+            )
         }
         Some(_) => "代理配置未接入浏览器 MCP；节点端主动注入默认关闭".to_owned(),
     }
@@ -2737,8 +2785,7 @@ fn valid_repo_path(raw: &str, max_segments: usize) -> bool {
                 && *p != "."
                 && *p != ".."
                 && !p.starts_with('-')
-                && p
-                    .chars()
+                && p.chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         })
 }
@@ -2750,13 +2797,17 @@ fn valid_repo_host(raw: &str) -> bool {
             && !t.starts_with('-')
             && !t.starts_with('.')
             && !t.ends_with('.')
-            && t
-                .chars()
+            && t.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':')))
 }
 
 fn gitlab_label(repo: &GitlabRepoView) -> String {
-    match repo.host.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+    match repo
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
         Some(host) => format!("{host}/{}", repo.project),
         None => repo.project.clone(),
     }
@@ -3141,37 +3192,33 @@ fn git_config(store: AppStore) -> impl IntoElement {
                     .flex_wrap()
                     .items_center()
                     .gap_1p5()
-                    .child(each(
-                        gitlab,
-                        gitlab_label,
-                        move |repo, _| {
-                            // Keyed by host + path, fixed for the row.
-                            let slug = repo.with_untracked(|r| sanitize_id(&gitlab_label(r)));
-                            removable_chip(
-                                &format!("sources-gitlab-chip-{slug}"),
-                                &format!("sources-gitlab-remove-{slug}"),
-                                move || repo.with(|r| SharedString::from(gitlab_label(r))),
-                                saving,
-                                move || {
-                                    let gone = repo.with_untracked(Clone::clone);
-                                    let repos = git_read_untracked(store, |g| {
-                                        g.gitlab_repos
-                                            .iter()
-                                            .filter(|r| **r != gone)
-                                            .cloned()
-                                            .collect::<Vec<_>>()
-                                    });
-                                    save_git(
-                                        store,
-                                        GitSourcePatch {
-                                            gitlab_repos: Some(repos),
-                                            ..GitSourcePatch::default()
-                                        },
-                                    );
-                                },
-                            )
-                        },
-                    ))
+                    .child(each(gitlab, gitlab_label, move |repo, _| {
+                        // Keyed by host + path, fixed for the row.
+                        let slug = repo.with_untracked(|r| sanitize_id(&gitlab_label(r)));
+                        removable_chip(
+                            &format!("sources-gitlab-chip-{slug}"),
+                            &format!("sources-gitlab-remove-{slug}"),
+                            move || repo.with(|r| SharedString::from(gitlab_label(r))),
+                            saving,
+                            move || {
+                                let gone = repo.with_untracked(Clone::clone);
+                                let repos = git_read_untracked(store, |g| {
+                                    g.gitlab_repos
+                                        .iter()
+                                        .filter(|r| **r != gone)
+                                        .cloned()
+                                        .collect::<Vec<_>>()
+                                });
+                                save_git(
+                                    store,
+                                    GitSourcePatch {
+                                        gitlab_repos: Some(repos),
+                                        ..GitSourcePatch::default()
+                                    },
+                                );
+                            },
+                        )
+                    }))
                     .child(when(
                         move || gitlab.with(Vec::is_empty),
                         || {
@@ -3450,7 +3497,10 @@ fn save_hub(store: AppStore, patch: HubSettingsPatch) {
 /// the screen: the UI speaks in chat names.
 fn is_internal_id(raw: &str) -> bool {
     let t = raw.trim();
-    t.len() > 5 && ["oc_", "ou_", "om_", "on_"].iter().any(|p| t.starts_with(p))
+    t.len() > 5
+        && ["oc_", "ou_", "om_", "on_"]
+            .iter()
+            .any(|p| t.starts_with(p))
 }
 
 /// Replaces any Feishu internal id inside free text (hub errors) with a neutral marker.
@@ -3795,7 +3845,9 @@ fn observer_headline(f: &FeishuSettingsView) -> String {
                 "最近一次同步失败".to_owned()
             }
         }
-        Some(_) if !f.observe_groups && !f.observe_dm => "观察者正常，群聊与私聊观察都已关闭".to_owned(),
+        Some(_) if !f.observe_groups && !f.observe_dm => {
+            "观察者正常，群聊与私聊观察都已关闭".to_owned()
+        }
         Some(_) => "观察者运行正常".to_owned(),
     }
 }
@@ -3803,7 +3855,11 @@ fn observer_headline(f: &FeishuSettingsView) -> String {
 fn observer_meta(s: &FeishuObserverStatusView, now: i64, offset: i32) -> String {
     let mut parts = Vec::new();
     parts.push(match s.last_run_at {
-        Some(ts) => format!("上次 {}（{}）", format_clock(ts, offset), format_ago(now, ts)),
+        Some(ts) => format!(
+            "上次 {}（{}）",
+            format_clock(ts, offset),
+            format_ago(now, ts)
+        ),
         None => "尚未运行".to_owned(),
     });
     if observer_failing(s)
@@ -3835,9 +3891,8 @@ fn feishu_section(store: AppStore) -> impl IntoElement {
 }
 
 fn observer_card(store: AppStore) -> impl IntoElement {
-    let feishu = computed(move || {
-        store.read(|app| app.hub_settings.as_ref().map(|h| h.feishu.clone()))
-    });
+    let feishu =
+        computed(move || store.read(|app| app.hub_settings.as_ref().map(|h| h.feishu.clone())));
     let status = move |f: fn(&FeishuObserverStatusView) -> bool| {
         feishu.with(|fs| {
             fs.as_ref()
@@ -4307,7 +4362,10 @@ fn bot_group(store: AppStore) -> impl IntoElement {
     let last_submitted: Signal<Option<(String, String)>> = signal(None);
     let current_ack = move || hub_read(store, |h| h.feishu.ack_emoji.clone()).unwrap_or_default();
     let current_done = move || {
-        hub_read(store, |h| h.feishu.ack_done_emoji.clone().unwrap_or_default()).unwrap_or_default()
+        hub_read(store, |h| {
+            h.feishu.ack_done_emoji.clone().unwrap_or_default()
+        })
+        .unwrap_or_default()
     };
     effect(move || {
         let live = (current_ack(), current_done());
@@ -4605,50 +4663,49 @@ fn job_row(store: AppStore, job: ReadSignal<ScheduledJobView>) -> impl IntoEleme
                     .number_of_lines(1)
                     .text_color(ui::muted_fg),
                 )
-                .child(view().test_id(&format!("job-times-{slug}")).child(
-                    text(move || {
-                        let offset = store.read(|app| app.timeline_utc_offset_minutes);
-                        let now = nsh_core::time::unix_ms() as i64;
-                        job.with(|j| SharedString::from(job_times(j, now, offset)))
-                    })
-                    .text_xs()
-                    .tabular_nums()
-                    .number_of_lines(1)
-                    .text_color(ui::muted_fg),
-                ))
-                .child(when(
-                    move || job.with(|j| j.last_error.is_some()),
-                    {
-                        let slug = slug.clone();
-                        move || {
-                            view()
-                                .test_id(&format!("job-error-{slug}"))
-                                .flex_row()
-                                .child(
-                                    view()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_full()
-                                        .bg(ui::status_danger_soft)
-                                        .child(
-                                            text(move || {
-                                                job.with(|j| {
-                                                    SharedString::from(format!(
-                                                        "上次出错：{}",
-                                                        calm_error(&redact_ids(
-                                                            j.last_error.as_deref().unwrap_or("")
-                                                        ))
+                .child(
+                    view().test_id(&format!("job-times-{slug}")).child(
+                        text(move || {
+                            let offset = store.read(|app| app.timeline_utc_offset_minutes);
+                            let now = nsh_core::time::unix_ms() as i64;
+                            job.with(|j| SharedString::from(job_times(j, now, offset)))
+                        })
+                        .text_xs()
+                        .tabular_nums()
+                        .number_of_lines(1)
+                        .text_color(ui::muted_fg),
+                    ),
+                )
+                .child(when(move || job.with(|j| j.last_error.is_some()), {
+                    let slug = slug.clone();
+                    move || {
+                        view()
+                            .test_id(&format!("job-error-{slug}"))
+                            .flex_row()
+                            .child(
+                                view()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(ui::status_danger_soft)
+                                    .child(
+                                        text(move || {
+                                            job.with(|j| {
+                                                SharedString::from(format!(
+                                                    "上次出错：{}",
+                                                    calm_error(&redact_ids(
+                                                        j.last_error.as_deref().unwrap_or("")
                                                     ))
-                                                })
+                                                ))
                                             })
-                                            .text_xs()
-                                            .number_of_lines(1)
-                                            .text_color(ui::status_danger_color),
-                                        ),
-                                )
-                        }
-                    },
-                )),
+                                        })
+                                        .text_xs()
+                                        .number_of_lines(1)
+                                        .text_color(ui::status_danger_color),
+                                    ),
+                            )
+                    }
+                })),
         )
         .child(
             view()
@@ -4658,7 +4715,13 @@ fn job_row(store: AppStore, job: ReadSignal<ScheduledJobView>) -> impl IntoEleme
                 .flex_shrink_0()
                 .child(action_button(
                     &format!("job-run-{slug}"),
-                    move || SharedString::from(if running() { "触发中…" } else { "立即运行" }),
+                    move || {
+                        SharedString::from(if running() {
+                            "触发中…"
+                        } else {
+                            "立即运行"
+                        })
+                    },
                     false,
                     move || running() || store.read(|app| app.is_unpaired()),
                     move || store.run_scheduled_job_now(job.with_untracked(|j| j.name.clone())),
@@ -4738,8 +4801,7 @@ fn archived_section(store: AppStore) -> impl IntoElement {
                     || false,
                     move || {
                         store.read(|app| {
-                            app.archived_loading
-                                || !app.session.connection.state().is_connected()
+                            app.archived_loading || !app.session.connection.state().is_connected()
                         })
                     },
                     move || store.refresh_archived_items(),
@@ -4767,8 +4829,14 @@ fn archived_section(store: AppStore) -> impl IntoElement {
                                     let id = row.with_untracked(|(id, ..)| id.clone());
                                     archived_row(
                                         &format!("archived-project-{}", sanitize_id(&id.0)),
-                                        move || row.with(|(_, name, _)| SharedString::from(name.clone())),
-                                        move || row.with(|(_, _, sub)| SharedString::from(sub.clone())),
+                                        move || {
+                                            row.with(|(_, name, _)| {
+                                                SharedString::from(name.clone())
+                                            })
+                                        },
+                                        move || {
+                                            row.with(|(_, _, sub)| SharedString::from(sub.clone()))
+                                        },
                                         &format!("archived-project-restore-{}", sanitize_id(&id.0)),
                                         "恢复到侧栏",
                                         move || store.archive_project(id.clone(), false),
@@ -4801,8 +4869,14 @@ fn archived_section(store: AppStore) -> impl IntoElement {
                                     let lane = row.with_untracked(|(id, ..)| id.clone());
                                     archived_row(
                                         &format!("archived-thread-{}", sanitize_id(&lane.0)),
-                                        move || row.with(|(_, title, _)| SharedString::from(title.clone())),
-                                        move || row.with(|(_, _, sub)| SharedString::from(sub.clone())),
+                                        move || {
+                                            row.with(|(_, title, _)| {
+                                                SharedString::from(title.clone())
+                                            })
+                                        },
+                                        move || {
+                                            row.with(|(_, _, sub)| SharedString::from(sub.clone()))
+                                        },
                                         &format!(
                                             "archived-thread-restore-{}",
                                             sanitize_id(&lane.0)
@@ -5018,7 +5092,12 @@ fn local_update_card(store: AppStore) -> impl IntoElement {
                     } else {
                         ""
                     };
-                    parts.push(format!("{} {}{}", component_label(key), short_sha(s), pending_mark));
+                    parts.push(format!(
+                        "{} {}{}",
+                        component_label(key),
+                        short_sha(s),
+                        pending_mark
+                    ));
                 }
             }
             parts.join(" · ")
@@ -5127,7 +5206,7 @@ fn local_update_card(store: AppStore) -> impl IntoElement {
                                     move || {
                                         SharedString::from(match phase_memo.get() {
                                             LocalUpdatePhase::Ready => "重启以应用更新",
-                                            LocalUpdatePhase::WaitingIdle => "强制立即更新",
+                                            LocalUpdatePhase::WaitingIdle => "检查是否空闲",
                                             LocalUpdatePhase::Failed => "重试更新",
                                             _ => "立即更新",
                                         })
@@ -5139,7 +5218,7 @@ fn local_update_card(store: AppStore) -> impl IntoElement {
                                             store.apply_local_update(false, false);
                                         }
                                         LocalUpdatePhase::WaitingIdle => {
-                                            store.apply_local_update(true, false);
+                                            store.check_local_updates();
                                         }
                                         _ => store.sync_local_updates(),
                                     },
@@ -5446,7 +5525,13 @@ mod tests {
 
     #[test]
     fn browser_words_find_the_skills_section() {
-        for q in ["浏览器", "浏览器协作", "Browser", "browser mcp", "playwright"] {
+        for q in [
+            "浏览器",
+            "浏览器协作",
+            "Browser",
+            "browser mcp",
+            "playwright",
+        ] {
             assert!(
                 settings_matches(q).contains(&SettingsSection::Skills),
                 "{q}"
@@ -5494,7 +5579,10 @@ mod tests {
         assert!(chat_slug(&hidden).starts_with("hidden-"));
         assert!(!chat_slug(&hidden).contains("oc_"));
         assert_eq!(chat_type_label(&hidden.chat_type), "私聊");
-        assert_eq!(mute_entry_label("oc_77665544", &[]), "未识别的会话（编号已隐藏）");
+        assert_eq!(
+            mute_entry_label("oc_77665544", &[]),
+            "未识别的会话（编号已隐藏）"
+        );
         assert_eq!(mute_entry_label("oc_1234abcd", &[hidden]), "未命名会话");
         assert_eq!(name_slug("港湾 交付群"), "港湾-交付群");
     }
@@ -5507,10 +5595,20 @@ mod tests {
             chat_type: "group".into(),
             muted: true,
         };
-        let list = vec!["港湾交付群".to_owned(), "闲聊测试群".to_owned(), "harbor".to_owned()];
-        assert_eq!(mute_list_without(&list, &chat), vec!["闲聊测试群".to_owned()]);
+        let list = vec![
+            "港湾交付群".to_owned(),
+            "闲聊测试群".to_owned(),
+            "harbor".to_owned(),
+        ];
+        assert_eq!(
+            mute_list_without(&list, &chat),
+            vec!["闲聊测试群".to_owned()]
+        );
         assert_eq!(mute_list_with(&list, "harbor").len(), 3);
-        assert_eq!(mute_list_with(&list, "新群").last().map(String::as_str), Some("新群"));
+        assert_eq!(
+            mute_list_with(&list, "新群").last().map(String::as_str),
+            Some("新群")
+        );
     }
 
     #[test]
@@ -5542,9 +5640,21 @@ mod tests {
         assert!(role_is_hub_only(RoleName::LensRead));
         assert!(role_is_hub_only(RoleName::Dream));
         assert!(!role_is_hub_only(RoleName::Main));
-        assert!(!node_choices_for(RoleName::Main).iter().any(|(id, _)| *id == "hub"));
-        assert!(!node_choices_for(RoleName::Patrol).iter().any(|(id, _)| *id == "hub"));
-        assert!(node_choices_for(RoleName::Triage).iter().any(|(id, _)| *id == "hub"));
+        assert!(
+            !node_choices_for(RoleName::Main)
+                .iter()
+                .any(|(id, _)| *id == "hub")
+        );
+        assert!(
+            !node_choices_for(RoleName::Patrol)
+                .iter()
+                .any(|(id, _)| *id == "hub")
+        );
+        assert!(
+            node_choices_for(RoleName::Triage)
+                .iter()
+                .any(|(id, _)| *id == "hub")
+        );
         let has_cross = |role| {
             role_agent_options(role, "agy")
                 .iter()

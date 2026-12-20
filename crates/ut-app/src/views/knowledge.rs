@@ -364,13 +364,13 @@ fn results(store: AppStore, draft: Signal<String>) -> impl IntoElement {
                             .child(action_button(
                                 "kb-clear-filters",
                                 move || {
-                                    SharedString::from(if store.read(|app| {
-                                        app.kb_domain_filter.is_some()
-                                    }) {
-                                        "清除筛选"
-                                    } else {
-                                        "清空搜索"
-                                    })
+                                    SharedString::from(
+                                        if store.read(|app| app.kb_domain_filter.is_some()) {
+                                            "清除筛选"
+                                        } else {
+                                            "清空搜索"
+                                        },
+                                    )
                                 },
                                 false,
                                 || false,
@@ -429,7 +429,8 @@ pub(crate) fn knowledge_view(store: AppStore) -> impl IntoElement {
     let draft = signal(store.read_untracked(|app| app.kb_explorer_query.clone()));
     // Re-dispatch automatically when the hub reconnects after a query/filter changed offline.
     // Subscribe to a narrow `computed` bool so unrelated store ticks never re-run this effect.
-    let connected = computed(move || store.read(|app| app.session.connection.state().is_connected()));
+    let connected =
+        computed(move || store.read(|app| app.session.connection.state().is_connected()));
     effect(move || {
         if connected.get()
             && store.read_untracked(|app| {

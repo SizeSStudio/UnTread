@@ -300,7 +300,10 @@ impl DesktopAppState {
                     }
                     (Some(PendingWriteAction::PatrolProject { project_id }), _) => {
                         let _ = self.session.load_project_status(project_id);
-                        self.push_toast("已完成巡检并刷新状态页", ToastTone::Positive);
+                        if self.notice.as_deref() == Some("已提交巡检请求…") {
+                            self.notice = None;
+                        }
+                        self.push_toast("主端已收到巡检请求", ToastTone::Positive);
                     }
                     (Some(PendingWriteAction::RunProjectAutomation), _) => {
                         self.push_toast("已触发运行机制", ToastTone::Positive);
@@ -318,8 +321,8 @@ impl DesktopAppState {
                     (Some(PendingWriteAction::SetThreadAgent { agent_id }), _) => {
                         self.push_toast(
                             match agent_id {
-                                Some(id) => format!("当前线程已切换 agent 为 {id}"),
-                                None => "当前线程已恢复角色默认 agent".to_owned(),
+                                Some(id) => format!("下次请求将使用 {id}，以 ACP 回报为准"),
+                                None => "下次请求将跟随角色默认配置".to_owned(),
                             },
                             ToastTone::Positive,
                         );
@@ -336,7 +339,9 @@ impl DesktopAppState {
                         self.push_toast("已交接到干净新线程", ToastTone::Positive);
                     }
                     (Some(PendingWriteAction::ReorderQueue { lane }), _) => {
-                        let _ = self.session.query(ut_protocol::api::Query::LaneInputs { lane });
+                        let _ = self
+                            .session
+                            .query(ut_protocol::api::Query::LaneInputs { lane });
                     }
                     (
                         Some(PendingWriteAction::RewindThread {
@@ -354,23 +359,27 @@ impl DesktopAppState {
                         let _ = self.session.load_lane_runs(lane, Some(30));
                         let msg = if restore_files {
                             match backup_ref {
-                                Some(_) => format!("已回退至检查点并还原文件（已隐藏 {truncated_items} 条，原状态已自动备份）"),
-                                None => format!("已回退至检查点并还原文件（已隐藏 {truncated_items} 条）"),
+                                Some(_) => format!(
+                                    "已回退至检查点并还原文件（已隐藏 {truncated_items} 条，原状态已自动备份）"
+                                ),
+                                None => format!(
+                                    "已回退至检查点并还原文件（已隐藏 {truncated_items} 条）"
+                                ),
                             }
                         } else {
                             format!("已回退对话时间线至检查点（已隐藏 {truncated_items} 条）")
                         };
                         self.push_toast(msg, ToastTone::Positive);
                     }
-                    (
-                        Some(PendingWriteAction::ForkThread),
-                        WriteResult::ThreadCreated { lane },
-                    ) => {
+                    (Some(PendingWriteAction::ForkThread), WriteResult::ThreadCreated { lane }) => {
                         self.select_thread(lane);
                         self.push_toast("已从检查点分叉出新线程", ToastTone::Positive);
                     }
                     (Some(PendingWriteAction::ReleaseThread), _) => {
-                        self.push_toast("已释放后台进程，可在原生 CLI 安全接管", ToastTone::Positive);
+                        self.push_toast(
+                            "已释放后台进程，可在原生 CLI 安全接管",
+                            ToastTone::Positive,
+                        );
                     }
                     (
                         Some(PendingWriteAction::AttachExternalSession),
@@ -378,7 +387,10 @@ impl DesktopAppState {
                     ) => {
                         self.external_sessions_open = false;
                         self.select_thread(lane);
-                        self.push_toast("已导入外部 CLI 会话，下条消息将直接续接", ToastTone::Positive);
+                        self.push_toast(
+                            "已导入外部 CLI 会话，下条消息将直接续接",
+                            ToastTone::Positive,
+                        );
                     }
                     (Some(PendingWriteAction::StopRun), _) => {
                         self.push_toast("已发送停止指令", ToastTone::Positive);
@@ -398,12 +410,18 @@ impl DesktopAppState {
                             if self.active_project_id().as_ref() == Some(&project_id) {
                                 self.open_today();
                             }
-                            self.push_toast("已归档项目（可在设置「已归档」中恢复）", ToastTone::Positive);
+                            self.push_toast(
+                                "已归档项目（可在设置「已归档」中恢复）",
+                                ToastTone::Positive,
+                            );
                         } else {
                             self.archived_projects.retain(|p| p.id != project_id);
                             self.push_toast("已恢复项目到侧栏", ToastTone::Positive);
                         }
-                        if matches!(self.route, DesktopRoute::Settings(SettingsSection::Archived)) {
+                        if matches!(
+                            self.route,
+                            DesktopRoute::Settings(SettingsSection::Archived)
+                        ) {
                             self.refresh_archived_items();
                         }
                     }
@@ -414,7 +432,8 @@ impl DesktopAppState {
                             .iter()
                             .filter(|s| s.enabled && s.last_run_at.is_some() && !s.ok)
                             .count();
-                        let written_now: u64 = reply.sources.iter().map(|s| s.added + s.updated).sum();
+                        let written_now: u64 =
+                            reply.sources.iter().map(|s| s.added + s.updated).sum();
                         self.apply_sources_status_reply(reply);
                         if failing > 0 {
                             self.push_toast(
@@ -559,7 +578,12 @@ impl DesktopAppState {
                                         ToastTone::Danger,
                                     );
                                 } else {
-                                    self.finish_outbox_preflight(outbox_id, aid, draft_version, &pf);
+                                    self.finish_outbox_preflight(
+                                        outbox_id,
+                                        aid,
+                                        draft_version,
+                                        &pf,
+                                    );
                                 }
                             } else {
                                 self.push_toast("预检通过，可批准发送", ToastTone::Positive);
@@ -592,7 +616,12 @@ impl DesktopAppState {
                         _,
                     ) => {
                         if let Command::OutboxRestoreRevision { draft_version, .. } = command {
-                            self.apply_revised_outbox_sync(outbox_id, draft_version + 1, ack.seq, Some(restore_version));
+                            self.apply_revised_outbox_sync(
+                                outbox_id,
+                                draft_version + 1,
+                                ack.seq,
+                                Some(restore_version),
+                            );
                         }
                     }
                     (
@@ -713,19 +742,15 @@ impl DesktopAppState {
                         WriteResult::NoticingRecorded { item_status, .. },
                     ) => {
                         let _ = self.session.load_life_workbench(Some(30));
-                        let msg = if item_status
-                            == ut_protocol::api::views::SelfItemStatusView::SeeOff
-                        {
-                            "已记录：连续 3 次是你先看见，该条目已进入「送一程」"
-                        } else {
-                            "已记录一条「谁先看见」"
-                        };
+                        let msg =
+                            if item_status == ut_protocol::api::views::SelfItemStatusView::SeeOff {
+                                "已记录：连续 3 次是你先看见，该条目已进入「送一程」"
+                            } else {
+                                "已记录一条「谁先看见」"
+                            };
                         self.push_toast(msg, ToastTone::Positive);
                     }
-                    (
-                        Some(PendingWriteAction::LifeNoteAdd),
-                        WriteResult::LifeNoteAdded { .. },
-                    ) => {
+                    (Some(PendingWriteAction::LifeNoteAdd), WriteResult::LifeNoteAdded { .. }) => {
                         let _ = self.session.load_life_workbench(Some(30));
                         let _ = self.session.load_five_rings_summary();
                         self.push_toast("已随手记下", ToastTone::Positive);
@@ -766,11 +791,17 @@ impl DesktopAppState {
                         result,
                     ) => {
                         self.outbox_ai_pending.remove(&outbox_id);
-                        if let WriteResult::OutboxRevised { outbox, draft_version } = result
-                            && outbox == outbox_id && base_version.checked_add(1) == Some(draft_version)
+                        if let WriteResult::OutboxRevised {
+                            outbox,
+                            draft_version,
+                        } = result
+                            && outbox == outbox_id
+                            && base_version.checked_add(1) == Some(draft_version)
                         {
                             if let Command::OutboxAiRevise { instruction, .. } = command
-                                && self.outbox_ai_instructions.get(&outbox_id)
+                                && self
+                                    .outbox_ai_instructions
+                                    .get(&outbox_id)
                                     .is_some_and(|s| s.trim() == instruction.trim())
                             {
                                 self.outbox_ai_instructions.remove(&outbox_id);
@@ -1098,13 +1129,18 @@ impl DesktopAppState {
                     }
                 }
                 Some(PendingWriteAction::PreflightOutbox {
-                    outbox_id, auto_approve_after_preflight, ..
+                    outbox_id,
+                    auto_approve_after_preflight,
+                    ..
                 }) => {
                     if error.code == ErrorCode::Conflict
                         && let Some(EntityView::Outbox(latest)) = error.latest
                         && latest.id == outbox_id
                     {
-                        if should_apply_conflict_outbox(self.session.store.outbox.get(&outbox_id), &latest) {
+                        if should_apply_conflict_outbox(
+                            self.session.store.outbox.get(&outbox_id),
+                            &latest,
+                        ) {
                             self.session.store.outbox.insert(outbox_id.clone(), latest);
                         }
                         let ob = &self.session.store.outbox[&outbox_id];
@@ -1112,21 +1148,33 @@ impl DesktopAppState {
                         if let Some(aid) = auto_approve_after_preflight
                             && ob.approval_id.as_ref() == Some(&aid)
                             && let Some(card) = self.session.store.approvals.get(&aid)
-                            && card.kind == ApprovalKind::Send && card.outbox_id.as_ref() == Some(&outbox_id)
+                            && card.kind == ApprovalKind::Send
+                            && card.outbox_id.as_ref() == Some(&outbox_id)
                         {
-                            if card.status != ApprovalStatus::Pending || ob.status != OutboxStatus::QueuedUnsent {
+                            if card.status != ApprovalStatus::Pending
+                                || ob.status != OutboxStatus::QueuedUnsent
+                            {
                                 self.notice = Some("这条审批已在别处处理".to_owned());
-                                self.session.write_queue.clear_failed_or_unknown_for_approval(&aid);
+                                self.session
+                                    .write_queue
+                                    .clear_failed_or_unknown_for_approval(&aid);
                             } else {
                                 // Never manufacture a pending card from the outbox body: it lacks recipient metadata.
                                 let refresh = card.draft_version < version;
                                 self.conflict_notice = Some(ConflictNotice {
                                     approval_id: aid.clone(),
                                     server_version: version.max(card.draft_version),
-                                    server_text: if refresh { ob.text.clone() } else { card.detail.clone() },
+                                    server_text: if refresh {
+                                        ob.text.clone()
+                                    } else {
+                                        card.detail.clone()
+                                    },
                                 });
                                 if refresh {
-                                    let _ = self.session.query(ut_protocol::api::Query::ApprovalGet { approval: aid });
+                                    let _ =
+                                        self.session.query(ut_protocol::api::Query::ApprovalGet {
+                                            approval: aid,
+                                        });
                                 }
                             }
                         }
@@ -1141,8 +1189,10 @@ impl DesktopAppState {
                     {
                         let ob_id = latest.id.clone();
                         let v = latest.draft_version;
-                        if should_apply_conflict_outbox(self.session.store.outbox.get(&ob_id), &latest)
-                        {
+                        if should_apply_conflict_outbox(
+                            self.session.store.outbox.get(&ob_id),
+                            &latest,
+                        ) {
                             self.session.store.outbox.insert(ob_id, latest);
                         }
                         self.push_toast(
@@ -1150,7 +1200,10 @@ impl DesktopAppState {
                             ToastTone::Danger,
                         );
                     } else {
-                        self.push_toast(format!("恢复历史版本失败：{}", error.message), ToastTone::Danger);
+                        self.push_toast(
+                            format!("恢复历史版本失败：{}", error.message),
+                            ToastTone::Danger,
+                        );
                     }
                 }
                 Some(PendingWriteAction::AiReviseOutbox { outbox_id, .. }) => {
@@ -1188,14 +1241,22 @@ impl DesktopAppState {
                     );
                 }
                 Some(PendingWriteAction::SetProjectPinned { pinned }) => {
-                    let verb = if pinned { "置顶项目" } else { "取消置顶" };
+                    let verb = if pinned {
+                        "置顶项目"
+                    } else {
+                        "取消置顶"
+                    };
                     self.push_toast(format!("{verb}失败：{}", error.message), ToastTone::Danger);
                 }
                 Some(PendingWriteAction::ArchiveProject { archived, .. }) => {
                     self.push_toast(
                         format!(
                             "{}失败：{}",
-                            if archived { "归档项目" } else { "恢复项目" },
+                            if archived {
+                                "归档项目"
+                            } else {
+                                "恢复项目"
+                            },
                             error.message
                         ),
                         ToastTone::Danger,
@@ -1296,7 +1357,10 @@ impl DesktopAppState {
                     self.owner_chart_error = Some(message.clone());
                 } else if matches!(
                     action,
-                    Some(PendingWriteAction::UpdateHubSettings | PendingWriteAction::ToggleJob { .. })
+                    Some(
+                        PendingWriteAction::UpdateHubSettings
+                            | PendingWriteAction::ToggleJob { .. }
+                    )
                 ) {
                     self.hub_settings_saving = self.has_pending_hub_settings_write();
                     self.hub_settings_error = Some(message.clone());
@@ -1378,7 +1442,9 @@ impl DesktopAppState {
                 .as_ref()
                 .and_then(|b| {
                     if b.card != server_card
-                        && submitted_card.as_ref().is_some_and(|s| b.card.as_ref() != Some(s))
+                        && submitted_card
+                            .as_ref()
+                            .is_some_and(|s| b.card.as_ref() != Some(s))
                     {
                         b.card.clone()
                     } else {

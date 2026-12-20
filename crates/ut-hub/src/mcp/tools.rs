@@ -899,10 +899,7 @@ struct ResolvedProject {
     config_json: Option<String>,
 }
 
-fn resolve_project_row(
-    c: &Connection,
-    raw: &str,
-) -> Result<ResolvedProject, ProjectEventError> {
+fn resolve_project_row(c: &Connection, raw: &str) -> Result<ResolvedProject, ProjectEventError> {
     let query = raw.trim();
     if query.is_empty() {
         return Err(ProjectEventError::Refused(
@@ -1459,10 +1456,13 @@ pub(crate) async fn exec_thread_read(
     let res = store
         .read(move |c| {
             let Some(thread) = crate::api::views::thread(c, &lane)? else {
-                return Err(ProjectEventError::Refused(format!("unknown thread `{lane}`")));
+                return Err(ProjectEventError::Refused(format!(
+                    "unknown thread `{lane}`"
+                )));
             };
             if scoped && thread.domain != Domain::Work {
-                let own_work = lane == caller_lane && !caller_is_job_like && lane_is_work(c, &lane)?;
+                let own_work =
+                    lane == caller_lane && !caller_is_job_like && lane_is_work(c, &lane)?;
                 if !own_work {
                     return Err(ProjectEventError::Refused(
                         "denied: reading personal/main threads requires owner DM or client".into(),
@@ -1520,7 +1520,12 @@ pub(crate) async fn exec_thread_send(
     if lane_raw.is_empty() {
         return Err("thread_send requires a non-empty lane".to_owned());
     }
-    let msg: String = args.message.trim().chars().take(THREAD_MESSAGE_MAX).collect();
+    let msg: String = args
+        .message
+        .trim()
+        .chars()
+        .take(THREAD_MESSAGE_MAX)
+        .collect();
     if msg.is_empty() {
         return Err("thread_send requires a non-empty message".to_owned());
     }

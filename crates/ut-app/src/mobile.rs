@@ -144,7 +144,7 @@ fn project_dot_color(
         .threads_for_project(&project.id)
         .into_iter()
         .any(|t| t.current_run.is_some() || t.status == ThreadStatus::Running);
-    if has_running || project.patrol.status == PatrolStatus::Running {
+    if has_running {
         return ui::status_online_color();
     }
     ui::muted_fg()
@@ -430,7 +430,8 @@ fn mobile_top_bar(
                                     || false,
                                     move || store.read(|app| app.is_unpaired()),
                                     move || {
-                                        let pid = store.read_untracked(|app| app.active_project_id());
+                                        let pid =
+                                            store.read_untracked(|app| app.active_project_id());
                                         store.start_thread_intent(pid);
                                     },
                                 )
@@ -489,13 +490,9 @@ fn mobile_top_bar(
                                             .border_1()
                                             .border_color(ui::border_color)
                                             .bg(ui::card_bg)
-                                            .child(
-                                                view()
-                                                    .flex_shrink_0()
-                                                    .child(status_dot(move || {
-                                                        store.read(seat_dot_color)
-                                                    })),
-                                            )
+                                            .child(view().flex_shrink_0().child(status_dot(
+                                                move || store.read(seat_dot_color),
+                                            )))
                                             .child(
                                                 text(move || {
                                                     SharedString::from(store.read(|app| {
@@ -566,8 +563,7 @@ fn mobile_projects_view(store: AppStore, active_tab: Signal<MobileTab>) -> impl 
                 .filter(|t| t.status != ThreadStatus::Archived && t.project_id.is_some())
                 .filter_map(|t| {
                     let unread = app.is_thread_unread(&t.id);
-                    let running =
-                        t.current_run.is_some() || t.status == ThreadStatus::Running;
+                    let running = t.current_run.is_some() || t.status == ThreadStatus::Running;
                     if unread || running {
                         Some((t.clone(), unread, running))
                     } else {
@@ -596,7 +592,6 @@ fn mobile_projects_view(store: AppStore, active_tab: Signal<MobileTab>) -> impl 
                 .filter(|p| {
                     let threads = app.session.store.threads_for_project(&p.id);
                     let has_active = p.outbox_pending > 0
-                        || p.patrol.status == PatrolStatus::Running
                         || !app.session.store.waiting_for_project(&p.id).is_empty()
                         || threads.iter().any(|t| {
                             t.current_run.is_some()
@@ -624,151 +619,153 @@ fn mobile_projects_view(store: AppStore, active_tab: Signal<MobileTab>) -> impl 
         })
     });
 
-    scroll().test_id("mobile-projects-view").flex_1().bg(ui::surface_bg).child(
-        view()
-            .w_full()
-            .p_3()
-            .gap_3()
-            // Search & active-only bar
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        view().flex_1().min_w(px(0.0)).child(ime_input_field(
+    scroll()
+        .test_id("mobile-projects-view")
+        .flex_1()
+        .bg(ui::surface_bg)
+        .child(
+            view()
+                .w_full()
+                .p_3()
+                .gap_3()
+                // Search & active-only bar
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(view().flex_1().min_w(px(0.0)).child(ime_input_field(
                             "mobile-project-filter",
                             "筛选项目或线程…",
                             || false,
                             move || store.read(|app| app.sidebar_filter.clone()),
                             move |v: &str| store.set_sidebar_filter(v.to_owned()),
                             |_| {},
+                        )))
+                        .child(filter_pill(
+                            "mobile-active-only-pill",
+                            "仅活跃",
+                            move || store.read(|app| app.sidebar_active_only),
+                            move || store.toggle_sidebar_active_only(),
                         )),
-                    )
-                    .child(filter_pill(
-                        "mobile-active-only-pill",
-                        "仅活跃",
-                        move || store.read(|app| app.sidebar_active_only),
-                        move || store.toggle_sidebar_active_only(),
-                    )),
-            )
-            // Running / Unread quick-jump strip
-            .child(when(
-                move || !quick_jump.with(Vec::is_empty),
-                move || {
-                    view()
-                        .test_id("mobile-quick-jump")
-                        .p_3()
-                        .gap_2()
-                        .rounded(px(ui::tokens::CORNER_GROUP))
-                        .border_curve(BorderCurve::Continuous)
-                        .border_1()
-                        .border_color(ui::tokens::subtle_edge)
-                        .bg(ui::card_bg)
-                        .child(
-                            text("新回复 · 运行中")
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(ui::muted_fg),
-                        )
-                        .child(each(
-                            quick_jump,
-                            |(t, _, _)| t.id.0.clone(),
-                            move |row_sig, _| {
-                                let lane_id = row_sig.with_untracked(|(t, _, _)| t.id.clone());
-                                let row_tid = format!(
-                                    "mobile-jump-{}",
-                                    sanitize_mobile_id(&lane_id.0)
-                                );
-                                clickable_row(
-                                    &row_tid,
-                                    || false,
-                                    move || {
-                                        if let Some(p) =
-                                            row_sig.with_untracked(|(t, _, _)| t.project_id.clone())
-                                        {
-                                            active_tab.set(MobileTab::Projects);
-                                            store.open_project(p, ProjectMode::Thread);
-                                        }
-                                        store.select_thread(lane_id.clone());
-                                    },
-                                    view()
-                                        .w_full()
-                                        .min_h(px(40.0))
-                                        .px_2()
-                                        .py_1p5()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            view()
-                                                .flex_1()
-                                                .min_w(px(0.0))
-                                                .flex_row()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(status_dot(move || {
-                                                    if row_sig.with(|(_, unread, _)| *unread) {
-                                                        ui::status_pending_color()
-                                                    } else {
-                                                        ui::status_online_color()
-                                                    }
-                                                }))
-                                                .child(
-                                                    text(move || {
-                                                        row_sig.with(|(t, _, _)| {
-                                                            SharedString::from(thread_title_or_id(t))
-                                                        })
-                                                    })
+                )
+                // Running / Unread quick-jump strip
+                .child(when(
+                    move || !quick_jump.with(Vec::is_empty),
+                    move || {
+                        view()
+                            .test_id("mobile-quick-jump")
+                            .p_3()
+                            .gap_2()
+                            .rounded(px(ui::tokens::CORNER_GROUP))
+                            .border_curve(BorderCurve::Continuous)
+                            .border_1()
+                            .border_color(ui::tokens::subtle_edge)
+                            .bg(ui::card_bg)
+                            .child(
+                                text("新回复 · 运行中")
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ui::muted_fg),
+                            )
+                            .child(each(
+                                quick_jump,
+                                |(t, _, _)| t.id.0.clone(),
+                                move |row_sig, _| {
+                                    let lane_id = row_sig.with_untracked(|(t, _, _)| t.id.clone());
+                                    let row_tid =
+                                        format!("mobile-jump-{}", sanitize_mobile_id(&lane_id.0));
+                                    clickable_row(
+                                        &row_tid,
+                                        || false,
+                                        move || {
+                                            if let Some(p) = row_sig
+                                                .with_untracked(|(t, _, _)| t.project_id.clone())
+                                            {
+                                                active_tab.set(MobileTab::Projects);
+                                                store.open_project(p, ProjectMode::Thread);
+                                            }
+                                            store.select_thread(lane_id.clone());
+                                        },
+                                        view()
+                                            .w_full()
+                                            .min_h(px(40.0))
+                                            .px_2()
+                                            .py_1p5()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                view()
                                                     .flex_1()
                                                     .min_w(px(0.0))
-                                                    .number_of_lines(1)
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(ui::fg),
-                                                ),
-                                        )
-                                        .child(when(
-                                            move || row_sig.with(|(_, unread, _)| *unread),
-                                            || pill_badge("新回复", true),
-                                        ))
-                                        .child(when(
-                                            move || row_sig.with(|(_, unread, _)| !*unread),
-                                            move || {
-                                                pill_badge(
-                                                    move || {
-                                                        SharedString::from(
-                                                            if row_sig
-                                                                .with(|(_, _, running)| *running)
-                                                            {
-                                                                "运行中"
-                                                            } else {
-                                                                "活跃"
-                                                            },
-                                                        )
-                                                    },
-                                                    false,
-                                                )
-                                            },
-                                        )),
-                                )
-                            },
-                        ))
-                },
-            ))
-            // Empty state when no projects match
-            .child(when(
-                move || projects.with(Vec::is_empty),
-                || empty_state("暂无匹配项目"),
-            ))
-            // Project cards
-            .child(each(
-                projects,
-                |p: &ProjectView| p.id.0.clone(),
-                move |p_sig, _| mobile_project_card(store, active_tab, p_sig),
-            )),
-    )
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(status_dot(move || {
+                                                        if row_sig.with(|(_, unread, _)| *unread) {
+                                                            ui::status_pending_color()
+                                                        } else {
+                                                            ui::status_online_color()
+                                                        }
+                                                    }))
+                                                    .child(
+                                                        text(move || {
+                                                            row_sig.with(|(t, _, _)| {
+                                                                SharedString::from(
+                                                                    thread_title_or_id(t),
+                                                                )
+                                                            })
+                                                        })
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .number_of_lines(1)
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(ui::fg),
+                                                    ),
+                                            )
+                                            .child(when(
+                                                move || row_sig.with(|(_, unread, _)| *unread),
+                                                || pill_badge("新回复", true),
+                                            ))
+                                            .child(when(
+                                                move || row_sig.with(|(_, unread, _)| !*unread),
+                                                move || {
+                                                    pill_badge(
+                                                        move || {
+                                                            SharedString::from(
+                                                                if row_sig.with(
+                                                                    |(_, _, running)| *running,
+                                                                ) {
+                                                                    "运行中"
+                                                                } else {
+                                                                    "活跃"
+                                                                },
+                                                            )
+                                                        },
+                                                        false,
+                                                    )
+                                                },
+                                            )),
+                                    )
+                                },
+                            ))
+                    },
+                ))
+                // Empty state when no projects match
+                .child(when(
+                    move || projects.with(Vec::is_empty),
+                    || empty_state("暂无匹配项目"),
+                ))
+                // Project cards
+                .child(each(
+                    projects,
+                    |p: &ProjectView| p.id.0.clone(),
+                    move |p_sig, _| mobile_project_card(store, active_tab, p_sig),
+                )),
+        )
 }
 
 fn mobile_project_card(
@@ -880,9 +877,7 @@ fn mobile_project_card(
                                     move || group_name.with(Option::is_some),
                                     move || {
                                         text(move || {
-                                            SharedString::from(
-                                                group_name.get().unwrap_or_default(),
-                                            )
+                                            SharedString::from(group_name.get().unwrap_or_default())
                                         })
                                         .number_of_lines(1)
                                         .text_xs()
@@ -905,7 +900,9 @@ fn mobile_project_card(
                             move || unread_count.get() > 0,
                             move || {
                                 pill_badge(
-                                    move || SharedString::from(format!("未读 {}", unread_count.get())),
+                                    move || {
+                                        SharedString::from(format!("未读 {}", unread_count.get()))
+                                    },
                                     true,
                                 )
                             },
@@ -945,12 +942,11 @@ fn mobile_project_card(
                             let lane_id: LaneId = t_sig.with_untracked(|t| t.id.clone());
                             let lane_check = lane_id.clone();
                             let p_for_click = pid_row.clone();
-                            let thread_tid = format!(
-                                "mobile-thread-{}",
-                                sanitize_mobile_id(&lane_id.0)
-                            );
-                            let is_unread =
-                                computed(move || store.read(|app| app.is_thread_unread(&lane_check)));
+                            let thread_tid =
+                                format!("mobile-thread-{}", sanitize_mobile_id(&lane_id.0));
+                            let is_unread = computed(move || {
+                                store.read(|app| app.is_thread_unread(&lane_check))
+                            });
                             let is_running = computed(move || {
                                 t_sig.with(|t| {
                                     t.current_run.is_some() || t.status == ThreadStatus::Running
@@ -1016,13 +1012,15 @@ fn mobile_project_card(
                                             }
                                         })
                                         .text_xs()
-                                        .text_color(move || {
-                                            if is_unread.get() {
-                                                ui::status_pending_color()
-                                            } else {
-                                                ui::muted_fg()
-                                            }
-                                        }),
+                                        .text_color(
+                                            move || {
+                                                if is_unread.get() {
+                                                    ui::status_pending_color()
+                                                } else {
+                                                    ui::muted_fg()
+                                                }
+                                            },
+                                        ),
                                     ),
                             )
                         },
@@ -1648,24 +1646,16 @@ fn bottom_tab_item(
                 ))
                 .child(when(
                     move || badge().is_none() && dot_color().is_some(),
-                    move || {
-                        status_dot(move || dot_color().unwrap_or_else(ui::muted_fg))
-                    },
+                    move || status_dot(move || dot_color().unwrap_or_else(ui::muted_fg)),
                 )),
         )
-        .child(
-            view()
-                .w(px(20.0))
-                .h(px(2.0))
-                .rounded_full()
-                .bg(move || {
-                    if selected() {
-                        ui::fg()
-                    } else {
-                        AdaptiveColor::new(rgba(0x0000_0000), rgba(0x0000_0000))
-                    }
-                }),
-        )
+        .child(view().w(px(20.0)).h(px(2.0)).rounded_full().bg(move || {
+            if selected() {
+                ui::fg()
+            } else {
+                AdaptiveColor::new(rgba(0x0000_0000), rgba(0x0000_0000))
+            }
+        }))
 }
 
 /// Persistent mobile bottom navigation bar (`今日` · `等你` · `项目` · `主对话` · `连接`).
@@ -1963,7 +1953,11 @@ pub(crate) fn mobile_shell_with_store(store: AppStore) -> impl IntoElement {
             return true;
         }
         let (modal_open, insp_open, route) = store.read_untracked(|app| {
-            (app.seat_modal_open, app.inspector.is_some(), app.route.clone())
+            (
+                app.seat_modal_open,
+                app.inspector.is_some(),
+                app.route.clone(),
+            )
         });
         if modal_open {
             store.close_seat_modal();
@@ -2115,7 +2109,8 @@ mod tests {
     }
 
     #[test]
-    fn mobile_shell_navigates_tabs_projects_threads_and_fullscreen_inspector() -> Result<(), String> {
+    fn mobile_shell_navigates_tabs_projects_threads_and_fullscreen_inspector() -> Result<(), String>
+    {
         let mut app = Headless::start(EngineConfig {
             viewport: Size::new(Points(390.0), Points(844.0)),
             ..EngineConfig::new(Root::of::<MobileTestApp>())
@@ -2194,7 +2189,9 @@ mod tests {
     fn MobileShareTestApp() -> impl IntoElement {
         let mut state = ut_client::app_state::DesktopAppState::new_connected_demo();
         state.open_today();
-        state.ingest_shared_payload("Android 分享测试：排班规则链接 https://example.test/doc".into());
+        state.ingest_shared_payload(
+            "Android 分享测试：排班规则链接 https://example.test/doc".into(),
+        );
         let store = AppStore::from_state(state);
         mobile_shell_with_store(store)
     }
@@ -2361,7 +2358,10 @@ mod tests {
         app.press("id:mobile-quick-note-btn")?;
         app.wait_for("id:mobile-quick-note-sheet")?;
         app.wait_for("记一句此刻的想法、体感或灵感。")?;
-        assert!(!app.screen().matches("text:/仅本人可见|不进工作台|不落本机缓存盘/")?);
+        assert!(
+            !app.screen()
+                .matches("text:/仅本人可见|不进工作台|不落本机缓存盘/")?
+        );
         app.press("id:mobile-quick-note-close-btn")?;
 
         // 4. Project dossier action buttons fit inside 360pt viewport.

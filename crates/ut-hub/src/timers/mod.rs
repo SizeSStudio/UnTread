@@ -749,17 +749,16 @@ fn deliver_inner(
 
 /// Recomputes `due_at` for every future active cron timer using `tz` (called on live hub timezone
 /// change). Already-due timers (`due_at <= now`) are left untouched so no due fire is ever skipped.
-pub fn recompute_cron_dues_in_tx(
-    tx: &WriteTx<'_>,
-    tz: &TimeZone,
-) -> Result<usize, TimerError> {
+pub fn recompute_cron_dues_in_tx(tx: &WriteTx<'_>, tz: &TimeZone) -> Result<usize, TimerError> {
     let now = tx.now();
     let rows: Vec<(String, String)> = {
         let mut st = tx.prepare_cached(
             "SELECT id, cron FROM timers WHERE status = 'active' AND cron IS NOT NULL AND due_at > ?1",
         )?;
-        st.query_map([now], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
+        st.query_map([now], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
     };
     let mut updated = 0usize;
     for (id, expr) in rows {
@@ -799,10 +798,7 @@ impl Timers {
     }
 
     pub fn clock(&self) -> TimerClock {
-        self.clock
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        self.clock.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     /// Hot-updates the scheduler's timezone and wakes the firing loop immediately.

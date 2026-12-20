@@ -390,7 +390,11 @@ fn message_artifact_chips(app: &DesktopAppState, body: &str) -> Vec<(String, Str
 
 // `User` means an input, not necessarily one authored by the owner.
 fn owner_input(item: &TimelineItem) -> bool {
-    item.kind == ItemKind::User && item.origin.as_ref().is_some_and(|o| o.kind == OriginKind::Owner)
+    item.kind == ItemKind::User
+        && item
+            .origin
+            .as_ref()
+            .is_some_and(|o| o.kind == OriginKind::Owner)
 }
 
 fn input_source(item: &TimelineItem) -> String {
@@ -538,7 +542,8 @@ pub(crate) fn timeline_item_card(
         let user_file_prefix = format!("{file_prefix}-{raw_item_id}");
         let user_copy_id = format!("user-copy-{raw_item_id}");
         let user_reuse_id = format!("user-reuse-{raw_item_id}");
-        let user_has_text = move || item.with(|i| i.text.as_ref().is_some_and(|t| !t.trim().is_empty()));
+        let user_has_text =
+            move || item.with(|i| i.text.as_ref().is_some_and(|t| !t.trim().is_empty()));
         let user_files = computed(move || {
             let body = item.with(|i| i.text.clone().unwrap_or_default());
             store.read(|app| message_artifact_chips(app, &body))
@@ -564,7 +569,11 @@ pub(crate) fn timeline_item_card(
                     .rounded(px(12.0))
                     .border_1()
                     .border_color(ui::border_color)
-                    .bg(if mine { ui::status_pending_soft } else { ui::card_bg })
+                    .bg(if mine {
+                        ui::status_pending_soft
+                    } else {
+                        ui::card_bg
+                    })
                     .child(when(
                         move || !mine,
                         move || {
@@ -912,15 +921,53 @@ const NEAR_BOTTOM_PT: f32 = 96.0;
 
 /// Model picker rows: the role default, then each agent's models (live from the node's probe, or
 /// the built-in list until it reports), plus the thread's current choice when the list lacks it.
-fn agent_menu_options(catalog: &[AgentModelGroup], current: Option<&AgentSpec>) -> Vec<MenuOption> {
-    let mut options = vec![MenuOption::new(AGENT_PRESET_DEFAULT, "默认（跟随角色）").group("角色")];
-    for g in catalog {
+fn agent_menu_options(app: &DesktopAppState) -> Vec<MenuOption> {
+    let requested = app.active_thread_agent_override();
+    let current = requested.as_ref();
+    let runs = app.session.store.runs_for_lane(&app.active_lane);
+    let confirmed = runs.iter().find(|r| r.effective_agent.is_some());
+    let status = runs
+        .first()
+        .and_then(|r| r.effective_agent_status.as_deref());
+    let report = confirmed
+        .and_then(|r| r.effective_agent.as_ref())
+        .map(compact_agent_spec_label)
+        .unwrap_or_else(|| "暂无回报".to_owned());
+    let heading = match status {
+        Some("rejected") => "上次切换被拒 · 最近确认",
+        Some("pending") => "等待确认 · 最近确认",
+        _ => "ACP 最近确认",
+    };
+    let mut info = MenuOption::new("__acp_report", report).group(heading);
+    info.disabled = true;
+    let request = current
+        .map(|spec| agent_spec_label(Some(spec)))
+        .unwrap_or_else(|| "跟随角色".to_owned());
+    let mut next = MenuOption::new("__next_request", request).group("下次请求");
+    next.disabled = true;
+    let mut options = vec![
+        info,
+        next,
+        MenuOption::new(AGENT_PRESET_DEFAULT, "默认（跟随角色）").group("候选模型"),
+    ];
+    let catalog = app.model_catalog();
+    for g in &catalog {
+        let group = if g.reported {
+            format!("{} · 节点已上报", g.label)
+        } else {
+            format!("{} · 未验证候选", g.label)
+        };
         options.push(
             MenuOption::new(g.agent.0.clone(), format!("{} · 默认模型", g.agent.0))
-                .group(g.label.clone()),
+                .group(group.clone()),
         );
         for m in &g.models {
-            options.push(MenuOption::new(m.value(), m.label.clone()).group(g.label.clone()));
+            let label = if g.reported {
+                m.label.clone()
+            } else {
+                format!("{} · 未验证", m.label)
+            };
+            options.push(MenuOption::new(m.value(), label).group(group.clone()));
         }
     }
     let value = agent_spec_value(current);
@@ -930,22 +977,52 @@ fn agent_menu_options(catalog: &[AgentModelGroup], current: Option<&AgentSpec>) 
     options
 }
 
-/// The model pill: the chosen model's name (`默认（跟随角色）` when the role decides).
-fn model_pill_label(catalog: &[AgentModelGroup], current: Option<&AgentSpec>) -> String {
+/// The model pill separates the next request from the last ACP-confirmed configuration.
+fn model_pill_label(
+    catalog: &[AgentModelGroup],
+    current: Option<&AgentSpec>,
+    effective: Option<&AgentSpec>,
+) -> String {
     let Some(spec) = current else {
-        return "默认（跟随角色）".to_owned();
+        return effective
+            .map(|spec| format!("默认请求 · 上次 {}", compact_agent_spec_label(spec)))
+            .unwrap_or_else(|| "默认请求".to_owned());
     };
     match spec.model.as_deref().filter(|m| !m.trim().is_empty()) {
         Some(model) => catalog
             .iter()
             .find(|g| g.agent == spec.agent)
-            .and_then(|g| g.models.iter().find(|m| m.model == model))
+            .and_then(|g| {
+                g.models
+                    .iter()
+                    .find(|m| m.model == model)
+                    .map(|m| (m.label.clone(), g.reported))
+            })
             .map_or_else(
                 || format!("{} · {model}", spec.agent.0),
-                |m| m.label.clone(),
+                |(label, reported)| {
+                    if reported {
+                        label
+                    } else {
+                        format!("{label} · 未验证")
+                    }
+                },
             ),
         None => format!("{} · 默认模型", spec.agent.0),
     }
+}
+
+fn compact_agent_spec_label(spec: &AgentSpec) -> String {
+    let model = spec
+        .model
+        .as_deref()
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or("模型未回报");
+    let mut label = format!("{} · {model}", spec.agent.0);
+    if let Some(thinking) = spec.thinking.as_deref().filter(|v| !v.trim().is_empty()) {
+        label.push_str(&format!(" · 思考{}", thinking_label(thinking)));
+    }
+    label
 }
 
 /// Thinking picker rows: the agent's default, then the levels the chosen model takes.
@@ -997,18 +1074,12 @@ fn composer_compact_options_tray(store: AppStore, options_open: Signal<bool>) ->
                             SharedString::from(model_pill_label(
                                 &app.model_catalog(),
                                 app.active_thread_agent_override().as_ref(),
+                                app.effective_active_agent().as_ref(),
                             ))
                         })
                     },
                     132.0,
-                    move || {
-                        store.read(|app| {
-                            agent_menu_options(
-                                &app.model_catalog(),
-                                app.active_thread_agent_override().as_ref(),
-                            )
-                        })
-                    },
+                    move || store.read(agent_menu_options),
                     move || {
                         store.read(|app| {
                             Some(agent_spec_value(
@@ -1161,18 +1232,12 @@ fn composer_left_bar(
                                 SharedString::from(model_pill_label(
                                     &app.model_catalog(),
                                     app.active_thread_agent_override().as_ref(),
+                                    app.effective_active_agent().as_ref(),
                                 ))
                             })
                         },
                         114.0,
-                        move || {
-                            store.read(|app| {
-                                agent_menu_options(
-                                    &app.model_catalog(),
-                                    app.active_thread_agent_override().as_ref(),
-                                )
-                            })
-                        },
+                        move || store.read(agent_menu_options),
                         move || {
                             store.read(|app| {
                                 Some(agent_spec_value(
@@ -1314,29 +1379,6 @@ fn composer_left_bar(
                             )
                         },
                     ))
-                    .child(when(
-                        move || store.read(|app| app.show_demo_controls),
-                        move || {
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_0p5()
-                                .child(quiet_button(
-                                    "stream-sim-btn",
-                                    "演示逐字回复",
-                                    || false,
-                                    || false,
-                                    move || store.simulate_live_stream(),
-                                ))
-                                .child(quiet_button(
-                                    "interrupt-sim-btn",
-                                    "模拟中断",
-                                    || false,
-                                    || false,
-                                    move || store.simulate_interrupted_turn(),
-                                ))
-                        },
-                    ))
             },
         ))
 }
@@ -1408,9 +1450,8 @@ fn prompt_queue_strip(store: AppStore, is_running: Memo<bool>) -> impl IntoEleme
                 .unwrap_or_default()
         })
     });
-    let queue_paused = computed(move || {
-        store.read(|app| app.active_prompt_queue().is_some_and(|q| q.paused))
-    });
+    let queue_paused =
+        computed(move || store.read(|app| app.active_prompt_queue().is_some_and(|q| q.paused)));
     let pause_reason = computed(move || {
         store.read(|app| {
             app.active_prompt_queue()
@@ -1555,21 +1596,19 @@ fn prompt_queue_strip(store: AppStore, is_running: Memo<bool>) -> impl IntoEleme
                                     .flex_1()
                                     .min_w(px(0.0))
                                     .child(
-                                        text(move || SharedString::from(format!("#{}", idx.get() + 1)))
-                                            .flex_shrink_0()
-                                            .text_xs()
-                                            .font_family("ui-monospace")
-                                            .text_color(ui::muted_fg),
+                                        text(move || {
+                                            SharedString::from(format!("#{}", idx.get() + 1))
+                                        })
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .font_family("ui-monospace")
+                                        .text_color(ui::muted_fg),
                                     )
                                     .child(
                                         text(move || {
                                             item_sig.with(|it| {
-                                                let line = it
-                                                    .text
-                                                    .lines()
-                                                    .next()
-                                                    .unwrap_or("")
-                                                    .trim();
+                                                let line =
+                                                    it.text.lines().next().unwrap_or("").trim();
                                                 if line.is_empty() && it.attachments_count > 0 {
                                                     SharedString::from(format!(
                                                         "附件 {} 个",
@@ -1681,12 +1720,10 @@ fn prompt_queue_strip(store: AppStore, is_running: Memo<bool>) -> impl IntoEleme
                                         || false,
                                         || false,
                                         move || {
-                                            let lane = store
-                                                .read_untracked(|app| app.active_lane.clone());
-                                            store.recall_queued_prompt(
-                                                lane,
-                                                item_id_recall.clone(),
-                                            );
+                                            let lane =
+                                                store.read_untracked(|app| app.active_lane.clone());
+                                            store
+                                                .recall_queued_prompt(lane, item_id_recall.clone());
                                         },
                                     ))
                                     .child(icon_button(
@@ -1696,12 +1733,10 @@ fn prompt_queue_strip(store: AppStore, is_running: Memo<bool>) -> impl IntoEleme
                                         || false,
                                         || false,
                                         move || {
-                                            let lane = store
-                                                .read_untracked(|app| app.active_lane.clone());
-                                            store.remove_queued_prompt(
-                                                lane,
-                                                item_id_remove.clone(),
-                                            );
+                                            let lane =
+                                                store.read_untracked(|app| app.active_lane.clone());
+                                            store
+                                                .remove_queued_prompt(lane, item_id_remove.clone());
                                         },
                                     )),
                             )
@@ -1758,10 +1793,7 @@ fn run_activity_strip(store: AppStore, is_running: Memo<bool>) -> impl IntoEleme
                         .child(
                             text(move || {
                                 SharedString::from(
-                                    activity
-                                        .get()
-                                        .map(|a| a.label())
-                                        .unwrap_or_default(),
+                                    activity.get().map(|a| a.label()).unwrap_or_default(),
                                 )
                             })
                             .test_id("run-activity-label")
@@ -2166,9 +2198,8 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                                 active_find_id.with(|a| a.as_ref() == Some(&id_active))
                             });
                             let spawned_lanes = computed(move || {
-                                spawned_after_item.with(|m| {
-                                    m.get(&id_spawn).cloned().unwrap_or_default()
-                                })
+                                spawned_after_item
+                                    .with(|m| m.get(&id_spawn).cloned().unwrap_or_default())
                             });
                             let checkpoint_info = computed(move || {
                                 checkpoint_after_item.with(|m| m.get(&id_checkpoint).cloned())
@@ -2204,7 +2235,9 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                                 ))
                                 .child(timeline_item_card(store, it))
                                 .child(when(
-                                    move || !is_running.get() && checkpoint_info.with(Option::is_some),
+                                    move || {
+                                        !is_running.get() && checkpoint_info.with(Option::is_some)
+                                    },
                                     move || {
                                         let (run_id, has_snap) = checkpoint_info
                                             .get_untracked()
@@ -2372,7 +2405,9 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                                     SharedString::from(
                                         "本机已解除配对：输入与发送已禁用，请前往「配对」重新配对",
                                     )
-                                } else if app.active_thread().is_some_and(|t| t.delegate_status == Some(TaskStatus::Cancelled)) {
+                                } else if app.active_thread().is_some_and(|t| {
+                                    t.delegate_status == Some(TaskStatus::Cancelled)
+                                }) {
                                     SharedString::from("委派任务已取消，当前线程只读")
                                 } else {
                                     SharedString::from(
@@ -2394,6 +2429,30 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                 .items_center()
                 .gap_1()
                 .child(assist_popovers(store))
+                .child(when(
+                    move || store.read(|app| app.show_demo_controls),
+                    move || {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_0p5()
+                            .flex_wrap()
+                            .child(quiet_button(
+                                "stream-sim-btn",
+                                "演示逐字回复",
+                                || false,
+                                || false,
+                                move || store.simulate_live_stream(),
+                            ))
+                            .child(quiet_button(
+                                "interrupt-sim-btn",
+                                "模拟中断",
+                                || false,
+                                || false,
+                                move || store.simulate_interrupted_turn(),
+                            ))
+                    },
+                ))
                 .child(run_activity_strip(store, is_running))
                 .child(prompt_queue_strip(store, is_running))
                 .child(when(
@@ -2510,7 +2569,11 @@ fn relation_navigation(store: AppStore) -> impl IntoElement {
                 })
                 .cloned()
                 .collect();
-            rows.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+            rows.sort_by(|a, b| {
+                a.created_at
+                    .cmp(&b.created_at)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
             rows
         })
     });
@@ -2522,7 +2585,9 @@ fn relation_navigation(store: AppStore) -> impl IntoElement {
     });
     let has_navigation = computed(move || parent.get().is_some() || summary.get().is_some());
     let summary_text = computed(move || {
-        let Some(s) = summary.get() else { return SharedString::from("") };
+        let Some(s) = summary.get() else {
+            return SharedString::from("");
+        };
         children_summary_label(s)
     });
     let parent_name = computed(move || {
@@ -2604,23 +2669,21 @@ fn relation_navigation(store: AppStore) -> impl IntoElement {
                         scroll()
                             .test_id("thread-children-list")
                             .max_h(px(180.0))
-                            .child(
-                                view().gap_0p5().child(each(
-                                    children,
-                                    |thread: &ThreadView| thread.id.0.clone(),
-                                    move |thread, _| {
-                                        let lane = thread.get_untracked().id;
-                                        let lane_press = lane.clone();
-                                        let row_id = format!("thread-child-{}", lane.0);
-                                        clickable_row(
-                                            &row_id,
-                                            move || store.read(|app| app.active_lane == lane),
-                                            move || store.select_thread(lane_press.clone()),
-                                            child_relation_row(store, thread),
-                                        )
-                                    },
-                                )),
-                            )
+                            .child(view().gap_0p5().child(each(
+                                children,
+                                |thread: &ThreadView| thread.id.0.clone(),
+                                move |thread, _| {
+                                    let lane = thread.get_untracked().id;
+                                    let lane_press = lane.clone();
+                                    let row_id = format!("thread-child-{}", lane.0);
+                                    clickable_row(
+                                        &row_id,
+                                        move || store.read(|app| app.active_lane == lane),
+                                        move || store.select_thread(lane_press.clone()),
+                                        child_relation_row(store, thread),
+                                    )
+                                },
+                            )))
                     },
                 ))
         },
@@ -2650,7 +2713,9 @@ fn children_summary_label(summary: ChildrenSummary) -> SharedString {
 fn child_relation_row(store: AppStore, thread: ReadSignal<ThreadView>) -> impl IntoElement {
     let lane = thread.get_untracked().id;
     let title = computed(move || {
-        thread.with(|child| SharedString::from(child.title.clone().unwrap_or_else(|| child.id.0.clone())))
+        thread.with(|child| {
+            SharedString::from(child.title.clone().unwrap_or_else(|| child.id.0.clone()))
+        })
     });
     let status = computed(move || thread.with(child_relation_status));
     let agent = computed(move || {
@@ -2661,7 +2726,12 @@ fn child_relation_row(store: AppStore, thread: ReadSignal<ThreadView>) -> impl I
                 .as_ref()
                 .and_then(|run_id| app.session.store.runs.get(run_id))
                 .map(|run| agent_spec_label(Some(&run.agent)))
-                .or_else(|| child.delegate_agent.as_ref().map(|agent| agent_spec_label(Some(agent))))
+                .or_else(|| {
+                    child
+                        .delegate_agent
+                        .as_ref()
+                        .map(|agent| agent_spec_label(Some(agent)))
+                })
         })
     });
     view()
@@ -2672,11 +2742,26 @@ fn child_relation_row(store: AppStore, thread: ReadSignal<ThreadView>) -> impl I
         .px_2()
         .py_1()
         .child(status_dot(move || child_status_color(&status.get())))
-        .child(text(move || title.get()).flex_1().min_w(px(0.0)).text_xs().number_of_lines(1).text_color(ui::fg))
-        .child(text(move || SharedString::from(status.get())).text_xs().text_color(ui::muted_fg))
+        .child(
+            text(move || title.get())
+                .flex_1()
+                .min_w(px(0.0))
+                .text_xs()
+                .number_of_lines(1)
+                .text_color(ui::fg),
+        )
+        .child(
+            text(move || SharedString::from(status.get()))
+                .text_xs()
+                .text_color(ui::muted_fg),
+        )
         .child(when(
             move || agent.get().is_some(),
-            move || text(move || SharedString::from(agent.get().unwrap_or_default())).text_xs().text_color(ui::muted_fg),
+            move || {
+                text(move || SharedString::from(agent.get().unwrap_or_default()))
+                    .text_xs()
+                    .text_color(ui::muted_fg)
+            },
         ))
 }
 
@@ -2762,7 +2847,11 @@ fn turn_checkpoint_bar(store: AppStore, run_id: RunId, has_snapshot: bool) -> im
         ))
         .child(quiet_button(
             &rewind_chat_id,
-            if has_snapshot { "仅回退对话" } else { "回退到此轮" },
+            if has_snapshot {
+                "仅回退对话"
+            } else {
+                "回退到此轮"
+            },
             || false,
             unpaired,
             move || {
@@ -2801,10 +2890,7 @@ fn turn_checkpoint_bar(store: AppStore, run_id: RunId, has_snapshot: bool) -> im
         ))
 }
 
-fn inline_spawned_children_strip(
-    store: AppStore,
-    lanes: Memo<Vec<LaneId>>,
-) -> impl IntoElement {
+fn inline_spawned_children_strip(store: AppStore, lanes: Memo<Vec<LaneId>>) -> impl IntoElement {
     view().gap_1p5().child(each(
         lanes,
         |lane: &LaneId| lane.0.clone(),
@@ -2952,7 +3038,9 @@ fn inline_spawned_children_strip(
                                             "分屏",
                                             || false,
                                             || false,
-                                            move || store.open_in_secondary_pane(lane_split.clone()),
+                                            move || {
+                                                store.open_in_secondary_pane(lane_split.clone())
+                                            },
                                         ))
                                         .child(quiet_button(
                                             &open_id,
@@ -3036,8 +3124,11 @@ pub(crate) fn cli_escape_menu(store: AppStore) -> impl IntoElement {
                 "close_split" => store.close_secondary_pane(),
                 "import_ext" => {
                     let cwd = store.read_untracked(|app| {
-                        app.active_thread()
-                            .and_then(|t| t.resolved_cwd.clone().or_else(|| t.workdir.as_ref().map(|w| w.path.clone())))
+                        app.active_thread().and_then(|t| {
+                            t.resolved_cwd
+                                .clone()
+                                .or_else(|| t.workdir.as_ref().map(|w| w.path.clone()))
+                        })
                     });
                     store.open_external_sessions_modal(cwd);
                 }
@@ -3250,16 +3341,14 @@ pub(crate) fn secondary_split_pane_view(store: AppStore) -> impl IntoElement {
                 .border_t_1()
                 .border_color(ui::border_color)
                 .bg(ui::surface_bg)
-                .child(
-                    view().flex_1().min_w(px(0.0)).child(ime_input_field(
-                        "split-pane-input",
-                        "在右侧分屏快速回复或插话…",
-                        move || store.read(|app| app.is_unpaired()),
-                        move || store.read(|app| app.secondary_composer_draft.clone()),
-                        move |v| store.set_secondary_composer_draft(v.to_owned()),
-                        move |_| store.send_secondary_composer(),
-                    )),
-                )
+                .child(view().flex_1().min_w(px(0.0)).child(ime_input_field(
+                    "split-pane-input",
+                    "在右侧分屏快速回复或插话…",
+                    move || store.read(|app| app.is_unpaired()),
+                    move || store.read(|app| app.secondary_composer_draft.clone()),
+                    move |v| store.set_secondary_composer_draft(v.to_owned()),
+                    move |_| store.send_secondary_composer(),
+                )))
                 .child(action_button(
                     "split-pane-send-btn",
                     "发送",
@@ -3503,7 +3592,10 @@ mod tests {
             text: None,
             truncated: false,
             tool: None,
-            origin: kind.map(|kind| Origin { kind, label: "示例".into() }),
+            origin: kind.map(|kind| Origin {
+                kind,
+                label: "示例".into(),
+            }),
             input: None,
             attachments: vec![BlobRef::from("blob:example")],
             linked_lane: None,
@@ -3529,8 +3621,15 @@ mod tests {
     fn delegate_store(project: bool) -> AppStore {
         let mut state = DesktopAppState::new_connected_demo();
         if project {
-            let id = state.session.store.threads.values()
-                .find(|t| t.project_id.is_some() && t.status == ThreadStatus::Idle).unwrap().id.clone();
+            let id = state
+                .session
+                .store
+                .threads
+                .values()
+                .find(|t| t.project_id.is_some() && t.status == ThreadStatus::Idle)
+                .unwrap()
+                .id
+                .clone();
             state.select_thread(id);
         } else {
             state.open_main_chat();
@@ -3538,7 +3637,14 @@ mod tests {
         let parent_lane = state.active_lane.clone();
         let child_lane = LaneId::from("task:demo_child");
         let parent = state.session.store.threads.get_mut(&parent_lane).unwrap();
-        parent.title = Some(if project { "示例项目线程" } else { "主对话" }.into());
+        parent.title = Some(
+            if project {
+                "示例项目线程"
+            } else {
+                "主对话"
+            }
+            .into(),
+        );
         parent.children_summary = Some(ChildrenSummary {
             total: 1,
             failed: 1,
@@ -3583,7 +3689,8 @@ mod tests {
         let mut app = Headless::start(EngineConfig {
             viewport: Size::new(Points(960.0), Points(900.0)),
             ..EngineConfig::new(root)
-        }).expect("delegate fixture");
+        })
+        .expect("delegate fixture");
         app.wait_for("id:thread-relation")?;
         app.wait_for("text:子线程 1 · 失败 1")?;
         assert!(!app.screen().matches("id:thread-children-list")?);
@@ -3640,7 +3747,10 @@ mod tests {
             } else {
                 app.submit("id:composer-input")?;
             }
-            assert_eq!(app.screen().input_text("id:composer-input")?, Some("/compact"));
+            assert_eq!(
+                app.screen().input_text("id:composer-input")?,
+                Some("/compact")
+            );
             app.wait_for("id:composer-send >> text:执行")?;
             app.clear("id:composer-input")?;
         }
@@ -3857,6 +3967,10 @@ mod tests {
                 model: None,
                 thinking: None,
             },
+            requested_agent: None,
+            effective_agent: None,
+            effective_agent_status: None,
+            effective_agent_source: None,
             node: None,
             epoch: None,
             attempt: 1,
@@ -3880,6 +3994,10 @@ mod tests {
                 model: None,
                 thinking: None,
             },
+            requested_agent: None,
+            effective_agent: None,
+            effective_agent_status: None,
+            effective_agent_source: None,
             node: None,
             epoch: None,
             attempt: 1,
@@ -3931,7 +4049,9 @@ mod tests {
         if let Some(fake) = state.session.transport.fake_mut() {
             fake.hub.runs.insert(run1.clone(), r1_view.clone());
             fake.hub.runs.insert(run2.clone(), r2_view.clone());
-            fake.hub.items_by_lane.insert(lane.clone(), cp_items.clone());
+            fake.hub
+                .items_by_lane
+                .insert(lane.clone(), cp_items.clone());
         }
         state.session.store.runs.insert(run1, r1_view);
         state.session.store.runs.insert(run2, r2_view);

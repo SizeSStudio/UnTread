@@ -103,7 +103,12 @@ fn latest_session_info(c: &Connection, lane: &str) -> rusqlite::Result<LatestSes
             let agent = serde_json::from_str::<AgentSpec>(&agent_json)
                 .ok()
                 .map(|spec| spec.agent);
-            Ok((Some(session_ref), Some(DeviceId(node_id)), agent, resolved_cwd))
+            Ok((
+                Some(session_ref),
+                Some(DeviceId(node_id)),
+                agent,
+                resolved_cwd,
+            ))
         }
         None => Ok((None, None, None, None)),
     }
@@ -246,10 +251,17 @@ fn cursor_page<T>(rows: Vec<(T, i64, String)>, limit: u32) -> (Vec<T>, Option<St
 }
 
 const RUN_COLS: &str =
-    "id, lane, status, origin_kind, origin_label, agent_json, node_id, epoch, attempt,
-    started_at, ended_at, stop_reason, native_tools_open, snapshot_ref, snapshot_commit";
+    "runs.id, runs.lane, runs.status, runs.origin_kind, runs.origin_label, runs.agent_json,
+    runs.node_id, runs.epoch, runs.attempt, runs.started_at, runs.ended_at, runs.stop_reason,
+    runs.native_tools_open, runs.snapshot_ref, runs.snapshot_commit,
+    runs.effective_agent_json, runs.config_status";
 
 fn run_row(r: &Row<'_>) -> rusqlite::Result<RunView> {
+    let requested_agent = agent_or_unknown(&r.get::<_, String>(5)?);
+    let effective_agent = r
+        .get::<_, Option<String>>(15)?
+        .and_then(|json| serde_json::from_str::<AgentSpec>(&json).ok());
+    let config_status = r.get::<_, Option<String>>(16)?;
     Ok(RunView {
         id: RunId(r.get(0)?),
         lane: LaneId(r.get(1)?),
@@ -258,7 +270,11 @@ fn run_row(r: &Row<'_>) -> rusqlite::Result<RunView> {
             kind: wire_parse(&r.get::<_, String>(3)?).unwrap_or(OriginKind::Other),
             label: r.get(4)?,
         },
-        agent: agent_or_unknown(&r.get::<_, String>(5)?),
+        agent: requested_agent.clone(),
+        requested_agent: Some(requested_agent.clone()),
+        effective_agent: effective_agent.clone(),
+        effective_agent_status: config_status,
+        effective_agent_source: effective_agent.as_ref().map(|_| "acp_session".to_owned()),
         node: r.get::<_, Option<String>>(6)?.map(DeviceId),
         epoch: r.get::<_, Option<i64>>(7)?.map(|e| e as Epoch),
         attempt: r.get(8)?,
@@ -589,7 +605,10 @@ const OUTBOX_COLS: &str = "id, project_id, origin_lane, origin_kind, origin_labe
     identity, body, meta_json, draft_version, content_hash, status, confirm_required, preflight_json,
     approval_id, attempts, send_by, sent_at, error_json, created_at, updated_at";
 
-fn outbox_revisions_for(c: &Connection, outbox_id: &str) -> rusqlite::Result<Vec<OutboxRevisionView>> {
+fn outbox_revisions_for(
+    c: &Connection,
+    outbox_id: &str,
+) -> rusqlite::Result<Vec<OutboxRevisionView>> {
     let mut st = c.prepare_cached(
         "SELECT draft_version, body, content_hash, by_kind, ts
          FROM outbox_revisions
@@ -1025,10 +1044,7 @@ pub fn project(c: &Connection, id: &str) -> rusqlite::Result<Option<ProjectView>
         && let Some(home_dir) = std::path::Path::new(db_path).parent()
     {
         let kb_db = home_dir.join("ut-kb.sqlite");
-        let aliases: Vec<String> = file
-            .as_ref()
-            .map(|f| f.aliases.clone())
-            .unwrap_or_default();
+        let aliases: Vec<String> = file.as_ref().map(|f| f.aliases.clone()).unwrap_or_default();
         if kb_db.is_file()
             && crate::kb::ontology_view::has_project_ontology(&kb_db, &id, &name, &aliases)
         {
@@ -1047,7 +1063,18 @@ pub fn project(c: &Connection, id: &str) -> rusqlite::Result<Option<ProjectView>
             );
         }
     }
-    let activity_7d = project_activity_7d(c, &id)?;
+    let business_activity_7d = project_activity_7d(c, &id)?;
+    let activity_7d = project_total_activity_7d(c, &id)?;
+    let last_successful_status_at = c
+        .query_row(
+            "SELECT COALESCE(ended_at, started_at) FROM patrols
+             WHERE project_id = ?1 AND status = 'ok' AND page_md IS NOT NULL
+             ORDER BY started_at DESC LIMIT 1",
+            [&id],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .optional()?
+        .flatten();
     Ok(Some(ProjectView {
         id: ProjectId(id),
         name,
@@ -1076,7 +1103,9 @@ pub fn project(c: &Connection, id: &str) -> rusqlite::Result<Option<ProjectView>
         default_role: wire_parse(&role).unwrap_or(RoleName::Main),
         outbox_pending: outbox_pending.max(0) as u32,
         summary,
+        business_activity_7d,
         activity_7d,
+        last_successful_status_at,
         archived: archived_at.is_some(),
         pinned,
     }))
@@ -1211,8 +1240,8 @@ pub fn patrol_status_label(status: &str) -> &str {
     }
 }
 
-/// Per-day activity for the last 7 owner-calendar days (oldest first, today last): timeline events,
-/// triaged ledger events, patrols, runs and outbox drafts.
+/// Per-day business activity for the last 7 owner-calendar days (oldest first, today last).
+/// Runtime patrols and raw run heartbeats stay out of this signal.
 fn project_activity_7d(c: &Connection, project: &str) -> rusqlite::Result<Vec<u16>> {
     let today = owner_day(crate::store::now_ms());
     let first_day = today - 6;
@@ -1221,11 +1250,29 @@ fn project_activity_7d(c: &Connection, project: &str) -> rusqlite::Result<Vec<u1
     let mut stmt = c.prepare_cached(
         "SELECT occurred_at FROM project_events WHERE project_id = ?1 AND occurred_at >= ?2
          UNION ALL SELECT created_at FROM events WHERE project_id = ?1 AND created_at >= ?2
-         UNION ALL SELECT COALESCE(ended_at, started_at) FROM patrols
-           WHERE project_id = ?1 AND COALESCE(ended_at, started_at) >= ?2
-         UNION ALL SELECT started_at FROM runs r JOIN lanes l ON l.id = r.lane
-           WHERE l.project_id = ?1 AND started_at >= ?2
          UNION ALL SELECT created_at FROM outbox WHERE project_id = ?1 AND created_at >= ?2",
+    )?;
+    for row in stmt.query_map(params![project, start], |r| r.get::<_, i64>(0))? {
+        let idx = owner_day(row?) - first_day;
+        if (0..7).contains(&idx) {
+            counts[idx as usize] = counts[idx as usize].saturating_add(1);
+        }
+    }
+    Ok(counts.into())
+}
+
+/// Per-day broad project activity for the last 7 owner-calendar days.
+/// This includes business events and maintenance/outbox activity used only for secondary UI hints.
+fn project_total_activity_7d(c: &Connection, project: &str) -> rusqlite::Result<Vec<u16>> {
+    let today = owner_day(crate::store::now_ms());
+    let first_day = today - 6;
+    let start = first_day * 86_400_000 - OWNER_UTC_OFFSET_MS;
+    let mut counts = [0u16; 7];
+    let mut stmt = c.prepare_cached(
+        "SELECT occurred_at FROM project_events WHERE project_id = ?1 AND occurred_at >= ?2
+         UNION ALL SELECT created_at FROM events WHERE project_id = ?1 AND created_at >= ?2
+         UNION ALL SELECT created_at FROM outbox WHERE project_id = ?1 AND created_at >= ?2
+         UNION ALL SELECT started_at FROM patrols WHERE project_id = ?1 AND started_at >= ?2",
     )?;
     for row in stmt.query_map(params![project, start], |r| r.get::<_, i64>(0))? {
         let idx = owner_day(row?) - first_day;
@@ -1516,12 +1563,9 @@ pub fn project_events(
                     active_waiting_mail_pe_ids.insert(pe_id);
                 }
                 if !meta.mail_id.is_empty() {
-                    active_waiting_mail_pe_ids.insert(
-                        crate::sources::kb_writer::project_event_id(&format!(
-                            "feishu:mail:{}",
-                            meta.mail_id
-                        )),
-                    );
+                    active_waiting_mail_pe_ids.insert(crate::sources::kb_writer::project_event_id(
+                        &format!("feishu:mail:{}", meta.mail_id),
+                    ));
                 }
             }
         }
@@ -1634,10 +1678,9 @@ pub fn project_events(
             {
                 continue;
             }
-            if let Some(meta) = meta_raw
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<crate::sources::mail_lifecycle::MailEventMeta>(s).ok())
-            {
+            if let Some(meta) = meta_raw.as_deref().and_then(|s| {
+                serde_json::from_str::<crate::sources::mail_lifecycle::MailEventMeta>(s).ok()
+            }) {
                 let linked_pe_seen = meta
                     .unassigned_event_id
                     .as_deref()
@@ -2907,7 +2950,7 @@ mod folio_label_tests {
     }
 
     #[test]
-    fn activity_buckets_follow_owner_days_and_count_ledger_and_patrols() {
+    fn activity_buckets_follow_owner_days_and_exclude_patrol_and_raw_runs() {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(
             "CREATE TABLE project_events(project_id TEXT, occurred_at INTEGER);
@@ -2927,12 +2970,66 @@ mod folio_label_tests {
             [today_start - 1_000],
         )
         .unwrap();
-        let days = project_activity_7d(&c, "p").unwrap();
-        assert_eq!(days.len(), 7);
-        assert_eq!(days[6], 1, "ledger event today: {days:?}");
+        c.execute("INSERT INTO lanes VALUES ('lane-p', 'p')", [])
+            .unwrap();
+        c.execute(
+            "INSERT INTO runs VALUES ('lane-p', ?1)",
+            [today_start + 2_000],
+        )
+        .unwrap();
+        let business_days = project_activity_7d(&c, "p").unwrap();
+        let all_days = project_total_activity_7d(&c, "p").unwrap();
+        assert_eq!(business_days.len(), 7);
+        assert_eq!(business_days[6], 1, "ledger event today: {business_days:?}");
         assert_eq!(
-            days[5], 1,
-            "patrol just before owner midnight is yesterday: {days:?}"
+            business_days[5], 0,
+            "patrol is maintenance, not business activity: {business_days:?}"
+        );
+        assert_eq!(
+            all_days[6], 1,
+            "raw run is not business activity: {all_days:?}"
+        );
+        assert_eq!(
+            all_days[5], 1,
+            "broad activity includes maintenance patrols: {all_days:?}"
+        );
+    }
+
+    #[test]
+    fn run_view_exposes_rejected_session_configuration() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE runs(id TEXT, lane TEXT, status TEXT, origin_kind TEXT, origin_label TEXT,
+                agent_json TEXT, node_id TEXT, epoch INTEGER, attempt INTEGER, started_at INTEGER,
+                ended_at INTEGER, stop_reason TEXT, native_tools_open INTEGER, snapshot_ref TEXT,
+                snapshot_commit TEXT, effective_agent_json TEXT, config_status TEXT);",
+        )
+        .unwrap();
+        c.execute_batch(r#"
+            INSERT INTO runs(id,lane,status,origin_kind,origin_label,agent_json,attempt,started_at,native_tools_open)
+            VALUES ('r1','lane','running','owner','test','{"agent":"agy","model":"new"}',1,1,0),
+                   ('r2','lane','running','owner','test','{"agent":"agy","model":"new"}',1,2,0);
+        "#).unwrap();
+        assert!(run(&c, "r1").unwrap().unwrap().effective_agent.is_none());
+        c.execute_batch(r#"
+            UPDATE runs SET effective_agent_json = '{"agent":"agy","model":"old"}', config_status = 'rejected' WHERE id = 'r1';
+            UPDATE runs SET effective_agent_json = agent_json, config_status = 'applied' WHERE id = 'r2';
+        "#).unwrap();
+        assert_eq!(
+            run(&c, "r2")
+                .unwrap()
+                .unwrap()
+                .effective_agent
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("new")
+        );
+        let view = run(&c, "r1").unwrap().unwrap();
+        assert_eq!(view.effective_agent_status.as_deref(), Some("rejected"));
+        assert_eq!(
+            view.effective_agent.as_ref().unwrap().model.as_deref(),
+            Some("old")
         );
     }
 

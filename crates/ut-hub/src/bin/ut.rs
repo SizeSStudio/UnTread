@@ -127,13 +127,12 @@ fn kb_ontology(args: &[String]) -> ExitCode {
             }
         };
         let mut opts = ut_kb::PackBuildOptions {
-            project_filter: flag_value(args, "--project")
-                .map(|p| p.to_string_lossy().into_owned()),
+            project_filter: flag_value(args, "--project").map(|p| p.to_string_lossy().into_owned()),
             force: has_flag(args, "--force"),
             ..Default::default()
         };
-        if let Some(max_c) = flag_value(args, "--max-chars")
-            .and_then(|p| p.to_string_lossy().parse::<usize>().ok())
+        if let Some(max_c) =
+            flag_value(args, "--max-chars").and_then(|p| p.to_string_lossy().parse::<usize>().ok())
         {
             opts.max_chars_per_pack = max_c;
         }

@@ -61,7 +61,11 @@ impl QueuedWrite {
         match &self.command {
             Command::ApprovalDecide { approval, .. } => Some(approval),
             // Once the dry run replies, the decision owns the remaining busy interval.
-            Command::OutboxPreflight { .. } if !matches!(self.status, QueuedWriteStatus::AckedWaitingStream { .. }) => self.preflight_for.as_ref(),
+            Command::OutboxPreflight { .. }
+                if !matches!(self.status, QueuedWriteStatus::AckedWaitingStream { .. }) =>
+            {
+                self.preflight_for.as_ref()
+            }
             _ => None,
         }
     }
@@ -359,7 +363,8 @@ impl WriteQueue {
                         "预检结果不明，未继续发送。请重新核对。"
                     } else {
                         "操作已发出但回执丢失且已超过时效，结果不明，请先核实状态（未自动重发）"
-                    }.to_owned();
+                    }
+                    .to_owned();
                     entry.status = QueuedWriteStatus::OutcomeUnknown {
                         message: message.clone(),
                         req_id,
@@ -584,8 +589,7 @@ impl WriteQueue {
     /// Returns `true` if there is an unsent/pending approval action for `approval_id` queued offline.
     pub fn has_pending_approval(&self, approval_id: &ApprovalId) -> bool {
         self.entries.iter().any(|e| {
-            matches!(e.status, QueuedWriteStatus::Pending)
-                && e.approval_id() == Some(approval_id)
+            matches!(e.status, QueuedWriteStatus::Pending) && e.approval_id() == Some(approval_id)
         })
     }
 
