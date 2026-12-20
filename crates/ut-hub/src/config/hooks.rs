@@ -147,6 +147,11 @@ impl CommandHooks for ProjectHooks {
             Command::MiscEventAssign { event_id, project } => {
                 misc_event_assign_in_tx(tx, event_id, project)
             }
+            Command::MiscEventReassign {
+                event_id,
+                from_project,
+                project,
+            } => misc_event_reassign_in_tx(tx, event_id, from_project, project),
             Command::MiscEventDismiss { event_id } => misc_event_dismiss_in_tx(tx, event_id),
             Command::EventResolve { event_id, state } => event_resolve_in_tx(tx, *event_id, state),
             Command::EventPromoteProject {
@@ -542,6 +547,51 @@ fn misc_event_assign_in_tx(
     }
     tx.emit(EntityKind::Project, &project.0, ChangeOp::Upsert)
         .map_err(internal_err)?;
+    Ok(WriteResult::Done)
+}
+
+fn misc_event_reassign_in_tx(
+    tx: &WriteTx<'_>,
+    event_id: &str,
+    from_project: &ProjectId,
+    project: &ProjectId,
+) -> Result<WriteResult, Box<ApiError>> {
+    let project_exists: bool = tx
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND archived_at IS NULL)",
+        )
+        .map_err(internal_err)?
+        .query_row([&project.0], |r| r.get(0))
+        .map_err(internal_err)?;
+    if !project_exists {
+        return Err(not_found("no such project"));
+    }
+    if project == from_project {
+        return Err(bad_request("请选择其他项目"));
+    }
+    // Mail and imported timeline rows have a separate authoritative source and linked records.
+    let id = event_id
+        .strip_prefix("event:")
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|id| event_id == format!("event:{id}") && *id > 0)
+        .ok_or_else(|| bad_request("无效的消息事件"))?;
+    let changed = tx
+        .execute(
+            "UPDATE events SET project_id = ?2 WHERE id = ?1 AND project_id = ?3
+             AND domain = 'work' AND source = 'feishu'",
+            params![id, project.0, from_project.0],
+        )
+        .map_err(internal_err)?;
+    if changed == 0 {
+        return Err(Box::new(api_error(
+            ErrorCode::Conflict,
+            "归属已变化或事件不可更正，请重新打开项目核对".to_owned(),
+        )));
+    }
+    for pid in [from_project, project] {
+        tx.emit(EntityKind::Project, &pid.0, ChangeOp::Upsert)
+            .map_err(internal_err)?;
+    }
     Ok(WriteResult::Done)
 }
 
@@ -2222,6 +2272,50 @@ actions:
         for id in &ids {
             assert!(filed.iter().any(|e| &e.id == id), "{id} not filed");
         }
+
+        let second = dir.path().join("yard");
+        std::fs::create_dir_all(&second).unwrap();
+        let WriteResult::ProjectAdded { project: target } = run_cmd(
+            &store,
+            &hooks,
+            "add-yard",
+            Command::ProjectAdd {
+                path: second.to_string_lossy().into_owned(),
+                node: None,
+                name: None,
+                group: None,
+                summary: None,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("missing project")
+        };
+        let event = filed.iter().find(|e| e.can_reassign).unwrap();
+        let correction = || Command::MiscEventReassign {
+            event_id: event.id.clone(),
+            from_project: project.clone(),
+            project: target.clone(),
+        };
+        run_cmd(&store, &hooks, "move", correction()).await.unwrap();
+        let stale = run_cmd(&store, &hooks, "stale", correction())
+            .await
+            .unwrap_err();
+        assert_eq!(stale.code, ErrorCode::Conflict);
+        let old = project.0.clone();
+        let (before, after) = store
+            .read(move |c| {
+                Ok::<_, StoreError>((
+                    views::project_events(c, Some(&old), 20)?,
+                    views::project_events(c, Some(&target.0), 20)?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert!(before.iter().all(|e| e.id != event.id));
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].id, event.id);
+        assert_eq!(after[0].summary, event.summary);
 
         // Already filed, unknown, or malformed: honest errors, never a silent success.
         for (n, bad) in [ids[0].as_str(), "event:999999", "pe_missing", "event:abc"]

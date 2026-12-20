@@ -3613,6 +3613,7 @@
     #[test]
     fn event_labels_read_as_words_and_never_repeat() {
         let mut ev = ProjectEventView {
+            can_reassign: false,
             id: "event:7".into(),
             project_id: None,
             category: ProjectEventCategory::Patrol,

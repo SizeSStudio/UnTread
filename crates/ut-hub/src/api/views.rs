@@ -1519,6 +1519,7 @@ pub fn merge_kb_events(
             _ => "kb".into(),
         };
         events.push(ProjectEventView {
+            can_reassign: false,
             id,
             project_id: Some(ProjectId(project.to_owned())),
             category,
@@ -1596,6 +1597,7 @@ pub fn project_events(
         });
         let quote = quote_if_distinct(r.get(9)?, &summary, &title);
         Ok(ProjectEventView {
+            can_reassign: false,
             id,
             project_id: r.get::<_, Option<String>>(1)?.map(ProjectId),
             category: wire_parse(&r.get::<_, String>(2)?).unwrap_or(ProjectEventCategory::Other),
@@ -1624,7 +1626,8 @@ pub fn project_events(
     // deduplicated against both `WaitingKind::MailDeadline` (for `project = None`) and their
     // canonical `project_events` row (`pe_src_*`) so one email never renders twice.
     let mut stmt = c.prepare_cached(
-        "SELECT id, project_id, kind, summary, source, msg_ids_json, created_at, level, meta_json, state, ref
+        "SELECT id, project_id, kind, summary, source, msg_ids_json, created_at, level, meta_json, state, ref,
+                domain = 'work' AND source = 'feishu'
          FROM events
          WHERE (?1 IS NULL AND project_id IS NULL AND state IN ('open', 'seen')) OR project_id = ?1
          ORDER BY created_at DESC LIMIT ?2",
@@ -1653,6 +1656,7 @@ pub fn project_events(
             meta_raw,
             state,
             ev_ref,
+            r.get::<_, bool>(11)?,
         ))
     })? {
         let (
@@ -1667,6 +1671,7 @@ pub fn project_events(
             meta_raw,
             state,
             ev_ref,
+            work_message,
         ) = row?;
         if raw_source == "email" {
             if project.is_none() && matches!(level.as_str(), "reply" | "decide") {
@@ -1712,6 +1717,7 @@ pub fn project_events(
         let title = concise_title(&summary);
         let quote = message_quote(c, &msg_ids_json)?;
         out.push(ProjectEventView {
+            can_reassign: work_message,
             id: format!("event:{id}"),
             project_id: project_id.map(ProjectId),
             category,
@@ -1741,6 +1747,7 @@ pub fn project_events(
             let status: String = r.get(3)?;
             let summary = format!("外发状态：{}", outbox_status_label(&status));
             Ok(ProjectEventView {
+                can_reassign: false,
                 id: format!("outbox:{id}"),
                 project_id: r.get::<_, Option<String>>(1)?.map(ProjectId),
                 category: ProjectEventCategory::Outbox,
@@ -1779,6 +1786,7 @@ pub fn project_events(
             .filter(|body| body.chars().count() > summary.chars().count())
             .or(error.filter(|body| !body.trim().is_empty()));
         Ok(ProjectEventView {
+            can_reassign: false,
             id: format!("patrol:{id}"),
             project_id: r.get::<_, Option<String>>(1)?.map(ProjectId),
             category: ProjectEventCategory::Patrol,
@@ -2906,7 +2914,7 @@ mod folio_label_tests {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(
             "CREATE TABLE project_events(id TEXT, project_id TEXT, category TEXT, title TEXT, summary TEXT, source TEXT, occurred_at INTEGER, created_at INTEGER, thread_id TEXT, outbox_id TEXT, quote TEXT, dismissed_at INTEGER, source_path TEXT, source_url TEXT);
-             CREATE TABLE events(id INTEGER, project_id TEXT, kind TEXT, summary TEXT, source TEXT, ref TEXT DEFAULT '', msg_ids_json TEXT, state TEXT DEFAULT 'open', level TEXT DEFAULT 'watch', meta_json TEXT, created_at INTEGER);
+             CREATE TABLE events(id INTEGER, project_id TEXT, kind TEXT, summary TEXT, source TEXT, ref TEXT DEFAULT '', msg_ids_json TEXT, state TEXT DEFAULT 'open', level TEXT DEFAULT 'watch', meta_json TEXT, created_at INTEGER, domain TEXT);
              CREATE TABLE messages(id INTEGER, ts INTEGER, text TEXT);
              CREATE TABLE outbox(id TEXT, project_id TEXT, target_display TEXT, status TEXT, body TEXT, updated_at INTEGER);
              CREATE TABLE patrols(id INTEGER, project_id TEXT, status TEXT, summary TEXT, page_md TEXT, error TEXT, started_at INTEGER, ended_at INTEGER);",
@@ -2922,9 +2930,9 @@ mod folio_label_tests {
             [],
         )
         .unwrap();
-        c.execute("INSERT INTO events VALUES (1, 'pj_1', 'risk', '接口风险仍在观察', 'feishu', 'om_1', '[1]', 'open', 'watch', NULL, 20)", [])
+        c.execute("INSERT INTO events VALUES (1, 'pj_1', 'risk', '接口风险仍在观察', 'feishu', 'om_1', '[1]', 'open', 'watch', NULL, 20, 'work')", [])
             .unwrap();
-        c.execute("INSERT INTO events VALUES (2, 'pj_1', 'ask', '重复邮件的 Triage 记录', 'email', 'mail_dup_1', '[]', 'open', 'reply', NULL, 25)", [])
+        c.execute("INSERT INTO events VALUES (2, 'pj_1', 'ask', '重复邮件的 Triage 记录', 'email', 'mail_dup_1', '[]', 'open', 'reply', NULL, 25, 'work')", [])
             .unwrap();
         c.execute("INSERT INTO patrols VALUES (2, 'pj_1', 'ok', '巡检通过', '# 巡检报告\\n\\n备用链路已验证，延迟恢复正常。', NULL, 40, 40)", [])
             .unwrap();

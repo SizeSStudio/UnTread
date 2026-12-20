@@ -1381,6 +1381,23 @@ fn main_chat_has_inspector_toggle_and_localized_ai_review() -> Result<(), String
 }
 
 #[test]
+fn event_correction_requires_confirmation_and_can_be_cancelled() -> Result<(), String> {
+    let mut app = start_desktop();
+    app.press("id:misc-event-ev_misc_badge_renewal")?;
+    app.press("id:inspector-event-assign-menu")?;
+    app.press("role:option[港口排班助手]")?;
+    app.wait_for("已归入「港口排班助手」")?;
+    for action in ["cancel", "confirm"] {
+        app.press("id:inspector-event-reassign-menu")?;
+        app.press("role:option[巡检文档库]")?;
+        app.wait_for("仅将这条消息移至「巡检文档库」，保留原文和出处。")?;
+        app.press(&format!("id:inspector-event-{action}-move"))?;
+    }
+    app.wait_for("已更正归入「巡检文档库」")?;
+    Ok(())
+}
+
+#[test]
 fn narrow_event_keeps_assignment_and_close_accessible() -> Result<(), String> {
     let mut app = start_desktop();
     app.set_viewport(Size::new(Points(900.0), Points(760.0)))?;

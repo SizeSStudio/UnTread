@@ -1969,13 +1969,21 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                 .is_some_and(|t| t.current_run.is_some() || t.status == ThreadStatus::Running)
         })
     });
+    // Reading a stale `items` recomputes it synchronously and borrows the store again.
+    // Finish each state read before resolving the visible anchors.
+    let anchors = computed(move || {
+        items.with(|list| {
+            list.iter()
+                .filter_map(|it| Some((it.run_id.clone()?, it.id.clone())))
+                .collect::<HashMap<_, _>>()
+        })
+    });
     let spawned_after_item = computed(move || {
-        store.read(|app| {
-            let parent_lane = &app.active_lane;
+        let by_run = store.read(|app| {
             let mut by_run: HashMap<RunId, Vec<(i64, LaneId)>> = HashMap::new();
             for thread in app.session.store.threads.values() {
                 if thread.relation == Some(ThreadRelation::Delegate)
-                    && thread.parent_lane.as_ref() == Some(parent_lane)
+                    && thread.parent_lane.as_ref() == Some(&app.active_lane)
                     && let Some(prun) = &thread.parent_run
                 {
                     by_run
@@ -1984,21 +1992,16 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                         .push((thread.created_at, thread.id.clone()));
                 }
             }
-            if by_run.is_empty() {
-                return HashMap::new();
-            }
-            let mut last_item_for_run: HashMap<RunId, ItemId> = HashMap::new();
-            items.with(|list| {
-                for it in list {
-                    if let Some(rid) = &it.run_id {
-                        last_item_for_run.insert(rid.clone(), it.id.clone());
-                    }
-                }
-            });
+            by_run
+        });
+        if by_run.is_empty() {
+            return HashMap::new();
+        }
+        anchors.with(|last| {
             let mut out: HashMap<ItemId, Vec<LaneId>> = HashMap::new();
             for (rid, mut kids) in by_run {
-                kids.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-                if let Some(item_id) = last_item_for_run.get(&rid) {
+                kids.sort();
+                if let Some(item_id) = last.get(&rid) {
                     out.entry(item_id.clone())
                         .or_default()
                         .extend(kids.into_iter().map(|(_, lane)| lane));
@@ -2008,9 +2011,8 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
         })
     });
     let checkpoint_after_item = computed(move || {
-        store.read(|app| {
-            let runs: HashMap<RunId, bool> = app
-                .session
+        let runs = store.read(|app| {
+            app.session
                 .store
                 .runs_for_lane(&app.active_lane)
                 .into_iter()
@@ -2024,26 +2026,15 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                     )
                 })
                 .map(|r| (r.id.clone(), r.snapshot_ref.is_some()))
-                .collect();
-            if runs.is_empty() {
-                return HashMap::new();
-            }
-            let mut last_for_run: HashMap<RunId, ItemId> = HashMap::new();
-            items.with(|list| {
-                for it in list {
-                    if let Some(rid) = &it.run_id
-                        && runs.contains_key(rid)
-                    {
-                        last_for_run.insert(rid.clone(), it.id.clone());
-                    }
-                }
-            });
-            let mut out: HashMap<ItemId, (RunId, bool)> = HashMap::new();
-            for (rid, item_id) in last_for_run {
-                let has_snap = runs.get(&rid).copied().unwrap_or(false);
-                out.insert(item_id, (rid, has_snap));
-            }
-            out
+                .collect::<Vec<_>>()
+        });
+        if runs.is_empty() {
+            return HashMap::new();
+        }
+        anchors.with(|last| {
+            runs.into_iter()
+                .filter_map(|(rid, snap)| Some((last.get(&rid)?.clone(), (rid, snap))))
+                .collect()
         })
     });
 
@@ -3837,6 +3828,15 @@ mod tests {
 
     #[component]
     fn DelegateLoopTestApp() -> impl IntoElement {
+        delegate_loop(false)
+    }
+
+    #[component]
+    fn FilteredDelegateTestApp() -> impl IntoElement {
+        delegate_loop(true)
+    }
+
+    fn delegate_loop(search: bool) -> impl IntoElement {
         let mut state = DesktopAppState::new_connected_demo();
         state.open_main_chat();
         let main_lane = state.active_lane.clone();
@@ -3921,9 +3921,31 @@ mod tests {
                 },
             ],
         );
+        if search {
+            assert!(state.open_transcript_find_with_query("已修复".into()));
+        }
         let store = AppStore::from_state(state);
         provide_context(store);
         crate::views::main_chat::main_chat_view(store)
+    }
+
+    #[test]
+    fn delegate_anchor_follows_repeated_transcript_filter_changes() -> Result<(), String> {
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(Points(960.0), Points(900.0)),
+            ..EngineConfig::new(Root::of::<FilteredDelegateTestApp>())
+        })
+        .expect("filtered delegate fixture");
+        let card = "id:inline-delegate-card-task:t_child";
+        app.wait_for(card)?;
+        for _ in 0..3 {
+            app.press("id:transcript-find-filter-btn")?;
+            app.wait_for("id:delegate-return-in:ret_1")?;
+            assert!(!app.screen().matches(card)?);
+            app.press("id:transcript-find-filter-btn")?;
+            app.wait_for(card)?;
+        }
+        Ok(())
     }
 
     #[test]

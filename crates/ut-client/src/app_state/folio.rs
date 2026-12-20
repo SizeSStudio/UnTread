@@ -688,6 +688,35 @@ impl DesktopAppState {
         )
     }
 
+    /// Refiles an already-assigned event after the owner confirms the project is wrong.
+    pub fn reassign_misc_event(
+        &mut self,
+        event_id: String,
+        from_project_id: ProjectId,
+        project_id: ProjectId,
+    ) -> bool {
+        if !self.require_paired_for_write() {
+            return false;
+        }
+        if !self.session.store.projects.contains_key(&project_id) {
+            self.push_toast("找不到目标项目", ToastTone::Danger);
+            return false;
+        }
+        self.send_folio_command(
+            Command::MiscEventReassign {
+                event_id: event_id.clone(),
+                from_project: from_project_id.clone(),
+                project: project_id.clone(),
+            },
+            PendingWriteAction::ReassignMiscEvent {
+                event_id,
+                from_project_id,
+                project_id,
+            },
+            "更正归项失败",
+        )
+    }
+
     /// Dismisses an unassigned event as belonging to no project (`Command::MiscEventDismiss`).
     pub fn dismiss_misc_event(&mut self, event_id: String) -> bool {
         if !self.require_paired_for_write() {
@@ -991,6 +1020,53 @@ impl DesktopAppState {
                 self.query_project_events(Some(project_id));
                 self.push_toast(format!("已归入「{name}」"), ToastTone::Positive);
             }
+            PendingWriteAction::ReassignMiscEvent {
+                event_id,
+                from_project_id,
+                project_id,
+            } => {
+                if let Some(InspectorState::Event(ev)) = &mut self.inspector
+                    && ev.id == event_id
+                {
+                    ev.project_id = Some(project_id.clone());
+                }
+                self.unassigned_events.retain(|e| e.id != event_id);
+                self.query_project_events(Some(from_project_id.clone()));
+                self.query_project_events(Some(project_id.clone()));
+                let moved = self
+                    .project_events
+                    .get_mut(&from_project_id)
+                    .and_then(|events| {
+                        events
+                            .iter()
+                            .position(|e| e.id == event_id)
+                            .map(|pos| events.remove(pos))
+                    });
+                if let Some(mut event) = moved {
+                    event.project_id = Some(project_id.clone());
+                    self.project_events
+                        .entry(project_id.clone())
+                        .or_default()
+                        .push(event);
+                    if let Some(events) = self.project_events.get_mut(&project_id) {
+                        events.sort_by(|a, b| {
+                            b.occurred_at
+                                .cmp(&a.occurred_at)
+                                .then_with(|| b.id.cmp(&a.id))
+                        });
+                    }
+                }
+                let name = self
+                    .session
+                    .store
+                    .projects
+                    .get(&project_id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default();
+                self.query_project_events(Some(project_id));
+                self.query_briefing();
+                self.push_toast(format!("已更正归入「{name}」"), ToastTone::Positive);
+            }
             PendingWriteAction::DismissMiscEvent { event_id } => {
                 if matches!(&self.inspector, Some(InspectorState::Event(ev)) if ev.id == event_id) {
                     self.inspector = None;
@@ -1032,7 +1108,7 @@ impl DesktopAppState {
         self.ingest_view_replies();
     }
 
-    /// Error surfacing for a failed folio write. Returns `false` when `action` is not a folio write.
+/// Error surfacing for a failed folio write. Returns `false` when `action` is not a folio write.
     pub(super) fn on_folio_write_failed(
         &mut self,
         action: &PendingWriteAction,
@@ -1046,6 +1122,7 @@ impl DesktopAppState {
             PendingWriteAction::SaveProjectDefinition { .. } => "保存项目定义失败",
             PendingWriteAction::AddProjectNote { .. } => "记入时间线失败",
             PendingWriteAction::AssignMiscEvent { .. } => "归入项目失败",
+            PendingWriteAction::ReassignMiscEvent { .. } => "更正归项失败",
             PendingWriteAction::DismissMiscEvent { .. } => "标记不归项失败",
             PendingWriteAction::ResolveMailEvent { .. } => "更新待办状态失败",
             PendingWriteAction::PromoteEventProject { .. } => "创建项目失败",

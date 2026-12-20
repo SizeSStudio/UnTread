@@ -5100,6 +5100,7 @@ impl FakeHub {
                 let occurred_at = self.tick();
                 let title: String = text.lines().next().unwrap_or("").chars().take(40).collect();
                 self.project_events.push(ProjectEventView {
+                    can_reassign: false,
                     id,
                     project_id: Some(project.clone()),
                     category,
@@ -5137,6 +5138,26 @@ impl FakeHub {
                     .find(|e| e.id == event_id && e.project_id.is_none())
                 else {
                     return Err(api_err(ErrorCode::NotFound, "找不到该未归项事件"));
+                };
+                ev.project_id = Some(project);
+                Ok((WriteResult::Done, None))
+            }
+            Command::MiscEventReassign {
+                event_id,
+                from_project,
+                project,
+            } => {
+                if from_project == project
+                    || self.projects.get(&project).is_none_or(|p| p.archived)
+                {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该项目"));
+                }
+                let Some(ev) = self.project_events.iter_mut().find(|e| {
+                    e.id == event_id
+                        && e.can_reassign
+                        && e.project_id.as_ref() == Some(&from_project)
+                }) else {
+                    return Err(api_err(ErrorCode::Conflict, "归属已变化或事件不可更正"));
                 };
                 ev.project_id = Some(project);
                 Ok((WriteResult::Done, None))

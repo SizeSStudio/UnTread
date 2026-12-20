@@ -790,6 +790,11 @@ enum PendingWriteAction {
         event_id: String,
         project_id: ProjectId,
     },
+    ReassignMiscEvent {
+        event_id: String,
+        from_project_id: ProjectId,
+        project_id: ProjectId,
+    },
     DismissMiscEvent {
         event_id: String,
     },
