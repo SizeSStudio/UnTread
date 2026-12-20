@@ -618,13 +618,9 @@ impl Lane {
         if let Some(options) = result.get("configOptions") {
             self.session_info["configOptions"] = options.clone();
         }
-        if config_id == "model"
-            && let Some(model) = self
-                .session_info
-                .pointer("/models/currentModelId")
-                .and_then(Value::as_str)
-        {
-            self.requested_model = Some(model.to_owned());
+        // Older ACP servers acknowledge a model change without a model config option.
+        if config_id == "model" {
+            self.session_info["models"]["currentModelId"] = json!(value);
         }
         Ok(result)
     }
@@ -754,8 +750,8 @@ impl Lane {
         };
         let agent = self.patch.kind.canonical_id();
         let previous_thinking = self.thinking.clone();
-        let previous_model = self.requested_model.clone();
-        let resolved_model = previous_model.as_deref().map(|base| {
+        let previous_model = self.effective_model();
+        let resolved_model = self.requested_model.as_deref().map(|base| {
             super::models::resolve_model_for_session(&self.session_info, base, Some(level))
         });
         let model_changed = resolved_model

@@ -2783,7 +2783,7 @@ impl RuntimeInner {
 
             let outcome = if let Some(lane) = lane_guard.as_mut() {
                 // Apply model / thinking updates requested on a reused warm session before prompting.
-                if let Some(spec) = pending_agent {
+                if let Some(mut spec) = pending_agent {
                     let prev = ml.current_agent();
                     let model_changed = prev.model != spec.model;
                     let thinking_changed = prev.thinking != spec.thinking;
@@ -2805,12 +2805,19 @@ impl RuntimeInner {
                             );
                             lane.abort().await;
                         } else if model_changed {
-                            tracing::debug!(
-                                "ACP thinking application restored any partial model change"
-                            );
+                            // apply_thinking only undoes its own variant switch.
+                            if let Some(old) = prev.model.as_deref()
+                                && lane.set_config_option("model", old).await.is_ok()
+                                && lane.effective_model().as_deref() == Some(old)
+                            {
+                                lane.requested_model = prev.model.clone();
+                            } else {
+                                lane.abort().await;
+                            }
                         }
                     }
                     if applied {
+                        spec.model = lane.effective_model().or(spec.model);
                         *ml.agent_spec.lock().unwrap_or_else(|p| p.into_inner()) = spec;
                     }
                     let seq = ml.event_seq.fetch_add(1, Ordering::SeqCst);

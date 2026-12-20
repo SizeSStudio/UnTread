@@ -1758,6 +1758,7 @@ impl ProjectResolver {
         e: &ProposedEvent,
     ) -> rusqlite::Result<Option<String>> {
         let first = &batch[e.msgs[0]];
+        self.at_name_only.clear();
         let chat = match self.chats.get(&first.msg.chat_ref) {
             Some(p) => p.clone(),
             None => {

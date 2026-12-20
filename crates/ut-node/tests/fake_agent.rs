@@ -259,6 +259,8 @@ async fn session_reports_models_and_thinking_strength_applies() {
                 json!("high")
             );
 
+            l.apply_model(Some("fake-deep")).await.expect("switch");
+            assert_eq!(l.effective_model().as_deref(), Some("fake-deep"));
             // No choice = agent default, and nothing is sent.
             l.apply_thinking(None).await.expect("none");
             assert_eq!(l.thinking, None);
@@ -289,6 +291,8 @@ async fn rejected_config_keeps_the_previous_effective_model() {
                 "{}",
                 err.message
             );
+            assert_eq!(l.effective_model().as_deref(), Some("fake-fast"));
+            l.apply_model(Some("fake-fast")).await.expect("recover");
             assert_eq!(l.effective_model().as_deref(), Some("fake-fast"));
             l.shutdown().await;
         },
