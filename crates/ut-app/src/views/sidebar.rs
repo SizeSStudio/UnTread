@@ -17,16 +17,14 @@ use ut_client::app_state::{
 };
 use ut_client::local_updater::{LocalUpdateCommit, LocalUpdatePhase, short_sha};
 use ut_protocol::api::types::AgentSlot;
-use ut_protocol::api::views::{
-    OutboxStatus, PatrolStatus, ProjectView, SeatPhase, ThreadStatus, ThreadView,
-};
+use ut_protocol::api::views::{ProjectView, SeatPhase, ThreadStatus, ThreadView};
 
 use crate::store::AppStore;
 use crate::ui::{
     self,
     controls::{
-        action_button, clickable_row, hint_tooltip, icon_button, ime_input_field, pill_badge,
-        quiet_button, quiet_button_with_tooltip, status_dot,
+        ButtonTone, action_button, clickable_row, icon_button, icon_label_button, ime_input_field,
+        more_actions, pill_badge, quiet_button, quiet_button_with_tooltip, status_dot,
     },
     icons::{Icon, icon, logo},
 };
@@ -35,15 +33,19 @@ const THREAD_FOLD_LIMIT: usize = 4;
 
 // Fold only ordinary threads. Keep the list flat even for nested delegates, and don't lose
 // children when filtering, paging, or archiving hides their parent.
-fn project_rows(app: &DesktopAppState, source: Vec<&ThreadView>, expanded: bool) -> Vec<ThreadView> {
+fn project_rows(
+    app: &DesktopAppState,
+    source: Vec<&ThreadView>,
+    expanded: bool,
+) -> Vec<ThreadView> {
     let (mut roots, children): (Vec<_>, Vec<_>) =
         source.into_iter().partition(|t| t.relation.is_none());
     if !expanded && roots.len() > THREAD_FOLD_LIMIT {
         roots.sort_by_key(|t| {
             let selected = t.id == app.active_lane
-                || children.iter().any(|c| {
-                    c.id == app.active_lane && c.parent_lane.as_ref() == Some(&t.id)
-                });
+                || children
+                    .iter()
+                    .any(|c| c.id == app.active_lane && c.parent_lane.as_ref() == Some(&t.id));
             let important = app.is_thread_unread(&t.id)
                 || t.pinned
                 || t.current_run.is_some()
@@ -58,10 +60,18 @@ fn project_rows(app: &DesktopAppState, source: Vec<&ThreadView>, expanded: bool)
     let query = app.sidebar_filter.trim().to_lowercase();
     let exceptions = children.into_iter().filter(|child| {
         child.id == app.active_lane
-            || (!query.is_empty() && child.title.as_ref().is_some_and(|title| title.to_lowercase().contains(&query)))
-            || child.parent_lane.as_ref()
+            || (!query.is_empty()
+                && child
+                    .title
+                    .as_ref()
+                    .is_some_and(|title| title.to_lowercase().contains(&query)))
+            || child
+                .parent_lane
+                .as_ref()
                 .and_then(|id| app.session.store.threads.get(id))
-                .is_none_or(|parent| parent.status == ThreadStatus::Archived || parent.project_id != child.project_id)
+                .is_none_or(|parent| {
+                    parent.status == ThreadStatus::Archived || parent.project_id != child.project_id
+                })
     });
     roots.into_iter().chain(exceptions).cloned().collect()
 }
@@ -70,43 +80,13 @@ fn project_status_dot_color(
     app: &ut_client::app_state::DesktopAppState,
     project: &ProjectView,
 ) -> Option<AdaptiveColor> {
-    if project.patrol.status == PatrolStatus::Failed || project.config.error.is_some() {
-        return Some(ui::status_danger_color());
+    match app.project_signal(project) {
+        ut_client::app_state::ProjectSignal::Attention => Some(ui::status_pending_color()),
+        ut_client::app_state::ProjectSignal::Running => Some(ui::status_online_color()),
+        ut_client::app_state::ProjectSignal::Danger | ut_client::app_state::ProjectSignal::Idle => {
+            None
+        }
     }
-    let has_pending_outbox = project.outbox_pending > 0
-        || app
-            .session
-            .store
-            .outbox_for_project(&project.id)
-            .into_iter()
-            .any(|o| {
-                matches!(
-                    o.status,
-                    OutboxStatus::QueuedUnsent
-                        | OutboxStatus::AwaitingAuth
-                        | OutboxStatus::Failed
-                        | OutboxStatus::Unknown
-                )
-            });
-    if has_pending_outbox
-        || !app
-            .session
-            .store
-            .waiting_for_project(&project.id)
-            .is_empty()
-    {
-        return Some(ui::status_pending_color());
-    }
-    let has_running = app
-        .session
-        .store
-        .threads_for_project(&project.id)
-        .into_iter()
-        .any(|t| t.current_run.is_some() || t.status == ThreadStatus::Running || t.children_summary.is_some_and(|s| s.active() > 0));
-    if has_running || project.patrol.status == PatrolStatus::Running {
-        return Some(ui::status_online_color());
-    }
-    None
 }
 
 fn update_dot_color(phase: LocalUpdatePhase) -> AdaptiveColor {
@@ -758,10 +738,9 @@ fn project_tree_item(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
     let expand_btn_id = format!("project-expand-{}", pid.0);
     let proj_btn_id = format!("project-{}", pid.0);
     let more_btn_id = format!("show-all-threads-{}", pid.0);
-    let pin_btn_id = format!("project-pin-{}", pid.0);
-    let new_thread_btn_id = format!("project-new-thread-{}", pid.0);
-    let pid_pin = pid.clone();
-    let pid_new = pid.clone();
+    let menu_btn_id = format!("project-more-{}", pid.0);
+    let pid_menu_pin = pid.clone();
+    let pid_menu_new = pid.clone();
     let is_pinned = computed(move || proj.with(|p| p.pinned));
 
     let pid_unread = pid.clone();
@@ -924,56 +903,47 @@ fn project_tree_item(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                             )),
                     )),
                 )
-                .child(
-                    nsh_base::button()
-                        .test_id(&pin_btn_id)
-                        .accessibility_label(move || {
-                            SharedString::from(if is_pinned.get() {
-                                "取消置顶项目"
-                            } else {
-                                "置顶项目"
-                            })
-                        })
-                        .selected(is_pinned)
-                        .disabled(move || store.read(|app| app.is_unpaired()))
-                        .on_press(move || {
-                            let next = !is_pinned.get_untracked();
-                            store.set_project_pinned(pid_pin.clone(), next);
-                        })
-                        .size(px(22.0))
-                        .flex_shrink_0()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(ui::tokens::CORNER_ICON))
-                        .border_curve(BorderCurve::Continuous)
-                        .style_when(move || !is_pinned.get(), |s| s.opacity(0.42))
-                        .hover(|s| s.opacity(1.0).bg(ui::accent_bg))
-                        .style_when(is_pinned, |s| s.opacity(1.0).bg(ui::accent_bg))
-                        .active(|s| s.opacity(0.78))
-                        .disabled_style(|s| s.opacity(0.25))
-                        .child(icon(Icon::Pin, 12.0, move || {
-                            if is_pinned.get() {
-                                ui::fg()
-                            } else {
-                                ui::muted_fg()
-                            }
-                        }))
-                        .tooltip(hint_tooltip(move || {
-                            SharedString::from(if is_pinned.get() {
-                                "取消置顶"
-                            } else {
-                                "置顶项目（仅看活跃时仍会显示）"
-                            })
-                        })),
-                )
-                .child(icon_button(
-                    &new_thread_btn_id,
-                    Icon::Plus,
-                    "在此项目派活开线程",
-                    || false,
-                    move || store.read(|app| app.is_unpaired()),
-                    move || store.start_thread_intent(Some(pid_new.clone())),
-                )),
+                .child({
+                    let pin_project = pid_menu_pin.clone();
+                    let new_project = pid_menu_new.clone();
+                    more_actions(
+                        &menu_btn_id,
+                        view()
+                            .w(px(176.0))
+                            .gap_1()
+                            .child(icon_label_button(
+                                "project-more-new-thread",
+                                Icon::Plus,
+                                "新线程",
+                                "在此项目派活开线程",
+                                ButtonTone::Quiet,
+                                || false,
+                                move || store.read(|app| app.is_unpaired()),
+                                move || store.start_thread_intent(Some(new_project.clone())),
+                            ))
+                            .child(icon_label_button(
+                                "project-more-pin",
+                                Icon::Pin,
+                                move || {
+                                    if is_pinned.get() {
+                                        "取消置顶"
+                                    } else {
+                                        "置顶项目"
+                                    }
+                                },
+                                "置顶项目在仅看活跃时仍会显示",
+                                ButtonTone::Quiet,
+                                move || is_pinned.get(),
+                                move || store.read(|app| app.is_unpaired()),
+                                move || {
+                                    store.set_project_pinned(
+                                        pin_project.clone(),
+                                        !is_pinned.get_untracked(),
+                                    )
+                                },
+                            )),
+                    )
+                }),
         )
         .child(when(
             move || is_expanded.get() && total_thread_count.get() > 0,
@@ -1041,18 +1011,32 @@ fn project_tree_item(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                                             s.font_weight(FontWeight::SEMIBOLD)
                                         })
                                         .number_of_lines(1)
-                                        .text_color(move || {
-                                            if is_unread.get() {
-                                                ui::fg()
-                                            } else {
-                                                ui::muted_fg()
-                                            }
-                                        }),
+                                        .text_color(
+                                            move || {
+                                                if is_unread.get() {
+                                                    ui::fg()
+                                                } else {
+                                                    ui::muted_fg()
+                                                }
+                                            },
+                                        ),
                                     )
                                     .child(when(
                                         move || th.with(|t| t.children_summary.is_some()),
-                                        move || text(move || th.with(|t| SharedString::from(format!("子 {}", t.children_summary.unwrap_or_default().total))))
-                                            .text_xs().text_color(ui::muted_fg),
+                                        move || {
+                                            text(move || {
+                                                th.with(|t| {
+                                                    SharedString::from(format!(
+                                                        "子 {}",
+                                                        t.children_summary
+                                                            .unwrap_or_default()
+                                                            .total
+                                                    ))
+                                                })
+                                            })
+                                            .text_xs()
+                                            .text_color(ui::muted_fg)
+                                        },
                                     ))
                                     .child(when(
                                         move || is_unread.get(),
@@ -1066,7 +1050,8 @@ fn project_tree_item(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                                             !is_unread.get()
                                                 && th.with(|t| {
                                                     t.current_run.is_some()
-                                                        || t.children_summary.is_some_and(|s| s.active() > 0)
+                                                        || t.children_summary
+                                                            .is_some_and(|s| s.active() > 0)
                                                         || matches!(
                                                             t.status,
                                                             ThreadStatus::Running
@@ -1095,8 +1080,13 @@ fn project_tree_item(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                         move || {
                             store.read(|app| {
                                 app.sidebar_filter.trim().is_empty()
-                                    && app.session.store.threads_for_project(&pmc)
-                                        .into_iter().filter(|t| t.relation.is_none()).count()
+                                    && app
+                                        .session
+                                        .store
+                                        .threads_for_project(&pmc)
+                                        .into_iter()
+                                        .filter(|t| t.relation.is_none())
+                                        .count()
                                         > THREAD_FOLD_LIMIT
                             })
                         },
@@ -1462,7 +1452,7 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                         .gap_1p5()
                         .child(ime_input_field(
                             "sidebar-filter-input",
-                            "筛选…",
+                            "找项目或线程…",
                             || false,
                             move || store.read(|app| app.sidebar_filter.clone()),
                             move |val| store.set_sidebar_filter(val.to_owned()),
@@ -1804,21 +1794,33 @@ mod delegate_tests {
     fn delegate_does_not_take_a_root_slot_or_disappear_in_search() {
         let mut app = DesktopAppState::new_connected_demo();
         let template = app.session.store.main_thread().unwrap().clone();
-        let roots: Vec<_> = (0..5).map(|i| ThreadView {
-            id: LaneId(format!("th_{i}")), ..template.clone()
-        }).collect();
+        let roots: Vec<_> = (0..5)
+            .map(|i| ThreadView {
+                id: LaneId(format!("th_{i}")),
+                ..template.clone()
+            })
+            .collect();
         for root in &roots {
-            app.session.store.threads.insert(root.id.clone(), root.clone());
+            app.session
+                .store
+                .threads
+                .insert(root.id.clone(), root.clone());
         }
         let child = ThreadView {
-            id: LaneId::from("task:t1"), relation: Some(ThreadRelation::Delegate),
-            title: Some("检查样例".into()), parent_lane: Some(roots[4].id.clone()), ..template
+            id: LaneId::from("task:t1"),
+            relation: Some(ThreadRelation::Delegate),
+            title: Some("检查样例".into()),
+            parent_lane: Some(roots[4].id.clone()),
+            ..template
         };
         let source = || std::iter::once(&child).chain(&roots).collect();
         assert_eq!(project_rows(&app, source(), false), roots[..4]);
         assert_eq!(project_rows(&app, source(), true), roots);
         app.sidebar_filter = "样例".into();
-        assert_eq!(project_rows(&app, vec![&child], true), std::slice::from_ref(&child));
+        assert_eq!(
+            project_rows(&app, vec![&child], true),
+            std::slice::from_ref(&child)
+        );
         app.sidebar_filter.clear();
         app.active_lane = child.id.clone();
         let selected = project_rows(&app, source(), false);

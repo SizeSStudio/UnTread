@@ -244,7 +244,7 @@ impl Fake {
                 "currentValue": shared.config.get("effort").cloned().unwrap_or_else(|| "medium".into()),
                 "options": [{ "value": "low", "name": "Low" }, { "value": "medium", "name": "Medium" },
                             { "value": "high", "name": "High" }] }],
-            "models": { "currentModelId": "fake-fast", "availableModels": [
+            "models": { "currentModelId": shared.config.get("model").cloned().unwrap_or_else(|| "fake-fast".into()), "availableModels": [
                 { "modelId": "fake-fast", "name": "Fake Fast" }, { "modelId": "fake-deep", "name": "Fake Deep" } ] },
         })
     }
@@ -388,6 +388,24 @@ impl Fake {
                 self.send(reply(&id, state));
             }
             "session/set_config_option" => {
+                let key = params
+                    .get("configId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let val = params
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if self.script.get("reject_config_id").and_then(Value::as_str) == Some(key)
+                    && self
+                        .script
+                        .get("reject_config_value")
+                        .and_then(Value::as_str)
+                        .is_none_or(|expected| expected == val)
+                {
+                    self.send(fail(&id, -32603, "fake: configuration rejected", None));
+                    return;
+                }
                 let mut sh = self.shared.lock().await;
                 let key = params
                     .get("configId")

@@ -91,7 +91,7 @@ fn project_confirmation_is_scoped_and_archive_can_be_undone() -> Result<(), Stri
     let second = "id:project-proj-ops-handbook";
     app.press(first)?;
     app.wait_for("id:project-dossier")?;
-    app.wait_for("text:/需关注 ·/")?;
+    app.wait_for("text:/业务状态 · 需关注/")?;
     app.press("id:action-run-sync-docs")?;
     app.wait_for("id:action-confirm-prompt")?;
     app.wait_for("text:/确认执行「同步文档站」？将在目标节点上运行并记录输出到新线程。/")?;
@@ -100,7 +100,7 @@ fn project_confirmation_is_scoped_and_archive_can_be_undone() -> Result<(), Stri
     app.wait_for("id:project-archive-confirm-bar")?;
     app.press(second)?;
     app.wait_for("id:project-dossier")?;
-    app.wait_for("text:/正常 ·/")?;
+    app.wait_for("text:/系统巡检 · 成功 · 20/")?;
     assert!(!app.screen().matches("id:project-archive-confirm-bar")?);
     app.press("id:project-archive-btn")?;
     app.press("id:project-archive-cancel-btn")?;

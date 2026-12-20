@@ -240,7 +240,20 @@ pub struct RunView {
     pub lane: LaneId,
     pub status: RunStatus,
     pub origin: Origin,
+    /// The configuration requested when this run was created. `agent` remains as a
+    /// compatibility alias for older clients.
     pub agent: AgentSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_agent: Option<AgentSpec>,
+    /// The configuration the node confirmed as applied, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_agent: Option<AgentSpec>,
+    /// `applied`, `pending`, or `rejected` when the node reported configuration state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_agent_status: Option<String>,
+    /// Where the effective configuration came from (for example `acp_confirmed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_agent_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<DeviceId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1009,6 +1022,12 @@ pub struct ProjectView {
     /// Event activity counts for the seven most recent days, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub activity_7d: Vec<u16>,
+    /// Business activity only; patrol execution is deliberately not included.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub business_activity_7d: Vec<u16>,
+    /// When the last successful status page was generated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_successful_status_at: Option<TsMs>,
     /// Whether this project has been archived (hidden from the active sidebar; restorable in Settings).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,

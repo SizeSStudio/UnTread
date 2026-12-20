@@ -300,7 +300,10 @@ impl DesktopAppState {
                     }
                     (Some(PendingWriteAction::PatrolProject { project_id }), _) => {
                         let _ = self.session.load_project_status(project_id);
-                        self.push_toast("已完成巡检并刷新状态页", ToastTone::Positive);
+                        if self.notice.as_deref() == Some("已提交巡检请求…") {
+                            self.notice = None;
+                        }
+                        self.push_toast("主端已收到巡检请求", ToastTone::Positive);
                     }
                     (Some(PendingWriteAction::RunProjectAutomation), _) => {
                         self.push_toast("已触发运行机制", ToastTone::Positive);
@@ -318,8 +321,8 @@ impl DesktopAppState {
                     (Some(PendingWriteAction::SetThreadAgent { agent_id }), _) => {
                         self.push_toast(
                             match agent_id {
-                                Some(id) => format!("当前线程已切换 agent 为 {id}"),
-                                None => "当前线程已恢复角色默认 agent".to_owned(),
+                                Some(id) => format!("下次请求将使用 {id}，以 ACP 回报为准"),
+                                None => "下次请求将跟随角色默认配置".to_owned(),
                             },
                             ToastTone::Positive,
                         );

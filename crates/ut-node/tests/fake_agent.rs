@@ -259,9 +259,41 @@ async fn session_reports_models_and_thinking_strength_applies() {
                 json!("high")
             );
 
+            l.apply_model(Some("fake-deep")).await.expect("switch");
+            assert_eq!(l.effective_model().as_deref(), Some("fake-deep"));
             // No choice = agent default, and nothing is sent.
             l.apply_thinking(None).await.expect("none");
             assert_eq!(l.thinking, None);
+            l.shutdown().await;
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn rejected_config_keeps_the_previous_effective_model() {
+    common::run_bounded(
+        "rejected_config_keeps_the_previous_effective_model",
+        async move {
+            let mut l = lane(json!({
+                "reject_config_id": "model",
+                "reject_config_value": "fake-deep",
+                "turns": []
+            }))
+            .await;
+            assert_eq!(l.effective_model().as_deref(), Some("fake-fast"));
+            let err = l
+                .apply_model(Some("fake-deep"))
+                .await
+                .expect_err("rejection");
+            assert!(
+                err.message.contains("configuration rejected"),
+                "{}",
+                err.message
+            );
+            assert_eq!(l.effective_model().as_deref(), Some("fake-fast"));
+            l.apply_model(Some("fake-fast")).await.expect("recover");
+            assert_eq!(l.effective_model().as_deref(), Some("fake-fast"));
             l.shutdown().await;
         },
     )

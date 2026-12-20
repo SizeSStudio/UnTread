@@ -239,6 +239,7 @@ where
 pub struct MenuOption {
     pub value: String,
     pub title: String,
+    pub disabled: bool,
     /// Section header the row sits under (adjacent rows of a group share one).
     pub group: Option<String>,
 }
@@ -248,6 +249,7 @@ impl MenuOption {
         Self {
             value: value.into(),
             title: title.into(),
+            disabled: false,
             group: None,
         }
     }
@@ -284,7 +286,7 @@ where
         items()
             .into_iter()
             .map(|o| {
-                let item = SelectItem::new(o.value, o.title);
+                let item = SelectItem::new(o.value, o.title).disabled(o.disabled);
                 match o.group {
                     Some(g) => item.group(g),
                     None => item,
@@ -324,14 +326,18 @@ where
                 )
                 .child(icon(Icon::UpDown, 12.0, move || theme().muted_foreground)),
         )
-        .popup_class("bg-background border border-border rounded-lg shadow-md p-1 min-w-48")
+        .popup_class(if test_id == "composer-agent-select" {
+            "bg-background border border-border rounded-lg shadow-md p-1 min-w-72"
+        } else {
+            "bg-background border border-border rounded-lg shadow-md p-1 min-w-48"
+        })
         .list_class("max-h-80")
         .item_class("rounded-md px-2.5 py-1.5 focus:bg-accent selected:bg-muted")
         .group_class("px-2.5 pt-2 pb-1")
         .render_item(|e: &SelectEntry| {
             text(e.title.clone())
                 .text_xs()
-                .number_of_lines(1)
+                .number_of_lines(if e.disabled { 3 } else { 1 })
                 .text_color(move || theme().foreground)
         })
         .on_change(move |v: &Option<SharedString>| {
@@ -940,7 +946,7 @@ where
         )
 }
 
-/// Editorial section heading (`待你定夺`, `现状判断`, `事件时间线` …).
+/// Editorial section heading (`待你定夺`, `当前判断`, `事件时间线` …).
 pub fn section_heading(label: impl IntoReactive<SharedString>) -> impl IntoElement {
     text(label)
         .text_base()

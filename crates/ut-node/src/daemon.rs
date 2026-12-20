@@ -1808,35 +1808,67 @@ impl RuntimeInner {
                 };
             }
         }
-        if starting
+        match starting
             .run_cancellable(lane.apply_model(start.agent.model.as_deref()))
             .await
-            .is_none()
         {
-            lane.shutdown().await;
-            stop_start_bridge(
-                #[cfg(unix)]
-                bridge_opt,
-            );
-            return CommandOutcome::Rejected {
-                reason: starting.abort_reason().into(),
-            };
+            Some(Ok(())) => {}
+            Some(Err(e)) => {
+                lane.shutdown().await;
+                stop_start_bridge(
+                    #[cfg(unix)]
+                    bridge_opt,
+                );
+                return CommandOutcome::Failed {
+                    class: e.class.to_protocol(),
+                    message: format!("failed to apply requested model: {}", e.message),
+                };
+            }
+            None => {
+                lane.shutdown().await;
+                stop_start_bridge(
+                    #[cfg(unix)]
+                    bridge_opt,
+                );
+                return CommandOutcome::Rejected {
+                    reason: starting.abort_reason().into(),
+                };
+            }
         }
         // Every turn, warm lane or not: a changed strength in the thread's agent spec applies next turn.
-        if starting
+        match starting
             .run_cancellable(lane.apply_thinking(start.agent.thinking.as_deref()))
             .await
-            .is_none()
         {
-            lane.shutdown().await;
-            stop_start_bridge(
-                #[cfg(unix)]
-                bridge_opt,
-            );
-            return CommandOutcome::Rejected {
-                reason: starting.abort_reason().into(),
-            };
+            Some(Ok(())) => {}
+            Some(Err(e)) => {
+                lane.shutdown().await;
+                stop_start_bridge(
+                    #[cfg(unix)]
+                    bridge_opt,
+                );
+                return CommandOutcome::Failed {
+                    class: e.class.to_protocol(),
+                    message: format!("failed to apply requested thinking level: {}", e.message),
+                };
+            }
+            None => {
+                lane.shutdown().await;
+                stop_start_bridge(
+                    #[cfg(unix)]
+                    bridge_opt,
+                );
+                return CommandOutcome::Rejected {
+                    reason: starting.abort_reason().into(),
+                };
+            }
         }
+
+        let mut reported_agent = start.agent.clone();
+        if let Some(model) = lane.effective_model() {
+            reported_agent.model = Some(model);
+        }
+        reported_agent.thinking = lane.thinking.clone();
 
         tracing::info!(
             lane = %start.fence.lane.0,
@@ -1893,7 +1925,7 @@ impl RuntimeInner {
             child_pid: Arc::new(AtomicU32::new(child_pid)),
             fence: Arc::new(StdMutex::new(start.fence.clone())),
             mode: start.mode,
-            agent_spec: Arc::new(StdMutex::new(start.agent.clone())),
+            agent_spec: Arc::new(StdMutex::new(reported_agent.clone())),
             agent_id: start.agent.agent.clone(),
             base_injection: start.injection,
             spec,
@@ -1991,6 +2023,8 @@ impl RuntimeInner {
                 session_ref,
                 resumed,
                 resolved_cwd: Some(ml.cwd.to_string_lossy().into_owned()),
+                agent: Some(ml.current_agent()),
+                config_status: Some("applied".to_owned()),
             },
         });
 
@@ -2164,6 +2198,8 @@ impl RuntimeInner {
                         session_ref,
                         resumed,
                         resolved_cwd: Some(ml.cwd.to_string_lossy().into_owned()),
+                        agent: Some(ml.current_agent()),
+                        config_status: Some("applied".to_owned()),
                     },
                 });
             }
@@ -2541,6 +2577,8 @@ impl RuntimeInner {
                 session_ref: new_sid,
                 resumed: false,
                 resolved_cwd: Some(ml.cwd.to_string_lossy().into_owned()),
+                agent: Some(ml.current_agent()),
+                config_status: Some("applied".to_owned()),
             },
         });
     }
@@ -2651,15 +2689,60 @@ impl RuntimeInner {
 
             let outcome = if let Some(lane) = lane_guard.as_mut() {
                 // Apply model / thinking updates requested on a reused warm session before prompting.
-                if let Some(spec) = pending_agent {
+                if let Some(mut spec) = pending_agent {
                     let prev = ml.current_agent();
-                    if prev.model != spec.model {
-                        let _ = lane.apply_model(spec.model.as_deref()).await;
+                    let model_changed = prev.model != spec.model;
+                    let thinking_changed = prev.thinking != spec.thinking;
+                    let mut applied = true;
+                    if model_changed && let Err(err) = lane.apply_model(spec.model.as_deref()).await
+                    {
+                        tracing::warn!(error = %err, "ACP rejected requested model, keeping effective agent config");
+                        applied = false;
                     }
-                    if prev.thinking != spec.thinking {
-                        let _ = lane.apply_thinking(spec.thinking.as_deref()).await;
+                    if thinking_changed
+                        && applied
+                        && let Err(err) = lane.apply_thinking(spec.thinking.as_deref()).await
+                    {
+                        tracing::warn!(error = %err, "ACP rejected requested thinking level, keeping effective agent config");
+                        applied = false;
+                        if err.message.contains("rollback failed") {
+                            tracing::error!(
+                                "ACP session configuration is uncertain; aborting session before retry"
+                            );
+                            lane.abort().await;
+                        } else if model_changed {
+                            // apply_thinking only undoes its own variant switch.
+                            if let Some(old) = prev.model.as_deref()
+                                && lane.set_config_option("model", old).await.is_ok()
+                                && lane.effective_model().as_deref() == Some(old)
+                            {
+                                lane.requested_model = prev.model.clone();
+                            } else {
+                                lane.abort().await;
+                            }
+                        }
                     }
-                    *ml.agent_spec.lock().unwrap_or_else(|p| p.into_inner()) = spec;
+                    if applied {
+                        spec.model = lane.effective_model().or(spec.model);
+                        *ml.agent_spec.lock().unwrap_or_else(|p| p.into_inner()) = spec;
+                    }
+                    let seq = ml.event_seq.fetch_add(1, Ordering::SeqCst);
+                    me.emit_event(AgentEventFrame {
+                        fence: fence.clone(),
+                        seq,
+                        ts: now_ms(),
+                        event: AgentEvent::SessionStarted {
+                            session_ref: lane.session_id.clone(),
+                            resumed: true,
+                            resolved_cwd: Some(ml.cwd.to_string_lossy().into_owned()),
+                            agent: Some(ml.current_agent()),
+                            config_status: Some(if applied {
+                                "applied".to_owned()
+                            } else {
+                                "rejected".to_owned()
+                            }),
+                        },
+                    });
                 }
                 let active_model = ml.current_agent().model;
                 // What the session already knows (from `session/new` or a compaction between turns)

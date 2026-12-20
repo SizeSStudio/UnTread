@@ -1087,6 +1087,8 @@ async fn node_gets_seat_runs_turns_and_reconnects_across_epochs() {
             session_ref: "sess-1".into(),
             resumed: false,
             resolved_cwd: None,
+            agent: None,
+            config_status: None,
         },
     )
     .await;
@@ -1440,6 +1442,8 @@ async fn dropped_and_idle_runs_are_settled_and_resync_sends_cursors() {
             session_ref: "sess".into(),
             resumed: false,
             resolved_cwd: None,
+            agent: None,
+            config_status: None,
         },
     )
     .await;
@@ -1489,6 +1493,8 @@ async fn dropped_and_idle_runs_are_settled_and_resync_sends_cursors() {
             session_ref: "sess2".into(),
             resumed: false,
             resolved_cwd: None,
+            agent: None,
+            config_status: None,
         },
     )
     .await;
@@ -2232,6 +2238,8 @@ async fn resync_resends_unanswered_commands_and_welcome_carries_cursors() {
             session_ref: "sess".into(),
             resumed: false,
             resolved_cwd: None,
+            agent: None,
+            config_status: None,
         },
     )
     .await;
@@ -3008,6 +3016,8 @@ async fn queued_after_turn_end(stop: StopReason) -> (StartSession, NodeCmd) {
             session_ref: "sess-1".into(),
             resumed: false,
             resolved_cwd: None,
+            agent: None,
+            config_status: None,
         },
     )
     .await;
@@ -3325,6 +3335,8 @@ async fn the_main_lane_is_warmed_after_a_grant_and_the_first_run_reuses_it() {
             session_ref: "sess-warm".into(),
             resumed: false,
             resolved_cwd: None,
+            agent: None,
+            config_status: None,
         },
     )
     .await;
@@ -3994,6 +4006,8 @@ async fn wave_a_warm_session_passes_updated_model_and_switches_agent_cleanly() {
             session_ref: "s1".into(),
             resumed: false,
             resolved_cwd: None,
+            agent: None,
+            config_status: None,
         },
     )
     .await;

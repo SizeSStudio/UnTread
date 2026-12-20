@@ -2606,6 +2606,8 @@
                     outbox_pending: 0,
                     summary: None,
                     activity_7d: Vec::new(),
+                    business_activity_7d: Vec::new(),
+                    last_successful_status_at: None,
                     archived: false,
                     pinned: false,
                 },
@@ -2742,9 +2744,7 @@
         app.toggle_running_popover();
         assert!(app.running_popover_open);
 
-        // 5. `today_board_projects`: Attention excludes "本周无卡点" idle projects, includes
-        //    pending outbox (`proj-harbor-roster`), running (`proj-extra-00`), failed patrol (`proj-extra-01`),
-        //    and blocker hint (`proj-extra-02`).
+        // System failures and unconfirmed patrol text do not signal business blockers.
         app.set_today_board_tab(TodayProjectTab::Attention);
         let attention_ids: Vec<ProjectId> = app
             .today_board_projects()
@@ -2753,8 +2753,8 @@
             .collect();
         assert!(attention_ids.contains(&ProjectId::from("proj-harbor-roster")));
         assert!(attention_ids.contains(&ProjectId::from("proj-extra-00")));
-        assert!(attention_ids.contains(&ProjectId::from("proj-extra-01")));
-        assert!(attention_ids.contains(&ProjectId::from("proj-extra-02")));
+        assert!(!attention_ids.contains(&ProjectId::from("proj-extra-01")));
+        assert!(!attention_ids.contains(&ProjectId::from("proj-extra-02")));
         assert!(!attention_ids.contains(&ProjectId::from("proj-ops-handbook")));
         assert!(!attention_ids.contains(&ProjectId::from("proj-extra-03")));
 
@@ -3690,7 +3690,10 @@
         idle.config.error = None;
         assert_eq!(app.project_signal(&idle), ProjectSignal::Idle);
         idle.patrol.status = PatrolStatus::Failed;
-        assert_eq!(app.project_signal(&idle), ProjectSignal::Danger);
+        idle.config.error = Some("格式错误".into());
+        idle.patrol.summary = Some("可能存在阻塞".into());
+        assert_eq!(app.project_health_label(&idle), ("暂无待办", ProjectSignal::Idle));
+        assert!(!app.project_needs_attention(&idle));
     }
 
     #[test]
@@ -4261,6 +4264,10 @@
                 label: "owner@desktop".into(),
             },
             agent: app.session.store.seat.as_ref().unwrap().agent.clone(),
+            requested_agent: None,
+            effective_agent: None,
+            effective_agent_status: None,
+            effective_agent_source: None,
             node: None,
             epoch: Some(1),
             attempt: 1,
@@ -4348,6 +4355,10 @@
                 label: "owner@desktop".into(),
             },
             agent: app.session.store.seat.as_ref().unwrap().agent.clone(),
+            requested_agent: None,
+            effective_agent: None,
+            effective_agent_status: None,
+            effective_agent_source: None,
             node: None,
             epoch: Some(1),
             attempt: 1,

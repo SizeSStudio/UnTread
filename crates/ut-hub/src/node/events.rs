@@ -526,9 +526,33 @@ fn apply(
         AgentEvent::SessionStarted {
             session_ref,
             resolved_cwd,
+            agent,
+            config_status,
             ..
         } => {
             set_session_ref(tx, &ev.fence, session_ref, resolved_cwd.as_deref())?;
+            if let Some(agent) = agent {
+                tx.execute(
+                    "UPDATE lane_sessions SET agent_json = ?3
+                     WHERE lane = ?1 AND attempt = ?2 AND closed_at IS NULL",
+                    params![
+                        ev.fence.lane.0,
+                        ev.fence.attempt,
+                        serde_json::to_string(agent)?
+                    ],
+                )?;
+            }
+            if agent.is_some() || config_status.is_some() {
+                tx.execute(
+                    "UPDATE runs SET effective_agent_json = ?2, config_status = ?3 WHERE id = ?1",
+                    params![
+                        ev.fence.run.0,
+                        agent.as_ref().map(serde_json::to_string).transpose()?,
+                        config_status
+                    ],
+                )?;
+                tx.emit(EntityKind::Run, &ev.fence.run.0, ChangeOp::Upsert)?;
+            }
         }
         AgentEvent::MessageChunk { item, text } => {
             let (id, created_new) = upsert_item(
@@ -1029,16 +1053,30 @@ fn finish_patrol(
     if status != "running" {
         return Ok(false);
     }
-    let (next, error) = match stop {
-        StopReason::EndTurn | StopReason::MaxTokens | StopReason::Refusal => ("ok", None),
-        _ => ("failed", Some(format!("巡检 run ended with {:?}", stop))),
+    let page: Option<String> = tx
+        .query_row(
+            "SELECT text FROM run_items WHERE run_id = ?1 AND kind = 'assistant' AND text IS NOT NULL ORDER BY id DESC LIMIT 1",
+            [&run.0],
+            |r| r.get(0),
+        )
+        .optional()?
+        .map(|text: String| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    let successful = matches!(stop, StopReason::EndTurn) && page.is_some();
+    let (next, error) = if successful {
+        ("ok", None)
+    } else {
+        (
+            "failed",
+            Some(if page.is_none() {
+                format!("巡检未生成有效状态页（{:?}）", stop)
+            } else {
+                format!("巡检 run ended with {:?}", stop)
+            }),
+        )
     };
-    let page: Option<String> = tx.query_row(
-        "SELECT text FROM run_items WHERE run_id = ?1 AND kind = 'assistant' AND text IS NOT NULL ORDER BY id DESC LIMIT 1",
-        [&run.0], |r| r.get(0)).optional()?;
-    let page = page.unwrap_or_default();
     tx.execute(
-        "UPDATE patrols SET status = ?2, page_md = ?3, sources_read_json = COALESCE((SELECT json_extract(payload_json, '$.data.sources_read') FROM inputs WHERE run_id = ?1 ORDER BY id LIMIT 1), '[]'), error = ?4, ended_at = ?5 WHERE id = ?6",
+        "UPDATE patrols SET status = ?2, page_md = CASE WHEN ?2 = 'ok' THEN ?3 ELSE page_md END, sources_read_json = CASE WHEN ?2 = 'ok' THEN COALESCE((SELECT json_extract(payload_json, '$.data.sources_read') FROM inputs WHERE run_id = ?1 ORDER BY id LIMIT 1), '[]') ELSE sources_read_json END, error = ?4, ended_at = ?5 WHERE id = ?6",
         params![run.0, next, page, error, ended_at, patrol],
     )?;
     tx.emit(EntityKind::Project, &project, ChangeOp::Upsert)?;

@@ -143,7 +143,10 @@ fn project_dossier_is_single_column_with_definition_timeline_and_composer() -> R
     // Single-column dossier: no `档案 | 线程 | 发件箱 | 动作` tab bar any more.
     app.press("id:project-proj-harbor-roster")?;
     app.wait_for("id:project-dossier")?;
-    app.wait_for("现状判断")?;
+    app.wait_for("当前判断")?;
+    app.wait_for("text:/业务状态 · 需关注/")?;
+    app.wait_for("text:/系统巡检 · 成功 · 20/")?;
+    app.wait_for("text:/最近成功状态页 · 20/")?;
     app.wait_for("事件时间线")?;
     for old_tab in ["tab-status", "tab-threads", "tab-outbox", "tab-actions"] {
         assert!(
@@ -165,9 +168,10 @@ fn project_dossier_is_single_column_with_definition_timeline_and_composer() -> R
         column.size.width.0
     );
 
-    // Patrol from the header; the full patrol page folds under `现状判断`.
+    // Patrol from the header; the full patrol page folds under `当前判断`.
     app.press("id:patrol-now-btn")?;
     app.press("id:dossier-patrol-full-toggle")?;
+    app.wait_for("text:/本页生成于 20/")?;
     app.wait_for("text:/最新巡检（手动触发）/")?;
     app.wait_for("text:/排班助手项目群/")?;
 
@@ -453,14 +457,14 @@ fn thread_agent_switcher_progress_drawer_and_stop_resume_work() -> Result<(), St
     app.press("id:composer-agent-select")?;
     app.wait_for("role:listbox")?;
     app.press("role:option[claude-agent-acp · 默认模型]")?;
-    app.wait_for("text:/当前线程已切换 agent 为 claude-agent-acp/")?;
+    app.wait_for("text:/下次请求将使用 claude-agent-acp，以 ACP 回报为准/")?;
     app.wait_for("id:composer-agent-select >> text:claude-agent-acp · 默认模型")?;
     app.wait_for("text:给 claude-agent-acp 发消息，⌘V 粘贴截图…")?;
     app.press("id:composer-agent-select")?;
     app.wait_for("role:listbox")?;
     app.press("role:option[默认（跟随角色）]")?;
-    app.wait_for("text:/已恢复角色默认 agent/")?;
-    app.wait_for("id:composer-agent-select >> text:默认（跟随角色）")?;
+    app.wait_for("text:/下次请求将跟随角色默认配置/")?;
+    app.wait_for("id:composer-agent-select >> text:/默认请求/")?;
     Ok(())
 }
 
@@ -913,8 +917,9 @@ fn sidebar_group_collapse_filter_active_only_and_running_popover_work() -> Resul
     app.wait_for("id:project-proj-ops-handbook")?;
 
     // 5b. Pinning calm `巡检文档库` hoists it to `已置顶` and keeps it visible under `仅看活跃`;
-    //     unpinning from the dossier header restores normal active-only hiding.
-    app.press("id:project-pin-proj-ops-handbook")?;
+    //     low-frequency project actions live behind one quiet menu.
+    app.press("id:project-more-proj-ops-handbook")?;
+    app.press("id:project-more-pin")?;
     app.wait_for("id:group-toggle-已置顶")?;
     app.press("id:sidebar-active-only-btn")?;
     app.wait_for("id:project-proj-ops-handbook")?;
@@ -1376,6 +1381,21 @@ fn main_chat_has_inspector_toggle_and_localized_ai_review() -> Result<(), String
 }
 
 #[test]
+fn narrow_event_keeps_assignment_and_close_accessible() -> Result<(), String> {
+    let mut app = start_desktop();
+    app.set_viewport(Size::new(Points(900.0), Points(760.0)))?;
+    app.press("id:misc-event-ev_misc_supplier_call")?;
+    app.wait_for("id:inspector-event-assignment")?;
+    assert!(!app.screen().matches("id:inspector-width-half")?);
+    app.press("id:inspector-event-assign-menu")?;
+    app.press("role:option[港口排班助手]")?;
+    app.wait_for("已归入「港口排班助手」")?;
+    app.press("id:inspector-close-btn")?;
+    app.wait_for("id:today-scroll")?;
+    Ok(())
+}
+
+#[test]
 fn event_inspector_assigns_only_after_commit_and_follows_up_unassigned() -> Result<(), String> {
     let mut app = start_desktop();
 
@@ -1504,6 +1524,9 @@ fn today_starts_at_the_top_with_board_head_blockers_and_day_hints() -> Result<()
     assert_eq!(last_scroll_y(&app, "id:today-scroll")?, Some(0.0));
 
     // Board column header, the `卡点` column, and per-day hints on the 7-day strip.
+    app.wait_for("id:today-pulse-scope")?;
+    app.wait_for("text:演示数据 · 尚未连接主端")?;
+    assert!(!app.screen().matches("id:today-executive-pulse")?);
     app.wait_for("id:today-board-head")?;
     app.wait_for("id:today-board-head >> text:项目 · 分组")?;
     app.wait_for("id:today-board-head-blocker")?;
@@ -1614,9 +1637,10 @@ fn sidebar_row_opens_and_expands_and_plus_starts_a_thread_intent() -> Result<(),
     assert!(app.screen().matches("id:project-dossier")?);
 
     // `+` on another project: its dossier, `派活开线程`, composer focused.
-    app.wait_for("label:在此项目派活开线程")?;
+    app.press("id:project-more-proj-ops-handbook")?;
+    app.wait_for("text:新线程")?;
     app.clear_commands();
-    app.press("id:project-new-thread-proj-ops-handbook")?;
+    app.press("id:project-more-new-thread")?;
     app.wait_for("id:dossier-quick-sync")?;
     assert!(app.screen().selected("id:dossier-intent-thread")?);
     assert!(focus_sent(&app, "id:dossier-composer-input")?);
@@ -1624,7 +1648,8 @@ fn sidebar_row_opens_and_expands_and_plus_starts_a_thread_intent() -> Result<(),
 }
 
 #[test]
-fn pairing_and_seat_entries_consolidate_into_settings_and_return_to_previous_route() -> Result<(), String> {
+fn pairing_and_seat_entries_consolidate_into_settings_and_return_to_previous_route()
+-> Result<(), String> {
     let mut app = start_desktop();
 
     // Open a project dossier, then jump to Pairing from the sidebar: it routes straight into
@@ -1941,10 +1966,13 @@ fn model_and_thinking_dropdowns_save_the_threads_agent_spec() -> Result<(), Stri
     // A Claude Code model, then its strongest thinking level.
     app.press("id:composer-agent-select")?;
     app.wait_for("role:listbox")?;
-    app.wait_for("text:Antigravity (agy)")?;
-    app.wait_for("text:Claude Code (claude-agent-acp)")?;
-    app.press("role:option[Claude Haiku 5.5]")?;
-    app.wait_for("id:composer-agent-select >> text:Claude Haiku 5.5")?;
+    app.wait_for("text:ACP 最近确认")?;
+    app.wait_for("text:暂无回报")?;
+    app.wait_for("text:下次请求")?;
+    app.wait_for("text:Antigravity (agy) · 未验证候选")?;
+    app.wait_for("text:Claude Code (claude-agent-acp) · 未验证候选")?;
+    app.press("role:option[Claude Haiku 5.5 · 未验证]")?;
+    app.wait_for("id:composer-agent-select >> text:Claude Haiku 5.5 · 未验证")?;
     app.press("id:composer-thinking-select")?;
     app.wait_for("role:listbox")?;
     app.press("role:option[思考 · 极限]")?;
@@ -1954,8 +1982,8 @@ fn model_and_thinking_dropdowns_save_the_threads_agent_spec() -> Result<(), Stri
     // agy has no `极限`: switching to Gemini drops it back to the default, and its list lacks it.
     app.press("id:composer-agent-select")?;
     app.wait_for("role:listbox")?;
-    app.press("role:option[Gemini 4 Neon]")?;
-    app.wait_for("id:composer-agent-select >> text:Gemini 4 Neon")?;
+    app.press("role:option[Gemini 4 Neon · 未验证]")?;
+    app.wait_for("id:composer-agent-select >> text:Gemini 4 Neon · 未验证")?;
     app.wait_for("id:composer-thinking-select >> text:思考 · 默认")?;
     app.press("id:composer-thinking-select")?;
     app.wait_for("role:listbox")?;

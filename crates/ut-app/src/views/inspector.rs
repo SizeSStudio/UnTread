@@ -1858,6 +1858,7 @@ fn event_inspector_body(store: AppStore, event: ReadSignal<ProjectEventView>) ->
             .child(
                 view()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .child(status_dot(move || {
@@ -1910,52 +1911,13 @@ fn event_inspector_body(store: AppStore, event: ReadSignal<ProjectEventView>) ->
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(ui::fg),
             )
-            .child(when(
-                move || event.with(|e| event_distinct_summary(e).is_some()),
-                move || {
-                    view().gap_1().child(section_label("内容摘要")).child(
-                        text(move || {
-                            event.with(|e| {
-                                SharedString::from(
-                                    event_distinct_summary(e).unwrap_or_default().to_owned(),
-                                )
-                            })
-                        })
-                        .test_id("inspector-event-summary")
-                        .text_sm()
-                        .line_height(px(22.0))
-                        .text_color(ui::fg),
-                    )
-                },
-            ))
-            .child(when(
-                move || event.with(|e| e.quote.as_deref().is_some_and(|q| !q.trim().is_empty())),
-                move || {
-                    view()
-                        .test_id("inspector-event-quote")
-                        .gap_1p5()
-                        .child(section_label("正文摘录"))
-                        .child(
-                            view()
-                                .p_3()
-                                .rounded(ui::radius)
-                                .border_1()
-                                .border_color(ui::border_color)
-                                .bg(ui::card_bg)
-                                .child(streaming_markdown_view(
-                                    move || event.with(|e| e.quote.clone().unwrap_or_default()),
-                                    || false,
-                                )),
-                        )
-                },
-            ))
             .child(
                 view()
                     .flex_row()
                     .items_center()
                     .flex_wrap()
                     .gap_2()
-                    .child(section_label("出处"))
+                    .child(section_label("出处与归项"))
                     .child(
                         text(move || {
                             event.with(|e| {
@@ -1965,6 +1927,27 @@ fn event_inspector_body(store: AppStore, event: ReadSignal<ProjectEventView>) ->
                         .test_id("inspector-event-source")
                         .text_xs()
                         .text_color(ui::muted_fg),
+                    )
+                    .child(
+                        text(move || {
+                            event.with(|e| {
+                                SharedString::from(if e.project_id.is_some() {
+                                    "已归项 · 见上方项目名"
+                                } else {
+                                    "归项待确认"
+                                })
+                            })
+                        })
+                        .test_id("inspector-event-assignment")
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if event.with(|e| e.project_id.is_some()) {
+                                ui::muted_fg()
+                            } else {
+                                ui::status_pending_color()
+                            }
+                        }),
                     )
                     .child(when(
                         move || event.with(|e| e.source_path.is_some()),
@@ -2123,6 +2106,45 @@ fn event_inspector_body(store: AppStore, event: ReadSignal<ProjectEventView>) ->
                                 )
                             },
                         ))
+                },
+            ))
+            .child(when(
+                move || event.with(|e| event_distinct_summary(e).is_some()),
+                move || {
+                    view().gap_1().child(section_label("内容摘要")).child(
+                        text(move || {
+                            event.with(|e| {
+                                SharedString::from(
+                                    event_distinct_summary(e).unwrap_or_default().to_owned(),
+                                )
+                            })
+                        })
+                        .test_id("inspector-event-summary")
+                        .text_sm()
+                        .line_height(px(22.0))
+                        .text_color(ui::fg),
+                    )
+                },
+            ))
+            .child(when(
+                move || event.with(|e| e.quote.as_deref().is_some_and(|q| !q.trim().is_empty())),
+                move || {
+                    view()
+                        .test_id("inspector-event-quote")
+                        .gap_1p5()
+                        .child(section_label("正文摘录"))
+                        .child(
+                            view()
+                                .p_3()
+                                .rounded(ui::radius)
+                                .border_1()
+                                .border_color(ui::border_color)
+                                .bg(ui::card_bg)
+                                .child(streaming_markdown_view(
+                                    move || event.with(|e| e.quote.clone().unwrap_or_default()),
+                                    || false,
+                                )),
+                        )
                 },
             )),
     )
@@ -2769,6 +2791,8 @@ fn inspector_panel_inner(store: AppStore, mobile: bool) -> impl IntoElement {
     });
 
     let custom_width = computed(move || store.read(|app| app.inspector_custom_width));
+    // Leave the conversation at its normal width behind the folio on small screens.
+    let overlay = computed(move || !mobile && (1.0..840.0).contains(&store.stage_width.get()));
     let root = if mobile {
         view()
             .test_id("right-inspector")
@@ -2779,8 +2803,15 @@ fn inspector_panel_inner(store: AppStore, mobile: bool) -> impl IntoElement {
     } else {
         view()
             .test_id("right-inspector")
+            .style_when(
+                move || overlay.get(),
+                |s| s.absolute().inset(px(0.0)).z_index(2),
+            )
             // Share of the stage, as the prototype's 55% / 70% presets, or the width it was dragged to.
             .w(move || -> Length {
+                if overlay.get() {
+                    return relative(1.0).into();
+                }
                 match custom_width.get() {
                     Some(w) => px(clamp_inspector_width(w, store.stage_width.get())).into(),
                     None => relative(width_preset.get().fraction()).into(),
@@ -2892,7 +2923,7 @@ fn inspector_panel_inner(store: AppStore, mobile: bool) -> impl IntoElement {
                             },
                         ))
                         .child(when(
-                            move || !mobile,
+                            move || !mobile && !overlay.get(),
                             move || {
                                 view()
                                     .flex_row()

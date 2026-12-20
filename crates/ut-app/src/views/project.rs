@@ -1,6 +1,6 @@
 //! Project route, faithful to Direction A v8 (`renderProjectDossier` / `renderThreadWorkbench`):
 //!
-//! - **Dossier**: one calm 840pt column — `项目定义` (editable), `现状判断` with the amber pending
+//! - **Dossier**: one calm 840pt column — `项目定义` (editable), `当前判断` with the amber pending
 //!   outbox strip, the day-grouped `事件时间线` with `全部 | 卡点 | 决定与推进` pills, and a floating
 //!   composer whose intent is `派活开线程` or `记一笔决定`.
 //! - **Thread workbench**: one 48pt `<项目> / <线程>` header (branch chip, `停止`, `活页`), then the
@@ -17,7 +17,7 @@ use ut_client::app_state::{
     format_event_category, format_event_source, format_identity, format_outbox_status,
     format_patrol_status, format_role_name, local_day, progress_sync_prompt,
 };
-use ut_protocol::api::types::{ProjectId, RoleName};
+use ut_protocol::api::types::ProjectId;
 use ut_protocol::api::views::{
     ActionView, Identity, OutboxStatus, OutboxView, PatrolStatus, ProjectAutomationStatus,
     ProjectAutomationView, ProjectEventCategory, ProjectEventView, ProjectStatusSnapshot,
@@ -168,9 +168,7 @@ fn dossier_header(store: AppStore) -> impl IntoElement {
                 .is_some_and(|p| p.patrol.status == PatrolStatus::Running)
         })
     });
-    let pinned = computed(move || {
-        store.read(|app| app.active_project().is_some_and(|p| p.pinned))
-    });
+    let pinned = computed(move || store.read(|app| app.active_project().is_some_and(|p| p.pinned)));
     let actions = computed(move || {
         store.read(|app| {
             app.active_project()
@@ -251,13 +249,7 @@ fn dossier_header(store: AppStore) -> impl IntoElement {
         .child(icon_label_button(
             "project-pin-btn",
             Icon::Pin,
-            move || {
-                SharedString::from(if pinned.get() {
-                    "已置顶"
-                } else {
-                    "置顶"
-                })
-            },
+            move || SharedString::from(if pinned.get() { "已置顶" } else { "置顶" }),
             "置顶项目（仅看活跃时仍会显示）",
             ButtonTone::Quiet,
             move || pinned.get(),
@@ -278,7 +270,7 @@ fn dossier_header(store: AppStore) -> impl IntoElement {
                     "巡检"
                 })
             },
-            "检查项目来源，更新现状判断",
+            "检查项目来源，更新当前判断",
             ButtonTone::Quiet,
             || false,
             move || patrolling.get() || store.read(|app| app.is_unpaired()),
@@ -351,6 +343,11 @@ fn dossier_header(store: AppStore) -> impl IntoElement {
 
 // ---------------------------------------------------------------- Section 1 · 项目定义
 
+fn status_time(ts: i64, offset: i32) -> String {
+    let (y, m, d) = civil_from_days(local_day(ts, offset));
+    format!("{y}-{m:02}-{d:02} {}", format_clock(ts, offset))
+}
+
 fn definition_section(store: AppStore) -> impl IntoElement {
     let editing = signal(false);
     let collapsed = signal(false);
@@ -397,6 +394,9 @@ fn definition_section(store: AppStore) -> impl IntoElement {
         .child(
             view()
                 .flex_row()
+                .flex_wrap()
+                .flex_1()
+                .min_w(px(0.0))
                 .items_center()
                 .gap_1p5()
                 .child(status_dot(move || {
@@ -409,21 +409,82 @@ fn definition_section(store: AppStore) -> impl IntoElement {
                 .child(
                     text(move || {
                         store.read(|app| {
-                            let Some(p) = app.active_project() else {
-                                return SharedString::default();
-                            };
-                            let health = app.project_health_label(p).0;
-                            let patrol = match p.patrol.last_at {
-                                Some(ts) => format!(
-                                    "巡检于 {}",
-                                    format_clock(ts, app.timeline_utc_offset_minutes)
-                                ),
-                                None => format!("巡检{}", format_patrol_status(p.patrol.status)),
-                            };
-                            SharedString::from(format!("{health} · {patrol}"))
+                            app.active_project()
+                                .map(|p| {
+                                    SharedString::from(format!(
+                                        "业务状态 · {}",
+                                        app.project_health_label(p).0
+                                    ))
+                                })
+                                .unwrap_or_default()
                         })
                     })
                     .test_id("dossier-health")
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || {
+                        store.read(|app| {
+                            app.active_project()
+                                .map(|p| health_color(app.project_health_label(p).1))
+                                .unwrap_or_else(ui::muted_fg)
+                        })
+                    }),
+                )
+                .child(
+                    text(move || {
+                        store.read(|app| {
+                            let Some(p) = app.active_project() else {
+                                return SharedString::default();
+                            };
+                            let time = p
+                                .patrol
+                                .last_at
+                                .map(|ts| {
+                                    format!(
+                                        " · {}",
+                                        status_time(ts, app.timeline_utc_offset_minutes)
+                                    )
+                                })
+                                .unwrap_or_default();
+                            let config = if p.config.error.is_some() {
+                                " · 配置异常"
+                            } else {
+                                ""
+                            };
+                            SharedString::from(format!(
+                                "系统巡检 · {}{time}{config}",
+                                format_patrol_status(p.patrol.status)
+                            ))
+                        })
+                    })
+                    .test_id("dossier-patrol-status")
+                    .text_xs()
+                    .tabular_nums()
+                    .text_color(ui::muted_fg),
+                )
+                .child(
+                    text(move || {
+                        store.read(|app| {
+                            let time = app
+                                .active_project()
+                                .and_then(|p| {
+                                    p.last_successful_status_at.or_else(|| {
+                                        app.session
+                                            .store
+                                            .status_pages
+                                            .get(&p.id)
+                                            .filter(|page| {
+                                                current_patrol_page(p, page.generated_at)
+                                            })
+                                            .map(|page| page.generated_at)
+                                    })
+                                })
+                                .map(|ts| status_time(ts, app.timeline_utc_offset_minutes))
+                                .unwrap_or_else(|| "暂无记录".into());
+                            SharedString::from(format!("最近成功状态页 · {time}"))
+                        })
+                    })
+                    .test_id("dossier-last-success")
                     .text_xs()
                     .tabular_nums()
                     .text_color(ui::muted_fg),
@@ -585,7 +646,6 @@ fn definition_section(store: AppStore) -> impl IntoElement {
                     ))
             },
         ))
-        // Quiet inline metadata (Direction A v8): the default `main` role goes unsaid.
         .child(
             text(move || {
                 store.read(|app| {
@@ -593,14 +653,10 @@ fn definition_section(store: AppStore) -> impl IntoElement {
                         return SharedString::default();
                     };
                     let threads = app.session.store.threads_for_project(&p.id).len();
-                    SharedString::from(if p.default_role == RoleName::Main {
-                        format!("{threads} 条线程")
-                    } else {
-                        format!(
-                            "{threads} 条线程 · 默认角色 {}",
-                            format_role_name(p.default_role)
-                        )
-                    })
+                    SharedString::from(format!(
+                        "{threads} 条线程 · 默认角色 {}",
+                        format_role_name(p.default_role)
+                    ))
                 })
             })
             .test_id("dossier-meta-threads")
@@ -1310,7 +1366,7 @@ fn project_views_section(store: AppStore) -> impl IntoElement {
     )
 }
 
-// ---------------------------------------------------------------- Section 2 · 现状判断
+// ---------------------------------------------------------------- Section 2 · 当前判断
 
 fn pending_outbox_strip(store: AppStore) -> impl IntoElement {
     let pending = computed(move || {
@@ -1446,7 +1502,7 @@ fn pending_outbox_strip(store: AppStore) -> impl IntoElement {
     )
 }
 
-/// v8's quiet one-click strip under `现状判断` when nothing waits for approval: opens a thread
+/// v8's quiet one-click strip under `当前判断` when nothing waits for approval: opens a thread
 /// that drafts today's progress sync. The draft lands in `待批`; nothing goes out unapproved.
 fn quick_sync_strip(store: AppStore) -> impl IntoElement {
     let show = computed(move || {
@@ -1532,7 +1588,11 @@ fn dir_chip(store: AppStore, test_id: &str, dir: ReadSignal<String>) -> impl Int
             .overflow_hidden()
             .rounded(px(6.0))
             .bg(ui::muted_bg)
-            .child(view().flex_shrink_0().child(icon(Icon::Folder, 12.0, ui::muted_fg)))
+            .child(
+                view()
+                    .flex_shrink_0()
+                    .child(icon(Icon::Folder, 12.0, ui::muted_fg)),
+            )
             .child(
                 text(move || SharedString::from(dir.get()))
                     .flex_shrink(1.0)
@@ -1545,13 +1605,41 @@ fn dir_chip(store: AppStore, test_id: &str, dir: ReadSignal<String>) -> impl Int
     )
 }
 
+// Older hubs omit the last-success timestamp. Never present a previous page as this run's verdict.
+fn current_patrol_page(p: &ProjectView, generated: i64) -> bool {
+    p.patrol.status == PatrolStatus::Ok
+        && p.patrol.last_at.is_none_or(|start| generated >= start)
+        && p.last_successful_status_at
+            .map_or(p.patrol.last_at.is_some(), |end| end == generated)
+}
+
+fn patrol_excerpt(markdown: &str) -> Option<String> {
+    let line = markdown.lines().map(str::trim).find(|s| {
+        !s.is_empty() && !s.starts_with(['#', '|', '`']) && !matches!(*s, "---" | "***")
+    })?;
+    let mut chars = line.chars().filter(|c| *c != '*');
+    let mut excerpt: String = chars.by_ref().take(150).collect();
+    if chars.next().is_some() {
+        excerpt.push('…');
+    }
+    Some(format!("全文摘录 · {excerpt}"))
+}
+
 fn verdict_section(store: AppStore) -> impl IntoElement {
     let show_full = signal(false);
     let verdict = computed(move || {
         store.read(|app| {
-            app.active_project()
-                .and_then(|p| p.patrol.summary.clone())
+            let p = app.active_project()?;
+            p.patrol
+                .summary
+                .clone()
                 .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    let page = app.session.store.status_pages.get(&p.id)?;
+                    current_patrol_page(p, page.generated_at)
+                        .then(|| patrol_excerpt(&page.markdown))
+                        .flatten()
+                })
         })
     });
     let has_page = computed(move || {
@@ -1589,8 +1677,8 @@ fn verdict_section(store: AppStore) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(section_heading("现状判断"))
-                .child(eyebrow_text("巡检生成 · 只读")),
+                .child(section_heading("当前判断"))
+                .child(eyebrow_text("巡检摘要 · 点开卡点查看出处")),
         )
         .child(
             text(move || {
@@ -1598,13 +1686,18 @@ fn verdict_section(store: AppStore) -> impl IntoElement {
                     let Some(p) = app.active_project() else {
                         return SharedString::default();
                     };
-                    SharedString::from(match &p.patrol.summary {
-                        Some(s) if !s.trim().is_empty() => s.clone(),
-                        _ if p.patrol.status == PatrolStatus::Never => {
-                            "还没巡检过。点右上角「↻ 巡检」读一遍各来源。".to_owned()
-                        }
-                        _ => format!("巡检{}，暂无摘要。", format_patrol_status(p.patrol.status)),
-                    })
+                    match p.patrol.status {
+                        PatrolStatus::Never => "还没巡检过。点右上角「巡检」查看各来源。".into(),
+                        PatrolStatus::Running => "巡检中，正在等待本轮结果。".into(),
+                        PatrolStatus::Failed => verdict
+                            .get()
+                            .unwrap_or_else(|| "巡检失败，可在右上角重试。".into())
+                            .into(),
+                        PatrolStatus::Ok => verdict
+                            .get()
+                            .unwrap_or_else(|| "巡检已完成，尚未收到本轮摘要。".into())
+                            .into(),
+                    }
                 })
             })
             .test_id("dossier-verdict-prose")
@@ -1677,6 +1770,38 @@ fn verdict_section(store: AppStore) -> impl IntoElement {
                                 .border_1()
                                 .border_color(ui::border_color)
                                 .bg(ui::card_bg)
+                                .child(
+                                    text(move || {
+                                        store.read(|app| {
+                                            let Some(project) = app.active_project() else {
+                                                return SharedString::default();
+                                            };
+                                            let Some(page) =
+                                                app.session.store.status_pages.get(&project.id)
+                                            else {
+                                                return SharedString::default();
+                                            };
+                                            let cached = if current_patrol_page(
+                                                project,
+                                                page.generated_at,
+                                            ) {
+                                                ""
+                                            } else {
+                                                " · 缓存版本"
+                                            };
+                                            SharedString::from(format!(
+                                                "本页生成于 {}{cached}",
+                                                status_time(
+                                                    page.generated_at,
+                                                    app.timeline_utc_offset_minutes
+                                                )
+                                            ))
+                                        })
+                                    })
+                                    .test_id("dossier-page-time")
+                                    .text_xs()
+                                    .text_color(ui::muted_fg),
+                                )
                                 .child(streaming_markdown_view(
                                     move || {
                                         store.read(|app| {
@@ -1869,21 +1994,34 @@ fn timeline_event_row(store: AppStore, ev: ReadSignal<ProjectEventView>) -> impl
                 move || {
                     text(move || {
                         ev.with(|e| {
-                            SharedString::from(
-                                event_distinct_summary(e).unwrap_or_default().to_owned(),
-                            )
+                            let assignment = if e.project_id.is_some() {
+                                ""
+                            } else {
+                                "归项待确认 · "
+                            };
+                            SharedString::from(format!(
+                                "{assignment}{}",
+                                event_distinct_summary(e).unwrap_or_default()
+                            ))
                         })
                     })
                     .text_xs()
                     .line_height(px(18.0))
                     .number_of_lines(2)
-                    .text_color(ui::muted_fg)
+                    .text_color(move || {
+                        if ev.with(|e| e.project_id.is_some()) {
+                            ui::muted_fg()
+                        } else {
+                            ui::status_pending_color()
+                        }
+                    })
                 },
             ))
             .child(
                 view()
                     .flex_row()
                     .items_center()
+                    .flex_wrap()
                     .gap_1p5()
                     .child(event_category_badge(category))
                     .child(eyebrow_text(move || {
@@ -1897,16 +2035,21 @@ fn timeline_event_row(store: AppStore, ev: ReadSignal<ProjectEventView>) -> impl
                             } else {
                                 ""
                             };
+                            let assignment = if e.project_id.is_some() {
+                                ""
+                            } else {
+                                " · 归项待确认"
+                            };
                             SharedString::from(
                                 if source.is_empty() || source == format_event_category(e.category)
                                 {
                                     format!(
-                                        "· {}{archive_tag}",
+                                        "· {}{archive_tag}{assignment}",
                                         format_clock(e.occurred_at, offset)
                                     )
                                 } else {
                                     format!(
-                                        "· {source} · {}{archive_tag}",
+                                        "· {source} · {}{archive_tag}{assignment}",
                                         format_clock(e.occurred_at, offset)
                                     )
                                 },
@@ -2245,8 +2388,15 @@ fn dossier_composer(store: AppStore) -> impl IntoElement {
         .items_center()
         .child(when(
             move || store.read(|app| app.has_failed_dispatch()),
-            move || quiet_button("recover-dispatch", "找回未派出的任务", || false, || false,
-                move || store.mutate(|app| app.recover_dispatch_draft())),
+            move || {
+                quiet_button(
+                    "recover-dispatch",
+                    "找回未派出的任务",
+                    || false,
+                    || false,
+                    move || store.mutate(|app| app.recover_dispatch_draft()),
+                )
+            },
         ))
         .child(assist_popovers(store))
         .child(glass_capsule(
@@ -2268,28 +2418,26 @@ fn project_dossier_view(store: AppStore) -> impl IntoElement {
         .min_h(px(0.0))
         .child(dossier_header(store))
         .child(action_confirm_banner(store))
-        .child(
-            scroll().flex_1().child({
-                let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
-                view()
-                    .w_full()
-                    .items_center()
-                    .style_when(is_mobile, |s| s.px_4().pt_5().pb_6())
-                    .style_when(!is_mobile, |s| s.px_6().pt_8().pb_6())
-                    .child(
-                        view()
-                            .w_full()
-                            .max_w(px(FOLIO_MAX_W))
-                            .style_when(is_mobile, |s| s.gap_6())
-                            .style_when(!is_mobile, |s| s.gap_8())
-                            .child(definition_section(store))
-                            .child(project_views_section(store))
-                            .child(automations_section(store))
-                            .child(verdict_section(store))
-                            .child(timeline_section(store)),
-                    )
-            }),
-        )
+        .child(scroll().flex_1().child({
+            let is_mobile = cfg!(target_os = "android") || os() == Os::Android;
+            view()
+                .w_full()
+                .items_center()
+                .style_when(is_mobile, |s| s.px_4().pt_5().pb_6())
+                .style_when(!is_mobile, |s| s.px_6().pt_8().pb_6())
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(FOLIO_MAX_W))
+                        .style_when(is_mobile, |s| s.gap_6())
+                        .style_when(!is_mobile, |s| s.gap_8())
+                        .child(definition_section(store))
+                        .child(project_views_section(store))
+                        .child(automations_section(store))
+                        .child(verdict_section(store))
+                        .child(timeline_section(store)),
+                )
+        }))
         .child(dossier_composer(store))
 }
 

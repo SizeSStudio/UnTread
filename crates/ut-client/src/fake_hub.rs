@@ -263,7 +263,9 @@ impl FakeHub {
                 default_role: RoleName::Main,
                 outbox_pending: 3,
                 summary: Some("排班助手的工作背景与当前边界。".to_owned()),
-                activity_7d: vec![1, 2, 1, 0, 3, 2, 4],
+                activity_7d: vec![2, 2, 2, 1, 4, 3, 5],
+                business_activity_7d: vec![1, 2, 1, 0, 3, 2, 4],
+                last_successful_status_at: Some(base_ts - 18 * 60_000),
                 archived: false,
                 pinned: false,
                 automations: vec![ProjectAutomationView {
@@ -343,7 +345,9 @@ impl FakeHub {
                 default_role: RoleName::Main,
                 outbox_pending: 0,
                 summary: Some("运维手册与发布校对工作区。".to_owned()),
-                activity_7d: vec![0, 1, 0, 2, 1, 0, 1],
+                activity_7d: vec![1, 1, 1, 3, 2, 1, 2],
+                business_activity_7d: vec![0, 1, 0, 2, 1, 0, 1],
+                last_successful_status_at: Some(base_ts - 45 * 60_000),
                 archived: false,
                 pinned: false,
                 automations: Vec::new(),
@@ -1956,6 +1960,10 @@ impl FakeHub {
                 label: "desktop".to_owned(),
             },
             agent: agent_spec.clone(),
+            requested_agent: Some(agent_spec.clone()),
+            effective_agent: None,
+            effective_agent_status: None,
+            effective_agent_source: None,
             node: self.seat.holder.clone(),
             epoch: Some(self.seat.epoch),
             attempt: 1,
@@ -4672,6 +4680,8 @@ impl FakeHub {
                     outbox_pending: 0,
                     summary,
                     activity_7d: Vec::new(),
+                    business_activity_7d: Vec::new(),
+                    last_successful_status_at: None,
                     archived: false,
                     pinned: false,
                     automations: Vec::new(),
@@ -4704,6 +4714,7 @@ impl FakeHub {
                 };
                 let ts = self.now_ms + 1000;
                 self.now_ms = ts;
+                proj.last_successful_status_at = Some(ts);
                 proj.patrol = PatrolView {
                     status: PatrolStatus::Ok,
                     last_at: Some(ts),
@@ -5034,6 +5045,8 @@ impl FakeHub {
                     outbox_pending: 0,
                     summary: None,
                     activity_7d: Vec::new(),
+                    business_activity_7d: Vec::new(),
+                    last_successful_status_at: None,
                     archived: false,
                     pinned: false,
                 };

@@ -3,17 +3,16 @@
 use nsh_core::{platform::Os, prelude::*};
 use ut_client::app_state::{
     ApprovalQueueGroup, DesktopAppState, InspectorState, ProjectMode, ProjectSignal,
-    TodayProjectTab, UNGROUPED_PROJECT_LABEL, agent_spec_label, civil_from_days,
-    event_distinct_summary, event_headline, event_kind_label, format_channel, format_clock,
-    format_component_state, format_day_label, format_deadline_countdown, format_outbox_status,
-    format_thread_status, local_day,
+    TodayProjectTab, UNGROUPED_PROJECT_LABEL, civil_from_days, event_distinct_summary,
+    event_headline, event_kind_label, format_channel, format_clock, format_component_state,
+    format_day_label, format_deadline_countdown, format_outbox_status, format_thread_status,
+    local_day,
 };
-use ut_protocol::api::types::{LaneId, ProjectId};
+use ut_protocol::api::types::ProjectId;
 use ut_protocol::api::views::{
     ComponentState, DreamFileDiffSummary, DreamRunView, EntityKind, LearnedItemView,
-    LearnedStatusView, OutboxStatus, OutboxView, ProjectEventView, ProjectView, RunStatus,
-    TaskStatus, ThreadRelation, ThreadStatus, ThreadView, WaitingKind, WaitingView,
-    WaterLevelMode, WaterLevelView,
+    LearnedStatusView, OutboxStatus, OutboxView, ProjectEventView, ProjectView, ThreadStatus,
+    ThreadView, WaitingKind, WaitingView, WaterLevelMode, WaterLevelView,
 };
 
 use crate::store::AppStore;
@@ -202,571 +201,22 @@ fn hero(store: AppStore) -> impl IntoElement {
                     .text_color(ui::status_pending_color)
             },
         ))
-        .child(executive_pulse(store))
-}
-
-#[derive(Clone, PartialEq)]
-struct DelegateInsightRow {
-    lane: LaneId,
-    title: String,
-    origin: String,
-    status_label: String,
-    urgency: u8,
-    agent: Option<String>,
-    progress_line: Option<String>,
-}
-
-fn delegate_urgency(t: &ThreadView) -> Option<(u8, &'static str)> {
-    if t.relation != Some(ThreadRelation::Delegate) || t.status == ThreadStatus::Archived {
-        return None;
-    }
-    if t.delegate_status == Some(TaskStatus::Cancelled) {
-        return None;
-    }
-    if t.delegate_status == Some(TaskStatus::Waiting) || t.status == ThreadStatus::Waiting {
-        return Some((0, "等你决定"));
-    }
-    if t.delegate_status == Some(TaskStatus::Failed)
-        || t.last_run_status == Some(RunStatus::Failed)
-    {
-        return Some((1, "执行失败"));
-    }
-    if t.status == ThreadStatus::Interrupted || t.last_run_status == Some(RunStatus::Interrupted) {
-        return Some((2, "已中断"));
-    }
-    if t.current_run.is_some()
-        || t.status == ThreadStatus::Running
-        || t.delegate_status == Some(TaskStatus::Running)
-    {
-        return Some((3, "运行中"));
-    }
-    if t.status == ThreadStatus::Queued || t.delegate_status == Some(TaskStatus::Queued) {
-        return Some((4, "排队中"));
-    }
-    if t.delegate_status == Some(TaskStatus::Done) || t.last_run_status == Some(RunStatus::Done) {
-        return Some((5, "已完成"));
-    }
-    None
-}
-
-fn collect_delegate_insights(app: &DesktopAppState) -> Vec<DelegateInsightRow> {
-    let mut rows: Vec<(u8, i64, DelegateInsightRow)> = Vec::new();
-    for t in app.session.store.threads.values() {
-        let Some((urgency, status_label)) = delegate_urgency(t) else {
-            continue;
-        };
-        let title = t
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&t.id.0)
-            .to_owned();
-        let origin = t
-            .project_id
-            .as_ref()
-            .and_then(|pid| app.session.store.projects.get(pid))
-            .map(|p| format!("来自 {}", p.name))
-            .or_else(|| {
-                t.parent_lane.as_ref().map(|pl| {
-                    if pl.0 == ut_protocol::api::policy::MAIN_LANE_ID {
-                        "来自 主对话".to_owned()
+        .child(
+            text(move || {
+                store.read(|app| {
+                    if app.is_demo_mode {
+                        "演示数据 · 尚未连接主端"
+                    } else if app.session.connection.state().is_connected() {
+                        "已连接主端"
                     } else {
-                        app.session
-                            .store
-                            .threads
-                            .get(pl)
-                            .and_then(|pt| pt.title.as_deref())
-                            .map(|n| format!("来自 {n}"))
-                            .unwrap_or_else(|| "委派子任务".to_owned())
+                        "本地缓存 · 尚未重新连接"
                     }
                 })
             })
-            .unwrap_or_else(|| "委派子任务".to_owned());
-        let agent = t
-            .current_run
-            .as_ref()
-            .and_then(|rid| app.session.store.runs.get(rid))
-            .map(|r| agent_spec_label(Some(&r.agent)))
-            .or_else(|| t.delegate_agent.as_ref().map(|a| agent_spec_label(Some(a))));
-        let progress_line = app
-            .session
-            .store
-            .progress_by_lane
-            .get(&t.id)
-            .and_then(|p| {
-                [&p.done, &p.next, &p.goal]
-                    .into_iter()
-                    .map(|s| s.trim())
-                    .find(|s| !s.is_empty())
-                    .map(str::to_owned)
-            });
-        let recency = t.last_item_at.unwrap_or(t.created_at);
-        rows.push((
-            urgency,
-            recency,
-            DelegateInsightRow {
-                lane: t.id.clone(),
-                title,
-                origin,
-                status_label: status_label.to_owned(),
-                urgency,
-                agent,
-                progress_line,
-            },
-        ));
-    }
-    rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-    rows.truncate(6);
-    rows.into_iter().map(|(_, _, row)| row).collect()
-}
-
-fn pulse_tile(
-    test_id: &str,
-    eyebrow: &'static str,
-    dot_color: impl Fn() -> AdaptiveColor + 'static,
-    headline: impl IntoReactive<SharedString>,
-    detail: impl IntoReactive<SharedString>,
-    on_press: impl Fn() + 'static,
-) -> impl IntoElement {
-    view()
-        .flex_1()
-        .min_w(px(176.0))
-        .child(clickable_row(
-            test_id,
-            || false,
-            on_press,
-            view()
-                .w_full()
-                .px_3()
-                .py_2p5()
-                .gap_1()
-                .rounded(px(10.0))
-                .border_1()
-                .border_color(ui::border_color)
-                .bg(ui::card_bg)
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
-                        .child(status_dot(dot_color))
-                        .child(eyebrow_text(eyebrow)),
-                )
-                .child(
-                    text(headline)
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .number_of_lines(1)
-                        .text_color(ui::fg),
-                )
-                .child(
-                    text(detail)
-                        .text_xs()
-                        .number_of_lines(1)
-                        .text_color(ui::muted_fg),
-                ),
-        ))
-}
-
-#[derive(Clone, PartialEq)]
-struct ExecutivePulse {
-    blocker_count: usize,
-    top_blocker_hint: String,
-    top_blocker_lane: Option<LaneId>,
-    top_blocker_waiting: Option<WaitingView>,
-    running_count: usize,
-    momentum_headline: String,
-    momentum_detail: String,
-    top_running_lane: Option<LaneId>,
-    deadline_headline: String,
-    deadline_detail: String,
-    deadline_urgent: bool,
-    nearest_deadline: Option<WaitingView>,
-    danger_projects: usize,
-    attention_projects: usize,
-    proj_headline: String,
-    proj_detail: String,
-    top_attention_proj: Option<ProjectId>,
-}
-
-/// Wave E: High-insight bigger-picture cockpit pulse at the top of `今日`.
-fn executive_pulse(store: AppStore) -> impl IntoElement {
-    let pulse = computed(move || {
-        store.read(|app| {
-            let now = current_epoch_ms();
-            let waiting: Vec<WaitingView> = app
-                .session
-                .store
-                .waiting_sorted()
-                .into_iter()
-                .cloned()
-                .collect();
-            let delegates = collect_delegate_insights(app);
-            let blocked_delegates: Vec<&DelegateInsightRow> =
-                delegates.iter().filter(|d| d.urgency <= 2).collect();
-            let running_delegates = delegates.iter().filter(|d| d.urgency == 3).count();
-
-            let blocker_count = waiting.len() + blocked_delegates.len();
-            let top_blocker_hint = if let Some(d) = blocked_delegates.first() {
-                format!("子任务「{}」{}", d.title, d.status_label)
-            } else if let Some(w) = waiting.first() {
-                w.title.clone()
-            } else {
-                "当前无卡点，可放心推进主线".to_owned()
-            };
-            let top_blocker_lane = blocked_delegates.first().map(|d| d.lane.clone());
-            let top_blocker_waiting = waiting.first().cloned();
-
-            let running_threads: Vec<&ThreadView> = app
-                .session
-                .store
-                .threads
-                .values()
-                .filter(|t| {
-                    t.status != ThreadStatus::Archived
-                        && (t.current_run.is_some() || t.status == ThreadStatus::Running)
-                })
-                .collect();
-            let total_queued: u32 = app
-                .session
-                .store
-                .threads
-                .values()
-                .filter(|t| t.status != ThreadStatus::Archived)
-                .map(|t| t.queued_inputs)
-                .sum();
-            let momentum_headline = if running_threads.is_empty() {
-                if total_queued > 0 {
-                    format!("{total_queued} 条待发排队")
-                } else {
-                    "当前安静".to_owned()
-                }
-            } else {
-                format!("{} 条推进中", running_threads.len())
-            };
-            let momentum_detail = if running_delegates > 0 {
-                format!("含 {running_delegates} 条委派 · {total_queued} 条排队")
-            } else if let Some(first) = running_threads.first() {
-                first
-                    .title
-                    .clone()
-                    .unwrap_or_else(|| "主对话运行中".to_owned())
-            } else {
-                "点此回到主对话发起新任务".to_owned()
-            };
-            let top_running_lane = running_threads.first().map(|t| t.id.clone());
-
-            let nearest_deadline = waiting
-                .iter()
-                .filter(|w| w.kind == WaitingKind::MailDeadline)
-                .min_by_key(|w| (!w.silent_consent, w.due_at.unwrap_or(i64::MAX)))
-                .cloned();
-            let (deadline_headline, deadline_detail, deadline_urgent) = match &nearest_deadline {
-                Some(w) => {
-                    let head = match w.due_at {
-                        Some(due) => format_deadline_countdown(due, now, w.silent_consent),
-                        None if w.silent_consent => "超期视为无异议".to_owned(),
-                        None => "有待办截止".to_owned(),
-                    };
-                    (
-                        head,
-                        w.title.clone(),
-                        w.silent_consent || w.due_at.is_some_and(|d| d <= now + 86_400_000),
-                    )
-                }
-                None => (
-                    "无紧迫截止".to_owned(),
-                    "近期邮件与审批均无到期风险".to_owned(),
-                    false,
-                ),
-            };
-
-            let mut danger_projects = 0usize;
-            let mut attention_projects = 0usize;
-            let mut live_projects = 0usize;
-            let mut top_attention_proj: Option<(ProjectId, String)> = None;
-            for p in app.session.store.projects.values() {
-                match app.project_signal(p) {
-                    ProjectSignal::Danger => {
-                        danger_projects += 1;
-                        if top_attention_proj.is_none() {
-                            top_attention_proj = Some((p.id.clone(), p.name.clone()));
-                        }
-                    }
-                    ProjectSignal::Attention => {
-                        attention_projects += 1;
-                        if top_attention_proj.is_none() {
-                            top_attention_proj = Some((p.id.clone(), p.name.clone()));
-                        }
-                    }
-                    ProjectSignal::Running => live_projects += 1,
-                    ProjectSignal::Idle => {}
-                }
-            }
-            let total_projects = app.session.store.projects.len();
-            let proj_headline = if danger_projects > 0 {
-                format!("{danger_projects} 有风险 · {live_projects} 推进中")
-            } else if attention_projects > 0 {
-                format!("{attention_projects} 需关注 · {live_projects} 推进中")
-            } else if live_projects > 0 {
-                format!("{live_projects} 个项目推进中")
-            } else {
-                format!("{total_projects} 个项目平稳")
-            };
-            let proj_detail = top_attention_proj
-                .as_ref()
-                .map(|(_, name)| format!("优先看：{name}"))
-                .unwrap_or_else(|| "各项目暂无未决风险".to_owned());
-
-            ExecutivePulse {
-                blocker_count,
-                top_blocker_hint,
-                top_blocker_lane,
-                top_blocker_waiting,
-                running_count: running_threads.len(),
-                momentum_headline,
-                momentum_detail,
-                top_running_lane,
-                deadline_headline,
-                deadline_detail,
-                deadline_urgent,
-                nearest_deadline,
-                danger_projects,
-                attention_projects,
-                proj_headline,
-                proj_detail,
-                top_attention_proj: top_attention_proj.map(|(id, _)| id),
-            }
-        })
-    });
-
-    view()
-        .test_id("today-executive-pulse")
-        .pt_2()
-        .flex_row()
-        .flex_wrap()
-        .gap_2()
-        .child(pulse_tile(
-            "today-pulse-blockers",
-            "阻塞与待决",
-            move || {
-                if pulse.with(|p| p.blocker_count > 0) {
-                    ui::status_danger_color()
-                } else {
-                    ui::status_online_color()
-                }
-            },
-            move || {
-                pulse.with(|p| {
-                    SharedString::from(if p.blocker_count == 0 {
-                        "零阻塞".to_owned()
-                    } else {
-                        format!("{} 项待介入", p.blocker_count)
-                    })
-                })
-            },
-            move || pulse.with(|p| SharedString::from(p.top_blocker_hint.clone())),
-            move || {
-                let (lane, wait) = pulse.with_untracked(|p| {
-                    (p.top_blocker_lane.clone(), p.top_blocker_waiting.clone())
-                });
-                if let Some(l) = lane {
-                    store.select_thread(l);
-                } else if let Some(w) = wait {
-                    open_waiting_in_inspector(store, &w);
-                } else {
-                    store.open_waiting();
-                }
-            },
-        ))
-        .child(pulse_tile(
-            "today-pulse-momentum",
-            "推进势能",
-            move || {
-                if pulse.with(|p| p.running_count > 0) {
-                    ui::status_online_color()
-                } else {
-                    ui::muted_fg()
-                }
-            },
-            move || pulse.with(|p| SharedString::from(p.momentum_headline.clone())),
-            move || pulse.with(|p| SharedString::from(p.momentum_detail.clone())),
-            move || {
-                let lane = pulse.with_untracked(|p| p.top_running_lane.clone());
-                if let Some(l) = lane {
-                    store.select_thread(l);
-                } else {
-                    store.open_main_chat();
-                }
-            },
-        ))
-        .child(pulse_tile(
-            "today-pulse-deadlines",
-            "截止提醒",
-            move || {
-                if pulse.with(|p| p.deadline_urgent) {
-                    ui::status_pending_color()
-                } else {
-                    ui::muted_fg()
-                }
-            },
-            move || pulse.with(|p| SharedString::from(p.deadline_headline.clone())),
-            move || pulse.with(|p| SharedString::from(p.deadline_detail.clone())),
-            move || {
-                if let Some(w) = pulse.with_untracked(|p| p.nearest_deadline.clone()) {
-                    open_waiting_in_inspector(store, &w);
-                }
-            },
-        ))
-        .child(pulse_tile(
-            "today-pulse-projects",
-            "项目健康",
-            move || {
-                pulse.with(|p| {
-                    if p.danger_projects > 0 {
-                        ui::status_danger_color()
-                    } else if p.attention_projects > 0 {
-                        ui::status_pending_color()
-                    } else {
-                        ui::status_online_color()
-                    }
-                })
-            },
-            move || pulse.with(|p| SharedString::from(p.proj_headline.clone())),
-            move || pulse.with(|p| SharedString::from(p.proj_detail.clone())),
-            move || {
-                let (has_alert, pid) = pulse.with_untracked(|p| {
-                    (
-                        p.danger_projects + p.attention_projects > 0,
-                        p.top_attention_proj.clone(),
-                    )
-                });
-                if has_alert {
-                    store.set_today_board_tab(TodayProjectTab::Attention);
-                } else if let Some(id) = pid {
-                    store.open_project(id, ProjectMode::Dossier);
-                }
-            },
-        ))
-}
-
-/// Wave E: Live steward & delegated child worker progress band with 1-click split-view drill-down.
-fn delegates_band(store: AppStore) -> impl IntoElement {
-    let rows = computed(move || store.read(collect_delegate_insights));
-    let count = computed(move || rows.with(Vec::len));
-    when(
-        move || count.get() > 0,
-        move || {
-            let head = band_head(
-                "委派进展",
-                Some(count),
-                quiet_button(
-                    "today-delegates-main-btn",
-                    "去主对话 →",
-                    || false,
-                    || false,
-                    move || store.open_main_chat(),
-                ),
-            );
-            let body = view().child(each(
-                rows,
-                |r: &DelegateInsightRow| r.lane.0.clone(),
-                move |row_sig, _| {
-                    let init = row_sig.get_untracked();
-                    let clean = sanitize_id(&init.lane.0);
-                    let lane_open = init.lane.clone();
-                    let lane_split = init.lane;
-                    view()
-                        .test_id(&format!("today-delegate-{clean}"))
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .py_2p5()
-                        .px_2()
-                        .border_b_1()
-                        .border_color(ui::border_color)
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .gap_0p5()
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(status_dot(move || {
-                                            row_sig.with(|r| match r.urgency {
-                                                0 => ui::status_pending_color(),
-                                                1 | 2 => ui::status_danger_color(),
-                                                3 => ui::status_online_color(),
-                                                _ => ui::muted_fg(),
-                                            })
-                                        }))
-                                        .child(
-                                            text(move || {
-                                                row_sig.with(|r| SharedString::from(r.title.clone()))
-                                            })
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .number_of_lines(1)
-                                            .text_color(ui::fg),
-                                        )
-                                        .child(eyebrow_text(move || {
-                                            row_sig.with(|r| {
-                                                let mut meta =
-                                                    vec![r.status_label.clone(), r.origin.clone()];
-                                                if let Some(a) = &r.agent {
-                                                    meta.push(a.clone());
-                                                }
-                                                SharedString::from(meta.join(" · "))
-                                            })
-                                        })),
-                                )
-                                .child(when(
-                                    move || row_sig.with(|r| r.progress_line.is_some()),
-                                    move || {
-                                        text(move || {
-                                            row_sig.with(|r| {
-                                                SharedString::from(
-                                                    r.progress_line.clone().unwrap_or_default(),
-                                                )
-                                            })
-                                        })
-                                        .text_xs()
-                                        .number_of_lines(1)
-                                        .text_color(ui::muted_fg)
-                                    },
-                                )),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .flex_shrink_0()
-                                .child(quiet_button(
-                                    &format!("today-delegate-split-{clean}"),
-                                    "分屏",
-                                    || false,
-                                    || false,
-                                    move || store.open_in_secondary_pane(lane_split.clone()),
-                                ))
-                                .child(quiet_button(
-                                    &format!("today-delegate-open-{clean}"),
-                                    "进入 →",
-                                    || false,
-                                    || false,
-                                    move || store.select_thread(lane_open.clone()),
-                                )),
-                        )
-                },
-            ));
-            band("today-band-delegates", head, body)
-        },
-    )
+            .test_id("today-pulse-scope")
+            .text_xs()
+            .text_color(ui::muted_fg),
+        )
 }
 
 fn waiting_detail(app: &DesktopAppState, w: &WaitingView) -> String {
@@ -1052,11 +502,19 @@ fn decision_band(store: AppStore) -> impl IntoElement {
         .gap_1()
         .child(when(
             move || needs_you.get().is_none(),
-            || {
-                text("待办已清空")
-                    .test_id("today-decisions-empty")
-                    .text_sm()
-                    .text_color(ui::muted_fg)
+            move || {
+                text(move || {
+                    store.read(|app| {
+                        SharedString::from(if app.session.connection.state().is_connected() {
+                            "待办已清空"
+                        } else {
+                            "尚未同步待办，连接主端后再查看"
+                        })
+                    })
+                })
+                .test_id("today-decisions-empty")
+                .text_sm()
+                .text_color(ui::muted_fg)
             },
         ))
         .child(view().test_id("needs-you").child(each(
@@ -1839,7 +1297,7 @@ fn project_board_row(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                     ))
                     .child(activity_strip(
                         &spark_id,
-                        move || proj.with(|p| p.activity_7d.clone()),
+                        move || proj.with(|p| p.business_activity_7d.clone()),
                         move || store.read(|app| app.timeline_today()),
                     )),
             ),
@@ -1909,6 +1367,9 @@ fn project_band(store: AppStore) -> impl IntoElement {
             move || projects.with(Vec::is_empty),
             move || {
                 text(move || {
+                    if store.read(|app| !app.session.connection.state().is_connected()) {
+                        return SharedString::from("尚未同步项目，连接主端后再查看");
+                    }
                     SharedString::from(match tab.get() {
                         TodayProjectTab::Attention => {
                             "暂时没有需要关注的项目。点「全部项目」查看所有进展。"
@@ -2128,7 +1589,6 @@ pub(crate) fn today_view(store: AppStore) -> impl IntoElement {
                         .style_when(!is_mobile, |s| s.gap_10())
                         .child(hero(store))
                         .child(decision_band(store))
-                        .child(delegates_band(store))
                         .child(project_band(store))
                         .child(when(
                             move || store.read(|app| !app.unassigned_events.is_empty()),
@@ -2201,22 +1661,17 @@ mod tests {
     }
 
     #[test]
-    fn today_executive_pulse_and_delegates_band_surface_bigger_picture() -> Result<(), String> {
+    fn today_does_not_count_delegate_status_as_an_extra_decision() -> Result<(), String> {
         let mut app = Headless::start(EngineConfig {
             viewport: Size::new(Points(1024.0), Points(960.0)),
             ..EngineConfig::new(Root::of::<TodayCockpitTestApp>())
         })
         .expect("today cockpit fixture");
 
-        app.wait_for("id:today-executive-pulse")?;
-        app.wait_for("id:today-pulse-blockers")?;
-        app.wait_for("id:today-pulse-momentum")?;
-        app.wait_for("id:today-pulse-deadlines")?;
-        app.wait_for("id:today-pulse-projects")?;
-        app.wait_for("id:today-band-delegates")?;
-        app.wait_for("text:核对发布回滚预案")?;
-        app.wait_for("text:/已完成数据库迁移回滚检查/")?;
-        app.wait_for("id:today-delegate-split-task-t_today_1")?;
+        app.wait_for("id:today-summary")?;
+        app.wait_for("id:today-pulse-scope")?;
+        assert!(!app.screen().matches("id:today-executive-pulse")?);
+        assert!(!app.screen().matches("id:today-band-delegates")?);
         Ok(())
     }
 }

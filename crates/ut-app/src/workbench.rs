@@ -116,6 +116,7 @@ fn main_panel(store: AppStore) -> AnyElement {
                                 .basis(px(0.0))
                                 .min_w(px(0.0))
                                 .min_h(px(0.0))
+                                .overflow_hidden()
                                 .bg(ui::surface_bg)
                                 .child(when(
                                     move || matches!(route.get(), DesktopRoute::Today),
@@ -196,7 +197,7 @@ fn main_panel(store: AppStore) -> AnyElement {
         )
         // `活页` divider: drag left to widen (320 pt … 78% of the stage); `½` / `⅔` snap back.
         .child(when(
-            move || inspector_open.get(),
+            move || inspector_open.get() && !(1.0..840.0).contains(&store.stage_width.get()),
             move || {
                 pane_divider(
                     "inspector-resize-divider",

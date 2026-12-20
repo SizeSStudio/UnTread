@@ -1018,12 +1018,12 @@ impl ClientStore {
 
     /// Returns runs recorded for `lane`, newest first (carrying snapshot checkpoints).
     pub fn runs_for_lane(&self, lane: &LaneId) -> Vec<&RunView> {
-        let mut out: Vec<&RunView> = self
-            .runs
-            .values()
-            .filter(|r| &r.lane == lane)
-            .collect();
-        out.sort_by(|a, b| b.started_at.cmp(&a.started_at).then_with(|| b.id.cmp(&a.id)));
+        let mut out: Vec<&RunView> = self.runs.values().filter(|r| &r.lane == lane).collect();
+        out.sort_by(|a, b| {
+            b.started_at
+                .cmp(&a.started_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
         out
     }
 
@@ -1910,6 +1910,10 @@ mod tests {
                 model: None,
                 thinking: None,
             },
+            requested_agent: None,
+            effective_agent: None,
+            effective_agent_status: None,
+            effective_agent_source: None,
             node: None,
             epoch: None,
             attempt: 1,

@@ -1933,15 +1933,11 @@ impl DesktopAppState {
                 .store
                 .waiting_for_project(&project.id)
                 .is_empty()
-            || project.patrol.status == PatrolStatus::Running
     }
 
     /// The one status signal a project row shows (Direction A v8 colour restraint: idle projects
     /// get no dot at all).
     pub fn project_signal(&self, project: &ProjectView) -> ProjectSignal {
-        if project.patrol.status == PatrolStatus::Failed || project.config.error.is_some() {
-            return ProjectSignal::Danger;
-        }
         if self.project_has_pending_outbox(project)
             || !self
                 .session
@@ -1949,17 +1945,10 @@ impl DesktopAppState {
                 .waiting_for_project(&project.id)
                 .is_empty()
             || self.project_has_active_blocker_event(&project.id)
-            || project
-                .patrol
-                .summary
-                .as_deref()
-                .is_some_and(summary_has_blocker_hint)
         {
             return ProjectSignal::Attention;
         }
-        if self.project_running_or_review_count(&project.id) > 0
-            || project.patrol.status == PatrolStatus::Running
-        {
+        if self.project_running_or_review_count(&project.id) > 0 {
             return ProjectSignal::Running;
         }
         ProjectSignal::Idle
@@ -1967,81 +1956,39 @@ impl DesktopAppState {
 
     /// Returns `true` when `project` has any live, non-dismissed `Blocker` event in its timeline.
     pub fn project_has_active_blocker_event(&self, project_id: &ProjectId) -> bool {
-        self.project_events
-            .get(project_id)
-            .is_some_and(|events| {
-                events
-                    .iter()
-                    .any(|ev| ev.category == ProjectEventCategory::Blocker)
-            })
+        self.project_events.get(project_id).is_some_and(|events| {
+            events
+                .iter()
+                .any(|ev| ev.category == ProjectEventCategory::Blocker)
+        })
     }
 
     /// Unified project health verdict shared across Today, Sidebar, and Project Dossier so
     /// `"需关注"` never disagrees between screens.
     pub fn project_health_label(&self, project: &ProjectView) -> (&'static str, ProjectSignal) {
-        if project.patrol.status == PatrolStatus::Failed || project.config.error.is_some() {
-            return ("配置或巡检异常", ProjectSignal::Danger);
-        }
-        if self.project_has_pending_outbox(project)
-            || !self
-                .session
-                .store
-                .waiting_for_project(&project.id)
-                .is_empty()
-            || self.project_has_active_blocker_event(&project.id)
-            || project
-                .patrol
-                .summary
-                .as_deref()
-                .is_some_and(summary_has_blocker_hint)
-        {
-            return ("需关注", ProjectSignal::Attention);
-        }
-        if self.project_running_or_review_count(&project.id) > 0
-            || project.patrol.status == PatrolStatus::Running
-        {
-            return ("进行中", ProjectSignal::Running);
-        }
-        if project.patrol.status == PatrolStatus::Never {
-            return ("待巡检", ProjectSignal::Idle);
-        }
-        ("正常", ProjectSignal::Idle)
+        let signal = self.project_signal(project);
+        let label = match signal {
+            ProjectSignal::Danger => "受阻",
+            ProjectSignal::Attention => "需关注",
+            ProjectSignal::Running => "进行中",
+            ProjectSignal::Idle => "暂无待办",
+        };
+        (label, signal)
     }
 
     pub fn project_needs_attention(&self, project: &ProjectView) -> bool {
-        self.project_is_active(project)
-            || self.project_has_active_blocker_event(&project.id)
-            || project.patrol.status == PatrolStatus::Failed
-            || project.config.error.is_some()
-            || project
-                .patrol
-                .summary
-                .as_deref()
-                .is_some_and(summary_has_blocker_hint)
+        self.project_is_active(project) || self.project_has_active_blocker_event(&project.id)
     }
 
     pub(crate) fn project_attention_sort_key(
         &self,
         project: &ProjectView,
-    ) -> (u8, usize, u32, usize, u8) {
-        let has_error = u8::from(
-            project.patrol.status == PatrolStatus::Failed || project.config.error.is_some(),
-        );
-        let waiting_cnt = self.session.store.waiting_for_project(&project.id).len();
-        let active_threads = self.project_running_or_review_count(&project.id);
-        let blocker_hint = u8::from(
-            project
-                .patrol
-                .summary
-                .as_deref()
-                .is_some_and(summary_has_blocker_hint),
-        );
+    ) -> (bool, usize, u32, usize) {
         (
-            has_error,
-            waiting_cnt,
+            self.project_has_active_blocker_event(&project.id),
+            self.session.store.waiting_for_project(&project.id).len(),
             project.outbox_pending,
-            active_threads,
-            blocker_hint,
+            self.project_running_or_review_count(&project.id),
         )
     }
 
@@ -3974,6 +3921,15 @@ impl DesktopAppState {
     /// Currently active [`ThreadView`].
     pub fn active_thread(&self) -> Option<&ThreadView> {
         self.session.store.threads.get(&self.active_lane)
+    }
+
+    /// The most recent configuration confirmed by a node, distinct from the next requested override.
+    pub fn effective_active_agent(&self) -> Option<AgentSpec> {
+        self.session
+            .store
+            .runs_for_lane(&self.active_lane)
+            .into_iter()
+            .find_map(|run| run.effective_agent.clone())
     }
 
     /// Total waiting count for sidebar badge and tray.

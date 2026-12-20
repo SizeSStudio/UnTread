@@ -533,6 +533,12 @@ pub enum AgentEvent {
         /// 节点实际启动/续接会话的工作目录（含 worktree 路径，用于原生 CLI 逃生舱）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resolved_cwd: Option<String>,
+        /// ACP session actually accepted configuration, distinct from the requested run spec.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<AgentSpec>,
+        /// Result of the latest requested model/thinking update on a reused session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config_status: Option<String>,
     },
     MessageChunk {
         item: String,

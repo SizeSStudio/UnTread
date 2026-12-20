@@ -406,7 +406,22 @@ impl DesktopAppState {
             if !matches_filters(Some(&proj.id), &title, &subtitle, Some(&proj.name)) {
                 continue;
             }
-            let ts = proj.patrol.last_at.unwrap_or(0);
+            let ts = self
+                .session
+                .store
+                .threads_for_project(&proj.id)
+                .into_iter()
+                .filter_map(|thread| thread.last_item_at.or(Some(thread.created_at)))
+                .max()
+                .or_else(|| {
+                    self.session
+                        .store
+                        .waiting_for_project(&proj.id)
+                        .into_iter()
+                        .map(|card| card.since)
+                        .max()
+                })
+                .unwrap_or(0);
             buckets[2].push(BoardCard {
                 id: format!("project:{}", proj.id.0),
                 column: BoardColumnKind::Waiting,
@@ -527,6 +542,10 @@ mod tests {
                 label: "demo".into(),
             },
             agent: app.session.store.seat.as_ref().unwrap().agent.clone(),
+            requested_agent: None,
+            effective_agent: None,
+            effective_agent_status: None,
+            effective_agent_source: None,
             node: None,
             epoch: None,
             attempt: 1,

@@ -17,8 +17,8 @@ use ut_protocol::api::types::{
 };
 use ut_protocol::api::views::{
     ApprovalKind, ApprovalStatus, ApprovalView, BriefingView, BrowserMcpStatusView, ChannelKind,
-    ComponentState, EntityView, FeishuCardSpec, FiveRingsView, HubDiagnosticsView, HubSettingsView, Identity,
-    KbHitView, KbOverviewView, KbSearchReply, OutboxStatus, OutboxView, OwnerChartView,
+    ComponentState, EntityView, FeishuCardSpec, FiveRingsView, HubDiagnosticsView, HubSettingsView,
+    Identity, KbHitView, KbOverviewView, KbSearchReply, OutboxStatus, OutboxView, OwnerChartView,
     PatrolStatus, ProjectEventCategory, ProjectEventView, ProjectStatusSnapshot, ProjectView,
     ReviewStatus, ReviewVerdict, RuleCandidateView, SeatPhase, SeatView, SeatWait,
     SelfPageContentView, SkillEntry, SourceRead, SourceView, SourcesStatusReply, ThreadKind,
@@ -1288,35 +1288,6 @@ fn is_valid_sha256_hex(raw: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn summary_has_blocker_hint(summary: &str) -> bool {
-    let sanitized = summary
-        .replace("无卡点", "")
-        .replace("没有卡点", "")
-        .replace("暂无卡点", "")
-        .replace("0 个卡点", "")
-        .replace("0个卡点", "")
-        .replace("无阻塞", "")
-        .replace("没有阻塞", "")
-        .replace("暂无阻塞", "")
-        .replace("0 个阻塞", "")
-        .replace("0个阻塞", "");
-    let lower = sanitized.to_lowercase();
-    [
-        "卡点",
-        "阻塞",
-        "失败",
-        "报错",
-        "告警",
-        "异常",
-        "待拍板",
-        "blocker",
-        "failed",
-        "error",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
-}
-
 fn has_html_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -1567,7 +1538,7 @@ pub fn format_patrol_status(status: PatrolStatus) -> &'static str {
     match status {
         PatrolStatus::Never => "未巡检",
         PatrolStatus::Running => "巡检中",
-        PatrolStatus::Ok => "正常",
+        PatrolStatus::Ok => "成功",
         PatrolStatus::Failed => "失败",
     }
 }

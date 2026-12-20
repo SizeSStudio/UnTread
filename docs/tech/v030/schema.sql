@@ -1380,3 +1380,9 @@ CREATE TRIGGER cl_lanes_u AFTER UPDATE OF kind, domain, title, project_id, role,
 -- @migration 20：Wave D 记录会话实际工作目录（含 worktree 真实路径），供原生 CLI 逃生舱与外部会话导入。
 PRAGMA user_version = 20;
 ALTER TABLE lane_sessions ADD COLUMN resolved_cwd TEXT;
+
+-- @migration 21：记录 ACP 配置请求是否被当前会话应用，区分等待确认与明确拒绝。
+PRAGMA user_version = 21;
+-- 同一次会话可跨多轮切换模型，旧记录没有节点回报时保留 NULL。
+ALTER TABLE runs ADD COLUMN effective_agent_json TEXT;
+ALTER TABLE runs ADD COLUMN config_status TEXT;

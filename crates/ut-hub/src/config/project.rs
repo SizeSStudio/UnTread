@@ -434,6 +434,17 @@ pub(crate) fn project_aliases(config_json: &str) -> Vec<String> {
 /// or digit must not sit right after (before) another one, so `port` does not hit `report` and `PRJ-9001`
 /// does not hit `PRJ-90011`; CJK has no word gaps, so a CJK edge matches anywhere.
 pub(crate) fn mentions_alias(text: &str, alias: &str) -> bool {
+    alias_matches(text, alias, false)
+}
+
+/// Like [`mentions_alias`], but ignores a match that is part of an `@name` token. Feishu renders
+/// real mentions as `@Name`, and a short project alias can otherwise be mistaken for the tail of a
+/// person's name. Ordinary Chinese prose remains eligible because it has no `@` prefix.
+pub(crate) fn mentions_alias_outside_at_name(text: &str, alias: &str) -> bool {
+    alias_matches(text, alias, true)
+}
+
+fn alias_matches(text: &str, alias: &str, exclude_at_names: bool) -> bool {
     let alias = alias.trim().to_lowercase();
     if alias.is_empty() {
         return false;
@@ -445,8 +456,27 @@ pub(crate) fn mentions_alias(text: &str, alias: &str) -> bool {
     text.match_indices(alias.as_str()).any(|(i, m)| {
         let before_ok = !head_word || !text[..i].chars().next_back().is_some_and(word);
         let after_ok = !tail_word || !text[i + m.len()..].chars().next().is_some_and(word);
-        before_ok && after_ok
+        before_ok && after_ok && (!exclude_at_names || !inside_at_name(&text, i))
     })
+}
+
+fn inside_at_name(text: &str, match_start: usize) -> bool {
+    let mut start = match_start;
+    while start > 0 {
+        let Some((prev, ch)) = text[..start].char_indices().next_back() else {
+            break;
+        };
+        if ch.is_alphanumeric() || ch == '_' {
+            start = prev;
+        } else {
+            break;
+        }
+    }
+    start > 0
+        && text[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c == '@' || c == '＠')
 }
 
 fn valid_slug(s: &str) -> bool {
@@ -669,6 +699,13 @@ outbound:
         assert!(mentions_alias("关于码头甲二期的排班", "码头甲"));
         assert!(mentions_alias("Dock-Alpha码头", "dock-alpha"));
         assert!(!mentions_alias("anything", "  "));
+        assert!(!mentions_alias_outside_at_name("@林晨星，今天确认", "晨星"));
+        assert!(!mentions_alias_outside_at_name("＠林晨星（已读）", "晨星"));
+        assert!(mentions_alias_outside_at_name("请晨星项目今天确认", "晨星"));
+        assert!(mentions_alias_outside_at_name(
+            "@林晨，晨星项目已更新",
+            "晨星"
+        ));
         let cfg = serde_json::json!({
             "version": 1, "name": "x",
             "aliases": [" PRJ-9001 ", "prj-9001", "oc_0123456789abcdef", ""]

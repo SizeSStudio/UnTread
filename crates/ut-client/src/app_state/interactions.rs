@@ -876,7 +876,11 @@ impl DesktopAppState {
     }
 
     pub fn active_run_activity(&self) -> Option<RunActivitySnapshot> {
-        self.run_activity_for_lane(&self.active_lane, now_ms())
+        let now = match &self.session.transport {
+            crate::hub_link::DesktopTransport::Fake(fake) => fake.hub.now_ms,
+            _ => now_ms(),
+        };
+        self.run_activity_for_lane(&self.active_lane, now)
     }
 
     // ---------------------------------------------------------------- Prompt history recall & reuse

@@ -857,10 +857,10 @@ impl DesktopAppState {
         groups
     }
 
-    /// `true` when the project has had activity today (events today, today's activity bucket, or
-    /// a running / pending-review thread).
+    /// `true` when the project has had business activity today (events today, today's business
+    /// activity bucket, or a running / pending-review thread).
     pub fn project_active_today(&self, project: &ProjectView) -> bool {
-        if project.activity_7d.last().copied().unwrap_or(0) > 0 {
+        if project.business_activity_7d.last().copied().unwrap_or(0) > 0 {
             return true;
         }
         let today = self.timeline_today();

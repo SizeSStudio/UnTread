@@ -417,9 +417,39 @@ impl Lane {
                 value.to_string(),
             ),
         );
-        self.conn
+        let result: Value = self
+            .conn
             .request_typed("session/set_config_option", &req, CONFIG_TIMEOUT)
-            .await
+            .await?;
+        // ACP returns the authoritative option values in this response. Keep them with the session
+        // so a later report reflects what the agent accepted, including a provider default model.
+        if let Some(options) = result.get("configOptions") {
+            self.session_info["configOptions"] = options.clone();
+        }
+        // Older ACP servers acknowledge a model change without a model config option.
+        if config_id == "model" {
+            self.session_info["models"]["currentModelId"] = json!(value);
+        }
+        Ok(result)
+    }
+
+    pub fn effective_model(&self) -> Option<String> {
+        self.session_info
+            .get("configOptions")
+            .and_then(Value::as_array)
+            .and_then(|options| {
+                options.iter().find(|o| {
+                    o.get("id").and_then(Value::as_str) == Some("model")
+                        || o.get("category").and_then(Value::as_str) == Some("model")
+                })
+            })
+            .and_then(|o| o.get("currentValue").and_then(Value::as_str))
+            .or_else(|| {
+                self.session_info
+                    .pointer("/models/currentModelId")
+                    .and_then(Value::as_str)
+            })
+            .map(str::to_owned)
     }
 
     pub async fn set_mode(&mut self, mode: &str) -> Result<Value, AcpError> {
@@ -494,7 +524,6 @@ impl Lane {
     /// Apply an explicit model override via `session/set_config_option("model", ...)` if provided.
     pub async fn apply_model(&mut self, model: Option<&str>) -> Result<(), AcpError> {
         let trimmed = model.map(str::trim).filter(|s| !s.is_empty());
-        self.requested_model = trimmed.map(str::to_owned);
         if let Some(m) = trimmed {
             let resolved = super::models::resolve_model_for_session(
                 &self.session_info,
@@ -502,6 +531,9 @@ impl Lane {
                 self.thinking.as_deref(),
             );
             self.set_config_option("model", &resolved).await?;
+            self.requested_model = Some(m.to_owned());
+        } else {
+            self.requested_model = None;
         }
         Ok(())
     }
@@ -510,37 +542,57 @@ impl Lane {
     ///
     /// For agents whose `availableModels` encode thinking strength in the model id (e.g. `agy`'s
     /// `gemini-4-neon-xhigh`), also updates the resolved model id so the turn actually runs at the
-    /// chosen level. An agent that rejects the value still runs at its default strength.
+    /// chosen level. A rejected change returns an error so callers cannot report the request as effective.
     pub async fn apply_thinking(&mut self, thinking: Option<&str>) -> Result<(), AcpError> {
         let Some(level) = thinking
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
         else {
+            if let Some(base) = self.requested_model.clone() {
+                let resolved =
+                    super::models::resolve_model_for_session(&self.session_info, &base, None);
+                self.set_config_option("model", &resolved).await?;
+            }
             self.thinking = None;
             return Ok(());
         };
-        self.thinking = Some(level.to_string());
         let agent = self.patch.kind.canonical_id();
-        if let Some(base) = self.requested_model.clone() {
-            let resolved =
-                super::models::resolve_model_for_session(&self.session_info, &base, Some(level));
-            if resolved != base
-                && let Err(e) = self.set_config_option("model", &resolved).await
-            {
-                tracing::warn!(agent, level, resolved, error = %e, "agent rejected resolved suffixed model; keeping current model");
-            }
+        let previous_thinking = self.thinking.clone();
+        let previous_model = self.effective_model();
+        let resolved_model = self.requested_model.as_deref().map(|base| {
+            super::models::resolve_model_for_session(&self.session_info, base, Some(level))
+        });
+        let model_changed = resolved_model
+            .as_deref()
+            .zip(previous_model.as_deref())
+            .is_some_and(|(resolved, previous)| resolved != previous);
+        if let Some(resolved) = resolved_model.as_deref()
+            && model_changed
+        {
+            self.set_config_option("model", resolved).await?;
         }
-        let Some(config_id) = super::models::thinking_config_id(&self.session_info, agent) else {
-            tracing::warn!(
-                agent,
-                level,
-                "agent has no thinking-strength option; using its default"
-            );
-            return Ok(());
+        let apply_result = match super::models::thinking_config_id(&self.session_info, agent) {
+            Some(config_id) => self.set_config_option(&config_id, level).await,
+            None => Err(AcpError::new(
+                None,
+                format!("agent {agent} has no thinking-strength option for {level}"),
+                None,
+            )),
         };
-        if let Err(e) = self.set_config_option(&config_id, level).await {
-            tracing::warn!(agent, level, config_id, error = %e, "agent rejected thinking strength; using its default");
+        if let Err(err) = apply_result {
+            if model_changed
+                && let Some(previous) = previous_model.as_deref()
+                && let Err(rollback_err) = self.set_config_option("model", previous).await
+            {
+                let message = format!("{err}; ACP model rollback failed: {rollback_err}");
+                tracing::error!(error = %rollback_err, "ACP model rollback failed after thinking switch");
+                self.thinking = previous_thinking;
+                return Err(AcpError::new(err.code, message, None));
+            }
+            self.thinking = previous_thinking;
+            return Err(err);
         }
+        self.thinking = Some(level.to_string());
         Ok(())
     }
 
@@ -1038,6 +1090,13 @@ impl Lane {
                 }
             }
         }
+    }
+
+    /// Abort an uncertain session after a partial configuration update. The supervisor will treat
+    /// the closed lane as a transport failure and establish a fresh session before retrying.
+    pub async fn abort(&mut self) {
+        self.conn.abort().await;
+        self.closed = Some("session aborted after configuration rollback failure".to_owned());
     }
 
     pub async fn shutdown(self) {
