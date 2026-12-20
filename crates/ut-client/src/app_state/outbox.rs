@@ -237,9 +237,7 @@ impl DesktopAppState {
             expires_at,
         ) {
             Ok(op_id) => {
-                self.session
-                    .write_queue
-                    .bind_preflight(&op_id, &approval_id);
+                self.session.write_queue.bind_preflight(&op_id, &approval_id);
                 self.pending_actions.insert(
                     op_id.clone(),
                     PendingWriteAction::PreflightOutbox {
@@ -290,13 +288,7 @@ impl DesktopAppState {
             .is_some_and(|card| card.status != ApprovalStatus::Pending)
         {
             let msg = "该审批卡已在别处处理，无需重复操作".to_owned();
-            if self
-                .conflict_notice
-                .as_ref()
-                .is_some_and(|c| c.approval_id == approval_id)
-            {
-                self.conflict_notice = None;
-            }
+            if self.conflict_notice.as_ref().is_some_and(|c| c.approval_id == approval_id) { self.conflict_notice = None; }
             self.notice = Some(msg.clone());
             self.push_toast(msg, ToastTone::Danger);
             self.session

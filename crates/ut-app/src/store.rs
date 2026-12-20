@@ -11,13 +11,11 @@ use nsh_core::prelude::*;
 use ut_client::app_state::composer_assist::{ComposerMention, SlashCandidate};
 use ut_client::app_state::{
     AssistTarget, DesktopAppState, DesktopRoute, DossierComposerMode, HtmlViewport, InspectorState,
-    InspectorWidthPreset, PaletteTarget, ProjectMode, ProjectTimelineFilter, SettingsSection,
-    ThreadArtifactTab, ToastTone, TodayProjectTab, WaitingFilter, event_follow_up_prompt,
+    InspectorWidthPreset, PaletteTarget, ProjectMode, ProjectTimelineFilter, SettingsSection, ThreadArtifactTab, ToastTone, TodayProjectTab, WaitingFilter,
+    event_follow_up_prompt,
 };
+use ut_client::preferences::{FontScale, LocalUpdateMode, NotificationMode, SendShortcut, ThemeMode};
 use ut_client::blob_spool::UploadWakeup;
-use ut_client::preferences::{
-    FontScale, LocalUpdateMode, NotificationMode, SendShortcut, ThemeMode,
-};
 use ut_protocol::api::Decision;
 use ut_protocol::api::types::{
     ActionId, ApprovalId, ClientOpId, DeviceId, ItemId, LaneId, OutboxId, ProjectId, RoleName,
@@ -378,7 +376,12 @@ impl AppStore {
         });
     }
 
-    pub(crate) fn promote_event_project(self, event_id: i64, name: String, group: Option<String>) {
+    pub(crate) fn promote_event_project(
+        self,
+        event_id: i64,
+        name: String,
+        group: Option<String>,
+    ) {
         self.mutate(|app| {
             let _ = app.promote_event_project(event_id, name, group);
         });
@@ -766,9 +769,7 @@ impl AppStore {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn take_pending_terminal_command(
-        self,
-    ) -> Option<(Option<std::path::PathBuf>, String)> {
+    pub(crate) fn take_pending_terminal_command(self) -> Option<(Option<std::path::PathBuf>, String)> {
         let mut out = None;
         self.mutate(|app| {
             out = app.take_pending_terminal_command();
@@ -963,11 +964,7 @@ impl AppStore {
         });
     }
 
-    pub(crate) fn refresh_learned_items(
-        self,
-        domain: Option<LearningDomainView>,
-        include_vetoed: bool,
-    ) {
+    pub(crate) fn refresh_learned_items(self, domain: Option<LearningDomainView>, include_vetoed: bool) {
         self.mutate(|app| {
             let _ = app.refresh_learned_items(domain, include_vetoed);
         });
@@ -1139,9 +1136,7 @@ impl AppStore {
         status: Option<SelfItemStatusView>,
         owner_words: Option<String>,
     ) -> bool {
-        self.mutate(|app| {
-            app.save_self_item(id, kind, polarity, title, detail, status, owner_words)
-        })
+        self.mutate(|app| app.save_self_item(id, kind, polarity, title, detail, status, owner_words))
     }
 
     pub(crate) fn record_noticing(
@@ -1153,13 +1148,7 @@ impl AppStore {
         ref_note: Option<String>,
     ) -> bool {
         self.mutate(|app| {
-            app.record_noticing(
-                self_item_id,
-                first_by_owner,
-                prompted,
-                owner_words,
-                ref_note,
-            )
+            app.record_noticing(self_item_id, first_by_owner, prompted, owner_words, ref_note)
         })
     }
 
@@ -1185,15 +1174,7 @@ impl AppStore {
         note: Option<String>,
     ) -> bool {
         self.mutate(|app| {
-            app.add_body_entry(
-                date,
-                kind,
-                summary,
-                sleep_minutes,
-                energy_level,
-                steps,
-                note,
-            )
+            app.add_body_entry(date, kind, summary, sleep_minutes, energy_level, steps, note)
         })
     }
 
@@ -1342,10 +1323,7 @@ impl AppStore {
     /// Both the thread button and submit key honor the action shown on the button.
     pub(crate) fn submit_or_confirm(self) {
         let confirm = self.read_untracked(|app| {
-            if app.assist_target() != AssistTarget::Lane
-                || app.composer.composing
-                || app.is_unpaired()
-            {
+            if app.assist_target() != AssistTarget::Lane || app.composer.composing || app.is_unpaired() {
                 return None;
             }
             Some(app.assist_submit_label().is_some())
@@ -1377,7 +1355,11 @@ impl AppStore {
         self.drive_upload_pump(wakeup);
     }
 
-    pub(crate) fn steer_queued_prompt(self, lane: LaneId, id: ut_protocol::api::types::InputId) {
+    pub(crate) fn steer_queued_prompt(
+        self,
+        lane: LaneId,
+        id: ut_protocol::api::types::InputId,
+    ) {
         let wakeup = self.mutate(|app| {
             let _ = app.steer_queued_prompt(&lane, &id);
             app.active_upload_wakeup()
@@ -1408,14 +1390,22 @@ impl AppStore {
         });
     }
 
-    pub(crate) fn recall_queued_prompt(self, lane: LaneId, id: ut_protocol::api::types::InputId) {
+    pub(crate) fn recall_queued_prompt(
+        self,
+        lane: LaneId,
+        id: ut_protocol::api::types::InputId,
+    ) {
         self.composer_focus_tick.update(|t| *t = t.wrapping_add(1));
         self.mutate(|app| {
             let _ = app.recall_queued_prompt(&lane, &id);
         });
     }
 
-    pub(crate) fn remove_queued_prompt(self, lane: LaneId, id: ut_protocol::api::types::InputId) {
+    pub(crate) fn remove_queued_prompt(
+        self,
+        lane: LaneId,
+        id: ut_protocol::api::types::InputId,
+    ) {
         self.mutate(|app| {
             let _ = app.remove_queued_prompt(&lane, &id);
         });

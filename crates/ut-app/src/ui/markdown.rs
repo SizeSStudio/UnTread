@@ -3,16 +3,14 @@
 //! Splits completed top-level Markdown blocks from the active tail so completed blocks stay
 //! untouched while only the trailing block is healed (`ut_client::markdown_stream`) and re-parsed.
 
-use nsh_base::{
-    MarkdownOptions, TextViewLinkPressEvent, TextViewPart, TextViewParts, text_view, theme,
-};
+use nsh_base::{MarkdownOptions, TextViewLinkPressEvent, TextViewPart, TextViewParts, text_view, theme};
 use nsh_core::{element::StyleRefinement, prelude::*};
 use ut_client::markdown_stream::{
     MdSegment, heal_streaming_markdown, split_fenced_code, split_stable_and_tail,
 };
 
-use super::controls::quiet_button;
 use crate::store::AppStore;
+use super::controls::quiet_button;
 
 fn chat_parts() -> TextViewParts {
     use TextViewPart as P;

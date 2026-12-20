@@ -279,8 +279,7 @@ fn resolve_source_links(
         None
     };
     let source_path = local_uri.or_else(|| {
-        let archived =
-            digest::archive_file_path(kb_db, domain, kind, mtime_secs, artifact_id, title);
+        let archived = digest::archive_file_path(kb_db, domain, kind, mtime_secs, artifact_id, title);
         archived
             .is_file()
             .then(|| archived.to_string_lossy().into_owned())
@@ -306,8 +305,7 @@ fn read(kb_db: &Path, keys: &ProjectKeys, limit: u32) -> rusqlite::Result<Vec<Kb
     if entities.is_empty() && domains.is_empty() && keys.summary_aliases.is_empty() {
         return Ok(Vec::new());
     }
-    let has_artifacts =
-        table_exists(&c, "artifacts")? && column_exists(&c, "events", "artifact_id")?;
+    let has_artifacts = table_exists(&c, "artifacts")? && column_exists(&c, "events", "artifact_id")?;
     let has_chunks = has_artifacts && table_exists(&c, "chunks")?;
 
     let ent_marks = vec!["?"; entities.len().max(1)].join(",");
@@ -375,31 +373,11 @@ fn read(kb_db: &Path, keys: &ProjectKeys, limit: u32) -> rusqlite::Result<Vec<Kb
     let rows = stmt.query_map(params_from_iter(args.iter()), |r| {
         let art = r.get::<_, Option<String>>(7)?.map(|id| ArtifactJoin {
             id,
-            kind: r
-                .get::<_, Option<String>>(8)
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
-            domain: r
-                .get::<_, Option<String>>(9)
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
-            title: r
-                .get::<_, Option<String>>(10)
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
-            summary: r
-                .get::<_, Option<String>>(11)
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
-            uri: r
-                .get::<_, Option<String>>(12)
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
+            kind: r.get::<_, Option<String>>(8).ok().flatten().unwrap_or_default(),
+            domain: r.get::<_, Option<String>>(9).ok().flatten().unwrap_or_default(),
+            title: r.get::<_, Option<String>>(10).ok().flatten().unwrap_or_default(),
+            summary: r.get::<_, Option<String>>(11).ok().flatten().unwrap_or_default(),
+            uri: r.get::<_, Option<String>>(12).ok().flatten().unwrap_or_default(),
             mtime: r.get::<_, Option<i64>>(13).ok().flatten().unwrap_or(0),
         });
         Ok((
@@ -425,9 +403,7 @@ fn read(kb_db: &Path, keys: &ProjectKeys, limit: u32) -> rusqlite::Result<Vec<Kb
         let Some(occurred_at) = parse_ts(&ts) else {
             continue;
         };
-        if raw_summary.trim().is_empty()
-            && artifact.as_ref().is_none_or(|a| a.title.trim().is_empty())
-        {
+        if raw_summary.trim().is_empty() && artifact.as_ref().is_none_or(|a| a.title.trim().is_empty()) {
             continue;
         }
         let key = key
@@ -569,8 +545,8 @@ fn read_status_snapshots(
     let mut seen_labels = HashSet::new();
     for row in rows {
         let (id, kind, domain, entity, title, raw_summary, uri, mtime) = row?;
-        let by_key = entity.is_some_and(|e| ent_set.contains(&e))
-            || dom_set.contains(&domain.to_lowercase());
+        let by_key =
+            entity.is_some_and(|e| ent_set.contains(&e)) || dom_set.contains(&domain.to_lowercase());
         if !by_key && !keys.summary_mentions(&title) {
             continue;
         }
@@ -774,22 +750,9 @@ mod tests {
         assert_eq!(timeline.len(), 1);
         assert_eq!(timeline[0].key, "src:feishu:mail:m-1");
         assert_eq!(timeline[0].title, "泊位排班确认");
-        assert!(
-            timeline[0].summary.contains("2 号泊位压力测试"),
-            "{}",
-            timeline[0].summary
-        );
-        assert!(
-            !timeline[0].summary.contains("各位同事好"),
-            "{}",
-            timeline[0].summary
-        );
-        assert!(
-            timeline[0]
-                .quote
-                .as_deref()
-                .is_some_and(|q| q.contains("2 号泊位压力测试"))
-        );
+        assert!(timeline[0].summary.contains("2 号泊位压力测试"), "{}", timeline[0].summary);
+        assert!(!timeline[0].summary.contains("各位同事好"), "{}", timeline[0].summary);
+        assert!(timeline[0].quote.as_deref().is_some_and(|q| q.contains("2 号泊位压力测试")));
 
         let snaps = project_status_snapshots(&p, &keys, 8);
         assert_eq!(snaps.len(), 1);

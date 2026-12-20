@@ -186,10 +186,6 @@ enum Pending {
         lane: LaneId,
         deadline: TsMs,
     },
-    Answer {
-        approval_id: String,
-        deadline: TsMs,
-    },
 }
 
 /// How long the hub keeps waiting for a `Compact` answer (the node's own compaction budget is 3 min).
@@ -345,33 +341,6 @@ impl NodeHub {
 
     /// Queues a command; `false` if the node is not connected or its queue is full (callers retry or give
     /// the work back).
-    pub(crate) fn send_answer(
-        &self,
-        approval_id: String,
-        request_id: String,
-        fence: Fence,
-        answer: ut_protocol::node::WaitAnswer,
-    ) -> bool {
-        let Some((node, session)) = self.lane_session(&fence.lane) else {
-            return false;
-        };
-        if session.fence != fence {
-            return false;
-        }
-        self.send_cmd(
-            &node,
-            NodeCmd::Answer {
-                fence,
-                request_id,
-                answer,
-            },
-            Pending::Answer {
-                approval_id,
-                deadline: now_ms() + self.inner.opts.ack_ms * 4,
-            },
-        )
-    }
-
     fn send_cmd(&self, node: &DeviceId, cmd: NodeCmd, pending: Pending) -> bool {
         let id = self.next_cmd_id();
         let out = lock(&self.inner.links).get(node).map(|l| l.out.clone());
@@ -623,9 +592,9 @@ impl NodeHub {
                 .iter()
                 .filter(|(_, p)| match &p.what {
                     // A one-shot runs a whole agent turn; its caller sets how long it waits.
-                    Pending::OneShot { deadline, .. }
-                    | Pending::Compact { deadline, .. }
-                    | Pending::Answer { deadline, .. } => now > *deadline,
+                    Pending::OneShot { deadline, .. } | Pending::Compact { deadline, .. } => {
+                        now > *deadline
+                    }
                     _ => now - p.sent_at > ack_ms,
                 })
                 .map(|(id, _)| id.clone())
@@ -644,9 +613,6 @@ impl NodeHub {
                 Pending::Interject(req) => launch::not_applied(self, &req).await,
                 Pending::Warm(fence) => warm::lost(self, &fence).await,
                 Pending::Other(_) => {}
-                Pending::Answer { approval_id, .. } => {
-                    tracing::warn!(approval = %approval_id, "node answer command timed out");
-                }
                 Pending::Compact { lane, .. } => {
                     tracing::info!(lane = %lane.0, "node never answered a compaction");
                 }
@@ -1141,9 +1107,8 @@ impl NodeEntry for NodeHub {
         timeout: Duration,
     ) -> Pin<
         Box<
-            dyn Future<
-                    Output = Result<Vec<ut_protocol::api::views::ExternalSessionSummary>, String>,
-                > + Send,
+            dyn Future<Output = Result<Vec<ut_protocol::api::views::ExternalSessionSummary>, String>>
+                + Send,
         >,
     > {
         let hub = self.clone();

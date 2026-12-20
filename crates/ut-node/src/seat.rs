@@ -308,15 +308,6 @@ impl SeatController {
         if let Some(l) = self.lanes.get_mut(lane_id) {
             l.busy = false;
             l.turn_control = None;
-            l.waiting = false;
-        }
-    }
-
-    pub fn set_waiting_if_fence(&mut self, lane_id: &LaneId, fence: &Fence, waiting: bool) {
-        if let Some(l) = self.lanes.get_mut(lane_id)
-            && &l.fence == fence
-        {
-            l.waiting = waiting;
         }
     }
 

@@ -332,10 +332,7 @@ impl DesktopAppState {
             return false;
         }
         let cands = self.slash_popover_candidates();
-        let index = self
-            .assist
-            .slash_selected
-            .min(cands.len().saturating_sub(1));
+        let index = self.assist.slash_selected.min(cands.len().saturating_sub(1));
         let Some(c) = cands.get(index) else {
             return false;
         };
@@ -1053,12 +1050,7 @@ impl DesktopAppState {
         self.start_thread_request(title, branch, worktree, None)
     }
 
-    pub fn dispatch_project_thread(
-        &mut self,
-        prompt: String,
-        branch: Option<String>,
-        worktree: bool,
-    ) {
+    pub fn dispatch_project_thread(&mut self, prompt: String, branch: Option<String>, worktree: bool) {
         let text = prompt.trim().to_owned();
         if text.is_empty() {
             return;
@@ -1089,36 +1081,14 @@ impl DesktopAppState {
             lane: previous.clone(),
             opening,
         });
-        // New project threads must honor the same device-local default shown in Settings.
-        // Otherwise the picker promises one executor while the hub silently resolves another.
-        let agent = self
-            .preferences
-            .default_agent
-            .as_deref()
-            .and_then(agent_spec_from_value);
-        let agent = agent.map(|mut spec| {
-            if spec.thinking.is_none() {
-                spec.thinking = self.preferences.default_thinking.clone();
-            }
-            spec
-        });
         let result = self.session.send_command(Command::ThreadCreate {
-            project: Some(project),
-            title,
-            role: None,
-            agent,
-            workdir: None,
-            branch,
-            worktree,
+            project: Some(project), title, role: None, agent: None, workdir: None, branch, worktree,
         });
         let Ok(op_id) = result else {
             self.recover_thread_request(&request);
             return None;
         };
-        self.pending_actions.insert(
-            op_id.clone(),
-            PendingWriteAction::OpenCreatedThread(request),
-        );
+        self.pending_actions.insert(op_id.clone(), PendingWriteAction::OpenCreatedThread(request));
         self.poll_events();
         if self.pending_actions.contains_key(&op_id) {
             self.push_toast("正在新建线程…", ToastTone::Pending);
@@ -1128,37 +1098,21 @@ impl DesktopAppState {
 
     // A receipt can precede the thread snapshot. Never infer the destination from selection.
     pub(super) fn dispatch_created_threads(&mut self) -> bool {
-        let ready: Vec<_> = self
-            .created_threads
-            .keys()
-            .filter(|id| self.session.store.threads.contains_key(*id))
-            .cloned()
-            .collect();
+        let ready: Vec<_> = self.created_threads.keys()
+            .filter(|id| self.session.store.threads.contains_key(*id)).cloned().collect();
         let changed = !ready.is_empty();
         for lane in ready {
             // Sending may pump receipts recursively, so claim each request exactly once.
-            let Some(request) = self.created_threads.remove(&lane) else {
-                continue;
-            };
-            if self
-                .session
-                .store
-                .threads
-                .get(&lane)
-                .and_then(|t| t.project_id.as_ref())
-                != Some(&request.project)
-                || self.is_unpaired()
-                || !self.session.store.can_send_to_lane(&lane)
+            let Some(request) = self.created_threads.remove(&lane) else { continue };
+            if self.session.store.threads.get(&lane).and_then(|t| t.project_id.as_ref()) != Some(&request.project)
+                || self.is_unpaired() || !self.session.store.can_send_to_lane(&lane)
             {
                 self.recover_thread_request(&request);
                 continue;
             }
-            if self.route == request.origin
-                && self.active_lane == request.lane
-                && self.inspector.is_none()
-                && self.assist.dossier_draft.is_empty()
-                && !self.assist.dossier_composing
-                && self.assist.dossier_mentions.is_empty()
+            if self.route == request.origin && self.active_lane == request.lane
+                && self.inspector.is_none() && self.assist.dossier_draft.is_empty()
+                && !self.assist.dossier_composing && self.assist.dossier_mentions.is_empty()
             {
                 self.select_thread(lane.clone());
             }
@@ -1173,44 +1127,25 @@ impl DesktopAppState {
 
     pub(super) fn recover_thread_request(&mut self, request: &ThreadRequest) {
         if let Some(draft) = &request.opening {
-            self.assist
-                .failed_dispatches
-                .entry(request.project.clone())
-                .or_default()
-                .push(draft.clone());
+            self.assist.failed_dispatches.entry(request.project.clone()).or_default().push(draft.clone());
         }
         self.push_toast("未能确认新线程，请回项目核对", ToastTone::Danger);
     }
 
     pub fn has_failed_dispatch(&self) -> bool {
-        self.active_project_id().is_some_and(|id| {
-            self.assist
-                .failed_dispatches
-                .get(&id)
-                .is_some_and(|v| !v.is_empty())
-        })
+        self.active_project_id().is_some_and(|id| self.assist.failed_dispatches.get(&id).is_some_and(|v| !v.is_empty()))
     }
 
     pub fn recover_dispatch_draft(&mut self) {
-        let Some(id) = self.active_project_id() else {
-            return;
-        };
-        if self.assist.dossier_owner.as_ref() != Some(&id)
-            || self.assist.dossier_composing
-            || !self.assist.dossier_draft.is_empty()
-            || !self.assist.dossier_mentions.is_empty()
-            || self.assist.dossier_worktree
-            || self.assist.dossier_branch.is_some()
+        let Some(id) = self.active_project_id() else { return };
+        if self.assist.dossier_owner.as_ref() != Some(&id) || self.assist.dossier_composing
+            || !self.assist.dossier_draft.is_empty() || !self.assist.dossier_mentions.is_empty()
+            || self.assist.dossier_worktree || self.assist.dossier_branch.is_some()
         {
             self.push_toast("请先处理当前草稿", ToastTone::Neutral);
             return;
         }
-        if let Some(draft) = self
-            .assist
-            .failed_dispatches
-            .get_mut(&id)
-            .and_then(Vec::pop)
-        {
+        if let Some(draft) = self.assist.failed_dispatches.get_mut(&id).and_then(Vec::pop) {
             self.dossier_composer_mode = draft.mode;
             self.assist.dossier_draft = draft.text;
             self.assist.dossier_branch = draft.branch;
@@ -1219,22 +1154,13 @@ impl DesktopAppState {
     }
 
     pub fn prepare_event_follow_up(&mut self, prompt: String) {
-        if self.route != DesktopRoute::MainChat {
-            return;
-        }
-        if self.composer.draft.is_empty()
-            && self.composer.attachments.is_empty()
-            && self.assist.mentions.is_empty()
-            && !self.composer.composing
+        if self.route != DesktopRoute::MainChat { return; }
+        if self.composer.draft.is_empty() && self.composer.attachments.is_empty()
+            && self.assist.mentions.is_empty() && !self.composer.composing
         {
             self.set_composer_draft(prompt);
         } else {
-            self.record_failed_unsent(
-                self.active_lane.clone(),
-                prompt,
-                Vec::new(),
-                "主对话已有草稿，跟进内容已单独保留".to_owned(),
-            );
+            self.record_failed_unsent(self.active_lane.clone(), prompt, Vec::new(), "主对话已有草稿，跟进内容已单独保留".to_owned());
             self.push_toast("已保留当前草稿，跟进内容在未发送列表中", ToastTone::Neutral);
         }
     }

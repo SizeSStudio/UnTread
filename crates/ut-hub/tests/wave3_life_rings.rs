@@ -69,10 +69,7 @@ async fn wave3_life_rings_end_to_end_invariants() {
                     "UPDATE readings SET claim = 'tampered' WHERE id = ?1",
                     [&rid],
                 );
-                assert!(
-                    err.is_err(),
-                    "DB trigger must reject mutating frozen reading claim"
-                );
+                assert!(err.is_err(), "DB trigger must reject mutating frozen reading claim");
                 Ok(())
             }
         })
@@ -115,16 +112,9 @@ async fn wave3_life_rings_end_to_end_invariants() {
     assert_eq!(rev2.claim, orig_claim, "frozen claim must never mutate");
     assert_eq!(rev2.frozen_hash, orig_hash);
     assert_eq!(rev2.feeling, Some(RevisitFeelingView::Resonant));
-    assert_eq!(
-        rev2.revisits.len(),
-        2,
-        "second revisit must append, not overwrite"
-    );
+    assert_eq!(rev2.revisits.len(), 2, "second revisit must append, not overwrite");
     assert_eq!(rev2.revisits[0].owner_words, "第一周还没看出变化");
-    assert_eq!(
-        rev2.revisits[1].owner_words,
-        "第二周推进顺利但前期沟通的确要更细"
-    );
+    assert_eq!(rev2.revisits[1].owner_words, "第二周推进顺利但前期沟通的确要更细");
 
     // 2. Multi-perspective crosscheck + two append-only revisits.
     let xc = store
@@ -228,10 +218,7 @@ async fn wave3_life_rings_end_to_end_invariants() {
                     "UPDATE outlooks SET items_json = '[]' WHERE id = ?1",
                     [&oid],
                 );
-                assert!(
-                    err.is_err(),
-                    "DB trigger must reject mutating outlooks.items_json"
-                );
+                assert!(err.is_err(), "DB trigger must reject mutating outlooks.items_json");
                 Ok(())
             }
         })
@@ -264,14 +251,8 @@ async fn wave3_life_rings_end_to_end_invariants() {
         .unwrap();
     assert_eq!(ol_rev.status, "revisited");
     assert_eq!(ol_rev.items[0].revisits.len(), 2);
-    assert_eq!(
-        ol_rev.items[0].revisits[0].owner_words,
-        "午间回顾：刚推进到一半"
-    );
-    assert_eq!(
-        ol_rev.items[0].revisits[1].owner_words,
-        "晚间回顾：挡掉插单，设计顺利收口"
-    );
+    assert_eq!(ol_rev.items[0].revisits[0].owner_words, "午间回顾：刚推进到一半");
+    assert_eq!(ol_rev.items[0].revisits[1].owner_words, "晚间回顾：挡掉插单，设计顺利收口");
 
     // 4. Personal reviews:
     //    - `matter` gets NO deadline and is never swept (§觉4).
@@ -294,10 +275,7 @@ async fn wave3_life_rings_end_to_end_invariants() {
                     Some(PersonalReviewStatusView::Drafted),
                 )
                 .unwrap();
-                assert!(
-                    matter_rev.deadline_at.is_none(),
-                    "matter review must have no deadline"
-                );
+                assert!(matter_rev.deadline_at.is_none(), "matter review must have no deadline");
 
                 let sent_rev = life::submit_personal_review_in_tx(
                     tx,

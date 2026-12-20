@@ -365,14 +365,7 @@ impl DesktopAppState {
             (Query::SkillsList { project }, QueryResult::SkillsList(reply)) => {
                 self.apply_skills_reply(project, reply);
             }
-            (
-                Query::KbSearch {
-                    query,
-                    domain,
-                    limit,
-                },
-                QueryResult::KbSearch(reply),
-            ) => {
+            (Query::KbSearch { query, domain, limit }, QueryResult::KbSearch(reply)) => {
                 self.apply_mention_kb_reply(&query, &reply);
                 // Dedicated S3 Knowledge Explorer slot (limit 25, scoped by `kb_domain_filter`).
                 if limit == Some(super::settings::KB_EXPLORER_SEARCH_LIMIT)
@@ -411,7 +404,10 @@ impl DesktopAppState {
             (Query::FiveRingsSummary, QueryResult::FiveRingsSummary(rings)) => {
                 self.apply_five_rings_reply(rings);
             }
-            (Query::NodeExternalSessions { .. }, QueryResult::NodeExternalSessions(reply)) => {
+            (
+                Query::NodeExternalSessions { .. },
+                QueryResult::NodeExternalSessions(reply),
+            ) => {
                 self.external_sessions_loading = false;
                 self.external_sessions_error = None;
                 self.external_sessions = reply.sessions;
@@ -1012,20 +1008,12 @@ impl DesktopAppState {
                 self.push_toast(label, ToastTone::Positive);
             }
             PendingWriteAction::PromoteEventProject { event_id, name } => {
-                if let Some(w) = self
-                    .session
-                    .store
-                    .waiting
-                    .get_mut(&format!("event:{event_id}"))
-                {
+                if let Some(w) = self.session.store.waiting.get_mut(&format!("event:{event_id}")) {
                     w.suggested_project = None;
                 }
                 self.query_project_events(None);
                 self.query_briefing();
-                self.push_toast(
-                    format!("已创建项目「{name}」并归拢关联邮件"),
-                    ToastTone::Positive,
-                );
+                self.push_toast(format!("已创建项目「{name}」并归拢关联邮件"), ToastTone::Positive);
             }
             _ => {}
         }

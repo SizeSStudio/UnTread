@@ -6,12 +6,18 @@
 //! comfortable hit targets, continuous squircle corners, and clean optical hierarchy.
 
 use nsh_base::theme;
-use nsh_core::{ColorStop, GlassEffect, platform::Os, prelude::*};
+use nsh_core::{
+    ColorStop, GlassEffect,
+    platform::Os,
+    prelude::*,
+};
 
 /// `true` on touch-first mobile platforms (`Android` / `iOS`).
 #[inline]
 pub fn is_touch() -> bool {
-    cfg!(target_os = "android") || cfg!(target_os = "ios") || matches!(os(), Os::Android | Os::Ios)
+    cfg!(target_os = "android")
+        || cfg!(target_os = "ios")
+        || matches!(os(), Os::Android | Os::Ios)
 }
 
 /// The inset pane is a layout choice, independent of native window transparency.
@@ -85,11 +91,7 @@ pub fn glass_fill(tint: AdaptiveColor) -> AdaptiveColor {
 
 /// Applies the frosted glass surface treatment (`GlassEffect::Regular` + 20 pt backdrop blur on
 /// supported platforms, opaque tint fallback on Linux) with continuous corners.
-pub fn apply_glass_surface<S: Styled>(
-    style: S,
-    tint: impl Fn() -> AdaptiveColor + Copy + 'static,
-    radius: f32,
-) -> S {
+pub fn apply_glass_surface<S: Styled>(style: S, tint: impl Fn() -> AdaptiveColor + Copy + 'static, radius: f32) -> S {
     let base = style
         .rounded(px(radius))
         .border_curve(BorderCurve::Continuous)

@@ -162,9 +162,7 @@ fn find_prior_contract_refs(kb_db: &Path, ev: &OpenMailEvent) -> Vec<String> {
     for q in queries {
         if let Ok(res) = kb_search::search(&pool, AccessScope::WorkOnly, &q, None, 5, 0) {
             for hit in res.hits {
-                if hit.artifact_id.starts_with("feishu:mail:")
-                    && hit.artifact_id.ends_with(&ev.meta.mail_id)
-                {
+                if hit.artifact_id.starts_with("feishu:mail:") && hit.artifact_id.ends_with(&ev.meta.mail_id) {
                     continue;
                 }
                 if seen.insert(hit.artifact_id.clone()) {
@@ -260,35 +258,34 @@ pub async fn run_tick(
             .await;
     }
 
-    let open_events: Vec<OpenMailEvent> = store
-        .read(|c| {
-            let mut stmt = c.prepare(
-                "SELECT id, summary, project_id, created_at, due_at, silent_consent, meta_json
+    let open_events: Vec<OpenMailEvent> = store.read(|c| {
+        let mut stmt = c.prepare(
+            "SELECT id, summary, project_id, created_at, due_at, silent_consent, meta_json
              FROM events
              WHERE source = 'email' AND state = 'open' AND level IN ('reply', 'decide')
                AND meta_json IS NOT NULL
              ORDER BY COALESCE(due_at, created_at) ASC",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                let meta_raw: Option<String> = r.get(6)?;
-                let meta: MailEventMeta = meta_raw
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str(s).ok())
-                    .unwrap_or_default();
-                Ok(OpenMailEvent {
-                    id: r.get(0)?,
-                    summary: r.get(1)?,
-                    project_id: r.get(2)?,
-                    created_at: r.get(3)?,
-                    due_at: r.get(4)?,
-                    silent_consent: r.get::<_, i64>(5)? != 0,
-                    meta,
-                })
-            })?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(StoreError::from)
-        })
-        .await?;
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let meta_raw: Option<String> = r.get(6)?;
+            let meta: MailEventMeta = meta_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            Ok(OpenMailEvent {
+                id: r.get(0)?,
+                summary: r.get(1)?,
+                project_id: r.get(2)?,
+                created_at: r.get(3)?,
+                due_at: r.get(4)?,
+                silent_consent: r.get::<_, i64>(5)? != 0,
+                meta,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(StoreError::from)
+    })
+    .await?;
 
     let mut report = WatchTickReport::default();
     let mut woke_lanes = false;
@@ -553,24 +550,12 @@ mod tests {
     #[test]
     fn escalation_stages_follow_t24_t6_t2_thresholds() {
         let due = 10_000_000_000i64;
-        assert_eq!(
-            target_escalation_stage(Some(due), true, due - 30 * HOUR_MS),
-            1
-        );
-        assert_eq!(
-            target_escalation_stage(Some(due), true, due - 20 * HOUR_MS),
-            2
-        );
-        assert_eq!(
-            target_escalation_stage(Some(due), true, due - 5 * HOUR_MS),
-            3
-        );
+        assert_eq!(target_escalation_stage(Some(due), true, due - 30 * HOUR_MS), 1);
+        assert_eq!(target_escalation_stage(Some(due), true, due - 20 * HOUR_MS), 2);
+        assert_eq!(target_escalation_stage(Some(due), true, due - 5 * HOUR_MS), 3);
         assert_eq!(target_escalation_stage(Some(due), true, due - HOUR_MS), 4);
         // Stale overdue (> 3 days past due) stays at stage 1 so old backfilled mails do not alarm.
-        assert_eq!(
-            target_escalation_stage(Some(due), true, due + 5 * DAY_MS),
-            1
-        );
+        assert_eq!(target_escalation_stage(Some(due), true, due + 5 * DAY_MS), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -592,9 +577,7 @@ mod tests {
             from_addr: "lin@localhost".into(),
             to: vec!["alex.chen@localhost".into()],
             cc: vec![],
-            subject:
-                "【合同预评审】【请于 [12月16日18点] 前回复】【星海机场20台无人驾驶牵引车项目】"
-                    .into(),
+            subject: "【合同预评审】【请于 [12月16日18点] 前回复】【星海机场20台无人驾驶牵引车项目】".into(),
             body: "超期未收到将视为无异议。".into(),
             ts_ms: now - HOUR_MS,
             attachments: vec!["星海机场合同.docx".into()],
@@ -610,10 +593,7 @@ mod tests {
         // Override due_at to exact deterministic offset for threshold testing.
         store
             .write(move |tx| {
-                tx.execute(
-                    "UPDATE events SET due_at = ?1 WHERE thread_ref = 'th-prep-1'",
-                    [due],
-                )?;
+                tx.execute("UPDATE events SET due_at = ?1 WHERE thread_ref = 'th-prep-1'", [due])?;
                 Ok::<_, StoreError>(())
             })
             .await

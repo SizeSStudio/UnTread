@@ -492,8 +492,7 @@ impl Settings {
         clock: &crate::timers::TimerClock,
         feishu_bot_on: bool,
     ) -> Option<crate::feishu::observer::ObserverConfig> {
-        if !self.feishu_observer_available(feishu_bot_on)
-            || (!self.feishu_observe && !self.feishu_dm)
+        if !self.feishu_observer_available(feishu_bot_on) || (!self.feishu_observe && !self.feishu_dm)
         {
             return None;
         }

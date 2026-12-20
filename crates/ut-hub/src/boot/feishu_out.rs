@@ -103,9 +103,7 @@ impl ChatMemberResolver for FeishuChatMemberResolver {
             let mut cache = self.cache.lock().await;
             if cache.len() >= CHAT_MEMBERS_CACHE_MAX_CHATS && !cache.contains_key(chat_id) {
                 let now = Instant::now();
-                cache.retain(|_, (ts, _)| {
-                    now.saturating_duration_since(*ts) < CHAT_MEMBERS_CACHE_TTL
-                });
+                cache.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < CHAT_MEMBERS_CACHE_TTL);
                 if cache.len() >= CHAT_MEMBERS_CACHE_MAX_CHATS
                     && let Some(oldest_key) = cache
                         .iter()
@@ -186,8 +184,10 @@ impl FeishuOut {
                 Some(a) => Arc::new(BotTransport::new(a.api.clone())),
                 None => Arc::new(NoBot),
             };
-            let git_comment: Arc<dyn Transport> =
-                Arc::new(GitCommentTransport::new(settings.ut_home.clone(), redactor));
+            let git_comment: Arc<dyn Transport> = Arc::new(GitCommentTransport::new(
+                settings.ut_home.clone(),
+                redactor,
+            ));
             Arc::new(Router {
                 owner,
                 bot,

@@ -198,8 +198,8 @@ fn preferences_switch_live_persist_and_restore_defaults() -> Result<(), String> 
     assert!(app.screen().selected("id:settings-code-files-toggle")?);
     app.press("id:settings-default-agent-select")?;
     app.wait_for("role:listbox")?;
-    app.press("role:option[Claude Haiku 5.5 · 未验证]")?;
-    app.wait_for("id:settings-default-agent-select >> text:Claude Haiku 5.5 · 未验证")?;
+    app.press("role:option[Claude Haiku 5.5]")?;
+    app.wait_for("id:settings-default-agent-select >> text:Claude Haiku 5.5")?;
     app.press("id:settings-default-thinking-select")?;
     app.wait_for("role:listbox")?;
     app.press("role:option[思考 · 极限]")?;
@@ -614,10 +614,7 @@ fn sources_section_hot_edits_mail_git_and_plugin_settings() -> Result<(), String
     app.press("id:sources-mail-interval-600")?;
     assert!(app.screen().selected("id:sources-mail-interval-600")?);
     app.press("id:sources-mail-max-fetch-work-100")?;
-    assert!(
-        app.screen()
-            .selected("id:sources-mail-max-fetch-work-100")?
-    );
+    assert!(app.screen().selected("id:sources-mail-max-fetch-work-100")?);
 
     // Git 同步.
     assert!(app.screen().selected("id:sources-git-enabled-toggle")?);
@@ -636,10 +633,7 @@ fn sources_section_hot_edits_mail_git_and_plugin_settings() -> Result<(), String
     app.type_text("id:sources-github-input", "example-org/dock-api")?;
     app.press("id:sources-github-add-btn")?;
     app.wait_for("id:sources-github-chip-example-org-dock-api >> text:example-org/dock-api")?;
-    assert_eq!(
-        app.screen().input_text("id:sources-github-input")?,
-        Some("")
-    );
+    assert_eq!(app.screen().input_text("id:sources-github-input")?, Some(""));
     app.press("id:sources-github-remove-example-org-harbor-web")?;
     assert!(
         !app.screen()
@@ -658,19 +652,13 @@ fn sources_section_hot_edits_mail_git_and_plugin_settings() -> Result<(), String
     app.wait_for("id:sources-gitlab-empty")?;
 
     // 只读外部插件: on/off and cadence only; command and env never shown.
-    assert!(
-        app.screen()
-            .selected("id:sources-plugin-toggle-daily-metrics")?
-    );
+    assert!(app.screen().selected("id:sources-plugin-toggle-daily-metrics")?);
     assert!(
         app.screen()
             .selected("id:sources-plugin-interval-daily-metrics-1800")?
     );
     app.press("id:sources-plugin-toggle-daily-metrics")?;
-    assert!(
-        !app.screen()
-            .selected("id:sources-plugin-toggle-daily-metrics")?
-    );
+    assert!(!app.screen().selected("id:sources-plugin-toggle-daily-metrics")?);
     app.press("id:sources-plugin-interval-daily-metrics-3600")?;
     assert!(
         app.screen()
@@ -690,10 +678,7 @@ fn seat_section_edits_node_parallelism_and_seat_rank_inline() -> Result<(), Stri
         app.screen()
             .selected("id:node-max-parallel-node-vps-fallback-2")?
     );
-    assert!(
-        app.screen()
-            .selected("id:node-seat-rank-node-vps-fallback-1")?
-    );
+    assert!(app.screen().selected("id:node-seat-rank-node-vps-fallback-1")?);
 
     app.press("id:node-max-parallel-node-vps-fallback-4")?;
     app.wait_for("text:节点并发与席位设置已保存")?;
@@ -702,10 +687,7 @@ fn seat_section_edits_node_parallelism_and_seat_rank_inline() -> Result<(), Stri
             .selected("id:node-max-parallel-node-vps-fallback-4")?
     );
     // The other field is sent along unchanged.
-    assert!(
-        app.screen()
-            .selected("id:node-seat-rank-node-vps-fallback-1")?
-    );
+    assert!(app.screen().selected("id:node-seat-rank-node-vps-fallback-1")?);
     app.wait_for("text:/会话 0/4/")?;
 
     app.press("id:node-seat-rank-node-vps-fallback-none")?;
@@ -753,10 +735,7 @@ fn rules_section_edits_role_bindings_and_keeps_self_roles_on_the_hub() -> Result
     assert!(!app.screen().enabled("id:rule-save-lens_read")?);
     app.press("id:rule-agent-lens_read")?;
     app.wait_for("role:listbox")?;
-    assert!(
-        !app.screen()
-            .matches("role:option[与产出方不同（交叉复核）]")?
-    );
+    assert!(!app.screen().matches("role:option[与产出方不同（交叉复核）]")?);
     app.press("role:option[claude-agent-acp]")?;
     app.press("id:rule-save-lens_read")?;
     app.wait_for("id:rule-current-lens_read >> text:claude-agent-acp · @hub")?;
@@ -785,8 +764,8 @@ fn rules_section_edits_role_bindings_and_keeps_self_roles_on_the_hub() -> Result
 }
 
 #[test]
-fn general_section_sets_the_hub_time_zone_apart_from_the_local_display_zone() -> Result<(), String>
-{
+fn general_section_sets_the_hub_time_zone_apart_from_the_local_display_zone()
+-> Result<(), String> {
     let mut app = start_desktop();
     open_settings_at(&mut app, "general")?;
     app.wait_for("id:settings-group-hub-runtime")?;

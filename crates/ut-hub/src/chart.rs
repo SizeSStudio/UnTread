@@ -25,7 +25,9 @@ const BRANCH_NAMES: [&str; 12] = [
     "子", "丑", "寅", "卯", "辰", "巳", "午", "未", "申", "酉", "戌", "亥",
 ];
 
-const STEM_NAMES: [&str; 10] = ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸"];
+const STEM_NAMES: [&str; 10] = [
+    "甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸",
+];
 
 /// Parsed owner birth profile from `agent-home/self.yaml` (or `self/profile.yaml`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,11 +99,7 @@ fn yaml_tz_to_string(v: Option<&serde_yaml_ng::Value>) -> Option<String> {
             (!t.is_empty()).then(|| t.to_owned())
         }
         serde_yaml_ng::Value::Number(n) => Some(if let Some(i) = n.as_i64() {
-            if i >= 0 {
-                format!("UTC+{i}")
-            } else {
-                format!("UTC{i}")
-            }
+            if i >= 0 { format!("UTC+{i}") } else { format!("UTC{i}") }
         } else {
             n.to_string()
         }),
@@ -353,12 +351,7 @@ pub fn build_owner_chart(
     }
 }
 
-fn pillar_view(
-    label: &str,
-    sc: &SixtyCycle,
-    day_stem: &HeavenStem,
-    is_day: bool,
-) -> ChartPillarView {
+fn pillar_view(label: &str, sc: &SixtyCycle, day_stem: &HeavenStem, is_day: bool) -> ChartPillarView {
     let stem = sc.get_heaven_stem();
     let branch = sc.get_earth_branch();
     let ten_god = if is_day {
@@ -666,11 +659,7 @@ fn build_bazi_svg(
     s.push_str(r##"<text x="28" y="272" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="12" font-weight="600" fill="#2A2926">五行分布（八字原局）</text>"##);
     let bar_x = 28.0_f64;
     let bar_w = 704.0_f64;
-    let total_cnt: f64 = elements
-        .iter()
-        .map(|e| e.count as f64)
-        .sum::<f64>()
-        .max(1.0);
+    let total_cnt: f64 = elements.iter().map(|e| e.count as f64).sum::<f64>().max(1.0);
     let mut cursor = bar_x;
     for (i, el) in elements.iter().enumerate() {
         if el.count > 0 {
@@ -889,14 +878,7 @@ mod tests {
         let parsed = parse_self_yaml(legacy).unwrap().unwrap();
         assert_eq!(parsed.timezone.as_deref(), Some("UTC+8"));
 
-        let updated = validate_birth_input(
-            "1995-03-21",
-            "08:15",
-            "female",
-            Some("Asia/Shanghai"),
-            Some("示例城"),
-        )
-        .unwrap();
+        let updated = validate_birth_input("1995-03-21", "08:15", "female", Some("Asia/Shanghai"), Some("示例城")).unwrap();
         let merged = merge_self_yaml(Some(legacy), &updated);
         assert!(merged.contains("measure:"));
         assert!(merged.contains("lenses:"));

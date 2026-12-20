@@ -61,8 +61,8 @@ static LOCAL_HTML_SERVER: LazyLock<Result<LocalHtmlServer, String>> =
     LazyLock::new(start_local_html_server);
 
 fn start_local_html_server() -> Result<LocalHtmlServer, String> {
-    let listener =
-        TcpListener::bind("127.0.0.1:0").map_err(|e| format!("无法启动本机 HTML 预览服务：{e}"))?;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("无法启动本机 HTML 预览服务：{e}"))?;
     let port = listener
         .local_addr()
         .map_err(|e| format!("无法获取本机预览端口：{e}"))?
@@ -430,9 +430,7 @@ fn merge_query_and_fragment(suffix: Option<&str>, reload_tick: Option<u64>) -> S
         None => (None, None),
     };
     let mut out = String::new();
-    let reload = reload_tick
-        .filter(|&t| t > 0)
-        .map(|t| format!("ut_reload={t}"));
+    let reload = reload_tick.filter(|&t| t > 0).map(|t| format!("ut_reload={t}"));
     match (raw_query, reload) {
         (Some(q), Some(r)) => out.push_str(&format!("?{q}&{r}")),
         (Some(q), None) => out.push_str(&format!("?{q}")),
@@ -483,9 +481,7 @@ pub fn local_html_url_for_path(
         let Component::Normal(seg) = comp else {
             return Err("HTML 相对路径非法".to_owned());
         };
-        let s = seg
-            .to_str()
-            .ok_or_else(|| "HTML 文件名含非法 UTF-8".to_owned())?;
+        let s = seg.to_str().ok_or_else(|| "HTML 文件名含非法 UTF-8".to_owned())?;
         if is_blocked_segment(s) {
             return Err("已拒绝访问敏感路径".to_owned());
         }
@@ -517,9 +513,7 @@ enum ResolveError {
 /// lexically within the jail and refusing any escape, symlink exit, or sensitive dotfile.
 fn resolve_http_path(request_target: &str) -> Result<(PathBuf, &'static str, u64), ResolveError> {
     let path_only = request_target.split(['?', '#']).next().unwrap_or("");
-    let rest = path_only
-        .strip_prefix("/s/")
-        .ok_or(ResolveError::NotFound)?;
+    let rest = path_only.strip_prefix("/s/").ok_or(ResolveError::NotFound)?;
     let (token, raw_rel) = match rest.split_once('/') {
         Some((t, r)) => (t, r),
         None => (rest, ""),
@@ -767,12 +761,7 @@ pub fn html_artifact_webview_for_path(
         .overflow_hidden();
 
     let resolved = path.as_deref().map(|p| {
-        local_html_url_for_path(
-            p,
-            url_suffix.as_deref(),
-            context_root.as_deref(),
-            reload_tick,
-        )
+        local_html_url_for_path(p, url_suffix.as_deref(), context_root.as_deref(), reload_tick)
     });
     match resolved {
         Some(Ok(url)) => container
@@ -1044,10 +1033,7 @@ mod tests {
         )
         .expect("entry url");
         assert!(entry.starts_with("http://127.0.0.1:"), "{entry}");
-        assert!(
-            entry.contains("?mode=dark&ut_reload=3#chapter-2"),
-            "{entry}"
-        );
+        assert!(entry.contains("?mode=dark&ut_reload=3#chapter-2"), "{entry}");
 
         let (hdr, body) = http_get(&entry);
         assert!(hdr.starts_with("HTTP/1.1 200 OK"), "{hdr}");

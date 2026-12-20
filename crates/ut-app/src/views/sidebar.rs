@@ -292,15 +292,13 @@ fn sidebar_update_banner(store: AppStore) -> impl IntoElement {
                         if u.node_stays_untouched() {
                             parts.push("节点未改动，不会中断活会话".to_owned());
                         }
-                        if u.pending_components.iter().any(|c| c != "ut-app") {
-                            if u.active_runs_known && u.active_runs > 0 {
-                                parts.push(format!(
-                                    "当前有 {} 个进行中任务，后端将等空闲自动热更",
-                                    u.active_runs
-                                ));
-                            } else if !u.active_runs_known {
-                                parts.push("无法确认任务是否空闲，后端暂不替换".to_owned());
-                            }
+                        if u.active_runs > 0
+                            && u.pending_components.iter().any(|c| c != "ut-app")
+                        {
+                            parts.push(format!(
+                                "当前有 {} 个进行中任务，后端将等空闲自动热更",
+                                u.active_runs
+                            ));
                         }
                         if let Some(err) = u.error.as_deref().filter(|s| !s.is_empty()) {
                             parts.push(format!("错误：{err}"));
@@ -332,9 +330,7 @@ fn sidebar_update_banner(store: AppStore) -> impl IntoElement {
                                     .gap_1p5()
                                     .child(
                                         text(move || {
-                                            c.with(|item| {
-                                                SharedString::from(item.short_sha.clone())
-                                            })
+                                            c.with(|item| SharedString::from(item.short_sha.clone()))
                                         })
                                         .text_xs()
                                         .tabular_nums()
@@ -372,7 +368,7 @@ fn sidebar_update_banner(store: AppStore) -> impl IntoElement {
                                     SharedString::from(match phase_memo.get() {
                                         LocalUpdatePhase::Available => "拉取并更新",
                                         LocalUpdatePhase::Ready => "立即重启更新",
-                                        LocalUpdatePhase::WaitingIdle => "检查是否空闲",
+                                        LocalUpdatePhase::WaitingIdle => "强制立即更新",
                                         LocalUpdatePhase::Failed => "重试更新",
                                         LocalUpdatePhase::Building => "后台构建中…",
                                         LocalUpdatePhase::Checking => "检查中…",
@@ -392,7 +388,7 @@ fn sidebar_update_banner(store: AppStore) -> impl IntoElement {
                                             store.apply_local_update(false, false);
                                         }
                                         LocalUpdatePhase::WaitingIdle => {
-                                            store.check_local_updates();
+                                            store.apply_local_update(true, false);
                                         }
                                         _ => store.check_local_updates(),
                                     }
@@ -404,14 +400,9 @@ fn sidebar_update_banner(store: AppStore) -> impl IntoElement {
                                         let running = app.running_desktop_commit();
                                         app.local_update.as_ref().is_some_and(|u| {
                                             u.effective_phase(running) == LocalUpdatePhase::Ready
-                                                && u.active_runs_known
                                                 && u.active_runs > 0
-                                                && u.pending_components
-                                                    .iter()
-                                                    .any(|c| c == "ut-app")
-                                                && u.pending_components
-                                                    .iter()
-                                                    .any(|c| c != "ut-app")
+                                                && u.pending_components.iter().any(|c| c == "ut-app")
+                                                && u.pending_components.iter().any(|c| c != "ut-app")
                                         })
                                     })
                                 },

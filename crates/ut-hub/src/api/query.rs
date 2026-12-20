@@ -9,11 +9,11 @@ use serde_json::Value;
 use ut_protocol::api::types::{DeviceId, ProjectId};
 use ut_protocol::api::views::NodeView;
 use ut_protocol::api::views::{
-    ApprovalStatus, ApprovalsPage, BrowserMcpStatusView, ExternalSourceStatusView,
-    FiveRingSlotView, FiveRingsView, HubDiagnosticsView, OutboxPage, OwnerChartView,
-    ProjectEventsReply, ProjectViewContentView, ProjectViewHealthView, ProjectsPage, ReviewsPage,
-    RingHighlightView, SelfPageContentView, SelfPageSummaryView, SourcesStatusReply, TasksPage,
-    ThreadsPage, TodayBriefingReply,
+    ApprovalStatus, ApprovalsPage, BrowserMcpStatusView, ExternalSourceStatusView, FiveRingSlotView,
+    FiveRingsView, HubDiagnosticsView, OutboxPage, OwnerChartView, ProjectEventsReply,
+    ProjectViewContentView, ProjectViewHealthView, ProjectsPage, ReviewsPage, RingHighlightView,
+    SelfPageContentView, SelfPageSummaryView, SourcesStatusReply, TasksPage, ThreadsPage,
+    TodayBriefingReply,
 };
 use ut_protocol::api::{ApiError, Bootstrap, ErrorCode, ItemsPage, Query, QueryResult, Reply};
 
@@ -75,11 +75,9 @@ pub(crate) async fn query(api: &Api, q: Query) -> Reply {
             Some(p) => match api
                 .store()
                 .read(move |c| -> Result<Option<String>, QErr> {
-                    Ok(
-                        c.prepare_cached("SELECT root_path FROM projects WHERE id = ?1")?
-                            .query_row([&p.0], |r| r.get(0))
-                            .optional()?,
-                    )
+                    Ok(c.prepare_cached("SELECT root_path FROM projects WHERE id = ?1")?
+                        .query_row([&p.0], |r| r.get(0))
+                        .optional()?)
                 })
                 .await
             {
@@ -294,10 +292,9 @@ pub(crate) async fn sources_status_reply(api: &Api) -> SourcesStatusReply {
         };
     };
     let home_for_cfg = home.clone();
-    let cfg_res =
-        tokio::task::spawn_blocking(move || crate::sources::SourcesConfig::load(&home_for_cfg))
-            .await
-            .ok();
+    let cfg_res = tokio::task::spawn_blocking(move || crate::sources::SourcesConfig::load(&home_for_cfg))
+        .await
+        .ok();
     let statuses = api
         .store()
         .read(|c| crate::sources::read_statuses(c).map_err(StoreError::from))
@@ -568,7 +565,10 @@ async fn owner_self_page_reply(api: &Api, raw_path: &str) -> Reply {
         ));
     }
     let Some(mem) = api.memory() else {
-        return Reply::Error(api_error(ErrorCode::Unavailable, "记忆仓库尚未挂载"));
+        return Reply::Error(api_error(
+            ErrorCode::Unavailable,
+            "记忆仓库尚未挂载",
+        ));
     };
     match mem.read_page(path).await {
         Ok(Some(page)) => {
@@ -720,10 +720,7 @@ async fn five_rings_reply(api: &Api) -> FiveRingsView {
                 .and_then(|d| crate::chart::parse_self_yaml(&d.raw_yaml).ok().flatten());
             let dm = profile.as_ref().map(|p| {
                 let b = crate::chart::compute_bazi(p);
-                format!(
-                    "日主 {}（{}）· 命宫 {}",
-                    b.day_master, b.day_master_element, b.life_palace
-                )
+                format!("日主 {}（{}）· 命宫 {}", b.day_master, b.day_master_element, b.life_palace)
             });
             (
                 all_pages.len() as u64,
@@ -743,15 +740,11 @@ async fn five_rings_reply(api: &Api) -> FiveRingsView {
 
     let mut do_highlights = vec![RingHighlightView {
         title: if waiting_items > 0 {
-            format!(
-                "待你定夺 {waiting_items} 项（审批 {pending_approvals} · 外发 {pending_outbox}）"
-            )
+            format!("待你定夺 {waiting_items} 项（审批 {pending_approvals} · 外发 {pending_outbox}）")
         } else {
             "当前无阻塞待决项".into()
         },
-        detail: Some(format!(
-            "运行中 {running_runs} 条 · 活跃项目 {active_projects} 个"
-        )),
+        detail: Some(format!("运行中 {running_runs} 条 · 活跃项目 {active_projects} 个")),
         target: Some("board".into()),
     }];
     do_highlights.extend(top_do_highlights);
@@ -866,9 +859,7 @@ async fn five_rings_reply(api: &Api) -> FiveRingsView {
             FiveRingSlotView {
                 id: "do".into(),
                 name: "办".into(),
-                summary: format!(
-                    "{active_projects} 个活跃项目 · {running_runs} 条在跑 · {waiting_items} 项待决"
-                ),
+                summary: format!("{active_projects} 个活跃项目 · {running_runs} 条在跑 · {waiting_items} 项待决"),
                 metric_label: "待定夺".into(),
                 metric_value: waiting_items,
                 highlights: do_highlights,
@@ -876,9 +867,7 @@ async fn five_rings_reply(api: &Api) -> FiveRingsView {
             FiveRingSlotView {
                 id: "read".into(),
                 name: "读".into(),
-                summary: format!(
-                    "知识库 {kb_docs} 篇 · 外部来源 {enabled_sources} 路 · 记忆 {memory_pages} 篇 · 随手记 {life_notes_cnt} 条"
-                ),
+                summary: format!("知识库 {kb_docs} 篇 · 外部来源 {enabled_sources} 路 · 记忆 {memory_pages} 篇 · 随手记 {life_notes_cnt} 条"),
                 metric_label: "知识库".into(),
                 metric_value: kb_docs,
                 highlights: read_highlights,
@@ -911,10 +900,7 @@ async fn five_rings_reply(api: &Api) -> FiveRingsView {
             FiveRingSlotView {
                 id: "change".into(),
                 name: "改".into(),
-                summary: format!(
-                    "{self_items_cnt} 条习气/节律 · 最近 {} 条记忆演化",
-                    recent_commits.len()
-                ),
+                summary: format!("{self_items_cnt} 条习气/节律 · 最近 {} 条记忆演化", recent_commits.len()),
                 metric_label: "习气与演化".into(),
                 metric_value: self_items_cnt + recent_commits.len() as u64,
                 highlights: change_highlights,
@@ -1049,9 +1035,7 @@ fn run(
             // A project's older history and calm status snapshots live in the KB (work scope only);
             // unassigned events don't.
             if let Some(p) = &project
-                && let Some(kb_db) = api
-                    .kb()
-                    .and_then(|k| k.readable_native_path(crate::kb::KbScope::WorkOnly))
+                && let Some(kb_db) = api.kb().and_then(|k| k.native_path())
                 && let Some(keys) = views::project_kb_keys(c, &p.0)?
             {
                 let kb = crate::kb::timeline::project_events(kb_db, &keys, limit);
@@ -1202,11 +1186,7 @@ async fn project_view_content_reply(api: &Api, project: &ProjectId, view_id: &st
         let Some(kb_db) = api
             .kb()
             .and_then(|k| k.native_path().map(Path::to_path_buf))
-            .or_else(|| {
-                api.opts()
-                    .resolved_home_dir()
-                    .map(|h| h.join("ut-kb.sqlite"))
-            })
+            .or_else(|| api.opts().resolved_home_dir().map(|h| h.join("ut-kb.sqlite")))
             .filter(|p| p.is_file())
         else {
             return Reply::Error(api_error(
@@ -1278,41 +1258,38 @@ async fn project_view_content_reply(api: &Api, project: &ProjectId, view_id: &st
 
     let project_id = project.clone();
     let view_id_owned = vid.clone();
-    let task =
-        tokio::task::spawn_blocking(move || -> Result<ProjectViewContentView, Box<ApiError>> {
-            let root = std::fs::canonicalize(&root_path).map_err(|_| {
-                Box::new(api_error(
-                    ErrorCode::NotFound,
-                    "项目根目录在当前主端主机上不可访问",
-                ))
-            })?;
-            let candidate = root.join(rel_path.trim());
-            let canonical = std::fs::canonicalize(&candidate).map_err(|_| {
-                Box::new(api_error(
-                    ErrorCode::NotFound,
-                    format!("视图文件尚未生成或不存在：{rel_path}"),
-                ))
-            })?;
-            if !canonical.starts_with(&root) {
-                return Err(Box::new(api_error(
-                    ErrorCode::Forbidden,
-                    "视图文件超出项目根目录边界（已拦截符号链接逃逸）",
-                )));
-            }
-            let canon_ext = canonical
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(str::to_ascii_lowercase);
-            if !matches!(canon_ext.as_deref(), Some("html" | "htm")) {
-                return Err(Box::new(api_error(
-                    ErrorCode::Forbidden,
-                    "视图目标文件必须为 .html 或 .htm",
-                )));
-            }
-            let file = match crate::boot::private_file::read_regular_bounded(
-                &canonical,
-                MAX_PROJECT_VIEW_HTML_BYTES,
-            ) {
+    let task = tokio::task::spawn_blocking(move || -> Result<ProjectViewContentView, Box<ApiError>> {
+        let root = std::fs::canonicalize(&root_path).map_err(|_| {
+            Box::new(api_error(
+                ErrorCode::NotFound,
+                "项目根目录在当前主端主机上不可访问",
+            ))
+        })?;
+        let candidate = root.join(rel_path.trim());
+        let canonical = std::fs::canonicalize(&candidate).map_err(|_| {
+            Box::new(api_error(
+                ErrorCode::NotFound,
+                format!("视图文件尚未生成或不存在：{rel_path}"),
+            ))
+        })?;
+        if !canonical.starts_with(&root) {
+            return Err(Box::new(api_error(
+                ErrorCode::Forbidden,
+                "视图文件超出项目根目录边界（已拦截符号链接逃逸）",
+            )));
+        }
+        let canon_ext = canonical
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase);
+        if !matches!(canon_ext.as_deref(), Some("html" | "htm")) {
+            return Err(Box::new(api_error(
+                ErrorCode::Forbidden,
+                "视图目标文件必须为 .html 或 .htm",
+            )));
+        }
+        let file =
+            match crate::boot::private_file::read_regular_bounded(&canonical, MAX_PROJECT_VIEW_HTML_BYTES) {
                 Ok(Some(v)) => v,
                 Ok(None) => {
                     return Err(Box::new(api_error(
@@ -1339,25 +1316,21 @@ async fn project_view_content_reply(api: &Api, project: &ProjectId, view_id: &st
                     )));
                 }
             };
-            let mtime_ms = file.mtime_ms;
-            let html = String::from_utf8(file.bytes).map_err(|_| {
-                Box::new(api_error(
-                    ErrorCode::BadRequest,
-                    "视图文件不是有效的 UTF-8 文本",
-                ))
-            })?;
-            use sha2::{Digest as _, Sha256};
-            let sha256 = hex::encode(Sha256::digest(html.as_bytes()));
-            Ok(ProjectViewContentView {
-                project_id,
-                view_id: view_id_owned,
-                title,
-                resolved_path: canonical.to_string_lossy().into_owned(),
-                html,
-                sha256,
-                mtime_ms,
-            })
-        });
+        let mtime_ms = file.mtime_ms;
+        let html = String::from_utf8(file.bytes)
+            .map_err(|_| Box::new(api_error(ErrorCode::BadRequest, "视图文件不是有效的 UTF-8 文本")))?;
+        use sha2::{Digest as _, Sha256};
+        let sha256 = hex::encode(Sha256::digest(html.as_bytes()));
+        Ok(ProjectViewContentView {
+            project_id,
+            view_id: view_id_owned,
+            title,
+            resolved_path: canonical.to_string_lossy().into_owned(),
+            html,
+            sha256,
+            mtime_ms,
+        })
+    });
 
     match task.await {
         Ok(Ok(view)) => Reply::Ok {
@@ -1408,11 +1381,7 @@ async fn project_view_health_reply(api: &Api, project: &ProjectId, view_id: &str
         Ok(u) => u,
         Err(reason) => return Reply::Error(api_error(ErrorCode::Forbidden, reason)),
     };
-    if let Some(hp) = health_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(hp) = health_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if let Err(reason) = crate::config::project::validate_loopback_health_path(hp) {
             return Reply::Error(api_error(ErrorCode::Forbidden, reason));
         }

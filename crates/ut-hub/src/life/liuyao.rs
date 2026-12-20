@@ -45,77 +45,21 @@ const XIANTIAN_TO_BITS: [u8; 8] = [
 /// Full 64-hexagram names indexed by `(upper_bits << 3) | lower_bits` (0..=63).
 const HEXAGRAM_NAMES: [&str; 64] = [
     // upper = 0 (坤)
-    "坤为地",
-    "地雷复",
-    "地水师",
-    "地泽临",
-    "地山谦",
-    "地火明夷",
-    "地风升",
-    "地天泰",
+    "坤为地", "地雷复", "地水师", "地泽临", "地山谦", "地火明夷", "地风升", "地天泰",
     // upper = 1 (震)
-    "雷地豫",
-    "震为雷",
-    "雷水解",
-    "雷泽归妹",
-    "雷山小过",
-    "雷火丰",
-    "雷风恒",
-    "雷天大壮",
+    "雷地豫", "震为雷", "雷水解", "雷泽归妹", "雷山小过", "雷火丰", "雷风恒", "雷天大壮",
     // upper = 2 (坎)
-    "水地比",
-    "水雷屯",
-    "坎为水",
-    "水泽节",
-    "水山蹇",
-    "水火既济",
-    "水风井",
-    "水天需",
+    "水地比", "水雷屯", "坎为水", "水泽节", "水山蹇", "水火既济", "水风井", "水天需",
     // upper = 3 (兑)
-    "泽地萃",
-    "泽雷随",
-    "泽水困",
-    "兑为泽",
-    "泽山咸",
-    "泽火革",
-    "泽风大过",
-    "泽天夬",
+    "泽地萃", "泽雷随", "泽水困", "兑为泽", "泽山咸", "泽火革", "泽风大过", "泽天夬",
     // upper = 4 (艮)
-    "山地剥",
-    "山雷颐",
-    "山水蒙",
-    "山泽损",
-    "艮为山",
-    "山火贲",
-    "山风蛊",
-    "山天大畜",
+    "山地剥", "山雷颐", "山水蒙", "山泽损", "艮为山", "山火贲", "山风蛊", "山天大畜",
     // upper = 5 (离)
-    "火地晋",
-    "火雷噬嗑",
-    "火水未济",
-    "火泽睽",
-    "火山旅",
-    "离为火",
-    "火风鼎",
-    "火天大有",
+    "火地晋", "火雷噬嗑", "火水未济", "火泽睽", "火山旅", "离为火", "火风鼎", "火天大有",
     // upper = 6 (巽)
-    "风地观",
-    "风雷益",
-    "风水涣",
-    "风泽中孚",
-    "风山渐",
-    "风火家人",
-    "巽为风",
-    "风天小畜",
+    "风地观", "风雷益", "风水涣", "风泽中孚", "风山渐", "风火家人", "巽为风", "风天小畜",
     // upper = 7 (乾)
-    "天地否",
-    "天雷无妄",
-    "天水讼",
-    "天泽履",
-    "天山遁",
-    "天火同人",
-    "天风姤",
-    "乾为天",
+    "天地否", "天雷无妄", "天水讼", "天泽履", "天山遁", "天火同人", "天风姤", "乾为天",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,7 +222,8 @@ pub fn cast_liuyao(
     now_ms: i64,
     tz: &TimeZone,
 ) -> Result<LiuyaoCastView, String> {
-    let ts = jiff::Timestamp::from_millisecond(now_ms).map_err(|e| format!("无效时间戳：{e}"))?;
+    let ts = jiff::Timestamp::from_millisecond(now_ms)
+        .map_err(|e| format!("无效时间戳：{e}"))?;
     let zdt = ts.to_zoned_datetime(tz.clone());
     let solar = SolarTime::from_ymd_hms(
         zdt.year() as isize,
@@ -376,8 +321,8 @@ pub fn cast_liuyao(
     let lower_bits = primary_bits & 0b111;
     let upper_bits = (primary_bits >> 3) & 0b111;
     let primary_name = HEXAGRAM_NAMES[primary_bits as usize].to_owned();
-    let transformed_name =
-        (!moving_lines.is_empty()).then(|| HEXAGRAM_NAMES[transformed_bits as usize].to_owned());
+    let transformed_name = (!moving_lines.is_empty())
+        .then(|| HEXAGRAM_NAMES[transformed_bits as usize].to_owned());
 
     let (palace_bits, shi_line, ying_line) = palace_and_shi_ying(primary_bits);
     let palace_elem = TRIGRAM_ELEMENT[palace_bits as usize];
@@ -503,15 +448,8 @@ mod tests {
         assert!(qian.lines[2].is_ying);
 
         // Moving line 1 of Qian (9,7,7,7,7,7) -> 天风姤
-        let gou = cast_liuyao(
-            "乾之姤测试",
-            "coins",
-            None,
-            Some(&[9, 7, 7, 7, 7, 7]),
-            ts,
-            &tz,
-        )
-        .unwrap();
+        let gou =
+            cast_liuyao("乾之姤测试", "coins", None, Some(&[9, 7, 7, 7, 7, 7]), ts, &tz).unwrap();
         assert_eq!(gou.primary_name, "乾为天");
         assert_eq!(gou.transformed_name.as_deref(), Some("天风姤"));
         assert_eq!(gou.moving_lines, vec![1]);

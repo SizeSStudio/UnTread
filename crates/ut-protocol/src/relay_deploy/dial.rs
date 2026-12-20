@@ -301,9 +301,7 @@ mod tests {
         }
         assert!(is_tailscale_host(Some("[fd7a:115c:a1e0::1]")));
         let ts_suffix = ["ts", "net"].join(".");
-        assert!(is_tailscale_host(Some(&format!(
-            "hub-01.example.{ts_suffix}"
-        ))));
+        assert!(is_tailscale_host(Some(&format!("hub-01.example.{ts_suffix}"))));
         assert!(is_tailscale_host(Some(&format!(
             "sub.hub.example.{}",
             ts_suffix.to_ascii_uppercase()

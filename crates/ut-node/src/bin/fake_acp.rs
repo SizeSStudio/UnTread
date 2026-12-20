@@ -576,31 +576,6 @@ impl Fake {
                     stop = "cancelled".into();
                     break;
                 }
-            } else if let Some(a) = step.get("ask") {
-                let rid = self.next_req.fetch_add(1, Ordering::SeqCst);
-                let (tx, rx) = oneshot::channel();
-                self.shared.lock().await.pending.insert(rid, tx);
-                let options = a.get("options").cloned().unwrap_or_else(|| {
-                    json!([
-                        { "id": "yes", "label": "Yes" },
-                        { "id": "no", "label": "No" }
-                    ])
-                });
-                self.send(json!({ "jsonrpc": "2.0", "id": rid, "method": "session/ask", "params": {
-                    "sessionId": session,
-                    "question": a.get("question").and_then(Value::as_str).unwrap_or("Continue?"),
-                    "options": options,
-                }}));
-                let answer = rx.await.unwrap_or(Value::Null);
-                let text_answer = answer
-                    .pointer("/answers/answer")
-                    .and_then(Value::as_str)
-                    .or_else(|| answer.pointer("/content/answer").and_then(Value::as_str))
-                    .or_else(|| answer.get("answer").and_then(Value::as_str))
-                    .unwrap_or("cancelled");
-                let t = format!("ask:{text_answer}");
-                said.push_str(&t);
-                self.send(chunk(&session, "agent_message_chunk", &t));
             } else if let Some(p) = step.get("permission") {
                 let rid = self.next_req.fetch_add(1, Ordering::SeqCst);
                 let (tx, rx) = oneshot::channel();

@@ -108,9 +108,7 @@ pub fn render_project_ontology_html(
     aliases: &[String],
 ) -> Result<String, String> {
     let pool = ReadPool::open(kb_db).map_err(|e| format!("opening KB: {e}"))?;
-    let conn = pool
-        .connection()
-        .map_err(|e| format!("connecting KB: {e}"))?;
+    let conn = pool.connection().map_err(|e| format!("connecting KB: {e}"))?;
 
     let roots = find_project_roots(&conn, project_id, project_name, aliases);
     if roots.is_empty() {
@@ -165,9 +163,7 @@ pub fn render_project_ontology_html(
                 }
                 hop1.insert(other.clone());
                 scoped_idxs.insert(idx);
-                if entities
-                    .get(other)
-                    .is_some_and(|oe| oe.kind == "workstream")
+                if entities.get(other).is_some_and(|oe| oe.kind == "workstream")
                     || (root_set.contains(other) && other != &roots[0])
                 {
                     owned_ws.insert(other.clone());
@@ -198,9 +194,9 @@ pub fn render_project_ontology_html(
                     continue;
                 }
                 if owned_delivs.contains(seed)
-                    && !entities.get(other).is_some_and(|oe| {
-                        matches!(oe.kind.as_str(), "tension" | "person" | "deliverable")
-                    })
+                    && !entities
+                        .get(other)
+                        .is_some_and(|oe| matches!(oe.kind.as_str(), "tension" | "person" | "deliverable"))
                 {
                     continue;
                 }
@@ -285,10 +281,7 @@ pub fn render_project_ontology_html(
         if matches!(e.rel.as_str(), "blocks" | "affects" | "conflicts_with")
             && entities.get(&e.src).is_some_and(|s| s.kind == "tension")
         {
-            blocked_by
-                .entry(e.dst.clone())
-                .or_default()
-                .push(e.src.clone());
+            blocked_by.entry(e.dst.clone()).or_default().push(e.src.clone());
             blocks_targets
                 .entry(e.src.clone())
                 .or_default()
@@ -303,13 +296,12 @@ pub fn render_project_ontology_html(
     }
 
     let salience = |id: &str| -> usize {
-        let direct = adj.get(id).is_some_and(|v| {
-            v.iter().any(|i| {
-                scoped_idxs.contains(i)
-                    && (root_set.contains(&all_edges[*i].src)
-                        || root_set.contains(&all_edges[*i].dst))
-            })
-        });
+        let direct = adj
+            .get(id)
+            .is_some_and(|v| {
+                v.iter()
+                    .any(|i| scoped_idxs.contains(i) && (root_set.contains(&all_edges[*i].src) || root_set.contains(&all_edges[*i].dst)))
+            });
         (if direct { 6 } else { 0 })
             + hi_deg.get(id).copied().unwrap_or(0) * 4
             + local_deg.get(id).copied().unwrap_or(0)
@@ -395,14 +387,7 @@ pub fn render_project_ontology_html(
     let owner_profiles = home.map(load_owner_profiles).unwrap_or_default();
 
     // Load canonical non-private project artifacts for the Artifacts tab!
-    let project_artifacts = load_project_artifacts(
-        &conn,
-        project_id,
-        &roots,
-        &owned_ws,
-        &scoped_idxs,
-        &all_edges,
-    )?;
+    let project_artifacts = load_project_artifacts(&conn, project_id, &roots, &owned_ws, &scoped_idxs, &all_edges)?;
 
     let pack_node = |id: &str| -> Value {
         let Some(ent) = entities.get(id) else {
@@ -519,7 +504,10 @@ fn find_project_roots(
         .unwrap_or(project_id)
         .trim()
         .to_ascii_lowercase();
-    let base_slug = raw_slug.strip_suffix("-v2").unwrap_or(&raw_slug).to_owned();
+    let base_slug = raw_slug
+        .strip_suffix("-v2")
+        .unwrap_or(&raw_slug)
+        .to_owned();
     let name_lower = project_name.trim().to_lowercase();
     let alias_lowers: Vec<String> = aliases
         .iter()
@@ -1151,12 +1139,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(has_project_ontology(
-            &kb_path,
-            "proj_demo",
-            "Demo Project",
-            &[]
-        ));
+        assert!(has_project_ontology(&kb_path, "proj_demo", "Demo Project", &[]));
         let html = render_project_ontology_html(
             Some(dir.path()),
             &kb_path,

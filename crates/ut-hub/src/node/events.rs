@@ -409,11 +409,7 @@ impl<'a> Item<'a> {
 /// Maximum inline unified diff retained directly on a `run_items.tool_json` row when no blob is attached.
 const INLINE_TOOL_DIFF_MAX_BYTES: usize = 16 * 1024;
 
-fn upsert_item(
-    tx: &WriteTx<'_>,
-    ev: &AgentEventFrame,
-    it: Item<'_>,
-) -> Result<(i64, bool), LaneError> {
+fn upsert_item(tx: &WriteTx<'_>, ev: &AgentEventFrame, it: Item<'_>) -> Result<(i64, bool), LaneError> {
     let Item {
         node_item,
         kind,
@@ -1603,17 +1599,6 @@ async fn result(hub: &NodeHub, r: CommandResult) {
     }
     if let Pending::Compact { lane, .. } = &pending.what {
         compacted(hub, lane, r.outcome).await;
-        return;
-    }
-    if let Pending::Answer { approval_id, .. } = &pending.what {
-        match r.outcome {
-            CommandOutcome::Ok => {
-                tracing::info!(approval = %approval_id, "waiting answer delivered")
-            }
-            other => {
-                tracing::warn!(approval = %approval_id, outcome = ?other, "waiting answer rejected by node")
-            }
-        }
         return;
     }
     let failed = match &r.outcome {

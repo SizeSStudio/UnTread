@@ -1981,10 +1981,7 @@ async fn api_outbox_discard_closes_unsent_rows_and_refuses_sent() {
 
     // 2. Failed, AwaitingAuth, and Unknown rows can all be discarded cleanly.
     for (state, sql) in [
-        (
-            "failed",
-            "UPDATE outbox SET status = 'failed' WHERE id = ?1",
-        ),
+        ("failed", "UPDATE outbox SET status = 'failed' WHERE id = ?1"),
         (
             "awaiting_auth",
             "UPDATE outbox SET status = 'awaiting_auth' WHERE id = ?1",
@@ -2007,7 +2004,10 @@ async fn api_outbox_discard_closes_unsent_rows_and_refuses_sent() {
     let sent = enqueue_approved(&r, "已发消息").await;
     r.sender.pass().await.unwrap();
     assert_eq!(status(&r.outbox, &sent.outbox_id), "sent");
-    let err = discard(sent.outbox_id.clone()).await.unwrap().unwrap_err();
+    let err = discard(sent.outbox_id.clone())
+        .await
+        .unwrap()
+        .unwrap_err();
     assert_eq!(err.code, ErrorCode::Conflict);
     assert!(matches!(err.latest, Some(EntityView::Outbox(_))));
     assert_eq!(status(&r.outbox, &sent.outbox_id), "sent");
@@ -4812,16 +4812,9 @@ async fn send_approval_survives_run_end_and_can_be_approved_edited_or_rejected()
         "ap_inrun_ask",
     );
     assert_eq!(ask_status, "voided");
-    for ap in [
-        &ap_approve,
-        &ap_reject,
-        rec_edit.approval_id.as_ref().unwrap(),
-    ] {
+    for ap in [&ap_approve, &ap_reject, rec_edit.approval_id.as_ref().unwrap()] {
         let s: String = one(&r.outbox, "SELECT status FROM approvals WHERE id = ?1", ap);
-        assert_eq!(
-            s, "pending",
-            "send approval {ap} must survive run completion"
-        );
+        assert_eq!(s, "pending", "send approval {ap} must survive run completion");
     }
 
     // 1. Approving a send card after the drafting run ended succeeds.
@@ -5075,10 +5068,7 @@ fn feishu_card_payload_v2_preserves_body_fixes_newlines_and_injects_controlled_m
     let payload = feishu_card_payload(&card, "请各位按以下清单确认进度。", &mentions);
     assert_eq!(payload["schema"], "2.0");
     assert_eq!(payload["header"]["template"], "wathet");
-    assert_eq!(
-        payload["header"]["title"]["content"],
-        "香港 AA 交付文档推进"
-    );
+    assert_eq!(payload["header"]["title"]["content"], "香港 AA 交付文档推进");
     assert_eq!(payload["header"]["subtitle"]["tag"], "plain_text");
     assert_eq!(payload["header"]["subtitle"]["content"], "Week 16 节点核对");
     assert_eq!(
@@ -5295,8 +5285,7 @@ async fn controlled_mentions_resolve_safely_block_all_and_outbox_edit_updates_ca
 }
 
 #[tokio::test]
-async fn outbound_auto_mentions_work_for_owner_bot_reply_card_live_members_and_parenthetical_chat_names()
- {
+async fn outbound_auto_mentions_work_for_owner_bot_reply_card_live_members_and_parenthetical_chat_names() {
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
@@ -5540,13 +5529,7 @@ exit 1
     let detail1: String = store
         .read({
             let ap = ap1.clone();
-            move |c| {
-                Ok::<_, StoreError>(c.query_row(
-                    "SELECT detail FROM approvals WHERE id = ?1",
-                    [ap],
-                    |r| r.get(0),
-                )?)
-            }
+            move |c| Ok::<_, StoreError>(c.query_row("SELECT detail FROM approvals WHERE id = ?1", [ap], |r| r.get(0))?)
         })
         .await
         .unwrap();
@@ -5637,9 +5620,7 @@ exit 1
     // Verify Owner sends via `lark-cli`.
     let argv_all = std::fs::read_to_string(&argv_log).unwrap();
     assert!(
-        argv_all.contains(
-            "--msg-type interactive --content - --idempotency-key mcp:auto-at-owner-card --json"
-        ),
+        argv_all.contains("--msg-type interactive --content - --idempotency-key mcp:auto-at-owner-card --json"),
         "owner card args must be well-formed: {argv_all}"
     );
     let stdin_all = std::fs::read_to_string(&stdin_log).unwrap();
@@ -5650,38 +5631,17 @@ exit 1
     assert_eq!(payloads.len(), 2, "{payloads:?}");
 
     let owner_text = payloads[0];
-    assert!(
-        owner_text.contains(r#"<at user_id="ou_fake_elena">Elena Vance</at>"#),
-        "{owner_text}"
-    );
-    assert!(
-        owner_text.contains(r#"<at user_id="ou_fake_marcus">Marcus Thorne</at>"#),
-        "{owner_text}"
-    );
-    assert!(
-        owner_text.contains(r#"<at user_id="ou_fake_quiet_member">陈小北</at>"#),
-        "{owner_text}"
-    );
-    assert!(
-        owner_text.contains(r#"<at user_id="ou_fake_zhang_here">张伟</at>"#),
-        "{owner_text}"
-    );
-    assert!(
-        owner_text.contains(r#"<at user_id="ou_fake_contact_only">林小羽</at>"#),
-        "{owner_text}"
-    );
-    assert!(
-        owner_text.contains(r#"<at user_id="all"></at>"#),
-        "{owner_text}"
-    );
+    assert!(owner_text.contains(r#"<at user_id="ou_fake_elena">Elena Vance</at>"#), "{owner_text}");
+    assert!(owner_text.contains(r#"<at user_id="ou_fake_marcus">Marcus Thorne</at>"#), "{owner_text}");
+    assert!(owner_text.contains(r#"<at user_id="ou_fake_quiet_member">陈小北</at>"#), "{owner_text}");
+    assert!(owner_text.contains(r#"<at user_id="ou_fake_zhang_here">张伟</at>"#), "{owner_text}");
+    assert!(owner_text.contains(r#"<at user_id="ou_fake_contact_only">林小羽</at>"#), "{owner_text}");
+    assert!(owner_text.contains(r#"<at user_id="all"></at>"#), "{owner_text}");
     assert!(owner_text.contains(&email_sample), "{owner_text}");
     assert!(owner_text.contains("`@Elena Vance`"), "{owner_text}");
     assert!(owner_text.contains("@重名同事"), "{owner_text}");
     assert!(owner_text.contains("@不存在的人"), "{owner_text}");
-    assert!(
-        owner_text.contains("```\n@Marcus Thorne @all\n```"),
-        "{owner_text}"
-    );
+    assert!(owner_text.contains("```\n@Marcus Thorne @all\n```"), "{owner_text}");
 
     let owner_card: serde_json::Value = serde_json::from_str(payloads[1]).unwrap();
     let owner_card_md = owner_card["body"]["elements"][0]["content"]

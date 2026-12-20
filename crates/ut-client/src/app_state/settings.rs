@@ -7,7 +7,9 @@ use ut_protocol::api::views::{
     HubDiagnosticsView, HubSettingsPatch, HubSettingsView, SourcesStatusReply, ThreadStatus,
 };
 
-use crate::preferences::{FontScale, NotificationMode, SendShortcut, ThemeMode, UserPreferences};
+use crate::preferences::{
+    FontScale, NotificationMode, SendShortcut, ThemeMode, UserPreferences,
+};
 
 use super::{DesktopAppState, DesktopRoute, KB_SEARCH_MIN_CHARS, PendingWriteAction, ToastTone};
 
@@ -21,12 +23,7 @@ pub enum SettingsGroup {
 }
 
 impl SettingsGroup {
-    pub const ALL: [Self; 4] = [
-        Self::Preferences,
-        Self::Agents,
-        Self::Connections,
-        Self::System,
-    ];
+    pub const ALL: [Self; 4] = [Self::Preferences, Self::Agents, Self::Connections, Self::System];
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -142,170 +139,50 @@ impl SettingsSection {
     pub const fn search_terms(self) -> &'static [&'static str] {
         match self {
             Self::General => &[
-                "通用",
-                "启动",
-                "恢复",
-                "通知",
-                "提醒",
-                "声音",
-                "时区",
-                "默认",
-                "主端时区",
-                "iana",
-                "general",
-                "notification",
-                "timezone",
-                "restore",
+                "通用", "启动", "恢复", "通知", "提醒", "声音", "时区", "默认", "主端时区",
+                "iana", "general", "notification", "timezone", "restore",
             ],
             Self::Appearance => &[
-                "外观",
-                "主题",
-                "深色",
-                "浅色",
-                "夜间",
-                "暗黑",
-                "跟随系统",
-                "字号",
-                "密度",
-                "紧凑",
-                "宽松",
-                "theme",
-                "dark",
-                "light",
-                "font",
-                "appearance",
+                "外观", "主题", "深色", "浅色", "夜间", "暗黑", "跟随系统", "字号", "密度",
+                "紧凑", "宽松", "theme", "dark", "light", "font", "appearance",
             ],
             Self::Chat => &[
-                "对话",
-                "输入",
-                "发送",
-                "回车",
-                "enter",
-                "cmd",
-                "模型",
-                "代理",
-                "agent",
-                "思考",
-                "thinking",
-                "活页",
-                "代码文件",
-                "inspector",
-                "chat",
+                "对话", "输入", "发送", "回车", "enter", "cmd", "模型", "代理", "agent",
+                "思考", "thinking", "活页", "代码文件", "inspector", "chat",
             ],
             Self::Keybindings => &[
-                "快捷键",
-                "热键",
-                "键盘",
-                "cmd+k",
-                "cmd+,",
-                "esc",
-                "keybindings",
-                "shortcut",
+                "快捷键", "热键", "键盘", "cmd+k", "cmd+,", "esc", "keybindings", "shortcut",
             ],
             Self::Seat => &[
-                "席位",
-                "节点",
-                "健康",
-                "探针",
-                "主代理",
-                "兜底",
-                "并发",
-                "优先级",
-                "seat",
-                "node",
-                "health",
-                "parallel",
+                "席位", "节点", "健康", "探针", "主代理", "兜底", "并发", "优先级", "seat",
+                "node", "health", "parallel",
             ],
             Self::Rules => &[
-                "规则",
-                "角色",
-                "roles",
-                "原生工具",
-                "映射",
-                "模型",
-                "rules",
-                "prompt",
-                "model",
+                "规则", "角色", "roles", "原生工具", "映射", "模型", "rules", "prompt", "model",
             ],
             Self::Jobs => &[
-                "定时",
-                "任务",
-                "早报",
-                "复盘",
-                "调度",
-                "计划",
-                "立即运行",
-                "cron",
-                "jobs",
-                "schedule",
-                "timer",
+                "定时", "任务", "早报", "复盘", "调度", "计划", "立即运行", "cron", "jobs",
+                "schedule", "timer",
             ],
-            Self::Skills => &["技能", "skill", "mcp", "插件", "工具", "skills"],
+            Self::Skills => &[
+                "技能", "skill", "mcp", "插件", "工具", "skills",
+            ],
             Self::Sources => &[
-                "数据源",
-                "外部源",
-                "同步",
-                "邮件",
-                "邮箱",
-                "git",
-                "github",
-                "gitlab",
-                "仓库",
-                "插件",
-                "8580",
-                "sources",
-                "sync",
-                "mail",
-                "repo",
+                "数据源", "外部源", "同步", "邮件", "邮箱", "git", "github", "gitlab", "仓库",
+                "插件", "8580", "sources", "sync", "mail", "repo",
             ],
             Self::Feishu => &[
-                "飞书",
-                "观察",
-                "私聊",
-                "群聊",
-                "静音",
-                "分拣",
-                "表情",
-                "卡片",
-                "流式",
-                "机器人",
-                "lark",
-                "feishu",
-                "triage",
-                "mute",
-                "observer",
+                "飞书", "观察", "私聊", "群聊", "静音", "分拣", "表情", "卡片", "流式", "机器人",
+                "lark", "feishu", "triage", "mute", "observer",
             ],
             Self::Pairing => &[
-                "配对",
-                "设备",
-                "钥匙串",
-                "连接",
-                "邀请",
-                "解绑",
-                "pairing",
-                "device",
-                "keychain",
+                "配对", "设备", "钥匙串", "连接", "邀请", "解绑", "pairing", "device", "keychain",
             ],
             Self::Archived => &[
-                "归档",
-                "恢复",
-                "历史",
-                "项目",
-                "线程",
-                "archive",
-                "archived",
-                "unarchive",
+                "归档", "恢复", "历史", "项目", "线程", "archive", "archived", "unarchive",
             ],
             Self::Diagnostics => &[
-                "诊断",
-                "关于",
-                "版本",
-                "目录",
-                "数据库",
-                "日志",
-                "diagnostics",
-                "about",
-                "version",
+                "诊断", "关于", "版本", "目录", "数据库", "日志", "diagnostics", "about", "version",
             ],
         }
     }
@@ -663,7 +540,10 @@ impl DesktopAppState {
         };
         if let Some(sha) = outcome.newly_auto_installed_sha {
             self.push_toast(
-                format!("主端已自动更新至 {}", crate::local_updater::short_sha(&sha)),
+                format!(
+                    "主端已自动更新至 {}",
+                    crate::local_updater::short_sha(&sha)
+                ),
                 ToastTone::Positive,
             );
         }
@@ -935,10 +815,9 @@ impl DesktopAppState {
             self.push_toast("该定时任务正在触发中，请稍候", ToastTone::Pending);
             return false;
         }
-        match self
-            .session
-            .send_command(Command::JobRunNow { name: name.clone() })
-        {
+        match self.session.send_command(Command::JobRunNow {
+            name: name.clone(),
+        }) {
             Ok(op_id) => {
                 self.job_running.insert(name.clone());
                 self.pending_actions
@@ -1051,11 +930,7 @@ impl DesktopAppState {
                 self.push_toast(
                     format!(
                         "{}失败：{err}",
-                        if archived {
-                            "归档项目"
-                        } else {
-                            "恢复项目"
-                        }
+                        if archived { "归档项目" } else { "恢复项目" }
                     ),
                     ToastTone::Danger,
                 );
@@ -1269,10 +1144,7 @@ mod tests {
 
     #[test]
     fn settings_search_finds_chinese_and_english_terms() {
-        assert_eq!(
-            SettingsSection::search("").len(),
-            SettingsSection::ALL.len()
-        );
+        assert_eq!(SettingsSection::search("").len(), SettingsSection::ALL.len());
         let theme_hits = SettingsSection::search("深色");
         assert!(theme_hits.contains(&SettingsSection::Appearance));
         let source_hits = SettingsSection::search("8580");
@@ -1280,16 +1152,10 @@ mod tests {
         let key_hits = SettingsSection::search("shortcut");
         assert!(key_hits.contains(&SettingsSection::Keybindings));
         for q in ["飞书", "静音", "分拣", "triage", "Mute"] {
-            assert!(
-                SettingsSection::search(q).contains(&SettingsSection::Feishu),
-                "{q}"
-            );
+            assert!(SettingsSection::search(q).contains(&SettingsSection::Feishu), "{q}");
         }
         for q in ["早报", "定时", "cron", "Jobs"] {
-            assert!(
-                SettingsSection::search(q).contains(&SettingsSection::Jobs),
-                "{q}"
-            );
+            assert!(SettingsSection::search(q).contains(&SettingsSection::Jobs), "{q}");
         }
         assert!(!SettingsSection::search("深色").contains(&SettingsSection::Feishu));
     }
@@ -1317,11 +1183,7 @@ mod tests {
         );
         app.hub_settings = None;
         app.set_settings_section(SettingsSection::Jobs);
-        assert!(
-            app.hub_settings
-                .as_ref()
-                .is_some_and(|h| !h.jobs.is_empty())
-        );
+        assert!(app.hub_settings.as_ref().is_some_and(|h| !h.jobs.is_empty()));
         assert!(!app.hub_settings_loading);
     }
 
@@ -1364,11 +1226,7 @@ mod tests {
         assert!(app.sources_status.as_ref().is_some_and(|s| s.configured));
         assert!(app.sync_sources_now(None));
         assert!(!app.sources_syncing);
-        assert!(
-            app.sources_status
-                .as_ref()
-                .is_some_and(|s| !s.sources.is_empty())
-        );
+        assert!(app.sources_status.as_ref().is_some_and(|s| !s.sources.is_empty()));
 
         // Diagnostics & summary formatting.
         app.set_settings_section(SettingsSection::Diagnostics);
@@ -1446,15 +1304,11 @@ mod tests {
     #[test]
     fn outbox_attachment_reminder_detects_mentions_and_ignores_negations() {
         assert!(outbox_mentions_attachment("详细方案见附件，请查收。"));
-        assert!(outbox_mentions_attachment(
-            "Please see the attached report."
-        ));
+        assert!(outbox_mentions_attachment("Please see the attached report."));
         assert!(outbox_mentions_attachment("附上最新排班表供确认"));
         assert!(!outbox_mentions_attachment("本次同步无附件，正文已写全。"));
         assert!(!outbox_mentions_attachment("没有附件，明天会上口头说明。"));
-        assert!(!outbox_mentions_attachment(
-            "Summary only, no attachment needed."
-        ));
+        assert!(!outbox_mentions_attachment("Summary only, no attachment needed."));
         assert!(!outbox_mentions_attachment("明天上午 10 点同步最新进度。"));
     }
 

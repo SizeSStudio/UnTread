@@ -85,12 +85,10 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
 
     let is_stale = computed(move || store.read(|app| app.outbox_is_stale(&id_stale)));
     let has_unsaved = computed(move || store.read(|app| app.outbox_has_unsaved_edits(&id_dirty)));
-    let ai_pending = computed(move || store.read(|app| app.outbox_rewrite_busy(&id_ai_pending)));
+    let ai_pending =
+        computed(move || store.read(|app| app.outbox_rewrite_busy(&id_ai_pending)));
     let can_send = computed(move || {
-        ob_memo.with(|o| {
-            o.as_ref()
-                .is_some_and(|ob| store.read(|app| app.can_approve_outbox(&ob.id)))
-        })
+        ob_memo.with(|o| o.as_ref().is_some_and(|ob| store.read(|app| app.can_approve_outbox(&ob.id))))
     });
     let is_queued_offline = computed(move || {
         store.read(|app| {
@@ -124,9 +122,8 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
     let id_live_hash = outbox_id.clone();
     let is_feishu_channel = computed(move || {
         ob_memo.with(|opt| {
-            opt.as_ref().is_some_and(|ob| {
-                matches!(ob.channel, ChannelKind::FeishuChat | ChannelKind::FeishuDm)
-            })
+            opt.as_ref()
+                .is_some_and(|ob| matches!(ob.channel, ChannelKind::FeishuChat | ChannelKind::FeishuDm))
         })
     });
     let feishu_card = computed(move || {
@@ -1392,8 +1389,9 @@ fn thread_artifact_inspector_body(store: AppStore) -> impl IntoElement {
                     .child(when(
                         move || html_content.with(Option::is_some),
                         move || {
-                            let pages =
-                                computed(move || vec![(html_path.get(), html_suffix.get())]);
+                            let pages = computed(move || {
+                                vec![(html_path.get(), html_suffix.get())]
+                            });
                             view().flex_1().min_h(px(280.0)).child(each(
                                 pages,
                                 |(p, s): &(String, Option<String>)| {
@@ -1401,8 +1399,8 @@ fn thread_artifact_inspector_body(store: AppStore) -> impl IntoElement {
                                 },
                                 move |p_sig, _| {
                                     let (p, suffix) = p_sig.get_untracked();
-                                    let ctx_root = store
-                                        .read_untracked(|app| app.artifact_browser.root.clone());
+                                    let ctx_root =
+                                        store.read_untracked(|app| app.artifact_browser.root.clone());
                                     html_artifact_webview_for_path(
                                         (!p.is_empty()).then_some(p),
                                         suffix,
@@ -1566,41 +1564,40 @@ fn siblings(app: &DesktopAppState) -> Vec<Sibling> {
         .collect();
     let now = app.timeline_now_ms();
     let data = &app.session.store;
-    let threads: Vec<&ThreadView> =
-        if let Some(pid) = active_thread.and_then(|t| t.project_id.as_ref()) {
-            data.threads_for_project(pid)
-                .into_iter()
-                .filter(|t| t.id != app.active_lane)
-                .collect()
-        } else {
-            let mut children: Vec<&ThreadView> = data
-                .threads
-                .values()
-                .filter(|t| {
-                    t.relation == Some(ThreadRelation::Delegate)
-                        && t.parent_lane.as_ref() == Some(&app.active_lane)
-                })
-                .collect();
-            if children.is_empty()
-                && let Some(parent_lane) = active_thread.and_then(|t| t.parent_lane.as_ref())
-            {
-                if let Some(parent) = data.threads.get(parent_lane) {
-                    children.push(parent);
-                }
-                children.extend(data.threads.values().filter(|t| {
-                    t.id != app.active_lane
-                        && t.relation == Some(ThreadRelation::Delegate)
-                        && t.parent_lane.as_ref() == Some(parent_lane)
-                }));
+    let threads: Vec<&ThreadView> = if let Some(pid) = active_thread.and_then(|t| t.project_id.as_ref()) {
+        data.threads_for_project(pid)
+            .into_iter()
+            .filter(|t| t.id != app.active_lane)
+            .collect()
+    } else {
+        let mut children: Vec<&ThreadView> = data
+            .threads
+            .values()
+            .filter(|t| {
+                t.relation == Some(ThreadRelation::Delegate)
+                    && t.parent_lane.as_ref() == Some(&app.active_lane)
+            })
+            .collect();
+        if children.is_empty()
+            && let Some(parent_lane) = active_thread.and_then(|t| t.parent_lane.as_ref())
+        {
+            if let Some(parent) = data.threads.get(parent_lane) {
+                children.push(parent);
             }
-            children.sort_by(|a, b| {
-                b.last_item_at
-                    .unwrap_or(b.created_at)
-                    .cmp(&a.last_item_at.unwrap_or(a.created_at))
-                    .then_with(|| a.id.cmp(&b.id))
-            });
-            children
-        };
+            children.extend(data.threads.values().filter(|t| {
+                t.id != app.active_lane
+                    && t.relation == Some(ThreadRelation::Delegate)
+                    && t.parent_lane.as_ref() == Some(parent_lane)
+            }));
+        }
+        children.sort_by(|a, b| {
+            b.last_item_at
+                .unwrap_or(b.created_at)
+                .cmp(&a.last_item_at.unwrap_or(a.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        children
+    };
     threads
         .into_iter()
         .map(|t| {
@@ -3316,11 +3313,7 @@ mod tests {
         child.last_run_status = None;
         child.delegate_status = Some(ut_protocol::api::views::TaskStatus::Running);
         child.delegate_agent = None;
-        state
-            .session
-            .store
-            .threads
-            .insert(child_lane.clone(), child);
+        state.session.store.threads.insert(child_lane.clone(), child);
         let rows = siblings(&state);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, child_lane);

@@ -645,8 +645,9 @@ mod tests {
         )
         .unwrap();
         let lanes = Lanes::new(store.clone());
-        let roles =
-            crate::config::roles::RolesHandle::fixed(crate::config::roles::RoleTable::defaults());
+        let roles = crate::config::roles::RolesHandle::fixed(
+            crate::config::roles::RoleTable::defaults(),
+        );
         let nodes = NodeHub::new(
             store.clone(),
             lanes.clone(),

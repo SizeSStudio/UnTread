@@ -219,38 +219,13 @@ release_lock() {
 }
 trap release_lock EXIT HUP INT TERM
 
-# Print the number of active runs only when the database query is trustworthy.
-# A missing database, unavailable sqlite3, SQL error, empty output, or non-numeric output
-# is an unknown safety state. Callers must keep backend binaries untouched in that state.
 count_active_runs() {
-    if [ ! -f "$UT_HOME/ut.db" ] || ! command -v sqlite3 >/dev/null 2>&1; then
-        return 1
-    fi
-    local c
-    if ! c=$(sqlite3 "$UT_HOME/ut.db" "SELECT COUNT(*) FROM runs WHERE status IN ('starting', 'running');" 2>/dev/null); then
-        return 1
-    fi
-    c=$(printf '%s' "$c" | tr -d '[:space:]')
-    case "$c" in
-        ''|*[!0-9]*) return 1 ;;
-        *) printf '%s\n' "$c" ;;
-    esac
-}
-
-read_active_runs() {
-    if active=$(count_active_runs); then
-        ACTIVE_RUNS_KNOWN=1
+    if [ -f "$UT_HOME/ut.db" ] && command -v sqlite3 >/dev/null 2>&1; then
+        local c
+        c=$(sqlite3 "$UT_HOME/ut.db" "SELECT COUNT(*) FROM runs WHERE status IN ('starting', 'running');" 2>/dev/null || echo 0)
+        printf '%s\n' "${c:-0}"
     else
-        active=0
-        ACTIVE_RUNS_KNOWN=0
-    fi
-}
-
-active_runs_message() {
-    if [ "${ACTIVE_RUNS_KNOWN:-0}" -eq 1 ]; then
-        printf '%s 个进行中任务' "$active"
-    else
-        printf '无法确认进行中任务数量，暂不替换后端'
+        printf '0\n'
     fi
 }
 
@@ -288,9 +263,7 @@ data.setdefault("affected_components", [])
 data.setdefault("pending_components", [])
 data.setdefault("installed_components", {})
 data.setdefault("active_runs", 0)
-data.setdefault("active_runs_known", False)
 data.setdefault("checked_at_ms", 0)
-data["active_runs_known"] = data.get("active_runs_known", False) in (True, 1, "1")
 
 for arg in sys.argv[2:]:
     if "=" not in arg:
@@ -298,8 +271,6 @@ for arg in sys.argv[2:]:
     k, v = arg.split("=", 1)
     if v == "__NULL__":
         data[k] = None
-    elif k == "active_runs_known":
-        data[k] = v == "1"
     elif k in ("behind_count", "active_runs", "checked_at_ms", "updated_at_ms", "schema_version"):
         data[k] = int(v)
     elif k in ("commits", "affected_components", "pending_components", "installed_components"):
@@ -608,8 +579,8 @@ run_check_only() {
     local COMMITS_JSON="[]" AFFECTED_JSON="[]" INSTALLED_MAP_JSON="{}" SCRIPTS_CHANGED="0"
     eval "$(inspect_updates "$repo")"
 
-    local active ACTIVE_RUNS_KNOWN=0
-    read_active_runs
+    local active
+    active=$(count_active_runs)
     local affected_csv
     affected_csv=$(json_list_to_csv "$AFFECTED_JSON")
 
@@ -625,7 +596,6 @@ run_check_only() {
             "pending_components=[]" \
             "installed_components=$INSTALLED_MAP_JSON" \
             "active_runs=$active" \
-            "active_runs_known=$ACTIVE_RUNS_KNOWN" \
             "checked_at_ms=$checked_ms" \
             "message=已是最新 (${REMOTE_SHA:0:8})" \
             "error=__NULL__"
@@ -644,9 +614,9 @@ run_check_only() {
         if [ "$HAS_APP_PENDING" = "1" ]; then
             next_phase="ready"
             msg="新版本 ${REMOTE_SHA:0:8} 已就绪，重启桌面端生效"
-        elif [ "$ACTIVE_RUNS_KNOWN" -eq 0 ] || [ "$active" -gt 0 ]; then
+        elif [ "$active" -gt 0 ]; then
             next_phase="waiting_idle"
-            msg="后端更新 ${REMOTE_SHA:0:8} 已就绪，$(active_runs_message)"
+            msg="后端更新 ${REMOTE_SHA:0:8} 已就绪，等待 ${active} 个进行中任务结束"
         else
             next_phase="ready"
             msg="新版本 ${REMOTE_SHA:0:8} 已就绪"
@@ -666,7 +636,6 @@ run_check_only() {
         "pending_components=$AFFECTED_JSON" \
         "installed_components=$INSTALLED_MAP_JSON" \
         "active_runs=$active" \
-        "active_runs_known=$ACTIVE_RUNS_KNOWN" \
         "checked_at_ms=$checked_ms" \
         "message=$msg" \
         "error=__NULL__"
@@ -709,8 +678,8 @@ run_sync() {
     local COMMITS_JSON="[]" AFFECTED_JSON="[]" INSTALLED_MAP_JSON="{}" SCRIPTS_CHANGED="0"
     eval "$(inspect_updates "$repo")"
 
-    local active ACTIVE_RUNS_KNOWN=0
-    read_active_runs
+    local active
+    active=$(count_active_runs)
     local affected_csv
     affected_csv=$(json_list_to_csv "$AFFECTED_JSON")
 
@@ -726,7 +695,6 @@ run_sync() {
             "pending_components=[]" \
             "installed_components=$INSTALLED_MAP_JSON" \
             "active_runs=$active" \
-            "active_runs_known=$ACTIVE_RUNS_KNOWN" \
             "checked_at_ms=$checked_ms" \
             "message=已是最新 (${REMOTE_SHA:0:8})" \
             "error=__NULL__"
@@ -756,7 +724,6 @@ run_sync() {
             "pending_components=[]" \
             "installed_components=$INSTALLED_MAP_JSON" \
             "active_runs=$active" \
-            "active_runs_known=$ACTIVE_RUNS_KNOWN" \
             "checked_at_ms=$checked_ms" \
             "message=已同步非代码更新 (${REMOTE_SHA:0:8})" \
             "error=__NULL__"
@@ -779,7 +746,6 @@ run_sync() {
         "pending_components=$AFFECTED_JSON" \
         "installed_components=$INSTALLED_MAP_JSON" \
         "active_runs=$active" \
-        "active_runs_known=$ACTIVE_RUNS_KNOWN" \
         "checked_at_ms=$checked_ms" \
         "message=正在后台构建 ${affected_csv} (${REMOTE_SHA:0:8})…" \
         "error=__NULL__"
@@ -804,7 +770,7 @@ run_sync() {
 
     local BACKEND_CSV="" BACKEND_JSON="[]" HAS_APP_PENDING="0"
     eval "$(split_backend_and_app "$AFFECTED_JSON")"
-    read_active_runs
+    active=$(count_active_runs)
     local install_script="$BUILD_WT/scripts/install-local-v030.sh"
     [ -f "$install_script" ] || install_script="$repo/scripts/install-local-v030.sh"
 
@@ -812,7 +778,7 @@ run_sync() {
     local auto_installed_arg=""
 
     # Backend binaries hot-swap automatically when no runs are active (zero interruption to running tasks).
-    if [ -n "$BACKEND_CSV" ] && [ "$ACTIVE_RUNS_KNOWN" -eq 1 ] && [ "$active" -eq 0 ]; then
+    if [ -n "$BACKEND_CSV" ] && [ "$active" -eq 0 ]; then
         local install_args=(--target-dir "$BUILD_WT/target/release" --bin-dir "$BIN_DIR" --app-bundle "$APP_BUNDLE" --home "$UT_HOME" --sha "$REMOTE_SHA" --only "$BACKEND_CSV")
         if [ "$HAS_APP_PENDING" = "1" ]; then
             install_args+=(--no-commit-bump)
@@ -844,7 +810,7 @@ run_sync() {
     local _cur_remote="$REMOTE_SHA"
     eval "$(inspect_updates "$repo")"
     REMOTE_SHA="$_cur_remote"
-    read_active_runs
+    active=$(count_active_runs)
 
     if [ "$pending_json" = "[]" ]; then
         bump_overall_commit "$REMOTE_SHA"
@@ -862,7 +828,6 @@ run_sync() {
             "pending_components=[]" \
             "installed_components=$INSTALLED_MAP_JSON" \
             "active_runs=$active" \
-            "active_runs_known=$ACTIVE_RUNS_KNOWN" \
             "checked_at_ms=$checked_ms" \
             "message=后端已自动更新至 ${REMOTE_SHA:0:8}" \
             "error=__NULL__" \
@@ -873,8 +838,8 @@ run_sync() {
 
     if [ "$HAS_APP_PENDING" = "1" ]; then
         local msg="新版本 ${REMOTE_SHA:0:8} 已就绪，点击「重启更新」生效"
-        if [ -n "$BACKEND_CSV" ] && { [ "$ACTIVE_RUNS_KNOWN" -eq 0 ] || [ "$active" -gt 0 ]; }; then
-            msg="新版本 ${REMOTE_SHA:0:8} 已就绪（含后端，$(active_runs_message)）"
+        if [ -n "$BACKEND_CSV" ] && [ "$active" -gt 0 ]; then
+            msg="新版本 ${REMOTE_SHA:0:8} 已就绪（含后端，当前 ${active} 个任务进行中）"
         fi
         local extra=()
         [ -n "$auto_installed_arg" ] && extra+=("$auto_installed_arg")
@@ -889,7 +854,6 @@ run_sync() {
             "pending_components=$pending_json" \
             "installed_components=$INSTALLED_MAP_JSON" \
             "active_runs=$active" \
-            "active_runs_known=$ACTIVE_RUNS_KNOWN" \
             "checked_at_ms=$checked_ms" \
             "message=$msg" \
             "error=__NULL__" \
@@ -911,8 +875,7 @@ run_sync() {
         "installed_components=$INSTALLED_MAP_JSON" \
         "active_runs=$active" \
         "checked_at_ms=$checked_ms" \
-        "active_runs_known=$ACTIVE_RUNS_KNOWN" \
-        "message=后端更新 ${REMOTE_SHA:0:8} 已就绪，$(active_runs_message)" \
+        "message=后端更新 ${REMOTE_SHA:0:8} 已就绪，等 ${active} 个任务结束自动生效" \
         "error=__NULL__"
     printf '[%s] [UPDATER] backend staged, waiting for %s active run(s)\n' "$(ts)" "$active"
     return 0
@@ -980,15 +943,15 @@ run_apply() {
     local BACKEND_CSV="" BACKEND_JSON="[]" HAS_APP_PENDING="0"
     eval "$(split_backend_and_app "$AFFECTED_JSON")"
 
-    local active ACTIVE_RUNS_KNOWN=0
-    read_active_runs
+    local active
+    active=$(count_active_runs)
     local to_apply_csv="$affected_csv"
     local deferred_backend_json="[]"
 
     if [ "$APP_ONLY" -eq 1 ]; then
         to_apply_csv="ut-app"
         deferred_backend_json="$BACKEND_JSON"
-    elif [ -n "$BACKEND_CSV" ] && { [ "$ACTIVE_RUNS_KNOWN" -eq 0 ] || { [ "$active" -gt 0 ] && [ "$FORCE" -eq 0 ]; }; }; then
+    elif [ -n "$BACKEND_CSV" ] && [ "$active" -gt 0 ] && [ "$FORCE" -eq 0 ]; then
         if [ "$HAS_APP_PENDING" = "1" ]; then
             to_apply_csv="ut-app"
             deferred_backend_json="$BACKEND_JSON"
@@ -996,8 +959,7 @@ run_apply() {
             write_state \
                 "phase=waiting_idle" \
                 "active_runs=$active" \
-                "active_runs_known=$ACTIVE_RUNS_KNOWN" \
-                "message=$(active_runs_message)，请等待空闲或修复状态查询后再更新" \
+                "message=当前有 ${active} 个进行中任务，请等待空闲或强制更新" \
                 "error=__NULL__"
             return 0
         fi
@@ -1018,7 +980,6 @@ run_apply() {
             "pending_components=$AFFECTED_JSON" \
             "installed_components=$INSTALLED_MAP_JSON" \
             "active_runs=$active" \
-            "active_runs_known=$ACTIVE_RUNS_KNOWN" \
             "checked_at_ms=$checked_ms" \
             "message=正在构建 ${to_apply_csv} (${REMOTE_SHA:0:8})…" \
             "error=__NULL__"
@@ -1083,15 +1044,14 @@ run_apply() {
             "affected_components=[]" \
             "pending_components=[]" \
             "installed_components=$INSTALLED_MAP_JSON" \
-            "active_runs=$active" \
-            "active_runs_known=$ACTIVE_RUNS_KNOWN" \
+            "active_runs=$(count_active_runs)" \
             "checked_at_ms=$checked_ms" \
             "message=已更新至 ${REMOTE_SHA:0:8}" \
             "error=__NULL__"
         printf '[%s] [UPDATER] applied %s (%s)\n' "$(ts)" "${REMOTE_SHA:0:8}" "$to_apply_csv"
     else
         eval "$(inspect_updates "$repo")"
-        read_active_runs
+        active=$(count_active_runs)
         write_state \
             "phase=waiting_idle" \
             "current_sha=${OLDEST_BASE:-${INSTALLED_SHA:-none}}" \
@@ -1103,9 +1063,8 @@ run_apply() {
             "pending_components=$deferred_backend_json" \
             "installed_components=$INSTALLED_MAP_JSON" \
             "active_runs=$active" \
-            "active_runs_known=$ACTIVE_RUNS_KNOWN" \
             "checked_at_ms=$checked_ms" \
-            "message=桌面端已更新；后端等待 $(active_runs_message) 后自动应用" \
+            "message=桌面端已更新；后端等待 ${active} 个任务结束后自动应用" \
             "error=__NULL__"
         printf '[%s] [UPDATER] applied app %s; backend deferred (%s active)\n' "$(ts)" "${REMOTE_SHA:0:8}" "$active"
     fi

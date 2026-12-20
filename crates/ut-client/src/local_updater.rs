@@ -84,12 +84,7 @@ impl LocalUpdatePhase {
     pub const fn is_actionable(self) -> bool {
         matches!(
             self,
-            Self::Available
-                | Self::Building
-                | Self::Ready
-                | Self::WaitingIdle
-                | Self::Applying
-                | Self::Failed
+            Self::Available | Self::Building | Self::Ready | Self::WaitingIdle | Self::Applying | Self::Failed
         )
     }
 }
@@ -120,9 +115,6 @@ pub struct LocalUpdateSnapshot {
     pub pending_components: Vec<String>,
     pub installed_components: BTreeMap<String, String>,
     pub active_runs: u32,
-    /// Whether `active_runs` came from a successful, validated SQLite query.
-    /// Missing/false is fail-closed: backend updates must not be treated as idle.
-    pub active_runs_known: bool,
     pub checked_at_ms: i64,
     pub updated_at_ms: i64,
     pub message: Option<String>,
@@ -206,9 +198,7 @@ impl LocalUpdateSnapshot {
             LocalUpdatePhase::Building => format!("正在后台构建 ({target})…"),
             LocalUpdatePhase::Ready => format!("新版本 {target} 已就绪"),
             LocalUpdatePhase::WaitingIdle => {
-                if !self.active_runs_known {
-                    "更新就绪 · 无法确认任务是否空闲".to_owned()
-                } else if self.active_runs > 0 {
+                if self.active_runs > 0 {
                     format!("更新就绪 · 等 {} 个任务结束", self.active_runs)
                 } else {
                     format!("后端更新 {target} 已就绪")
@@ -242,13 +232,7 @@ impl LocalUpdateSnapshot {
                 LocalUpdatePhase::Ready => format!("{joined} · 点击重启更新"),
                 LocalUpdatePhase::Available => format!("涉及 {joined}"),
                 LocalUpdatePhase::Building => format!("增量编译 {joined}"),
-                LocalUpdatePhase::WaitingIdle => {
-                    if self.active_runs_known {
-                        format!("待热更 {joined}")
-                    } else {
-                        format!("待热更 {joined} · 无法确认任务是否空闲")
-                    }
-                }
+                LocalUpdatePhase::WaitingIdle => format!("待热更 {joined}"),
                 LocalUpdatePhase::Applying => format!("正在替换 {joined}"),
                 _ => joined,
             };
@@ -287,11 +271,6 @@ impl LocalUpdateSnapshot {
 
     /// True when `ut-node` is NOT part of the pending update (safe reassurance that live ACP
     /// sessions will stay untouched).
-    /// True only when the updater has positively verified that no active run exists.
-    pub fn backend_is_known_idle(&self) -> bool {
-        self.active_runs_known && self.active_runs == 0
-    }
-
     pub fn node_stays_untouched(&self) -> bool {
         !self.pending_components.iter().any(|c| c == "ut-node")
             && !self.affected_components.iter().any(|c| c == "ut-node")
@@ -363,12 +342,7 @@ impl LocalUpdaterClient {
     /// on Android, in test builds (`cfg(test)` / `test-guard`), or on machines without a local
     /// `ut-rs` updater installed.
     pub fn default_live() -> Option<Self> {
-        if cfg!(any(
-            test,
-            feature = "test-guard",
-            target_os = "android",
-            target_os = "windows"
-        )) {
+        if cfg!(any(test, feature = "test-guard", target_os = "android", target_os = "windows")) {
             return None;
         }
         let home = std::env::var_os("HOME").map(PathBuf::from)?;
@@ -576,14 +550,6 @@ mod tests {
         };
         assert!(snap.should_show_sidebar_banner("00001111", None));
         assert!(!snap.should_show_sidebar_banner("00001111", Some("aaaa1111aaaa1111")));
-
-        snap.phase = LocalUpdatePhase::WaitingIdle;
-        snap.active_runs = 0;
-        snap.active_runs_known = false;
-        assert!(!snap.backend_is_known_idle());
-        assert!(snap.sidebar_headline("00001111").contains("无法确认"));
-        snap.active_runs_known = true;
-        assert!(snap.backend_is_known_idle());
         // Newer commit on main resurfaces banner immediately.
         snap.remote_sha = Some("bbbb2222bbbb2222".into());
         assert!(snap.should_show_sidebar_banner("00001111", Some("aaaa1111aaaa1111")));
@@ -658,10 +624,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let body = std::fs::read_to_string(&out).expect("script output written");
-        assert!(
-            body.contains("ARGS=--apply --app-only --detached"),
-            "{body}"
-        );
+        assert!(body.contains("ARGS=--apply --app-only --detached"), "{body}");
         assert!(body.contains("DETACHED=unset"), "{body}");
         assert!(body.contains("DEPLOY=unset"), "{body}");
     }

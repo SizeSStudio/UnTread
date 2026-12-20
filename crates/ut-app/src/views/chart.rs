@@ -49,7 +49,8 @@ fn diagram(hub_id: Memo<String>, markup: Memo<String>, cache: DiagramCache) -> i
                 .ok()
                 .flatten();
             let img = raw.map(|(w, h, rgba)| {
-                ImageSrc::rgba(w, h, rgba).size(Size::new(px(w as f32 / 2.0), px(h as f32 / 2.0)))
+                ImageSrc::rgba(w, h, rgba)
+                    .size(Size::new(px(w as f32 / 2.0), px(h as f32 / 2.0)))
             });
             let is_current = ticket.try_with(|g| *g == my_ticket).unwrap_or(false);
             if !is_current {
@@ -148,13 +149,12 @@ fn export_button(kind: &'static str, markup: Memo<String>) -> impl IntoElement {
                     })
                     .await;
                     let message = match folder {
-                        Ok(Some(dir)) => {
-                            match blocking(move || write_png(&dir, stem, &source)).await {
-                                Ok(Ok(saved_name)) => format!("图片已保存 · {saved_name}"),
-                                Ok(Err(msg)) => msg.to_owned(),
-                                Err(_) => "图片导出失败，请重试。".to_owned(),
-                            }
-                        }
+                        Ok(Some(dir)) => match blocking(move || write_png(&dir, stem, &source)).await
+                        {
+                            Ok(Ok(saved_name)) => format!("图片已保存 · {saved_name}"),
+                            Ok(Err(msg)) => msg.to_owned(),
+                            Err(_) => "图片导出失败，请重试。".to_owned(),
+                        },
                         Ok(None) => "已取消导出".to_owned(),
                         Err(_) => "无法打开文件夹选择窗口。".to_owned(),
                     };

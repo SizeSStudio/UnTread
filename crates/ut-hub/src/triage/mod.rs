@@ -135,12 +135,7 @@ pub struct ChatMsg {
 ///   the asker has not said anything in that chat after `o` (speaking again means it is not settled).
 /// - Merely speaking later in a busy group never counts.
 pub fn answered_by(o: &ChatMsg, x: &ChatMsg, chat: &[ChatMsg]) -> bool {
-    if !o.from_owner
-        || x.from_owner
-        || o.surface != x.surface
-        || o.chat_ref != x.chat_ref
-        || o.ts <= x.ts
-    {
+    if !o.from_owner || x.from_owner || o.surface != x.surface || o.chat_ref != x.chat_ref || o.ts <= x.ts {
         return false;
     }
     if o.parent_ref.as_deref() == Some(x.msg_ref.as_str()) {
@@ -1758,6 +1753,7 @@ impl ProjectResolver {
         e: &ProposedEvent,
     ) -> rusqlite::Result<Option<String>> {
         let first = &batch[e.msgs[0]];
+        self.at_name_only.clear();
         let chat = match self.chats.get(&first.msg.chat_ref) {
             Some(p) => p.clone(),
             None => {

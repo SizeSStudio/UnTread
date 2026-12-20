@@ -39,9 +39,7 @@ use ut_protocol::api::views::{
 use crate::boot::runtime_settings::RuntimeSettings;
 use crate::config::roles::{ResolvedRole, RolesHandle};
 use crate::feishu::openapi::BoxFut;
-use crate::lane::{
-    InputKind, InputPayload, LaneEvent, Lanes, MAIN_LANE, ensure_main_lane, post_in_tx,
-};
+use crate::lane::{InputKind, InputPayload, LaneEvent, Lanes, MAIN_LANE, ensure_main_lane, post_in_tx};
 use crate::mcp::redact::SecretRegistry;
 use crate::memory::MemoryRepo;
 use crate::memory::dream::{DreamLimits, DreamOp, DreamSource};
@@ -139,21 +137,10 @@ impl RhythmDeps {
 /// Outcome of one synchronous DB-level companion job (`lens_*`, `morning_briefing`, `*_review`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncJobOutcome {
-    LensRecorded {
-        reading_id: String,
-        period: String,
-    },
-    LensAlreadyExists {
-        period: String,
-    },
-    BriefingPosted {
-        date_label: String,
-        buffered_drained: usize,
-    },
-    ReviewOpened {
-        review_id: String,
-        period: String,
-    },
+    LensRecorded { reading_id: String, period: String },
+    LensAlreadyExists { period: String },
+    BriefingPosted { date_label: String, buffered_drained: usize },
+    ReviewOpened { review_id: String, period: String },
     SkippedRest,
     SkippedQuietDay,
     Gated(String),
@@ -269,7 +256,9 @@ pub fn run_morning_briefing_job_in_tx(
         .map(|i| i.text.clone());
     let today_routine_key = format!("routine:day:{date_label}");
     let today_lens: Option<String> = tx
-        .prepare_cached("SELECT claim FROM readings WHERE matter_id = ?1 ORDER BY ts DESC LIMIT 1")?
+        .prepare_cached(
+            "SELECT claim FROM readings WHERE matter_id = ?1 ORDER BY ts DESC LIMIT 1",
+        )?
         .query_row([&today_routine_key], |r| r.get(0))
         .optional()?;
 
@@ -338,9 +327,7 @@ pub fn run_morning_briefing_job_in_tx(
             "当前处于省心水位（第 {days_in_rest} 天）：早报只留等主人处理的事项和最多 1 条留意，保持简短轻柔。"
         ));
         if days_in_rest >= 3 {
-            prompt.push(
-                "今天是省心第 3 天及以上，结尾可轻问一句「要不要回常态？不回就继续省心」。".into(),
-            );
+            prompt.push("今天是省心第 3 天及以上，结尾可轻问一句「要不要回常态？不回就继续省心」。".into());
         }
     }
     prompt.push(format!(
@@ -532,11 +519,7 @@ pub fn run_review_job_in_tx(
     }
     let active_outlooks = crate::life::list_outlooks(tx, 4).unwrap_or_default();
     if let Some(ol) = active_outlooks.iter().find(|o| o.horizon == horizon) {
-        let items: Vec<String> = ol
-            .items
-            .iter()
-            .map(|i| truncate_chars(&i.text, 48))
-            .collect();
+        let items: Vec<String> = ol.items.iter().map(|i| truncate_chars(&i.text, 48)).collect();
         if !items.is_empty() {
             facts.push(format!("本期前瞻待回看（{}）：{}", ol.id, items.join("；")));
         }
@@ -559,7 +542,9 @@ pub fn run_review_job_in_tx(
         draft_facts,
     ];
     if wl.is_rest() {
-        opener.push("当前处于省心水位：只轻回看一句、给最多 1 条留意，问题可以不答。".into());
+        opener.push(
+            "当前处于省心水位：只轻回看一句、给最多 1 条留意，问题可以不答。".into(),
+        );
     } else if matches!(
         kind,
         PersonalReviewKindView::Weekly | PersonalReviewKindView::Monthly
@@ -614,8 +599,12 @@ pub fn run_sync_companion_job_in_tx(
 ) -> Result<Option<SyncJobOutcome>, StoreError> {
     let outcome = match kind {
         CompanionJobKind::Dream => return Ok(None),
-        CompanionJobKind::LensDay => run_routine_lens_job_in_tx(tx, OutlookHorizonView::Day, tz)?,
-        CompanionJobKind::LensWeek => run_routine_lens_job_in_tx(tx, OutlookHorizonView::Week, tz)?,
+        CompanionJobKind::LensDay => {
+            run_routine_lens_job_in_tx(tx, OutlookHorizonView::Day, tz)?
+        }
+        CompanionJobKind::LensWeek => {
+            run_routine_lens_job_in_tx(tx, OutlookHorizonView::Week, tz)?
+        }
         CompanionJobKind::LensMonth => {
             run_routine_lens_job_in_tx(tx, OutlookHorizonView::Month, tz)?
         }
@@ -821,7 +810,10 @@ fn dream_output_schema() -> serde_json::Value {
 /// 3. Validates & applies all memory ops through [`crate::soul::run_and_persist_dream_batch`].
 /// 4. Proposes valid inferred habit/rhythm candidates (`status = 'candidate'`, gated by
 ///    `dismissals` and `infer_min_convs`).
-pub async fn run_dream_job(deps: &RhythmDeps, force: bool) -> Result<DreamJobOutcome, String> {
+pub async fn run_dream_job(
+    deps: &RhythmDeps,
+    force: bool,
+) -> Result<DreamJobOutcome, String> {
     let Some(memory) = deps.memory.clone() else {
         return Ok(DreamJobOutcome::MemoryUnavailable);
     };
@@ -997,17 +989,15 @@ pub async fn run_dream_job(deps: &RhythmDeps, force: bool) -> Result<DreamJobOut
                         "neutral" => SelfItemPolarityView::Neutral,
                         _ => SelfItemPolarityView::Drain,
                     };
-                    if let Ok(Some(_)) =
-                        crate::life::propose_inferred_self_item_with_thresholds_in_tx(
-                            tx,
-                            kind,
-                            polarity,
-                            &cand.title,
-                            &cand.detail,
-                            &cand.evidence_run_ids,
-                            thresholds,
-                        )
-                    {
+                    if let Ok(Some(_)) = crate::life::propose_inferred_self_item_with_thresholds_in_tx(
+                        tx,
+                        kind,
+                        polarity,
+                        &cand.title,
+                        &cand.detail,
+                        &cand.evidence_run_ids,
+                        thresholds,
+                    ) {
                         count += 1;
                     }
                 }
@@ -1109,10 +1099,7 @@ mod tests {
             .write(move |tx| run_routine_lens_job_in_tx(tx, OutlookHorizonView::Day, &t))
             .await
             .unwrap();
-        assert!(
-            matches!(first, SyncJobOutcome::LensRecorded { .. }),
-            "{first:?}"
-        );
+        assert!(matches!(first, SyncJobOutcome::LensRecorded { .. }), "{first:?}");
 
         let t2 = tz();
         let second = store
@@ -1152,13 +1139,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(
-                out,
-                SyncJobOutcome::BriefingPosted {
-                    buffered_drained: 1,
-                    ..
-                }
-            ),
+            matches!(out, SyncJobOutcome::BriefingPosted { buffered_drained: 1, .. }),
             "{out:?}"
         );
 
@@ -1181,11 +1162,7 @@ mod tests {
             .unwrap();
         assert_eq!(briefings, 1);
         assert_eq!(buffered_left, 0);
-        assert_eq!(
-            inputs.len(),
-            2,
-            "expected briefing + standalone daily liuyao"
-        );
+        assert_eq!(inputs.len(), 2, "expected briefing + standalone daily liuyao");
 
         assert_eq!(inputs[0].0, "job:morning:test");
         assert_eq!(inputs[0].1, "定时·早报");
@@ -1403,10 +1380,9 @@ mod tests {
         })
         .to_string();
 
-        let settings = crate::boot::settings::Settings::load(&crate::home::UtHome::new(
-            dir.path().to_path_buf(),
-        ))
-        .unwrap();
+        let settings =
+            crate::boot::settings::Settings::load(&crate::home::UtHome::new(dir.path().to_path_buf()))
+                .unwrap();
         let (_tx, rt_rx) = watch::channel(RuntimeSettings::from_settings(&settings, false, 0));
         let deps = RhythmDeps {
             store: store.clone(),
@@ -1426,10 +1402,7 @@ mod tests {
                 candidates_proposed,
             } => {
                 assert_eq!(files_changed, 1);
-                assert_eq!(
-                    candidates_proposed, 1,
-                    "single-evidence candidate filtered by code"
-                );
+                assert_eq!(candidates_proposed, 1, "single-evidence candidate filtered by code");
                 run_id
             }
             other => panic!("expected Applied, got {other:?}"),

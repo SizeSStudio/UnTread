@@ -152,13 +152,7 @@ impl DesktopAppState {
         };
         if let Some(outbox) = approval.outbox_id.clone() {
             if approval.kind != ut_protocol::api::views::ApprovalKind::Send
-                || self
-                    .session
-                    .store
-                    .outbox
-                    .get(&outbox)
-                    .and_then(|o| o.approval_id.as_ref())
-                    != Some(&id)
+                || self.session.store.outbox.get(&outbox).and_then(|o| o.approval_id.as_ref()) != Some(&id)
             {
                 return self.stale_waiting_item();
             }
@@ -190,13 +184,8 @@ impl DesktopAppState {
     /// Resolves the best working directory for the embedded PTY terminal from the active project
     /// (falling back to the current user's `$HOME` when outside a local project).
     pub fn active_terminal_cwd(&self) -> Option<PathBuf> {
-        if matches!(
-            self.route,
-            DesktopRoute::Project {
-                mode: ProjectMode::Thread,
-                ..
-            } | DesktopRoute::MainChat
-        ) && let Some(dir) = self.active_thread_local_workdir()
+        if matches!(self.route, DesktopRoute::Project { mode: ProjectMode::Thread, .. } | DesktopRoute::MainChat)
+            && let Some(dir) = self.active_thread_local_workdir()
         {
             return Some(PathBuf::from(dir));
         }

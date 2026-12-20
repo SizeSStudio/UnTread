@@ -54,10 +54,7 @@ pub fn owner_timezone() -> TimeZone {
 pub fn get_water_level(conn: &Connection) -> WaterLevel {
     conn.prepare_cached("SELECT value_json FROM kv WHERE key = ?1")
         .ok()
-        .and_then(|mut st| {
-            st.query_row([KV_WATER_LEVEL], |r| r.get::<_, String>(0))
-                .ok()
-        })
+        .and_then(|mut st| st.query_row([KV_WATER_LEVEL], |r| r.get::<_, String>(0)).ok())
         .and_then(|raw| serde_json::from_str::<WaterLevel>(&raw).ok())
         .unwrap_or(WaterLevel::Normal)
 }
@@ -153,10 +150,7 @@ pub fn record_presence_in_tx(
 fn read_presence(conn: &Connection) -> Option<PresenceRecord> {
     conn.prepare_cached("SELECT value_json FROM kv WHERE key = ?1")
         .ok()
-        .and_then(|mut st| {
-            st.query_row([KV_CLIENT_PRESENCE], |r| r.get::<_, String>(0))
-                .ok()
-        })
+        .and_then(|mut st| st.query_row([KV_CLIENT_PRESENCE], |r| r.get::<_, String>(0)).ok())
         .and_then(|raw| serde_json::from_str::<PresenceRecord>(&raw).ok())
 }
 
@@ -320,9 +314,11 @@ fn scrub_external_push_text(raw: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         let rest = &collapsed[i..];
-        let matched_prefix =
-            rest.starts_with("oc_") || rest.starts_with("ou_") || rest.starts_with("om_");
-        let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        let matched_prefix = rest.starts_with("oc_")
+            || rest.starts_with("ou_")
+            || rest.starts_with("om_");
+        let prev_is_ident = i > 0
+            && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
         if matched_prefix && !prev_is_ident {
             let mut end = i + 3;
             while end < bytes.len()
@@ -355,9 +351,9 @@ pub fn build_redacted_fcm_payload(
             "wait"
         }
         PushCategory::DraftApprovalDue | PushCategory::Approval => "approval",
-        PushCategory::OwnerTaskTerminal | PushCategory::AlertSecurity | PushCategory::AlertOps => {
-            "task"
-        }
+        PushCategory::OwnerTaskTerminal
+        | PushCategory::AlertSecurity
+        | PushCategory::AlertOps => "task",
         PushCategory::MorningBriefing
         | PushCategory::TidyCard
         | PushCategory::Suggestion
@@ -467,7 +463,9 @@ pub fn evaluate_and_record_push_at_in_tx(
 
     // Recent owner activity and active main-lane run for post-chat quiet / night awake rules.
     let last_owner_ts: Option<i64> = tx
-        .prepare_cached("SELECT MAX(ts) FROM inputs WHERE origin_kind = 'owner' AND kind = 'user'")?
+        .prepare_cached(
+            "SELECT MAX(ts) FROM inputs WHERE origin_kind = 'owner' AND kind = 'user'",
+        )?
         .query_row([], |r| r.get(0))
         .optional()?
         .flatten();
@@ -1520,10 +1518,7 @@ mod fcm_tests {
         assert_eq!(personal.channel, "fyi");
         assert_eq!(personal.title, "UnTread");
         assert_eq!(personal.body, "有一条私人的");
-        assert_eq!(
-            personal.deep_link.as_deref(),
-            Some("untread://item/personal")
-        );
+        assert_eq!(personal.deep_link.as_deref(), Some("untread://item/personal"));
         assert!(personal.redacted_personal);
 
         let appr = build_redacted_fcm_payload(
@@ -1537,10 +1532,7 @@ mod fcm_tests {
         assert!(!appr.body.contains("ou_fake_contact_9999"));
         assert!(!appr.body.contains("oc_fake_chat_8888"));
         assert!(appr.body.contains("发给[已脱敏]在[已脱敏]"));
-        assert_eq!(
-            appr.deep_link.as_deref(),
-            Some("untread://item/approval:ap_001")
-        );
+        assert_eq!(appr.deep_link.as_deref(), Some("untread://item/approval:ap_001"));
 
         let wait = build_redacted_fcm_payload(
             PushCategory::WaitReplyDue,

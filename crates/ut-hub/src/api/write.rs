@@ -266,12 +266,16 @@ pub(crate) async fn write(api: &Api, ctx: WriteCtx, session_id: u64, cmd: Comman
                         "client_op_id was used for a different write",
                     ));
                 }
-                let replayed =
-                    if let Some(res) = rehydrate_wave3_personal_replay(tx, &api2, &cmd, &result)? {
-                        res
-                    } else {
-                        serde_json::from_str(&result)?
-                    };
+                let replayed = if let Some(res) = rehydrate_wave3_personal_replay(
+                    tx,
+                    &api2,
+                    &cmd,
+                    &result,
+                )? {
+                    res
+                } else {
+                    serde_json::from_str(&result)?
+                };
                 return Ok((
                     WriteAck {
                         seq,
@@ -617,10 +621,8 @@ fn apply(
                 }
             }
             if send_mode != SendMode::Queue {
-                tx.prepare_cached(
-                    "UPDATE lanes SET queue_paused = 0 WHERE id = ?1 AND queue_paused != 0",
-                )?
-                .execute([&lane.0])?;
+                tx.prepare_cached("UPDATE lanes SET queue_paused = 0 WHERE id = ?1 AND queue_paused != 0")?
+                    .execute([&lane.0])?;
             }
             tx.prepare_cached("UPDATE lanes SET last_item_at = ?2 WHERE id = ?1")?
                 .execute(params![lane.0, tx.now()])?;
@@ -1251,7 +1253,10 @@ fn apply(
             owner_words,
             ref_note,
         } => {
-            let agent_home = api.opts().resolved_home_dir().map(|h| h.join("agent-home"));
+            let agent_home = api
+                .opts()
+                .resolved_home_dir()
+                .map(|h| h.join("agent-home"));
             let thresholds = crate::life::load_measure_thresholds(agent_home.as_deref());
             let (noticing, item_status) = crate::life::record_noticing_in_tx(
                 tx,
@@ -1423,10 +1428,7 @@ fn fork_or_handoff_in_tx(
             .query_row(params![rid.0, lane.0], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()?;
         let Some((started_at, ended_at, snap_commit)) = row else {
-            return Err(err(
-                ErrorCode::NotFound,
-                format!("no such run {rid} on {lane}"),
-            ));
+            return Err(err(ErrorCode::NotFound, format!("no such run {rid} on {lane}")));
         };
         run_cutoff_ts = Some(ended_at.unwrap_or(started_at));
         fork_commit = snap_commit;
@@ -1522,14 +1524,7 @@ async fn write_thread_rewind(
 
     type RewindLookup = (
         Option<WriteAck>,
-        Option<(
-            i64,
-            i64,
-            Option<i64>,
-            Option<String>,
-            Option<String>,
-            Option<WorkdirView>,
-        )>,
+        Option<(i64, i64, Option<i64>, Option<String>, Option<String>, Option<WorkdirView>)>,
     );
     let precheck = api
         .store()
@@ -1610,9 +1605,7 @@ async fn write_thread_rewind(
     let (target_rowid, started_at, ended_at, snapshot_ref, run_node, workdir) = match precheck {
         Ok((Some(ack), _)) => return Reply::Written(ack),
         Ok((None, Some(meta))) => meta,
-        Ok((None, None)) => {
-            return Reply::Error(api_error(ErrorCode::Internal, "missing rewind meta"));
-        }
+        Ok((None, None)) => return Reply::Error(api_error(ErrorCode::Internal, "missing rewind meta")),
         Err(WErr::Api(e)) => return Reply::Error(*e),
         Err(WErr::Store(e)) => return Reply::Error(internal(e)),
     };
@@ -1633,9 +1626,7 @@ async fn write_thread_rewind(
                 "当前线程没有关联工作目录，无法还原文件快照",
             ));
         };
-        let target_node = wd
-            .node
-            .or_else(|| run_node.map(ut_protocol::api::types::DeviceId));
+        let target_node = wd.node.or_else(|| run_node.map(ut_protocol::api::types::DeviceId));
         match api
             .nodes()
             .restore_snapshot(
@@ -2248,10 +2239,8 @@ async fn write_sources_sync(api: &Api, ctx: &WriteCtx, only: Option<String>) -> 
         ));
     };
     let home_for_cfg = home.clone();
-    let cfg = match tokio::task::spawn_blocking(move || {
-        crate::sources::SourcesConfig::load(&home_for_cfg)
-    })
-    .await
+    let cfg = match tokio::task::spawn_blocking(move || crate::sources::SourcesConfig::load(&home_for_cfg))
+        .await
     {
         Ok(Ok(Some(cfg))) => cfg,
         Ok(Ok(None)) => {
@@ -2269,8 +2258,7 @@ async fn write_sources_sync(api: &Api, ctx: &WriteCtx, only: Option<String>) -> 
         .lark_cli_home
         .clone()
         .unwrap_or_else(|| home.join("lark-cli"));
-    let src_ctx =
-        crate::sources::SourcesContext::for_hub(&home, api.store().clone(), lark_cli_home);
+    let src_ctx = crate::sources::SourcesContext::for_hub(&home, api.store().clone(), lark_cli_home);
     let _ = crate::sources::sync_once(&src_ctx, &cfg, parsed_only).await;
     let reply = super::query::sources_status_reply(api).await;
     Reply::Written(WriteAck {
@@ -2294,11 +2282,12 @@ async fn write_owner_self_profile_save(
             "this device was removed; pair again",
         ));
     }
-    let profile =
-        match crate::chart::validate_birth_input(birth_date, birth_time, gender, timezone, place) {
-            Ok(p) => p,
-            Err(msg) => return Reply::Error(api_error(ErrorCode::BadRequest, msg)),
-        };
+    let profile = match crate::chart::validate_birth_input(
+        birth_date, birth_time, gender, timezone, place,
+    ) {
+        Ok(p) => p,
+        Err(msg) => return Reply::Error(api_error(ErrorCode::BadRequest, msg)),
+    };
     let Some(mem) = api.memory() else {
         return Reply::Error(api_error(
             ErrorCode::Unavailable,
@@ -2310,8 +2299,10 @@ async fn write_owner_self_profile_save(
         .as_ref()
         .map(|d| d.path.as_str())
         .unwrap_or("self.yaml");
-    let yaml =
-        crate::chart::merge_self_yaml(existing.as_ref().map(|d| d.raw_yaml.as_str()), &profile);
+    let yaml = crate::chart::merge_self_yaml(
+        existing.as_ref().map(|d| d.raw_yaml.as_str()),
+        &profile,
+    );
     // Commit message intentionally omits birth details (DESIGN §读5.1).
     if let Err(e) = mem
         .write_page(target_path, &yaml, "update self profile")
@@ -2326,7 +2317,11 @@ async fn write_owner_self_profile_save(
     })
 }
 
-async fn write_presence_heartbeat(api: &Api, ctx: &WriteCtx, viewing_ref: Option<&str>) -> Reply {
+async fn write_presence_heartbeat(
+    api: &Api,
+    ctx: &WriteCtx,
+    viewing_ref: Option<&str>,
+) -> Reply {
     if !api.device_active(&ctx.device).await {
         return Reply::Error(api_error(
             ErrorCode::Forbidden,
@@ -2372,8 +2367,7 @@ fn ensure_private_dir(path: &std::path::Path) -> Result<(), String> {
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir(path)
-                .map_err(|err| format!("create dir {}: {err}", path.display()))?;
+            std::fs::create_dir(path).map_err(|err| format!("create dir {}: {err}", path.display()))?;
         }
         Err(e) => return Err(format!("stat {}: {e}", path.display())),
     }
@@ -2467,7 +2461,11 @@ pub(crate) fn remove_push_token_secret(home: &std::path::Path, device_id: &str) 
     }
 }
 
-async fn write_device_push_token_set(api: &Api, ctx: &WriteCtx, token: Option<String>) -> Reply {
+async fn write_device_push_token_set(
+    api: &Api,
+    ctx: &WriteCtx,
+    token: Option<String>,
+) -> Reply {
     if !api.device_active(&ctx.device).await {
         return Reply::Error(api_error(
             ErrorCode::Forbidden,
@@ -3014,7 +3012,9 @@ fn redact_wave3_personal_result(result: &WriteResult) -> Option<Wave3PersonalRef
         }
         WriteResult::OutlookCreated { outlook } => ("outlook_create", outlook.id.clone(), None),
         WriteResult::OutlookRevisited { outlook } => ("outlook_revisit", outlook.id.clone(), None),
-        WriteResult::PersonalReviewSaved { review } => ("personal_review", review.id.clone(), None),
+        WriteResult::PersonalReviewSaved { review } => {
+            ("personal_review", review.id.clone(), None)
+        }
         WriteResult::SelfItemSaved { item } => ("self_item", item.id.clone(), None),
         WriteResult::NoticingRecorded { noticing, .. } => (
             "noticing",
@@ -3111,7 +3111,10 @@ fn rehydrate_wave3_personal_replay(
         }
         "noticing" => {
             let noticing = crate::life::get_noticing(tx, &r.id)?.ok_or_else(not_found)?;
-            let item_id = r.item_id.as_deref().unwrap_or(&noticing.self_item_id);
+            let item_id = r
+                .item_id
+                .as_deref()
+                .unwrap_or(&noticing.self_item_id);
             let item_status = crate::life::get_self_item(tx, item_id)?
                 .map(|i| i.status)
                 .ok_or_else(not_found)?;

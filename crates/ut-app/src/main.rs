@@ -19,9 +19,7 @@ struct PairFromFileCli {
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
-    LaunchGui {
-        ctl_socket: Option<std::path::PathBuf>,
-    },
+    LaunchGui { ctl_socket: Option<std::path::PathBuf> },
     PairFromFile(PairFromFileCli),
     Error(String),
 }
@@ -60,7 +58,10 @@ fn parse_cli_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> CliActi
                 }
                 ctl_socket = Some(std::path::PathBuf::from(val));
                 i += 2;
-            } else if let Some(rest) = arg.to_str().and_then(|s| s.strip_prefix("--ctl-socket=")) {
+            } else if let Some(rest) = arg
+                .to_str()
+                .and_then(|s| s.strip_prefix("--ctl-socket="))
+            {
                 if rest.is_empty() {
                     return CliAction::Error(format!(
                         "missing path for --ctl-socket ({CLI_USAGE})"

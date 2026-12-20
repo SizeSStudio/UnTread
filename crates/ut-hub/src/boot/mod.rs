@@ -107,27 +107,12 @@ impl Core {
         lanes: Lanes,
         capture: Option<Arc<crate::kb::CaptureQueue>>,
     ) -> Arc<dyn crate::api::CommandHooks> {
-        self.api_hooks_with_lanes_and_capture_and_nodes(lanes, capture, None)
-    }
-
-    pub fn api_hooks_with_lanes_and_capture_and_nodes(
-        &self,
-        lanes: Lanes,
-        capture: Option<Arc<crate::kb::CaptureQueue>>,
-        nodes: Option<NodeHub>,
-    ) -> Arc<dyn crate::api::CommandHooks> {
-        let store = lanes.store().clone();
         let project_hooks = crate::config::hooks::ProjectHooks::new(lanes)
             .with_automations(self.automations.clone());
         let project_hooks =
             capture.map_or(project_hooks.clone(), |q| project_hooks.with_capture(q));
         Arc::new(crate::api::CompositeHooks::new(vec![
-            Arc::new(if let Some(nodes) = nodes {
-                crate::outbox::OutboxHooks::new(self.outbox.clone())
-                    .with_answer_dispatch(store.clone(), nodes)
-            } else {
-                crate::outbox::OutboxHooks::new(self.outbox.clone())
-            }),
+            Arc::new(crate::outbox::OutboxHooks::new(self.outbox.clone())),
             Arc::new(project_hooks),
         ]))
     }
@@ -395,8 +380,10 @@ impl Boot {
                 obs_cfg,
                 self.secrets.redactor(),
             ));
-            tasks
-                .push(observer.spawn_with_settings(rt_handle.subscribe(), shutdown_tx.subscribe()));
+            tasks.push(observer.spawn_with_settings(
+                rt_handle.subscribe(),
+                shutdown_tx.subscribe(),
+            ));
             let active = settings.feishu_observer_available(feishu.is_ok())
                 && (settings.feishu_observe || settings.feishu_dm);
             tracing::info!(

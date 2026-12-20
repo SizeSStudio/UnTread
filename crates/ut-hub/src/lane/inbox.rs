@@ -128,7 +128,11 @@ pub fn withdraw_in_tx(tx: &WriteTx<'_>, input: &InputId) -> Result<bool, LaneErr
 }
 
 /// Edits the text of a still-queued (`received`) input in place.
-pub fn edit_input_in_tx(tx: &WriteTx<'_>, input: &InputId, text: &str) -> Result<bool, LaneError> {
+pub fn edit_input_in_tx(
+    tx: &WriteTx<'_>,
+    input: &InputId,
+    text: &str,
+) -> Result<bool, LaneError> {
     let Ok(id) = input.0.parse::<i64>() else {
         return Ok(false);
     };
@@ -146,9 +150,7 @@ pub fn edit_input_in_tx(tx: &WriteTx<'_>, input: &InputId, text: &str) -> Result
     payload.text = text.to_owned();
     let updated = serde_json::to_string(&payload)?;
     let n = tx
-        .prepare_cached(
-            "UPDATE inputs SET payload_json = ?2 WHERE id = ?1 AND status = 'received'",
-        )?
+        .prepare_cached("UPDATE inputs SET payload_json = ?2 WHERE id = ?1 AND status = 'received'")?
         .execute(params![id, updated])?;
     if n == 1 {
         tx.emit(EntityKind::Input, &input.0, ChangeOp::Upsert)?;

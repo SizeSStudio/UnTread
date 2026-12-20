@@ -399,7 +399,9 @@ impl OpenApi {
             if let Some(t) = token.as_deref() {
                 q.push(("page_token", t.to_owned()));
             }
-            let d: ListData<Value> = self.call(reqwest::Method::GET, &path, &q, None).await?;
+            let d: ListData<Value> = self
+                .call(reqwest::Method::GET, &path, &q, None)
+                .await?;
             all.extend(d.items);
             token = d.page_token.filter(|t| d.has_more && !t.is_empty());
             if token.is_none() {

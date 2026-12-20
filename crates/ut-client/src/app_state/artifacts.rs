@@ -298,11 +298,7 @@ pub(super) fn extract_url_suffix(raw: &str) -> Option<String> {
     let from_file_url = trimmed
         .get(..7)
         .is_some_and(|p| p.eq_ignore_ascii_case("file://"));
-    let body = if from_file_url {
-        &trimmed[7..]
-    } else {
-        trimmed
-    };
+    let body = if from_file_url { &trimmed[7..] } else { trimmed };
     let q_idx = if from_file_url { body.find('?') } else { None };
     let h_idx = body.find('#');
     let start = match (q_idx, h_idx) {

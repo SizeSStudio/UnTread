@@ -1214,12 +1214,7 @@ impl<T: HubTransport> ClientSession<T> {
             .entries()
             .iter()
             .filter_map(|entry| entry.approval_id())
-            .filter(|id| {
-                self.store
-                    .approvals
-                    .get(*id)
-                    .is_none_or(|a| a.status != ApprovalStatus::Pending)
-            })
+            .filter(|id| self.store.approvals.get(*id).is_none_or(|a| a.status != ApprovalStatus::Pending))
             .cloned()
             .collect();
         for aid in terminal_approvals {

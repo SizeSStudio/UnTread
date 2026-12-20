@@ -37,9 +37,7 @@ pub fn filter_content_lines(body: &str, title: &str) -> Vec<String> {
         if is_divider_line(trimmed) || is_markdown_table_sep(trimmed) {
             continue;
         }
-        if in_header_block
-            && (is_metadata_header(trimmed) || is_email_address_continuation(trimmed))
-        {
+        if in_header_block && (is_metadata_header(trimmed) || is_email_address_continuation(trimmed)) {
             continue;
         }
         let cleaned = clean_line_markup(trimmed);
@@ -50,10 +48,7 @@ pub fn filter_content_lines(body: &str, title: &str) -> Vec<String> {
             continue;
         }
         let stripped = strip_leading_greeting(&cleaned);
-        if stripped.is_empty()
-            || is_filler_line(&stripped)
-            || is_email_address_continuation(&stripped)
-        {
+        if stripped.is_empty() || is_filler_line(&stripped) || is_email_address_continuation(&stripped) {
             continue;
         }
         in_header_block = false;
@@ -135,9 +130,7 @@ pub fn distill_excerpt(title: &str, body: &str, max_chars: usize) -> Option<Stri
         if trimmed.starts_with('>') || is_divider_line(trimmed) {
             continue;
         }
-        if in_header_block
-            && (is_metadata_header(trimmed) || is_email_address_continuation(trimmed))
-        {
+        if in_header_block && (is_metadata_header(trimmed) || is_email_address_continuation(trimmed)) {
             continue;
         }
         let plain = clean_line_markup(trimmed);
@@ -393,7 +386,9 @@ fn is_divider_line(line: &str) -> bool {
 
 fn is_markdown_table_sep(line: &str) -> bool {
     let s = line.trim();
-    s.contains('|') && s.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+    s.contains('|')
+        && s.chars()
+            .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
 }
 
 fn is_metadata_header(line: &str) -> bool {
@@ -451,10 +446,7 @@ fn is_email_address_continuation(line: &str) -> bool {
     if at_count >= 2 && (angle_email || s.contains(',')) {
         return true;
     }
-    if angle_email
-        && (s.contains(">,") || s.starts_with(|c: char| c.is_ascii_lowercase()))
-        && s.contains(',')
-    {
+    if angle_email && (s.contains(">,") || s.starts_with(|c: char| c.is_ascii_lowercase())) && s.contains(',') {
         return true;
     }
     false
@@ -594,9 +586,7 @@ fn strip_one_greeting_prefix(s: &str) -> &str {
 }
 
 fn is_filler_line(line: &str) -> bool {
-    let s = line
-        .trim()
-        .trim_end_matches([':', '：', '。', '.', '!', '！', '，', ',']);
+    let s = line.trim().trim_end_matches([':', '：', '。', '.', '!', '！', '，', ',']);
     if s.is_empty() {
         return true;
     }
@@ -621,16 +611,9 @@ fn is_filler_line(line: &str) -> bool {
     }
     // Short transmittal cover lines ("本日xx进展，烦请各位查收，感谢~！").
     if s.chars().count() <= 48
-        && [
-            "请查收",
-            "烦请各位查收",
-            "请各位查收",
-            "敬请查收",
-            "请查收，感谢",
-            "烦请查收",
-        ]
-        .iter()
-        .any(|p| s.contains(p))
+        && ["请查收", "烦请各位查收", "请各位查收", "敬请查收", "请查收，感谢", "烦请查收"]
+            .iter()
+            .any(|p| s.contains(p))
     {
         return true;
     }

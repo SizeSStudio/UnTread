@@ -714,14 +714,9 @@ impl DesktopAppState {
             self.push_toast("本机已解除配对，请重新配对后再操作", ToastTone::Danger);
             return false;
         }
-        if self.outbox_mutation_busy(&id)
-            || self
-                .session
-                .store
-                .outbox
-                .get(&id)
-                .and_then(|o| o.approval_id.as_ref())
-                .is_some_and(|aid| self.is_one_click_send_busy(&id, aid))
+        if self.outbox_mutation_busy(&id) || self.session.store.outbox.get(&id)
+            .and_then(|o| o.approval_id.as_ref())
+            .is_some_and(|aid| self.is_one_click_send_busy(&id, aid))
         {
             self.push_toast("草稿正在处理，请稍候再改稿", ToastTone::Pending);
             return false;
@@ -811,10 +806,7 @@ impl DesktopAppState {
             self.push_toast("本机已解除配对，请重新配对后再操作", ToastTone::Danger);
             return false;
         }
-        if self.outbox_mutation_busy(&id)
-            || self.outbox_has_unsaved_edits(&id)
-            || self.outbox_is_stale(&id)
-        {
+        if self.outbox_mutation_busy(&id) || self.outbox_has_unsaved_edits(&id) || self.outbox_is_stale(&id) {
             self.push_toast("请先同步并保存手改，再恢复历史版本", ToastTone::Pending);
             return false;
         }
@@ -916,10 +908,10 @@ impl DesktopAppState {
             self.push_toast("找不到目标项目", ToastTone::Danger);
             return false;
         }
-        match self
-            .session
-            .send_command(Command::ProjectPin { project, pinned })
-        {
+        match self.session.send_command(Command::ProjectPin {
+            project,
+            pinned,
+        }) {
             Ok(op_id) => {
                 self.pending_actions
                     .insert(op_id, PendingWriteAction::SetProjectPinned { pinned });
@@ -930,11 +922,7 @@ impl DesktopAppState {
                 })
             }
             Err(err) => {
-                let verb = if pinned {
-                    "置顶项目"
-                } else {
-                    "取消置顶"
-                };
+                let verb = if pinned { "置顶项目" } else { "取消置顶" };
                 self.push_toast(format!("{verb}失败：{err}"), ToastTone::Danger);
                 false
             }
@@ -950,9 +938,7 @@ impl DesktopAppState {
         decision: Decision,
         rendered_version: Option<u32>,
     ) {
-        let Some(version) =
-            rendered_version.or_else(|| self.approval_rendered_version(&approval_id))
-        else {
+        let Some(version) = rendered_version.or_else(|| self.approval_rendered_version(&approval_id)) else {
             self.push_toast("找不到审批卡，请刷新后重试", ToastTone::Danger);
             return;
         };
@@ -963,13 +949,7 @@ impl DesktopAppState {
             if matches!(decision, Decision::Approve { text: None })
                 && self.approval_rendered_version(&approval_id) == Some(version)
                 && let Some(id) = send.outbox_id.clone()
-                && self
-                    .session
-                    .store
-                    .outbox
-                    .get(&id)
-                    .and_then(|o| o.approval_id.as_ref())
-                    == Some(&approval_id)
+                && self.session.store.outbox.get(&id).and_then(|o| o.approval_id.as_ref()) == Some(&approval_id)
             {
                 self.approve_outbox(&id);
             } else {
@@ -981,15 +961,10 @@ impl DesktopAppState {
         }
         if matches!(decision, Decision::Approve { .. })
             && card.is_none_or(|a| {
-                a.kind != ApprovalKind::Plan
-                    || a.outbox_id.is_some()
-                    || a.status != ApprovalStatus::Pending
-                    || a.draft_version != version
+                a.kind != ApprovalKind::Plan || a.outbox_id.is_some()
+                    || a.status != ApprovalStatus::Pending || a.draft_version != version
                     || self.approval_rendered_version(&approval_id) != Some(version)
-                    || self
-                        .conflict_notice
-                        .as_ref()
-                        .is_some_and(|c| c.approval_id == approval_id)
+                    || self.conflict_notice.as_ref().is_some_and(|c| c.approval_id == approval_id)
             })
         {
             self.push_toast("计划审批信息不一致，请刷新后重试", ToastTone::Danger);
@@ -1012,11 +987,7 @@ impl DesktopAppState {
             return;
         }
         let is_send_approve = matches!(decision, Decision::Approve { .. })
-            && self
-                .session
-                .store
-                .approvals
-                .get(&approval_id)
+            && self.session.store.approvals.get(&approval_id)
                 .is_some_and(|a| a.kind == ApprovalKind::Send);
         let is_offline = !self.session.connection.state().is_connected();
         self.session

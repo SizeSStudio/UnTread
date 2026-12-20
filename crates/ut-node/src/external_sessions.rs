@@ -55,20 +55,10 @@ pub(crate) fn discover_in_home(
 
     let mut candidates: Vec<(i64, &'static str, PathBuf)> = Vec::new();
     if want_claude {
-        collect_jsonl(
-            &home.join(".claude").join("projects"),
-            2,
-            "claude",
-            &mut candidates,
-        );
+        collect_jsonl(&home.join(".claude").join("projects"), 2, "claude", &mut candidates);
     }
     if want_codex {
-        collect_jsonl(
-            &home.join(".codex").join("sessions"),
-            4,
-            "codex",
-            &mut candidates,
-        );
+        collect_jsonl(&home.join(".codex").join("sessions"), 4, "codex", &mut candidates);
     }
 
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
@@ -178,7 +168,10 @@ fn read_prefix_lines(path: &Path) -> Vec<String> {
 }
 
 fn sanitize_snippet(raw: &str, redactor: &Redactor) -> Option<String> {
-    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     let trimmed = collapsed.trim();
     if trimmed.is_empty() {
         return None;
@@ -221,7 +214,10 @@ fn parse_claude_jsonl(
     redactor: &Redactor,
 ) -> Option<ExternalSessionSummary> {
     let lines = read_prefix_lines(path);
-    let mut session_ref = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned);
+    let mut session_ref = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_owned);
     let mut cwd: Option<String> = None;
     let mut title: Option<String> = None;
 
@@ -371,11 +367,7 @@ mod tests {
         )
         .unwrap();
         // Credentials file must never be scanned.
-        std::fs::write(
-            dir.path().join(".claude/.credentials.json"),
-            r#"{"token":"nope"}"#,
-        )
-        .unwrap();
+        std::fs::write(dir.path().join(".claude/.credentials.json"), r#"{"token":"nope"}"#).unwrap();
 
         // Write a Codex session in a different repo.
         std::fs::write(
@@ -392,27 +384,17 @@ mod tests {
         let redactor = Redactor::new().with_secret("super-secret-value-xyz");
 
         let all = discover_in_home(dir.path(), None, None, Some(20), &redactor);
-        assert_eq!(
-            all.len(),
-            2,
-            "sidecar and credentials must be skipped: {all:?}"
-        );
+        assert_eq!(all.len(), 2, "sidecar and credentials must be skipped: {all:?}");
         let claude = all.iter().find(|s| s.agent.0 == "claude").expect("claude");
         assert_eq!(claude.session_ref, "sess-claude-1");
         assert_eq!(claude.cwd.as_deref(), Some("/work/alpha"));
         let title = claude.title.as_deref().unwrap_or_default();
-        assert!(
-            !title.contains("super-secret-value-xyz"),
-            "secret leaked in title: {title}"
-        );
+        assert!(!title.contains("super-secret-value-xyz"), "secret leaked in title: {title}");
         assert!(title.contains("Fix auth"));
 
         let filtered = discover_in_home(dir.path(), None, Some("/work/beta"), Some(20), &redactor);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].session_ref, "sess-codex-9");
-        assert_eq!(
-            filtered[0].title.as_deref(),
-            Some("Benchmark parser throughput")
-        );
+        assert_eq!(filtered[0].title.as_deref(), Some("Benchmark parser throughput"));
     }
 }

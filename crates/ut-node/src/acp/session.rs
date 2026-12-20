@@ -1,6 +1,5 @@
 //! One agent process + one ACP session: the lane the node keeps warm (12 §1, §2.2).
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -14,14 +13,14 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use ut_protocol::api::types::AgentCapabilities;
-use ut_protocol::node::{AgentEvent, SessionMode, StopReason, WaitOption};
+use ut_protocol::node::{AgentEvent, SessionMode, StopReason};
 
 use super::patch::{AgentPatch, SessionCaps, ToolPolicy, WidestMode};
 use super::translate::TurnTranslator;
-use super::{AcpConn, AcpError, ConnHandle, ErrorClass, Inbound, Responder};
+use super::{AcpConn, AcpError, ConnHandle, ErrorClass, Inbound};
 use crate::redact::Redactor;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -175,157 +174,6 @@ impl TurnOutcome {
 }
 
 /// A connected agent with at most one active session.
-#[derive(Debug, Clone)]
-pub struct PendingWait {
-    pub request_id: String,
-    pub session_id: String,
-    pub method: String,
-    pub question: String,
-    pub options: Vec<(String, String)>,
-}
-
-struct WaitEntry {
-    meta: PendingWait,
-    responder: Option<Box<Responder>>,
-}
-
-#[derive(Default)]
-pub struct WaitRegistry {
-    entries: HashMap<String, WaitEntry>,
-    changed: Arc<Notify>,
-}
-
-impl WaitRegistry {
-    fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-            changed: Arc::new(Notify::new()),
-        }
-    }
-
-    fn register(&mut self, meta: PendingWait, responder: Box<Responder>) -> bool {
-        let id = meta.request_id.clone();
-        if self.entries.contains_key(&id) {
-            return false;
-        }
-        self.entries.insert(
-            id,
-            WaitEntry {
-                meta,
-                responder: Some(responder),
-            },
-        );
-        self.changed.notify_waiters();
-        true
-    }
-
-    fn take(&mut self, request_id: &str) -> Option<WaitEntry> {
-        let entry = self.entries.remove(request_id);
-        if entry.is_some() {
-            self.changed.notify_waiters();
-        }
-        entry
-    }
-
-    fn cancel_all(&mut self, error: agent_client_protocol::Error) {
-        for (_, entry) in self.entries.drain() {
-            if let Some(responder) = entry.responder {
-                let _ = responder.respond_with_error(error.clone());
-            }
-        }
-    }
-
-    pub fn pending(&self) -> Vec<PendingWait> {
-        self.entries
-            .values()
-            .map(|entry| entry.meta.clone())
-            .collect()
-    }
-
-    pub fn is_pending(&self) -> bool {
-        !self.entries.is_empty()
-    }
-}
-
-/// Shared answer registry. It is intentionally independent from the async lane mutex: a prompt
-/// owns `Lane` while waiting for the agent, but the hub must still answer it inline.
-#[derive(Clone)]
-pub struct WaitHandle {
-    inner: Arc<StdMutex<WaitRegistry>>,
-}
-
-impl WaitHandle {
-    pub fn pending(&self) -> Vec<PendingWait> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .pending()
-    }
-
-    pub fn is_pending(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_pending()
-    }
-
-    pub fn answer(
-        &self,
-        request_id: &str,
-        answer: &ut_protocol::node::WaitAnswer,
-    ) -> Result<(), String> {
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(mut entry) = guard.take(request_id) else {
-            return Err(format!("unknown or already answered request: {request_id}"));
-        };
-        let responder = entry
-            .responder
-            .take()
-            .ok_or_else(|| format!("request already answered: {request_id}"))?;
-        let response = response_for_wait(&entry.meta, answer);
-        responder
-            .respond(response)
-            .map_err(|e| format!("send ACP answer: {e}"))
-    }
-
-    pub fn reject(
-        &self,
-        request_id: &str,
-        error: agent_client_protocol::Error,
-    ) -> Result<(), String> {
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(mut entry) = guard.take(request_id) else {
-            return Err(format!("unknown or already answered request: {request_id}"));
-        };
-        let responder = entry
-            .responder
-            .take()
-            .ok_or_else(|| format!("request already answered: {request_id}"))?;
-        responder
-            .respond_with_error(error)
-            .map_err(|e| format!("send ACP error: {e}"))
-    }
-
-    fn register(&self, meta: PendingWait, responder: Box<Responder>) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .register(meta, responder)
-    }
-
-    fn register_request(&self, meta: PendingWait, responder: Box<Responder>) -> bool {
-        self.register(meta, responder)
-    }
-
-    fn changed(&self) -> Arc<Notify> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .changed
-            .clone()
-    }
-}
-
 pub struct Lane {
     conn: AcpConn,
     inbound: mpsc::UnboundedReceiver<Inbound>,
@@ -353,7 +201,6 @@ pub struct Lane {
     /// Active turn steer channel: `Some(tx)` only while a turn is running. Checking and enqueueing
     /// under this mutex guarantees a steer racing turn-end never lingers into the next turn.
     active_steer_tx: Arc<StdMutex<Option<mpsc::UnboundedSender<SteerRequest>>>>,
-    waits: Arc<StdMutex<WaitRegistry>>,
 }
 
 /// Cloneable steer/cancel side of a lane, usable while `Lane::prompt` holds the lane.
@@ -363,7 +210,6 @@ pub struct LaneHandle {
     session_id: String,
     steers_mid_turn: bool,
     active_steer_tx: Arc<StdMutex<Option<mpsc::UnboundedSender<SteerRequest>>>>,
-    waits: Arc<StdMutex<WaitRegistry>>,
 }
 
 impl LaneHandle {
@@ -375,31 +221,6 @@ impl LaneHandle {
     /// Whether this agent supports mid-turn `session/prompt` steering.
     pub fn steers_mid_turn(&self) -> bool {
         self.steers_mid_turn
-    }
-
-    pub fn waits(&self) -> WaitHandle {
-        WaitHandle {
-            inner: self.waits.clone(),
-        }
-    }
-
-    pub fn clear_waits(&self) {
-        self.waits
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .cancel_all(agent_client_protocol::Error::request_cancelled());
-    }
-
-    pub fn answer_wait(
-        &self,
-        request_id: &str,
-        answer: &ut_protocol::node::WaitAnswer,
-    ) -> Result<(), String> {
-        self.waits().answer(request_id, answer)
-    }
-
-    pub fn pending_waits(&self) -> Vec<PendingWait> {
-        self.waits().pending()
     }
 
     fn enqueue_steer(&self, req: SteerRequest) -> Result<(), AcpError> {
@@ -456,7 +277,6 @@ impl LaneHandle {
     }
 
     pub fn cancel(&self) -> Result<(), AcpError> {
-        self.clear_waits();
         let n = CancelNotification::new(self.session_id.clone());
         let v = serde_json::to_value(n).map_err(|e| AcpError::new(None, e.to_string(), None))?;
         self.conn.notify("session/cancel", v)
@@ -508,7 +328,6 @@ impl Lane {
             thinking: None,
             requested_model: None,
             active_steer_tx: Arc::new(StdMutex::new(None)),
-            waits: Arc::new(StdMutex::new(WaitRegistry::new())),
         })
     }
 
@@ -518,7 +337,6 @@ impl Lane {
             session_id: self.session_id.clone(),
             steers_mid_turn: self.patch.steers_mid_turn(&self.init),
             active_steer_tx: self.active_steer_tx.clone(),
-            waits: self.waits.clone(),
         }
     }
 
@@ -608,13 +426,9 @@ impl Lane {
         if let Some(options) = result.get("configOptions") {
             self.session_info["configOptions"] = options.clone();
         }
-        if config_id == "model"
-            && let Some(model) = self
-                .session_info
-                .pointer("/models/currentModelId")
-                .and_then(Value::as_str)
-        {
-            self.requested_model = Some(model.to_owned());
+        // Older ACP servers acknowledge a model change without a model config option.
+        if config_id == "model" {
+            self.session_info["models"]["currentModelId"] = json!(value);
         }
         Ok(result)
     }
@@ -744,8 +558,8 @@ impl Lane {
         };
         let agent = self.patch.kind.canonical_id();
         let previous_thinking = self.thinking.clone();
-        let previous_model = self.requested_model.clone();
-        let resolved_model = previous_model.as_deref().map(|base| {
+        let previous_model = self.effective_model();
+        let resolved_model = self.requested_model.as_deref().map(|base| {
             super::models::resolve_model_for_session(&self.session_info, base, Some(level))
         });
         let model_changed = resolved_model
@@ -922,11 +736,6 @@ impl Lane {
         let hard_cap = timeout.saturating_mul(PROMPT_HARD_CAP_MULTIPLIER);
         let hard_deadline = tokio::time::sleep(hard_cap);
         tokio::pin!(hard_deadline);
-        let waits = WaitHandle {
-            inner: self.waits.clone(),
-        };
-        let waits_notify = waits.changed();
-        let mut waits_changed = Box::pin(waits_notify.notified());
         let stop_fut = async {
             if let Some(c) = control {
                 c.wait_for_stop().await
@@ -949,7 +758,7 @@ impl Lane {
         let mut main: Option<Result<Value, AcpError>> = None;
         let mut last: Option<Value> = None;
         loop {
-            if main.is_some() && steers.is_empty() && !waits.is_pending() {
+            if main.is_some() && steers.is_empty() {
                 break;
             }
             tokio::select! {
@@ -960,7 +769,7 @@ impl Lane {
                     steers.abort_all();
                     break;
                 }
-                () = &mut idle_deadline, if !waits.is_pending() => {
+                () = &mut idle_deadline => {
                     let _ = self.handle().cancel();
                     if main.is_none() {
                         main = Some(Err(AcpError::timeout("session/prompt", timeout)));
@@ -968,14 +777,7 @@ impl Lane {
                     steers.abort_all();
                     break;
                 }
-                () = &mut waits_changed => {
-                    if !waits.is_pending() {
-                        idle_deadline.as_mut().reset(tokio::time::Instant::now() + timeout);
-                        hard_deadline.as_mut().reset(tokio::time::Instant::now() + hard_cap);
-                    }
-                    waits_changed.as_mut().set(waits_notify.notified());
-                }
-                () = &mut hard_deadline, if !waits.is_pending() => {
+                () = &mut hard_deadline => {
                     let _ = self.handle().cancel();
                     if main.is_none() {
                         main = Some(Err(AcpError::timeout("session/prompt", hard_cap)));
@@ -1059,7 +861,7 @@ impl Lane {
                 ev = self.inbound.recv() => match ev {
                     Some(ev) => {
                         idle_deadline.as_mut().reset(tokio::time::Instant::now() + timeout);
-                        self.on_inbound(ev, started, policy.get(), &mut out, &mut translator, event_tx, redactor, &waits);
+                        self.on_inbound(ev, started, policy.get(), &mut out, &mut translator, event_tx, redactor);
                     }
                     None => {
                         self.closed.get_or_insert_with(|| "inbound ended".into());
@@ -1112,7 +914,6 @@ impl Lane {
                     &mut translator,
                     event_tx,
                     redactor,
-                    &waits,
                 );
             }
             if let Some(tx) = event_tx {
@@ -1201,7 +1002,6 @@ impl Lane {
         translator: &mut TurnTranslator,
         event_tx: Option<&mpsc::UnboundedSender<AgentEvent>>,
         redactor: &Redactor,
-        waits: &WaitHandle,
     ) {
         let at = started.elapsed();
         match ev {
@@ -1254,42 +1054,6 @@ impl Lane {
                         redactor,
                     );
                     out.permissions.push(rec);
-                } else if is_ask_method(&method) {
-                    let request_id = responder.raw_id().to_string();
-                    if request_id == "null" {
-                        let _ = responder
-                            .respond_with_error(agent_client_protocol::Error::invalid_request());
-                        return;
-                    }
-                    let Some((question, options)) = parse_ask(&params) else {
-                        let _ = responder
-                            .respond_with_error(agent_client_protocol::Error::invalid_params());
-                        return;
-                    };
-                    let meta = PendingWait {
-                        request_id: request_id.clone(),
-                        session_id: self.session_id.clone(),
-                        method: method.clone(),
-                        question: question.clone(),
-                        options: options.clone(),
-                    };
-                    if !waits.register_request(meta, responder) {
-                        return;
-                    }
-                    if let Some(tx) = event_tx {
-                        let _ = tx.send(AgentEvent::Ask {
-                            request_id,
-                            question,
-                            options: options
-                                .into_iter()
-                                .map(|(id, label)| WaitOption {
-                                    id,
-                                    label,
-                                    kind: "choice".into(),
-                                })
-                                .collect(),
-                        });
-                    }
                 } else {
                     // We advertise no fs/terminal; anything else is not ours to serve.
                     let _ = responder
@@ -1337,87 +1101,6 @@ impl Lane {
 
     pub async fn shutdown(self) {
         self.conn.shutdown().await;
-    }
-}
-
-fn is_ask_method(method: &str) -> bool {
-    matches!(
-        method,
-        "elicitation/create"
-            | "item/tool/requestUserInput"
-            | "mcpServer/elicitation/request"
-            | "session/request_input"
-            | "session/ask"
-    )
-}
-
-fn parse_ask(params: &Value) -> Option<(String, Vec<(String, String)>)> {
-    let question = params
-        .get("message")
-        .or_else(|| params.get("question"))
-        .or_else(|| params.get("prompt"))
-        .and_then(Value::as_str)
-        .or_else(|| {
-            params
-                .pointer("/questions/0/question")
-                .and_then(Value::as_str)
-        })
-        .or_else(|| params.pointer("/toolCall/title").and_then(Value::as_str))?
-        .to_owned();
-    let options = params
-        .get("options")
-        .or_else(|| params.pointer("/questions/0/options"))
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    let id = item
-                        .get("id")
-                        .or_else(|| item.get("optionId"))
-                        .or_else(|| item.get("label"))?
-                        .as_str()?
-                        .to_owned();
-                    let label = item
-                        .get("label")
-                        .or_else(|| item.get("title"))
-                        .or_else(|| item.get("id"))
-                        .and_then(Value::as_str)?
-                        .to_owned();
-                    Some((id, label))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    Some((question, options))
-}
-
-fn response_for_wait(meta: &PendingWait, answer: &ut_protocol::node::WaitAnswer) -> Value {
-    match meta.method.as_str() {
-        "elicitation/create" => match answer {
-            ut_protocol::node::WaitAnswer::Reply { text } => {
-                json!({ "action": "accept", "content": { "question_0": text } })
-            }
-            ut_protocol::node::WaitAnswer::Option { option } => {
-                json!({ "action": "accept", "content": { "question_0": option } })
-            }
-            ut_protocol::node::WaitAnswer::Reject => json!({ "action": "cancel" }),
-            ut_protocol::node::WaitAnswer::AllowClass { .. } => json!({ "action": "cancel" }),
-        },
-        _ => match answer {
-            ut_protocol::node::WaitAnswer::Reply { text } => {
-                json!({ "answers": { "answer": text } })
-            }
-            ut_protocol::node::WaitAnswer::Option { option } => {
-                json!({ "answers": { "answer": option } })
-            }
-            ut_protocol::node::WaitAnswer::Reject => {
-                json!({ "outcome": { "outcome": "cancelled" } })
-            }
-            ut_protocol::node::WaitAnswer::AllowClass { .. } => {
-                json!({ "outcome": { "outcome": "cancelled" } })
-            }
-        },
     }
 }
 

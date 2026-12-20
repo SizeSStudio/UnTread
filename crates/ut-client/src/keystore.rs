@@ -207,8 +207,8 @@ impl DeviceKeyStore {
         }
         #[cfg(target_os = "android")]
         {
-            let store =
-                crate::ffi::open_android_keystore_store().map_err(KeystoreError::Keyring)?;
+            let store = crate::ffi::open_android_keystore_store()
+                .map_err(KeystoreError::Keyring)?;
             Ok(Self {
                 backend: KeystoreBackend::AndroidHardwareKeystore,
                 is_mock: false,

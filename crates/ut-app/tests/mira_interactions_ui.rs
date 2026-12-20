@@ -55,14 +55,10 @@ fn shortcut_sheet_opens_with_mod_slash_and_closes_on_escape() -> Result<(), Stri
     t.app.press_key("mod+/")?;
     t.app.wait_for("id:shortcuts-sheet-overlay")?;
     t.app.wait_for("id:shortcuts-sheet-title")?;
-    t.app
-        .wait_for("id:shortcuts-sheet-card >> text:快捷键速查")?;
-    t.app
-        .wait_for("id:shortcuts-sheet-card >> text:对话内查找")?;
-    t.app
-        .wait_for("id:shortcuts-sheet-card >> text:运行中加入待发队列")?;
-    t.app
-        .wait_for("id:shortcuts-sheet-card >> text:上一张 / 下一张卡片")?;
+    t.app.wait_for("id:shortcuts-sheet-card >> text:快捷键速查")?;
+    t.app.wait_for("id:shortcuts-sheet-card >> text:对话内查找")?;
+    t.app.wait_for("id:shortcuts-sheet-card >> text:运行中加入待发队列")?;
+    t.app.wait_for("id:shortcuts-sheet-card >> text:上一张 / 下一张卡片")?;
 
     t.app.press_key("Escape")?;
     assert!(!t.app.screen().matches("id:shortcuts-sheet-overlay")?);
@@ -194,8 +190,7 @@ fn waiting_keyboard_jk_steps_and_r_focuses_reject_without_hijacking_typing() -> 
     // typing `j`/`k`/`a` inside it types letters rather than triggering shortcuts.
     if t.app.screen().matches("id:appr-reject-reason-input")? {
         t.app.press_key("r")?;
-        t.app
-            .type_text("id:appr-reject-reason-input", "先暂缓jkar")?;
+        t.app.type_text("id:appr-reject-reason-input", "先暂缓jkar")?;
         assert_eq!(
             t.app.screen().input_text("id:appr-reject-reason-input")?,
             Some("先暂缓jkar")

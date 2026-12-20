@@ -818,8 +818,9 @@ pub fn backfill_legacy_graph_edges(
         let mut domains: HashMap<String, String> = HashMap::new();
         {
             let mut e_stmt = tx.prepare("SELECT id, domain FROM entities")?;
-            let iter =
-                e_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let iter = e_stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
             for item in iter {
                 let (id, dom) = item?;
                 domains.insert(id, dom);
@@ -990,7 +991,9 @@ pub(crate) fn merge_entity_tx(
     for candidate in std::iter::once(alias_ent.name.clone()).chain(alias_ent.aliases) {
         let trimmed = candidate.trim();
         let norm = trimmed.to_ascii_lowercase();
-        if !trimmed.is_empty() && !GENERIC_ALIAS_TERMS.contains(&norm.as_str()) && seen.insert(norm)
+        if !trimmed.is_empty()
+            && !GENERIC_ALIAS_TERMS.contains(&norm.as_str())
+            && seen.insert(norm)
         {
             merged_aliases.push(trimmed.to_owned());
         }
@@ -1029,7 +1032,10 @@ pub(crate) fn merge_entity_tx(
         .collect::<Result<Vec<_>, _>>()?;
     drop(rel_stmt);
 
-    tx.execute("DELETE FROM relations WHERE src=?1 OR dst=?1", [alias_id])?;
+    tx.execute(
+        "DELETE FROM relations WHERE src=?1 OR dst=?1",
+        [alias_id],
+    )?;
     for (src, dst, rel, weight, conf, ev_art, ev_quote, meta_json, last_seen) in rels {
         let new_src = if src == alias_id {
             resolved_canonical.clone()
@@ -1095,10 +1101,7 @@ fn compatible_merge_kinds(a: &str, b: &str) -> bool {
     }
     matches!(
         (a, b),
-        (
-            "project" | "program" | "workstream",
-            "project" | "program" | "workstream"
-        )
+        ("project" | "program" | "workstream", "project" | "program" | "workstream")
     )
 }
 
@@ -2290,14 +2293,8 @@ fn parse_structured_doc_people(text: &str, kind: &str) -> Vec<(String, &'static 
                 }
             }
         } else if kind == "project_event" {
-            for marker in [
-                "干系人：",
-                "干系人:",
-                "负责人：",
-                "负责人:",
-                "参与人：",
-                "参与人:",
-            ] {
+            for marker in ["干系人：", "干系人:", "负责人：", "负责人:", "参与人：", "参与人:"]
+            {
                 if let Some(pos) = trimmed.find(marker) {
                     let rest = &trimmed[pos + marker.len()..];
                     let end = rest

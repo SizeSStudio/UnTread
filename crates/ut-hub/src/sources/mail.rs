@@ -226,7 +226,11 @@ fn cmd_error(what: &str, e: CmdError) -> String {
 
 fn field_addrs(v: &Value, key: &str) -> Vec<String> {
     match v.get(key) {
-        Some(Value::Array(arr)) => arr.iter().map(text_of).filter(|s| !s.is_empty()).collect(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .map(text_of)
+            .filter(|s| !s.is_empty())
+            .collect(),
         Some(other) => {
             let s = text_of(other);
             if s.is_empty() {
@@ -597,7 +601,10 @@ async fn lark_pass(
             .iter()
             .filter(|m| !excluded(&str_field(m, "head_from"), &a.exclude_senders))
             .collect();
-        let items: Vec<SourceItem> = filtered.iter().filter_map(|m| message_item(a, m)).collect();
+        let items: Vec<SourceItem> = filtered
+            .iter()
+            .filter_map(|m| message_item(a, m))
+            .collect();
         match ctx.apply(items).await {
             Ok(r) => status.written(&r),
             Err(e) => errors.push(format!("write: {e}")),

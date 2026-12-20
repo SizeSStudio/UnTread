@@ -183,9 +183,7 @@ impl LocalUpdateMode {
 
     pub const fn description(self) -> &'static str {
         match self {
-            Self::Auto => {
-                "后台每 5 分钟同步 main 增量构建；后端空闲自动热更，桌面端就绪后在侧栏提示重启"
-            }
+            Self::Auto => "后台每 5 分钟同步 main 增量构建；后端空闲自动热更，桌面端就绪后在侧栏提示重启",
             Self::NotifyOnly => "定时检查 main 新提交并在侧栏提示，等你点击后再开始编译和更新",
             Self::Off => "暂停后台检查，仍可在设置里随时手动点「检查更新」",
         }
@@ -372,11 +370,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(store.path())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
+            let mode = std::fs::metadata(store.path()).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
 

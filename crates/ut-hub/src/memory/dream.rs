@@ -681,13 +681,7 @@ pub async fn apply_dream_batch(
             archive_entries
                 .entry(archive_path_for(path, &date))
                 .or_default()
-                .push_str(&archive_record(
-                    &date,
-                    path,
-                    "dream 替换更新",
-                    line,
-                    "dream",
-                ));
+                .push_str(&archive_record(&date, path, "dream 替换更新", line, "dream"));
         }
         files.push(DreamFileDiff {
             path: path.clone(),

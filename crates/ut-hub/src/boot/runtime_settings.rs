@@ -176,12 +176,7 @@ impl RuntimeSettingsHandle {
     }
 
     /// Standalone fallback for API tests that configure `ApiOptions::home_dir` without `Boot::start`.
-    pub fn standalone(
-        home_root: PathBuf,
-        store: Store,
-        lanes: Lanes,
-        roles: RolesHandle,
-    ) -> Option<Arc<Self>> {
+    pub fn standalone(home_root: PathBuf, store: Store, lanes: Lanes, roles: RolesHandle) -> Option<Arc<Self>> {
         let home = UtHome::new(home_root);
         let settings = Settings::load(&home).ok()?;
         Some(Self::new(home, &settings, store, lanes, roles, false))
@@ -200,8 +195,7 @@ impl RuntimeSettingsHandle {
         let home = self.home.clone();
         let feishu_bot_on = self.feishu_bot_on;
         let (settings, sources_cfg, jobs_map) = tokio::task::spawn_blocking(move || {
-            let s =
-                Settings::load(&home).map_err(|e| err(ErrorCode::Unavailable, e.to_string()))?;
+            let s = Settings::load(&home).map_err(|e| err(ErrorCode::Unavailable, e.to_string()))?;
             let src = SourcesConfig::load(home.root())
                 .ok()
                 .flatten()
@@ -251,12 +245,7 @@ impl RuntimeSettingsHandle {
             observe_groups: settings.feishu_observe,
             observe_dm: settings.feishu_dm,
             mute_chats: resolved_mute_chats,
-            observer_interval_s: settings
-                .hub
-                .feishu
-                .observer_interval_s
-                .unwrap_or(120)
-                .max(10),
+            observer_interval_s: settings.hub.feishu.observer_interval_s.unwrap_or(120).max(10),
             stream_replies: settings.hub.feishu.stream_replies != Some(false),
             ack_reaction_enabled: ack.enabled != Some(false),
             ack_emoji,
@@ -321,11 +310,8 @@ impl RuntimeSettingsHandle {
             self.store
                 .read(|c| {
                     let mut out = BTreeMap::new();
-                    let mut st =
-                        c.prepare_cached("SELECT ref, display FROM names WHERE kind = 'chat'")?;
-                    for row in
-                        st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                    {
+                    let mut st = c.prepare_cached("SELECT ref, display FROM names WHERE kind = 'chat'")?;
+                    for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
                         let (k, v) = row?;
                         let clean = v.trim();
                         if !clean.is_empty() && !contains_internal_id(clean) {
@@ -351,8 +337,12 @@ impl RuntimeSettingsHandle {
             let sources_path = home.root().join(crate::sources::config::FILE_NAME);
 
             // Phase 1: Prepare & schema-validate ALL affected YAML documents before touching disk.
-            let prepared_hub =
-                prepare_hub_yaml_patch(&hub_path, &patch_clone, &chat_names, tz_overridden_by_env)?;
+            let prepared_hub = prepare_hub_yaml_patch(
+                &hub_path,
+                &patch_clone,
+                &chat_names,
+                tz_overridden_by_env,
+            )?;
             let want_sources = patch_clone.mail_enabled.is_some()
                 || patch_clone.mail_interval_secs.is_some()
                 || !patch_clone.mail_accounts.is_empty()
@@ -372,12 +362,8 @@ impl RuntimeSettingsHandle {
                 write_yaml_atomic(&sources_path, &sources_yaml, true)?;
             }
 
-            let reloaded = Settings::load(&home).map_err(|e| {
-                err(
-                    ErrorCode::Internal,
-                    format!("reload settings: {}", redact_err_text(&e.to_string())),
-                )
-            })?;
+            let reloaded = Settings::load(&home)
+                .map_err(|e| err(ErrorCode::Internal, format!("reload settings: {}", redact_err_text(&e.to_string()))))?;
             Ok::<_, Box<ApiError>>((reloaded, want_sources))
         })
         .await
@@ -427,9 +413,7 @@ impl RuntimeSettingsHandle {
                     })?
                     .unwrap_or_default();
             let key = serde_yaml_ng::Value::String(name_owned.clone());
-            let Some(entry) = root
-                .get_mut(&key)
-                .and_then(serde_yaml_ng::Value::as_mapping_mut)
+            let Some(entry) = root.get_mut(&key).and_then(serde_yaml_ng::Value::as_mapping_mut)
             else {
                 return Err(err(
                     ErrorCode::NotFound,
@@ -465,7 +449,11 @@ impl RuntimeSettingsHandle {
     }
 
     /// Triggers one existing `jobs.yaml` task immediately (idempotent on `client_op_id`).
-    pub async fn run_job_now(&self, name: &str, client_op_id: &str) -> Result<(), Box<ApiError>> {
+    pub async fn run_job_now(
+        &self,
+        name: &str,
+        client_op_id: &str,
+    ) -> Result<(), Box<ApiError>> {
         validate_job_name(name)?;
         let path = self.home.config_dir().join("jobs.yaml");
         let name_owned = name.to_owned();
@@ -581,7 +569,8 @@ impl RuntimeSettingsHandle {
         };
 
         // Hard privacy guardrail: `self/`-reading roles (`LensRead` / `Dream`) MUST stay on `hub`.
-        if hub_only(role) && !matches!(parsed_node, None | Some(NodeSel::Keyword(NodeKeyword::Hub)))
+        if hub_only(role)
+            && !matches!(parsed_node, None | Some(NodeSel::Keyword(NodeKeyword::Hub)))
         {
             return Err(err(
                 ErrorCode::BadRequest,
@@ -641,7 +630,8 @@ impl RuntimeSettingsHandle {
                     note: existing_note,
                 },
             );
-            validate_roles(&file).map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+            validate_roles(&file)
+                .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
             let yaml = serde_yaml_ng::to_string(&file)
                 .map_err(|e| err(ErrorCode::Internal, format!("serialize roles.yaml: {e}")))?;
             write_yaml_atomic(&roles_path, &yaml, false)?;
@@ -698,7 +688,10 @@ fn validate_patch(p: &HubSettingsPatch) -> Result<(), Box<ApiError>> {
     if let Some(tz) = &p.tz {
         let t = tz.trim();
         if t.is_empty() || TimeZone::get(t).is_err() {
-            return Err(err(ErrorCode::BadRequest, format!("无效的 IANA 时区：{t}")));
+            return Err(err(
+                ErrorCode::BadRequest,
+                format!("无效的 IANA 时区：{t}"),
+            ));
         }
     }
     if let Some(s) = p.feishu_observer_interval_s
@@ -777,7 +770,10 @@ fn validate_patch(p: &HubSettingsPatch) -> Result<(), Box<ApiError>> {
         if let Some(ld) = g.lookback_days
             && !(1..=90).contains(&ld)
         {
-            return Err(err(ErrorCode::BadRequest, "Git 回看天数需在 1–90 天之间"));
+            return Err(err(
+                ErrorCode::BadRequest,
+                "Git 回看天数需在 1–90 天之间",
+            ));
         }
         if let Some(repos) = &g.github_repos {
             if repos.len() > 100 {
@@ -857,7 +853,10 @@ fn validate_repo_slug(raw: &str, label: &str) -> Result<(), Box<ApiError>> {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'/'))
     };
     if t.len() > 160 || !ok_part(a) || !ok_part(b) {
-        return Err(err(ErrorCode::BadRequest, format!("{label}格式无效：{t}")));
+        return Err(err(
+            ErrorCode::BadRequest,
+            format!("{label}格式无效：{t}"),
+        ));
     }
     Ok(())
 }
@@ -883,10 +882,7 @@ fn ensure_mapping<'a>(
 ) -> &'a mut serde_yaml_ng::Mapping {
     let k = yaml_key(key);
     if !parent.get(&k).is_some_and(serde_yaml_ng::Value::is_mapping) {
-        parent.insert(
-            k.clone(),
-            serde_yaml_ng::Value::Mapping(serde_yaml_ng::Mapping::new()),
-        );
+        parent.insert(k.clone(), serde_yaml_ng::Value::Mapping(serde_yaml_ng::Mapping::new()));
     }
     parent
         .get_mut(&k)
@@ -934,10 +930,7 @@ fn prepare_hub_yaml_patch(
     };
 
     if let Some(tz) = &patch.tz {
-        root.insert(
-            yaml_key("tz"),
-            serde_yaml_ng::Value::String(tz.trim().to_owned()),
-        );
+        root.insert(yaml_key("tz"), serde_yaml_ng::Value::String(tz.trim().to_owned()));
         if !tz_overridden_by_env
             && let Some(triage) = root
                 .get_mut(yaml_key("triage"))
@@ -1012,16 +1005,10 @@ fn prepare_hub_yaml_patch(
                 .into_iter()
                 .map(serde_yaml_ng::Value::String)
                 .collect();
-            feishu.insert(
-                yaml_key("mute_chats"),
-                serde_yaml_ng::Value::Sequence(cleaned),
-            );
+            feishu.insert(yaml_key("mute_chats"), serde_yaml_ng::Value::Sequence(cleaned));
         }
         if let Some(v) = patch.feishu_observer_interval_s {
-            feishu.insert(
-                yaml_key("observer_interval_s"),
-                serde_yaml_ng::Value::from(v),
-            );
+            feishu.insert(yaml_key("observer_interval_s"), serde_yaml_ng::Value::from(v));
         }
         if let Some(v) = patch.feishu_stream_replies {
             feishu.insert(yaml_key("stream_replies"), serde_yaml_ng::Value::Bool(v));
@@ -1244,10 +1231,7 @@ fn read_observer_status(
         return Ok(None);
     };
     Ok(Some(FeishuObserverStatusView {
-        ok: v
-            .get("ok")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
+        ok: v.get("ok").and_then(serde_json::Value::as_bool).unwrap_or(false),
         last_run_at: v
             .get("last_run_at")
             .and_then(serde_json::Value::as_i64)
@@ -1392,12 +1376,12 @@ fn read_yaml_checked(path: &Path) -> Result<Option<String>, Box<ApiError>> {
             .map(Some)
             .map_err(|_| err(ErrorCode::BadRequest, "配置文件不是有效的 UTF-8 文本")),
         Ok(None) => Ok(None),
-        Err(FileError::NotAFile { .. } | FileError::Owner { .. } | FileError::Mode { .. }) => {
-            Err(err(
+        Err(FileError::NotAFile { .. } | FileError::Owner { .. } | FileError::Mode { .. }) => Err(
+            err(
                 ErrorCode::Forbidden,
                 format!("拒绝读取不安全或符号链接配置文件：{}", path.display()),
-            ))
-        }
+            ),
+        ),
         Err(FileError::TooLarge { .. }) => Err(err(
             ErrorCode::BadRequest,
             format!("配置文件超过大小上限：{}", path.display()),
@@ -1482,7 +1466,10 @@ fn write_yaml_atomic(path: &Path, yaml: &str, private_only: bool) -> Result<(), 
     drop(f);
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(err(ErrorCode::Unavailable, format!("replace config: {e}")));
+        return Err(err(
+            ErrorCode::Unavailable,
+            format!("replace config: {e}"),
+        ));
     }
     if let Ok(dir) = std::fs::File::open(parent) {
         let _ = dir.sync_all();

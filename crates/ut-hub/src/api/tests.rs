@@ -303,167 +303,71 @@ async fn delegate_status_replays_and_reopens_but_cancel_is_final() {
     let h = hub_with_store(TempDir::new().unwrap(), fx.store.clone(), T).await;
     let (mut client, _, _) = ready(&h).await;
     fx.sql("PRAGMA recursive_triggers = ON", vec![]).await;
-    let owner = fx
-        .issue("r_source", OriginKind::Owner, Venue::Client, None)
-        .await;
+    let owner = fx.issue("r_source", OriginKind::Owner, Venue::Client, None).await;
     let args = serde_json::json!({"delegate":true, "title":"Check", "message":"Verify", "client_request_id":"a"});
     let launch = fx.call(&owner, "thread_launch", args.clone()).await;
     assert!(launch.ok, "{launch:?}");
     let lane = LaneId::from(launch.result["lane"].as_str().unwrap());
     let task = TaskId::from(launch.result["task_id"].as_str().unwrap());
     let cancel = Command::TaskCancel { task: task.clone() };
-    let claim = || {
-        fx.store.write(|tx| {
-            let mut out = tick(tx, tx.now(), &RoleTable::defaults(), &|_| true)?;
-            let Some(Action::Start(start)) = out.actions.pop() else {
-                panic!("expected claim")
-            };
-            Ok::<_, crate::lane::LaneError>(start.run)
-        })
-    };
+    let claim = || fx.store.write(|tx| {
+        let mut out = tick(tx, tx.now(), &RoleTable::defaults(), &|_| true)?;
+        let Some(Action::Start(start)) = out.actions.pop() else { panic!("expected claim") };
+        Ok::<_, crate::lane::LaneError>(start.run)
+    });
     let first = claim().await.unwrap();
-    let Reply::Ok {
-        result: QueryResult::Bootstrap(before),
-    } = client.query(Query::Bootstrap).await
-    else {
-        panic!("bootstrap")
-    };
+    let Reply::Ok { result: QueryResult::Bootstrap(before) } = client.query(Query::Bootstrap).await else { panic!("bootstrap") };
     assert_eq!(before.tasks.len(), 1);
     assert_eq!(before.tasks[0].status, TaskStatus::Running);
-    fx.store
-        .write(move |tx| end_run(tx, &first, &RunEnd::new(RunStatus::Failed)))
-        .await
-        .unwrap();
-    let Reply::Ok {
-        result: QueryResult::Bootstrap(after),
-    } = client.query(Query::Bootstrap).await
-    else {
-        panic!("bootstrap")
-    };
+    fx.store.write(move |tx| end_run(tx, &first, &RunEnd::new(RunStatus::Failed))).await.unwrap();
+    let Reply::Ok { result: QueryResult::Bootstrap(after) } = client.query(Query::Bootstrap).await else { panic!("bootstrap") };
     assert!(after.tasks.is_empty());
     for (status, n) in [(TaskStatus::Failed, 1), (TaskStatus::Queued, 0)] {
-        let query = Query::TaskList {
-            status: Some(status),
-            before: None,
-            limit: None,
-        };
-        let Reply::Ok {
-            result: QueryResult::TaskList(page),
-        } = client.query(query).await
-        else {
-            panic!("task list")
-        };
+        let query = Query::TaskList { status: Some(status), before: None, limit: None };
+        let Reply::Ok { result: QueryResult::TaskList(page) } = client.query(query).await else { panic!("task list") };
         assert_eq!(page.tasks.len(), n);
-        assert!(
-            page.tasks
-                .iter()
-                .all(|t| t.id == task && t.status == status)
-        );
+        assert!(page.tasks.iter().all(|t| t.id == task && t.status == status));
     }
     let (from, to) = (before.seq, after.seq);
-    fx.store
-        .read(move |c| {
-            let (rows, cursor) = super::stream::next_batch(c, from, to, 100)?;
-            assert_eq!(cursor, to);
-            let mut seen = (false, false, false);
-            for row in rows {
-                let event = super::stream::durable(
-                    c,
-                    &RoleTable::defaults(),
-                    &|_| NodeLive::default(),
-                    &jiff::tz::TimeZone::UTC,
-                    &row,
-                )?
-                .unwrap();
-                if let Change::Upsert { data } = event.change {
-                    match *data {
-                        EntityView::Task(t) if t.id.0 == "t1" => {
-                            seen.0 = t.status == TaskStatus::Failed
-                        }
-                        EntityView::Thread(t) if t.id.0 == "task:t1" => {
-                            seen.1 = t.delegate_status == Some(TaskStatus::Failed)
-                                && t.delegate_agent.is_some()
-                        }
-                        EntityView::Thread(t) if t.id.0 == "th_c_r_source" => {
-                            seen.2 = t
-                                .children_summary
-                                .is_some_and(|s| s.failed == 1 && s.total == 1)
-                        }
-                        _ => {}
-                    }
+    fx.store.read(move |c| {
+        let (rows, cursor) = super::stream::next_batch(c, from, to, 100)?;
+        assert_eq!(cursor, to);
+        let mut seen = (false, false, false);
+        for row in rows {
+            let event = super::stream::durable(c, &RoleTable::defaults(), &|_| NodeLive::default(), &jiff::tz::TimeZone::UTC, &row)?.unwrap();
+            if let Change::Upsert { data } = event.change {
+                match *data {
+                    EntityView::Task(t) if t.id.0 == "t1" => seen.0 = t.status == TaskStatus::Failed,
+                    EntityView::Thread(t) if t.id.0 == "task:t1" => seen.1 = t.delegate_status == Some(TaskStatus::Failed) && t.delegate_agent.is_some(),
+                    EntityView::Thread(t) if t.id.0 == "th_c_r_source" => seen.2 = t.children_summary.is_some_and(|s| s.failed == 1 && s.total == 1),
+                    _ => {}
                 }
             }
-            assert_eq!(seen, (true, true, true));
-            Ok::<_, crate::store::StoreError>(())
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        error(client.write("ended", cancel.clone()).await).code,
-        ErrorCode::Conflict
-    );
+        }
+        assert_eq!(seen, (true, true, true));
+        Ok::<_, crate::store::StoreError>(())
+    }).await.unwrap();
+    assert_eq!(error(client.write("ended", cancel.clone()).await).code, ErrorCode::Conflict);
     written(client.write("again", send(&lane.0, "Continue")).await);
-    let Reply::Ok {
-        result: QueryResult::TaskGet(reopened),
-    } = client.query(Query::TaskGet { task: task.clone() }).await
-    else {
-        panic!("task get")
-    };
+    let Reply::Ok { result: QueryResult::TaskGet(reopened) } = client.query(Query::TaskGet { task: task.clone() }).await else { panic!("task get") };
     assert_eq!(reopened.status, TaskStatus::Queued);
     assert!(reopened.ended_at.is_none());
     let second = claim().await.unwrap();
-    fx.store
-        .write(move |tx| end_run(tx, &second, &RunEnd::new(RunStatus::Interrupted)))
-        .await
-        .unwrap();
-    assert_eq!(
-        fx.call(&owner, "thread_launch", args.clone()).await.result["status"],
-        "needs_you"
-    );
-    written(
-        client
-            .write("resume", Command::RunResume { lane: lane.clone() })
-            .await,
-    );
-    assert_eq!(
-        fx.call(&owner, "thread_launch", args.clone()).await.result["status"],
-        "queued"
-    );
+    fx.store.write(move |tx| end_run(tx, &second, &RunEnd::new(RunStatus::Interrupted))).await.unwrap();
+    assert_eq!(fx.call(&owner, "thread_launch", args.clone()).await.result["status"], "needs_you");
+    written(client.write("resume", Command::RunResume { lane: lane.clone() }).await);
+    assert_eq!(fx.call(&owner, "thread_launch", args.clone()).await.result["status"], "queued");
     let third = claim().await.unwrap();
-    fx.store
-        .write(move |tx| end_run(tx, &third, &RunEnd::new(RunStatus::Stopped)))
-        .await
-        .unwrap();
-    written(
-        client
-            .write("restart", send(&lane.0, "Another round"))
-            .await,
-    );
+    fx.store.write(move |tx| end_run(tx, &third, &RunEnd::new(RunStatus::Stopped))).await.unwrap();
+    written(client.write("restart", send(&lane.0, "Another round")).await);
     let last = claim().await.unwrap();
     written(client.write("cancel", cancel).await);
-    fx.store
-        .write(move |tx| end_run(tx, &last, &RunEnd::new(RunStatus::Done)))
-        .await
-        .unwrap();
-    assert_eq!(
-        error(client.write("late", send(&lane.0, "Late")).await).code,
-        ErrorCode::Conflict
-    );
-    assert_eq!(
-        fx.call(&owner, "thread_launch", args).await.result["status"],
-        "cancelled"
-    );
-    let Reply::Ok {
-        result: QueryResult::Bootstrap(final_state),
-    } = client.query(Query::Bootstrap).await
-    else {
-        panic!("bootstrap")
-    };
+    fx.store.write(move |tx| end_run(tx, &last, &RunEnd::new(RunStatus::Done))).await.unwrap();
+    assert_eq!(error(client.write("late", send(&lane.0, "Late")).await).code, ErrorCode::Conflict);
+    assert_eq!(fx.call(&owner, "thread_launch", args).await.result["status"], "cancelled");
+    let Reply::Ok { result: QueryResult::Bootstrap(final_state) } = client.query(Query::Bootstrap).await else { panic!("bootstrap") };
     assert!(final_state.tasks.is_empty());
-    assert!(final_state.threads.iter().any(|t| {
-        t.children_summary
-            .is_some_and(|s| s.cancelled == 1 && s.stopped == 0)
-    }));
+    assert!(final_state.threads.iter().any(|t| t.children_summary.is_some_and(|s| s.cancelled == 1 && s.stopped == 0)));
     assert_eq!(fx.count("SELECT COUNT(*) FROM inputs WHERE lane = 'task:t1' AND status IN ('received','processing','interrupted')").await, 0);
 }
 
@@ -1446,9 +1350,11 @@ async fn tailscale_serve_refuses_non_tailscale_addresses() {
         Some("ws://100.64.0.10:17860/v1/api")
     );
     assert!(
-        h.api.status(0).components.iter().any(
-            |c| c.name == "tailscale" && c.state == ut_protocol::api::views::ComponentState::Ok
-        )
+        h.api
+            .status(0)
+            .components
+            .iter()
+            .any(|c| c.name == "tailscale" && c.state == ut_protocol::api::views::ComponentState::Ok)
     );
 }
 
@@ -3100,13 +3006,9 @@ async fn s3_owner_chart_five_rings_and_browser_mcp_queries() {
     mem.write_page("VOICE.md", "# 口吻\n说透，不绕。\n", "seed voice")
         .await
         .unwrap();
-    mem.write_page(
-        "self/practice.md",
-        "# 功课\n先停三秒再回。\n",
-        "seed practice",
-    )
-    .await
-    .unwrap();
+    mem.write_page("self/practice.md", "# 功课\n先停三秒再回。\n", "seed practice")
+        .await
+        .unwrap();
     let Reply::Ok {
         result: QueryResult::OwnerChart(with_voice),
     } = c.query(Query::OwnerChart).await
@@ -3365,10 +3267,7 @@ outbound:
     };
     assert_eq!(page.outbox.len(), 1);
     let ob = &page.outbox[0];
-    assert_eq!(
-        ob.channel,
-        ut_protocol::api::views::ChannelKind::GitlabComment
-    );
+    assert_eq!(ob.channel, ut_protocol::api::views::ChannelKind::GitlabComment);
     assert_eq!(ob.revisions.len(), 1);
     let ob_id = ob.id.clone();
     let v1_hash = ob.content_hash.clone();
@@ -3386,11 +3285,7 @@ outbound:
     let WriteResult::Preflight(pf_res) = ack.result else {
         panic!("expected Preflight");
     };
-    assert!(
-        pf_res.ok,
-        "gitlab_comment preflight must pass: {:?}",
-        pf_res.checks
-    );
+    assert!(pf_res.ok, "gitlab_comment preflight must pass: {:?}", pf_res.checks);
 
     let _ = written(
         c.write(
@@ -3607,10 +3502,7 @@ async fn wave3_api_client_ops_redacts_personal_plaintext_replays_and_latches_onc
         )
         .await,
     );
-    let _ = written(
-        c.write("op_w3_rest", Command::WaterLevelSet { rest: true })
-            .await,
-    );
+    let _ = written(c.write("op_w3_rest", Command::WaterLevelSet { rest: true }).await);
     let Reply::Ok {
         result: QueryResult::SoulStatus(st1),
     } = c.query(Query::SoulStatus).await
@@ -3740,10 +3632,7 @@ async fn wave4_device_push_token_lifecycle_and_secret_hygiene() {
         let mode = std::fs::metadata(&tok_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "push token secret file must be 0600");
     }
-    assert_eq!(
-        std::fs::read_to_string(&tok_path).unwrap().trim(),
-        raw_token
-    );
+    assert_eq!(std::fs::read_to_string(&tok_path).unwrap().trim(), raw_token);
 
     let dev_id = dev_phone.0.clone();
     let (db_ref, client_ops_hits, has_active) = h_on
@@ -4051,10 +3940,7 @@ async fn wave_c_durable_queue_edit_reorder_promote_pause_and_rewind_fork() {
     assert_eq!(queued[1].text.as_deref(), Some("排队消息一（已编辑）"));
 
     // 4. Manual RunStop pauses the lane queue; ending run1 must NOT auto-start queued items while paused.
-    written(
-        c.write("wc-stop", Command::RunStop { lane: lane.clone() })
-            .await,
-    );
+    written(c.write("wc-stop", Command::RunStop { lane: lane.clone() }).await);
     let r1_end = r1_id.clone();
     h.api
         .store()
@@ -4241,14 +4127,8 @@ async fn wave_d_session_metadata_release_and_attach_external_session() {
         panic!("expected ThreadGet");
     };
     assert_eq!(thread.session_ref.as_deref(), Some("ext-claude-42"));
-    assert_eq!(
-        thread.session_agent.as_ref().map(|a| a.0.as_str()),
-        Some("claude")
-    );
-    assert_eq!(
-        thread.session_node.as_ref().map(|n| n.0.as_str()),
-        Some("node_a")
-    );
+    assert_eq!(thread.session_agent.as_ref().map(|a| a.0.as_str()), Some("claude"));
+    assert_eq!(thread.session_node.as_ref().map(|n| n.0.as_str()), Some("node_a"));
     assert_eq!(
         thread.resolved_cwd.as_deref(),
         Some("/work/wd/.worktrees/feat-a")

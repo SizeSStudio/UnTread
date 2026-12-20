@@ -499,8 +499,6 @@ struct RuntimeInner {
     in_flight_commands: Arc<StdMutex<HashSet<CommandKey>>>,
     watched_projects: Arc<StdMutex<HashMap<String, Option<String>>>>,
     draining: Arc<AtomicBool>,
-    drain_deadline_ms: Arc<AtomicU64>,
-    drain_timed_out: Arc<AtomicBool>,
     pending_mcp: Arc<StdMutex<HashMap<String, PendingMcp>>>,
     blob_in_flight: Arc<StdMutex<HashMap<BlobRef, BlobReceiver>>>,
     /// Events written to a link and not yet confirmed by a hub cursor; outlives each link.
@@ -513,21 +511,6 @@ struct RuntimeInner {
 }
 
 impl RuntimeInner {
-    fn update_drain_state(&self, now: TsMs) {
-        if !self.draining.load(Ordering::SeqCst) {
-            return;
-        }
-        let deadline = self.drain_deadline_ms.load(Ordering::SeqCst);
-        if deadline > 0 && now as u64 >= deadline {
-            self.drain_timed_out.store(true, Ordering::SeqCst);
-        }
-    }
-
-    #[cfg(test)]
-    fn drain_timed_out(&self) -> bool {
-        self.drain_timed_out.load(Ordering::SeqCst)
-    }
-
     /// Emit an `AgentEventFrame` respecting seat fencing and epoch validity (S2/S3/S9):
     /// - Old-epoch / revoked-seat events are dropped silently.
     /// - Events generated while disconnected, lease-expired, or fenced (including `AwaitingEpoch`)
@@ -821,12 +804,14 @@ impl RuntimeInner {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .live_sessions();
-        let lanes: HashMap<LaneId, Arc<ManagedLane>> =
-            self.lanes.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let lanes: HashMap<LaneId, Arc<ManagedLane>> = self
+            .lanes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         for s in &mut sessions {
             if let Some(ml) = lanes.get(&s.fence.lane) {
                 s.agent = Some(ml.current_agent());
-                s.waiting = !ml.current_handle().pending_waits().is_empty();
             }
         }
         for ml in lanes.into_values() {
@@ -837,7 +822,7 @@ impl RuntimeInner {
             sessions.push(LiveSession {
                 session_ref: ml.current_handle().session_id().to_owned(),
                 busy: ml.turn_running.load(Ordering::SeqCst),
-                waiting: !ml.current_handle().pending_waits().is_empty(),
+                waiting: false,
                 warm: ml.warm.load(Ordering::SeqCst),
                 agent: Some(ml.current_agent()),
                 fence,
@@ -1026,34 +1011,7 @@ impl RuntimeInner {
     /// Execute instant control commands inline in arrival order (`SeatGrant`, `SeatRevoke`,
     /// `Cancel`, `Drain`, `Answer`, `ProjectUnwatch`), returning `Some(outcome)` if handled inline
     /// or `None` if the command should run asynchronously.
-    fn is_admission_blocked(&self, cmd: &NodeCmd) -> bool {
-        if !self.draining.load(Ordering::SeqCst) {
-            return false;
-        }
-        matches!(
-            cmd,
-            NodeCmd::StartSession(_)
-                | NodeCmd::WarmSession(_)
-                | NodeCmd::Prompt { .. }
-                | NodeCmd::Compact { .. }
-                | NodeCmd::OneShot(_)
-                | NodeCmd::Probe { .. }
-                | NodeCmd::RunCommand { .. }
-                | NodeCmd::WorktreeRemove { .. }
-                | NodeCmd::GitDiff(_)
-                | NodeCmd::RestoreSnapshot { .. }
-                | NodeCmd::ProjectWatch { .. }
-                | NodeCmd::RulesSync(_)
-                | NodeCmd::ListExternalSessions { .. }
-        )
-    }
-
     fn try_dispatch_inline(&self, cmd: &NodeCmd) -> Option<CommandOutcome> {
-        if self.is_admission_blocked(cmd) {
-            return Some(CommandOutcome::Rejected {
-                reason: "node is draining".into(),
-            });
-        }
         match cmd {
             NodeCmd::SeatGrant(grant) => {
                 self.seat
@@ -1088,62 +1046,13 @@ impl RuntimeInner {
                 self.cancel_lane_inline(&fence.lane);
                 Some(CommandOutcome::Ok)
             }
-            NodeCmd::Drain { deadline } => {
-                let now = now_ms();
-                let deadline = (*deadline).max(now);
-                self.drain_deadline_ms
-                    .store(deadline as u64, Ordering::SeqCst);
-                self.drain_timed_out.store(false, Ordering::SeqCst);
+            NodeCmd::Drain { .. } => {
                 self.draining.store(true, Ordering::SeqCst);
                 Some(CommandOutcome::Ok)
             }
-            NodeCmd::Answer {
-                fence,
-                request_id,
-                answer,
-            } => {
-                let Some(ml) = self
-                    .lanes
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(&fence.lane)
-                    .cloned()
-                else {
-                    return Some(CommandOutcome::Rejected {
-                        reason: "no active session for answer lane".into(),
-                    });
-                };
-                let current = ml.current_fence();
-                if current != *fence {
-                    return Some(CommandOutcome::Rejected {
-                        reason: format!(
-                            "stale answer fence: current={current:?}, requested={fence:?}"
-                        ),
-                    });
-                }
-                let handle = ml.current_handle();
-                let Some(wait) = handle
-                    .pending_waits()
-                    .into_iter()
-                    .find(|w| w.request_id == *request_id)
-                else {
-                    return Some(CommandOutcome::Rejected {
-                        reason: format!("unknown or already answered request: {request_id}"),
-                    });
-                };
-                if wait.session_id != handle.session_id() {
-                    return Some(CommandOutcome::Rejected {
-                        reason: "answer session no longer active".into(),
-                    });
-                }
-                match handle.answer_wait(request_id, answer) {
-                    Ok(()) => Some(CommandOutcome::Ok),
-                    Err(reason) => Some(CommandOutcome::Failed {
-                        class: ProtoErrorClass::Network,
-                        message: reason,
-                    }),
-                }
-            }
+            NodeCmd::Answer { .. } => Some(CommandOutcome::Rejected {
+                reason: "NodeCmd::Answer is unsupported under D21 auto-allow mode".into(),
+            }),
             NodeCmd::ProjectUnwatch { root_path } => {
                 self.watched_projects
                     .lock()
@@ -2780,7 +2689,7 @@ impl RuntimeInner {
 
             let outcome = if let Some(lane) = lane_guard.as_mut() {
                 // Apply model / thinking updates requested on a reused warm session before prompting.
-                if let Some(spec) = pending_agent {
+                if let Some(mut spec) = pending_agent {
                     let prev = ml.current_agent();
                     let model_changed = prev.model != spec.model;
                     let thinking_changed = prev.thinking != spec.thinking;
@@ -2802,12 +2711,19 @@ impl RuntimeInner {
                             );
                             lane.abort().await;
                         } else if model_changed {
-                            tracing::debug!(
-                                "ACP thinking application restored any partial model change"
-                            );
+                            // apply_thinking only undoes its own variant switch.
+                            if let Some(old) = prev.model.as_deref()
+                                && lane.set_config_option("model", old).await.is_ok()
+                                && lane.effective_model().as_deref() == Some(old)
+                            {
+                                lane.requested_model = prev.model.clone();
+                            } else {
+                                lane.abort().await;
+                            }
                         }
                     }
                     if applied {
+                        spec.model = lane.effective_model().or(spec.model);
                         *ml.agent_spec.lock().unwrap_or_else(|p| p.into_inner()) = spec;
                     }
                     let seq = ml.event_seq.fetch_add(1, Ordering::SeqCst);
@@ -3345,8 +3261,6 @@ impl NodeRuntime {
             in_flight_commands: Arc::new(StdMutex::new(HashSet::new())),
             watched_projects: Arc::new(StdMutex::new(HashMap::new())),
             draining: Arc::new(AtomicBool::new(false)),
-            drain_deadline_ms: Arc::new(AtomicU64::new(0)),
-            drain_timed_out: Arc::new(AtomicBool::new(false)),
             pending_mcp: Arc::new(StdMutex::new(HashMap::new())),
             blob_in_flight: Arc::new(StdMutex::new(HashMap::new())),
             journal: Arc::new(StdMutex::new(EventJournal::default())),
@@ -3875,7 +3789,6 @@ impl NodeRuntime {
                     break Ok(());
                 }
                 _ = hb_tick.tick() => {
-                    self.inner.update_drain_state(now_ms());
                     let _ = self
                         .inner
                         .seat
@@ -4416,58 +4329,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn drain_rejects_new_work_but_keeps_control_commands_and_records_deadline() {
-        let tmp = TempDir::new().unwrap();
-        let mut rt = test_runtime(&tmp);
-        let deadline = now_ms() + 10_000;
-        let drain = NodeCommand {
-            id: "drain-1".into(),
-            cmd: NodeCmd::Drain { deadline },
-        };
-        assert_eq!(rt.handle_command(drain).await.outcome, CommandOutcome::Ok);
-        assert!(rt.inner.draining.load(Ordering::SeqCst));
-        assert_eq!(
-            rt.inner.drain_deadline_ms.load(Ordering::SeqCst),
-            deadline as u64
-        );
-
-        let rejected = rt
-            .handle_command(NodeCommand {
-                id: "probe-1".into(),
-                cmd: NodeCmd::Probe {
-                    agent: AgentSpec {
-                        agent: AgentId("missing".into()),
-                        model: None,
-                        thinking: None,
-                    },
-                },
-            })
-            .await;
-        assert!(
-            matches!(rejected.outcome, CommandOutcome::Rejected { ref reason } if reason == "node is draining")
-        );
-
-        let control = rt
-            .handle_command(NodeCommand {
-                id: "cancel-1".into(),
-                cmd: NodeCmd::Cancel {
-                    fence: Fence {
-                        lane: LaneId("console:main".into()),
-                        run: RunId("run-1".into()),
-                        attempt: 1,
-                        epoch: None,
-                    },
-                },
-            })
-            .await;
-        assert_eq!(control.outcome, CommandOutcome::Ok);
-
-        rt.inner.update_drain_state(deadline + 1);
-        assert!(rt.inner.drain_timed_out());
-        rt.shutdown_all().await;
-    }
-
-    #[tokio::test]
     async fn late_heartbeat_ack_merges_out_rx_and_buffered_events_in_seq_order() {
         let tmp = TempDir::new().unwrap();
         let mut rt = test_runtime(&tmp);
@@ -4724,19 +4585,10 @@ mod tests {
         let unknown_lane = LaneId("external:webhook:1".into());
         let thread_lane = LaneId("th_demo123".into());
 
-        assert!(
-            cfg.to_acp_server(SessionMode::ReadOnly, &main_lane)
-                .is_none()
-        );
-        assert!(
-            cfg.to_acp_server(SessionMode::Widest, &group_lane)
-                .is_none()
-        );
+        assert!(cfg.to_acp_server(SessionMode::ReadOnly, &main_lane).is_none());
+        assert!(cfg.to_acp_server(SessionMode::Widest, &group_lane).is_none());
         assert!(cfg.to_acp_server(SessionMode::Widest, &other_dm).is_none());
-        assert!(
-            cfg.to_acp_server(SessionMode::Widest, &unknown_lane)
-                .is_none()
-        );
+        assert!(cfg.to_acp_server(SessionMode::Widest, &unknown_lane).is_none());
 
         let srv = cfg
             .to_acp_server(SessionMode::Widest, &thread_lane)

@@ -1537,18 +1537,12 @@ mod tests {
         let backup = restore_snapshot_with_backup(&repo, "th_rewind", &snap1.git_ref)
             .unwrap()
             .expect("expected pre-rewind backup ref");
-        assert_eq!(
-            std::fs::read_to_string(repo.join("app.txt")).unwrap(),
-            "turn-1\n"
-        );
+        assert_eq!(std::fs::read_to_string(repo.join("app.txt")).unwrap(), "turn-1\n");
         assert!(!repo.join("extra.txt").exists());
 
         // Restoring the automatic backup brings turn-2 back cleanly (undoable rewind).
         restore_snapshot(&repo, &backup).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(repo.join("app.txt")).unwrap(),
-            "turn-2\n"
-        );
+        assert_eq!(std::fs::read_to_string(repo.join("app.txt")).unwrap(), "turn-2\n");
         assert_eq!(
             std::fs::read_to_string(repo.join("extra.txt")).unwrap(),
             "added-in-turn-2\n"

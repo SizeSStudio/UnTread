@@ -109,8 +109,9 @@ pub fn parse_github_comment_target(
     }
     let (repo_raw, inline_num) = match raw.rsplit_once('#') {
         Some((repo_part, num_part)) => {
-            let n = parse_positive_u64(num_part)
-                .ok_or_else(|| format!("GitHub 目标编号无效：{raw}"))?;
+            let n = parse_positive_u64(num_part).ok_or_else(|| {
+                format!("GitHub 目标编号无效：{raw}")
+            })?;
             (repo_part.trim(), Some(n))
         }
         None => (raw, None),
@@ -128,7 +129,9 @@ pub fn parse_github_comment_target(
         }
         (Some(n), _) | (_, Some(n)) => n,
         (None, None) => {
-            return Err("GitHub 评论缺少议题/PR 编号，请在 reply_to 填写 issue#N 或 pr#N".into());
+            return Err(
+                "GitHub 评论缺少议题/PR 编号，请在 reply_to 填写 issue#N 或 pr#N".into(),
+            );
         }
     };
 
@@ -153,10 +156,12 @@ pub fn parse_gitlab_comment_target(
     }
 
     let (base_raw, inline) = if let Some((base, num)) = raw.rsplit_once('!') {
-        let iid = parse_positive_u64(num).ok_or_else(|| format!("GitLab MR 编号无效：{raw}"))?;
+        let iid = parse_positive_u64(num)
+            .ok_or_else(|| format!("GitLab MR 编号无效：{raw}"))?;
         (base.trim(), Some((GitlabTargetKind::MergeRequest, iid)))
     } else if let Some((base, num)) = raw.rsplit_once('#') {
-        let iid = parse_positive_u64(num).ok_or_else(|| format!("GitLab Issue 编号无效：{raw}"))?;
+        let iid = parse_positive_u64(num)
+            .ok_or_else(|| format!("GitLab Issue 编号无效：{raw}"))?;
         (base.trim(), Some((GitlabTargetKind::Issue, iid)))
     } else {
         (raw, None)
@@ -175,7 +180,9 @@ pub fn parse_gitlab_comment_target(
         }
         (Some(x), _) | (_, Some(x)) => x,
         (None, None) => {
-            return Err("GitLab 评论缺少议题/MR 编号，请在 reply_to 填写 issue#N 或 mr!N".into());
+            return Err(
+                "GitLab 评论缺少议题/MR 编号，请在 reply_to 填写 issue#N 或 mr!N".into(),
+            );
         }
     };
 
@@ -698,11 +705,7 @@ fn extract_comment_ref(prefix: &str, stdout: &str, idem_key: &str) -> String {
         if let Some(id) = v.get("id").and_then(Value::as_u64) {
             return format!("{prefix}:comment:{id}");
         }
-        if let Some(id) = v
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(id) = v.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             return format!("{prefix}:comment:{id}");
         }
         if let Some(url) = v
@@ -905,11 +908,7 @@ mod tests {
             let seen = runner.seen.lock().unwrap();
             assert_eq!(seen.len(), 1);
             assert_eq!(seen[0].bin, "gh");
-            assert!(
-                seen[0]
-                    .args
-                    .contains(&"repos/demo-org/harbor/issues/18/comments".to_owned())
-            );
+            assert!(seen[0].args.contains(&"repos/demo-org/harbor/issues/18/comments".to_owned()));
             assert!(!seen[0].args.iter().any(|a| a.contains("flag-like-body")));
             assert!(seen[0].stdin_json.contains("--flag-like-body"));
         }

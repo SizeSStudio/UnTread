@@ -67,7 +67,10 @@ impl MentionCandidate {
             return;
         }
         if !self.display.eq_ignore_ascii_case(cleaned)
-            && !self.aliases.iter().any(|a| a.eq_ignore_ascii_case(cleaned))
+            && !self
+                .aliases
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(cleaned))
         {
             self.aliases.push(cleaned.to_owned());
         }
@@ -202,11 +205,7 @@ pub fn is_valid_mention_target(open_id: &str, allow_all: bool) -> bool {
 
 /// Whether a single mention name refers to broadcast `@all` / `@所有人`.
 pub fn is_at_all_name(raw: &str) -> bool {
-    let norm = raw
-        .trim()
-        .trim_start_matches('@')
-        .trim()
-        .to_ascii_lowercase();
+    let norm = raw.trim().trim_start_matches('@').trim().to_ascii_lowercase();
     matches!(norm.as_str(), "all" | "所有人" | "全体成员")
 }
 
@@ -1281,7 +1280,8 @@ mod tests {
     #[test]
     fn resolves_spaced_english_cjk_nicknames_bilingual_and_at_all() {
         let cat = catalog_fixture();
-        let body = "@Elena Vance @Marcus Thorne 请和 @林知远 确认下，也抄送 @林凯文 和 @Zhiyuan Lin，以及 @all";
+        let body =
+            "@Elena Vance @Marcus Thorne 请和 @林知远 确认下，也抄送 @林凯文 和 @Zhiyuan Lin，以及 @all";
         let rendered = render_feishu_text(body, &[], &cat, true);
         assert_eq!(
             rendered,
@@ -1351,10 +1351,7 @@ mod tests {
         assert!(rendered.contains("`@Alice Chen`"), "{rendered}");
         assert!(rendered.contains("``@all``"), "{rendered}");
         assert!(rendered.contains("// @Alice Chen @all @bar"), "{rendered}");
-        assert!(
-            rendered.contains("~~~\n@Alice Chen @all\n~~~"),
-            "{rendered}"
-        );
+        assert!(rendered.contains("~~~\n@Alice Chen @all\n~~~"), "{rendered}");
         assert!(
             rendered.ends_with(
                 r#"正文里的 <at user_id="ou_fake_alice">Alice Chen</at> 和 <at user_id="all"></at> 正常生效。"#
@@ -1378,9 +1375,7 @@ mod tests {
         );
         assert_eq!(
             card_md,
-            format!(
-                r#"请 <at id="ou_fake_elena"></at> 和 <at id="all"></at> 查看 `{email_sample}`"#
-            )
+            format!(r#"请 <at id="ou_fake_elena"></at> 和 <at id="all"></at> 查看 `{email_sample}`"#)
         );
 
         let post_rich = render_feishu_post_rich_text(

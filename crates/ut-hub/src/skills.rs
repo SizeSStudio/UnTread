@@ -452,24 +452,9 @@ pub fn discover_browser_mcp(home: Option<&Path>, project: Option<&Path>) -> Brow
     }
 
     for (bin, kind, transport, ready_label) in [
-        (
-            "ego-browser",
-            "cli",
-            "cli",
-            "本机已安装（可由 Agent 直接调用）",
-        ),
-        (
-            "playwright-mcp",
-            "node_opt_in",
-            "stdio",
-            "本机已安装（节点默认关闭，可用 --browser-mcp-cmd 启用）",
-        ),
-        (
-            "chrome-devtools-mcp",
-            "node_opt_in",
-            "stdio",
-            "本机已安装（节点默认关闭，可用 --browser-mcp-cmd 启用）",
-        ),
+        ("ego-browser", "cli", "cli", "本机已安装（可由 Agent 直接调用）"),
+        ("playwright-mcp", "node_opt_in", "stdio", "本机已安装（节点默认关闭，可用 --browser-mcp-cmd 启用）"),
+        ("chrome-devtools-mcp", "node_opt_in", "stdio", "本机已安装（节点默认关闭，可用 --browser-mcp-cmd 启用）"),
     ] {
         if seen.contains(bin) {
             continue;
@@ -719,17 +704,12 @@ mod tests {
 
         let status = discover_browser_mcp(Some(home.path()), None);
         let wire = serde_json::to_string(&status).unwrap();
-        assert!(
-            !wire.contains(canary),
-            "secret leaked into browser MCP status: {wire}"
-        );
+        assert!(!wire.contains(canary), "secret leaked into browser MCP status: {wire}");
         assert!(!wire.contains("/usr/local/bin/playwright-mcp"));
-        assert!(
-            status
-                .entries
-                .iter()
-                .any(|e| e.name == "playwright-browser" && e.kind == "mcp" && e.enabled)
-        );
+        assert!(status
+            .entries
+            .iter()
+            .any(|e| e.name == "playwright-browser" && e.kind == "mcp" && e.enabled));
         assert!(!status.entries.iter().any(|e| e.name == "unrelated-db"));
     }
 }

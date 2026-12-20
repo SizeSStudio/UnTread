@@ -1629,9 +1629,7 @@ fn verdict_section(store: AppStore) -> impl IntoElement {
     let show_full = signal(false);
     let verdict = computed(move || {
         store.read(|app| {
-            let Some(p) = app.active_project() else {
-                return None;
-            };
+            let p = app.active_project()?;
             p.patrol
                 .summary
                 .clone()

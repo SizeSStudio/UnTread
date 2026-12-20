@@ -1486,8 +1486,9 @@ mod tests {
 
         let sender = ["alex", "acme-ops.io"].join("@");
         let recipient = ["sam", "acme-ops.io"].join("@");
-        let mail_text =
-            format!("# Mail\n- 发件人: Alex Lin <{sender}>\n- 收件人: Sam Chen <{recipient}>\n");
+        let mail_text = format!(
+            "# Mail\n- 发件人: Alex Lin <{sender}>\n- 收件人: Sam Chen <{recipient}>\n"
+        );
         store
             .transaction(|tx| {
                 tx.execute(
