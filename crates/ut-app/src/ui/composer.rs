@@ -253,7 +253,10 @@ pub fn glass_capsule(
 }
 
 /// A clipboard URI is not permission to read a path. Only attach complete byte payloads.
-fn forward_paste(event: &PasteEvent, on_paste_file: impl Fn(String, String, u64, Vec<u8>)) -> usize {
+fn forward_paste(
+    event: &PasteEvent,
+    on_paste_file: impl Fn(String, String, u64, Vec<u8>),
+) -> usize {
     let mut skipped = event.uris.len() + event.too_large.len();
     for file in &event.files {
         let size = file.data.len() as u64;
@@ -370,7 +373,9 @@ where
                 return;
             }
             let skipped = forward_paste(event, cb.on_paste_file);
-            if skipped > 0 && let Some(store) = store {
+            if skipped > 0
+                && let Some(store) = store
+            {
                 store.mutate(|app| {
                     app.notice = Some(format!(
                         "剪贴板中有 {skipped} 项缺少完整文件内容，未添加。请用「添加文件」选择附件。"
@@ -419,12 +424,17 @@ mod paste_tests {
         missing.len = 42;
         event.too_large.push(missing.clone());
         event.files.push(missing);
-        event.files.push(PastedFile::new("ok.png", "image/png", vec![1, 2]));
+        event
+            .files
+            .push(PastedFile::new("ok.png", "image/png", vec![1, 2]));
         let files = RefCell::new(Vec::new());
         let skipped = forward_paste(&event, |name, _, size, bytes| {
             files.borrow_mut().push((name, size, bytes));
         });
         assert_eq!(skipped, 3);
-        assert_eq!(files.into_inner(), vec![("ok.png".to_owned(), 2, vec![1, 2])]);
+        assert_eq!(
+            files.into_inner(),
+            vec![("ok.png".to_owned(), 2, vec![1, 2])]
+        );
     }
 }

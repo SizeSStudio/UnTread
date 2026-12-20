@@ -262,22 +262,14 @@ impl FeishuUserObserver {
         {
             ids.push(id.to_owned());
         }
-        let cached = self
-            .cli_owner_open_id
-            .lock()
-            .ok()
-            .and_then(|g| g.clone());
+        let cached = self.cli_owner_open_id.lock().ok().and_then(|g| g.clone());
         if let Some(id) = cached {
             if !ids.iter().any(|x| x == &id) {
                 ids.push(id);
             }
             return ids;
         }
-        let args = vec![
-            "auth".to_owned(),
-            "status".to_owned(),
-            "--json".to_owned(),
-        ];
+        let args = vec!["auth".to_owned(), "status".to_owned(), "--json".to_owned()];
         if let Ok(out) = self
             .runner
             .run(&self.cfg.bin, &self.cfg.home, args, Duration::from_secs(5))
@@ -646,7 +638,11 @@ impl FeishuUserObserver {
         // colleague ask and the owner's subsequent reply into the same minute.
         adjust_same_minute_owner_replies(&mut messages, &owner_ids, &enriched_order);
 
-        let max_seen_ts = messages.iter().map(|m| m.ts_ms).max().unwrap_or(effective_end);
+        let max_seen_ts = messages
+            .iter()
+            .map(|m| m.ts_ms)
+            .max()
+            .unwrap_or(effective_end);
         let next_cursor = if truncated {
             // Never jump past unread pages when search results were truncated.
             cursor_ms
@@ -661,8 +657,7 @@ impl FeishuUserObserver {
                 let mut inserted = 0usize;
                 let mut owner_inserted = 0usize;
                 for m in &messages {
-                    let (did_insert, is_owner) =
-                        store_observed_message(tx, &owner_ids_tx, m, now)?;
+                    let (did_insert, is_owner) = store_observed_message(tx, &owner_ids_tx, m, now)?;
                     if did_insert {
                         inserted += 1;
                         if is_owner {
@@ -715,7 +710,10 @@ impl FeishuUserObserver {
     }
 
     /// Background polling loop decoupled from the bot WebSocket connection.
-    pub fn spawn(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
+    pub fn spawn(
+        self: Arc<Self>,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
         let interval = self.cfg.interval.max(Duration::from_secs(10));
         let initial = INITIAL_DELAY.min(interval);
         tokio::spawn(async move {
@@ -749,7 +747,12 @@ impl FeishuUserObserver {
             if *shutdown.borrow() {
                 return;
             }
-            let initial = INITIAL_DELAY.min(rt_rx.borrow().feishu_observer_interval.max(Duration::from_secs(10)));
+            let initial = INITIAL_DELAY.min(
+                rt_rx
+                    .borrow()
+                    .feishu_observer_interval
+                    .max(Duration::from_secs(10)),
+            );
             tokio::select! {
                 () = tokio::time::sleep(initial) => {}
                 _ = shutdown.changed() => return,
@@ -759,8 +762,7 @@ impl FeishuUserObserver {
                     break;
                 }
                 let rt = rt_rx.borrow_and_update().clone();
-                let enabled = rt.feishu_observer_available
-                    && (rt.feishu_observe || rt.feishu_dm);
+                let enabled = rt.feishu_observer_available && (rt.feishu_observe || rt.feishu_dm);
                 if !enabled {
                     tokio::select! {
                         res = rt_rx.changed() => {
@@ -1057,10 +1059,7 @@ fn store_observed_message(
         return Ok((false, false));
     }
 
-    let sender_ref = m
-        .sender_id
-        .clone()
-        .unwrap_or_else(|| "unknown".to_owned());
+    let sender_ref = m.sender_id.clone().unwrap_or_else(|| "unknown".to_owned());
     let is_owner = is_owner_sender(owner_open_ids, Some(sender_ref.as_str()));
     let sender_kind = if is_owner {
         "owner"
@@ -1157,7 +1156,11 @@ fn merge_enrichment(dst: &mut CliMessage, rich: &CliMessage) {
 
 /// Renders `lark-cli` message content cleanly (handles both JSON Feishu content and CLI-rendered text)
 /// and extracts any `<at user_id="ou_...">Name</at>` inline tags into structured mentions.
-fn render_cli_content(msg_type: &str, content: &str, mentions: &[Mention]) -> (String, Vec<Mention>) {
+fn render_cli_content(
+    msg_type: &str,
+    content: &str,
+    mentions: &[Mention],
+) -> (String, Vec<Mention>) {
     let trimmed = content.trim();
     let base = if trimmed.starts_with('{') {
         render_content(msg_type, trimmed, mentions)
@@ -1296,7 +1299,16 @@ fn parse_cli_page(
 
     let mut out = Vec::with_capacity(list.len());
     for item in list {
-        parse_cli_item_into(item, tz_offset_min, fallback_chat_id, None, None, None, None, &mut out);
+        parse_cli_item_into(
+            item,
+            tz_offset_min,
+            fallback_chat_id,
+            None,
+            None,
+            None,
+            None,
+            &mut out,
+        );
     }
     Ok(CliPage {
         messages: out,
@@ -1404,7 +1416,10 @@ fn parse_cli_item_into(
         mentions,
         partner_id,
         partner_name,
-        deleted: item.get("deleted").and_then(Value::as_bool).unwrap_or(false),
+        deleted: item
+            .get("deleted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     });
 
     // Flatten nested `thread_replies` arrays emitted by `lark-cli im +chat-messages-list`.
@@ -1859,13 +1874,18 @@ mod tests {
         let (text, mentions) = strip_at_tags(
             r#"prefix <at broken then <at user_id="ou_12345">Alex</at> please check <at user_id="all">所有人</at> and <at user_id="ou_999">ou_999</at>"#,
         );
-        assert_eq!(text, "prefix <at broken then @Alex please check @所有人 and @某人");
+        assert_eq!(
+            text,
+            "prefix <at broken then @Alex please check @所有人 and @某人"
+        );
         assert!(!contains_internal_id(&text));
         assert_eq!(mentions.len(), 3);
         assert_eq!(mentions[0].open_id.as_deref(), Some("ou_12345"));
         assert_eq!(mentions[1].key, MENTION_ALL);
         assert!(!looks_like_uat_expired("failed to evaluate expression"));
-        assert!(looks_like_uat_expired("user_access_token expired (99991668)"));
+        assert!(looks_like_uat_expired(
+            "user_access_token expired (99991668)"
+        ));
         assert!(looks_like_uat_expired("code 230027 token invalid"));
         // Non-ASCII timestamps must never panic on UTF-8 boundaries; epoch 0 must be rejected.
         assert_eq!(parse_cli_ts("2026年12月15日 14:35", 480), None);
@@ -1950,8 +1970,14 @@ mod tests {
             Redactor::new(Vec::<String>::new()),
         );
         let rep = observer.run_once_at(now).await;
-        assert_eq!(rep.inserted, 2, "bot row and bad-timestamp row must be skipped");
-        assert_eq!(rep.owner_inserted, 1, "CLI app openId must be recognized as owner");
+        assert_eq!(
+            rep.inserted, 2,
+            "bot row and bad-timestamp row must be skipped"
+        );
+        assert_eq!(
+            rep.owner_inserted, 1,
+            "CLI app openId must be recognized as owner"
+        );
 
         let (ask_ts, reply_ts, reply_kind, reply_status): (i64, i64, String, String) = store
             .read(|c| {

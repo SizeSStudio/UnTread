@@ -31,20 +31,18 @@ use ut_protocol::api::views::{
     ExecSegment, ExternalSourceStatusView, FeishuObserverStatusView, FeishuSettingsView,
     FileLocation, FiveRingSlotView, FiveRingsView, GitSourceSettingView, HubDiagnosticsView,
     HubInfo, HubSettingsView, HubStatus, Identity, InputStatus, InputView, ItemKind, ItemStatus,
-    KbHitView,
-    KnownFeishuChatView, MailSourceSettingView, McpServerSummary, NodeView, OutboxMeta, OutboxPage,
-    OutboxStatus, OutboxView, OwnerChartView, PalaceSummaryView, PatrolStatus, PatrolView,
-    PluginSourceSettingView, Preflight, PreflightCheck, ProgressView, ProjectAutomationKind,
-    ProjectAutomationStatus, ProjectAutomationView, ProjectConfigState, ProjectDirView,
-    ProjectEventCategory, ProjectEventView, ProjectEventsReply, ProjectStatusPage,
+    KbHitView, KnownFeishuChatView, MailSourceSettingView, McpServerSummary, NodeView, OutboxMeta,
+    OutboxPage, OutboxStatus, OutboxView, OwnerChartView, PalaceSummaryView, PatrolStatus,
+    PatrolView, PluginSourceSettingView, Preflight, PreflightCheck, ProgressView,
+    ProjectAutomationKind, ProjectAutomationStatus, ProjectAutomationView, ProjectConfigState,
+    ProjectDirView, ProjectEventCategory, ProjectEventView, ProjectEventsReply, ProjectStatusPage,
     ProjectStatusSnapshot, ProjectView, ProjectsPage, ReviewStatus, ReviewVerdict, ReviewView,
     ReviewsPage, RingHighlightView, RolesView, RuleCandidateView, RuleCandidatesReply,
     RuleDecision, RuleSourceView, RunStatus, RunView, ScheduledJobView, SeatPhase, SeatTarget,
-    SeatView,
-    SeatWait, SelfPageContentView, SelfPageSummaryView, SkillEntry, SkillsListReply, SourceRead,
-    SourceView, SourcesSettingsView, SourcesStatusReply, TargetView, TaskStatus, TaskView,
-    TasksPage, ThreadKind, ThreadStatus, ThreadView, ThreadsPage, TimelineItem, TodayBriefingReply,
-    ToolCallView, TriageSettingsView, WaitingKind, WaitingView, WorkdirView,
+    SeatView, SeatWait, SelfPageContentView, SelfPageSummaryView, SkillEntry, SkillsListReply,
+    SourceRead, SourceView, SourcesSettingsView, SourcesStatusReply, TargetView, TaskStatus,
+    TaskView, TasksPage, ThreadKind, ThreadStatus, ThreadView, ThreadsPage, TimelineItem,
+    TodayBriefingReply, ToolCallView, TriageSettingsView, WaitingKind, WaitingView, WorkdirView,
 };
 use ut_protocol::api::{
     ApiError, Bootstrap, ClientFrame, Command, Decision, ErrorCode, HubFrame, ItemsPage, Query,
@@ -498,7 +496,9 @@ impl FakeHub {
                 session_ref: Some("sess_demo_harbor_sched".to_owned()),
                 session_node: Some(mac_node.clone()),
                 session_agent: Some(AgentId::from("claude")),
-                resolved_cwd: Some("/workspace/harbor-roster/.ut-worktrees/fix-overnight-shift".to_owned()),
+                resolved_cwd: Some(
+                    "/workspace/harbor-roster/.ut-worktrees/fix-overnight-shift".to_owned(),
+                ),
             },
         );
         threads.insert(
@@ -901,8 +901,9 @@ impl FakeHub {
                 ],
                 sections: vec![ut_protocol::api::views::FeishuCardSection {
                     title: Some("需重点核对".to_owned()),
-                    markdown: "- 请 @林小羽 确认夜班津贴计算口径\n- 确认后直接合并 PR 并触发夜间回归"
-                        .to_owned(),
+                    markdown:
+                        "- 请 @林小羽 确认夜班津贴计算口径\n- 确认后直接合并 PR 并触发夜间回归"
+                            .to_owned(),
                     tone: Some("blue".to_owned()),
                 }],
                 note: Some("由 UnTread 发件箱核对后以机器人身份发出".to_owned()),
@@ -910,7 +911,9 @@ impl FakeHub {
                     ut_protocol::api::views::FeishuCardAction {
                         label: "查看 PR #41".to_owned(),
                         primary: true,
-                        url: Some("https://github.com/example-org/harbor-roster/pull/41".to_owned()),
+                        url: Some(
+                            "https://github.com/example-org/harbor-roster/pull/41".to_owned(),
+                        ),
                     },
                     ut_protocol::api::views::FeishuCardAction {
                         label: "交付清单".to_owned(),
@@ -922,7 +925,8 @@ impl FakeHub {
             mentions: vec!["林小羽".to_owned(), "陈远航".to_owned()],
             ..OutboxMeta::default()
         };
-        let team_body = "巡检同步：gh#41 跨日班次单测已过，请 @林小羽 @陈远航 今天 18:00 前确认夜班津贴口径。";
+        let team_body =
+            "巡检同步：gh#41 跨日班次单测已过，请 @林小羽 @陈远航 今天 18:00 前确认夜班津贴口径。";
         let team_hash = compute_outbox_hash(
             Identity::Bot,
             ChannelKind::FeishuChat,
@@ -1145,6 +1149,8 @@ impl FakeHub {
                 ],
                 decided_at: None,
                 decided_via: None,
+                answer_delivery_status: None,
+                answer_delivery_error: None,
             },
         );
         approvals.insert(
@@ -1178,6 +1184,8 @@ impl FakeHub {
                 ],
                 decided_at: None,
                 decided_via: None,
+                answer_delivery_status: None,
+                answer_delivery_error: None,
             },
         );
         approvals.insert(
@@ -1211,6 +1219,8 @@ impl FakeHub {
                 ],
                 decided_at: Some(base_ts - 1_450_000),
                 decided_via: Some("desktop".to_owned()),
+                answer_delivery_status: None,
+                answer_delivery_error: None,
             },
         );
         approvals.insert(
@@ -1238,6 +1248,8 @@ impl FakeHub {
                 }],
                 decided_at: None,
                 decided_via: None,
+                answer_delivery_status: None,
+                answer_delivery_error: None,
             },
         );
         approvals.insert(
@@ -1266,6 +1278,8 @@ impl FakeHub {
                 }],
                 decided_at: None,
                 decided_via: None,
+                answer_delivery_status: None,
+                answer_delivery_error: None,
             },
         );
 
@@ -1736,7 +1750,9 @@ impl FakeHub {
                     path: "USER.md".to_owned(),
                     added_count: 1,
                     removed_count: 0,
-                    added_lines: vec!["- 2026-12-06 给外部供应商发邮件倾向先给结论再列要点".to_owned()],
+                    added_lines: vec![
+                        "- 2026-12-06 给外部供应商发邮件倾向先给结论再列要点".to_owned(),
+                    ],
                     removed_lines: vec![],
                 }],
                 archive_paths: vec![],
@@ -2733,7 +2749,9 @@ impl FakeHub {
             Query::BrowserMcpStatus => Reply::Ok {
                 result: QueryResult::BrowserMcpStatus(BrowserMcpStatusView {
                     ready_count: 1,
-                    opt_in_note: "节点浏览器 MCP 注入默认关闭；启动节点时可显式传入 --browser-mcp-cmd 开启。".to_owned(),
+                    opt_in_note:
+                        "节点浏览器 MCP 注入默认关闭；启动节点时可显式传入 --browser-mcp-cmd 开启。"
+                            .to_owned(),
                     entries: vec![
                         BrowserMcpEntryView {
                             name: "ego-browser".to_owned(),
@@ -2762,8 +2780,7 @@ impl FakeHub {
                     return Reply::Error(*api_err(ErrorCode::NotFound, "找不到项目"));
                 };
                 let Some(v) = proj.views.iter().find(|v| {
-                    v.id == view_id
-                        && v.kind == ut_protocol::api::views::ProjectViewKind::HtmlFile
+                    v.id == view_id && v.kind == ut_protocol::api::views::ProjectViewKind::HtmlFile
                 }) else {
                     return Reply::Error(*api_err(ErrorCode::NotFound, "找不到项目静态视图"));
                 };
@@ -2818,23 +2835,22 @@ impl FakeHub {
                     .iter()
                     .filter(|i| i.status == ut_protocol::api::views::LearnedStatusView::Active)
                     .count() as u32;
-                let rest_nourish_titles = if self.water_level.mode
-                    == ut_protocol::api::views::WaterLevelMode::Rest
-                {
-                    self.life_workbench
-                        .self_items
-                        .iter()
-                        .filter(|i| {
-                            i.status == ut_protocol::api::views::SelfItemStatusView::Confirmed
-                                && i.polarity
-                                    == ut_protocol::api::views::SelfItemPolarityView::Nourish
-                        })
-                        .take(2)
-                        .map(|i| i.title.clone())
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+                let rest_nourish_titles =
+                    if self.water_level.mode == ut_protocol::api::views::WaterLevelMode::Rest {
+                        self.life_workbench
+                            .self_items
+                            .iter()
+                            .filter(|i| {
+                                i.status == ut_protocol::api::views::SelfItemStatusView::Confirmed
+                                    && i.polarity
+                                        == ut_protocol::api::views::SelfItemPolarityView::Nourish
+                            })
+                            .take(2)
+                            .map(|i| i.title.clone())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                 Reply::Ok {
                     result: QueryResult::SoulStatus(Box::new(
                         ut_protocol::api::views::SoulStatusView {
@@ -2918,7 +2934,11 @@ impl FakeHub {
                     .filter(|r| r.lane == lane)
                     .cloned()
                     .collect();
-                runs.sort_by(|a, b| b.started_at.cmp(&a.started_at).then_with(|| b.id.cmp(&a.id)));
+                runs.sort_by(|a, b| {
+                    b.started_at
+                        .cmp(&a.started_at)
+                        .then_with(|| b.id.cmp(&a.id))
+                });
                 runs.truncate(cap);
                 Reply::Ok {
                     result: QueryResult::LaneRuns(ut_protocol::api::LaneRunsReply { runs }),
@@ -3046,31 +3066,159 @@ impl FakeHub {
                     },
                 ],
                 elements: vec![
-                    ElementCountView { element: "木".into(), count: 0, percent: 0 },
-                    ElementCountView { element: "火".into(), count: 2, percent: 25 },
-                    ElementCountView { element: "土".into(), count: 3, percent: 38 },
-                    ElementCountView { element: "金".into(), count: 2, percent: 25 },
-                    ElementCountView { element: "水".into(), count: 1, percent: 13 },
+                    ElementCountView {
+                        element: "木".into(),
+                        count: 0,
+                        percent: 0,
+                    },
+                    ElementCountView {
+                        element: "火".into(),
+                        count: 2,
+                        percent: 25,
+                    },
+                    ElementCountView {
+                        element: "土".into(),
+                        count: 3,
+                        percent: 38,
+                    },
+                    ElementCountView {
+                        element: "金".into(),
+                        count: 2,
+                        percent: 25,
+                    },
+                    ElementCountView {
+                        element: "水".into(),
+                        count: 1,
+                        percent: 13,
+                    },
                 ],
                 decades: vec![
-                    DecadeLuckView { start_age: 3, end_age: 12, start_year: 1995, gan_zhi: "己酉".into(), ten_god: "比肩".into() },
-                    DecadeLuckView { start_age: 13, end_age: 22, start_year: 2005, gan_zhi: "庚戌".into(), ten_god: "伤官".into() },
-                    DecadeLuckView { start_age: 23, end_age: 32, start_year: 2015, gan_zhi: "辛亥".into(), ten_god: "食神".into() },
-                    DecadeLuckView { start_age: 33, end_age: 42, start_year: 2025, gan_zhi: "壬子".into(), ten_god: "正财".into() },
+                    DecadeLuckView {
+                        start_age: 3,
+                        end_age: 12,
+                        start_year: 1995,
+                        gan_zhi: "己酉".into(),
+                        ten_god: "比肩".into(),
+                    },
+                    DecadeLuckView {
+                        start_age: 13,
+                        end_age: 22,
+                        start_year: 2005,
+                        gan_zhi: "庚戌".into(),
+                        ten_god: "伤官".into(),
+                    },
+                    DecadeLuckView {
+                        start_age: 23,
+                        end_age: 32,
+                        start_year: 2015,
+                        gan_zhi: "辛亥".into(),
+                        ten_god: "食神".into(),
+                    },
+                    DecadeLuckView {
+                        start_age: 33,
+                        end_age: 42,
+                        start_year: 2025,
+                        gan_zhi: "壬子".into(),
+                        ten_god: "正财".into(),
+                    },
                 ],
                 palaces: vec![
-                    PalaceSummaryView { name: "命宫".into(), gan_zhi: "乙巳".into(), branch: "巳".into(), is_life_palace: true, is_body_palace: false, note: Some("立命之宫".into()) },
-                    PalaceSummaryView { name: "兄弟".into(), gan_zhi: "甲辰".into(), branch: "辰".into(), is_life_palace: false, is_body_palace: false, note: None },
-                    PalaceSummaryView { name: "夫妻".into(), gan_zhi: "癸卯".into(), branch: "卯".into(), is_life_palace: false, is_body_palace: false, note: None },
-                    PalaceSummaryView { name: "子女".into(), gan_zhi: "壬寅".into(), branch: "寅".into(), is_life_palace: false, is_body_palace: false, note: None },
-                    PalaceSummaryView { name: "财帛".into(), gan_zhi: "癸丑".into(), branch: "丑".into(), is_life_palace: false, is_body_palace: false, note: None },
-                    PalaceSummaryView { name: "疾厄".into(), gan_zhi: "壬子".into(), branch: "子".into(), is_life_palace: false, is_body_palace: false, note: None },
-                    PalaceSummaryView { name: "迁移".into(), gan_zhi: "辛亥".into(), branch: "亥".into(), is_life_palace: false, is_body_palace: true, note: Some("身宫所在".into()) },
-                    PalaceSummaryView { name: "交友".into(), gan_zhi: "庚戌".into(), branch: "戌".into(), is_life_palace: false, is_body_palace: false, note: None },
-                    PalaceSummaryView { name: "官禄".into(), gan_zhi: "己酉".into(), branch: "酉".into(), is_life_palace: false, is_body_palace: false, note: None },
-                    PalaceSummaryView { name: "田宅".into(), gan_zhi: "戊申".into(), branch: "申".into(), is_life_palace: false, is_body_palace: false, note: None },
-                    PalaceSummaryView { name: "福德".into(), gan_zhi: "丁未".into(), branch: "未".into(), is_life_palace: false, is_body_palace: false, note: None },
-                    PalaceSummaryView { name: "父母".into(), gan_zhi: "丙午".into(), branch: "午".into(), is_life_palace: false, is_body_palace: false, note: None },
+                    PalaceSummaryView {
+                        name: "命宫".into(),
+                        gan_zhi: "乙巳".into(),
+                        branch: "巳".into(),
+                        is_life_palace: true,
+                        is_body_palace: false,
+                        note: Some("立命之宫".into()),
+                    },
+                    PalaceSummaryView {
+                        name: "兄弟".into(),
+                        gan_zhi: "甲辰".into(),
+                        branch: "辰".into(),
+                        is_life_palace: false,
+                        is_body_palace: false,
+                        note: None,
+                    },
+                    PalaceSummaryView {
+                        name: "夫妻".into(),
+                        gan_zhi: "癸卯".into(),
+                        branch: "卯".into(),
+                        is_life_palace: false,
+                        is_body_palace: false,
+                        note: None,
+                    },
+                    PalaceSummaryView {
+                        name: "子女".into(),
+                        gan_zhi: "壬寅".into(),
+                        branch: "寅".into(),
+                        is_life_palace: false,
+                        is_body_palace: false,
+                        note: None,
+                    },
+                    PalaceSummaryView {
+                        name: "财帛".into(),
+                        gan_zhi: "癸丑".into(),
+                        branch: "丑".into(),
+                        is_life_palace: false,
+                        is_body_palace: false,
+                        note: None,
+                    },
+                    PalaceSummaryView {
+                        name: "疾厄".into(),
+                        gan_zhi: "壬子".into(),
+                        branch: "子".into(),
+                        is_life_palace: false,
+                        is_body_palace: false,
+                        note: None,
+                    },
+                    PalaceSummaryView {
+                        name: "迁移".into(),
+                        gan_zhi: "辛亥".into(),
+                        branch: "亥".into(),
+                        is_life_palace: false,
+                        is_body_palace: true,
+                        note: Some("身宫所在".into()),
+                    },
+                    PalaceSummaryView {
+                        name: "交友".into(),
+                        gan_zhi: "庚戌".into(),
+                        branch: "戌".into(),
+                        is_life_palace: false,
+                        is_body_palace: false,
+                        note: None,
+                    },
+                    PalaceSummaryView {
+                        name: "官禄".into(),
+                        gan_zhi: "己酉".into(),
+                        branch: "酉".into(),
+                        is_life_palace: false,
+                        is_body_palace: false,
+                        note: None,
+                    },
+                    PalaceSummaryView {
+                        name: "田宅".into(),
+                        gan_zhi: "戊申".into(),
+                        branch: "申".into(),
+                        is_life_palace: false,
+                        is_body_palace: false,
+                        note: None,
+                    },
+                    PalaceSummaryView {
+                        name: "福德".into(),
+                        gan_zhi: "丁未".into(),
+                        branch: "未".into(),
+                        is_life_palace: false,
+                        is_body_palace: false,
+                        note: None,
+                    },
+                    PalaceSummaryView {
+                        name: "父母".into(),
+                        gan_zhi: "丙午".into(),
+                        branch: "午".into(),
+                        is_life_palace: false,
+                        is_body_palace: false,
+                        note: None,
+                    },
                 ],
                 svg_markup: svg,
                 palace_svg_markup: palace_svg,
@@ -3413,8 +3561,8 @@ impl FakeHub {
                         None,
                     ));
                 }
-                let interjected = thread.status == ThreadStatus::Running
-                    && send_mode != SendMode::StopAndRun;
+                let interjected =
+                    thread.status == ThreadStatus::Running && send_mode != SendMode::StopAndRun;
                 self.execute_fake_turn(&lane, input_id.clone(), text, attachments, events);
                 Ok((
                     WriteResult::InputQueued {
@@ -3699,7 +3847,8 @@ impl FakeHub {
                     return Err(api_err(ErrorCode::NotFound, "找不到目标线程"));
                 };
                 thread.queue_paused = paused;
-                let running = thread.status == ThreadStatus::Running || thread.current_run.is_some();
+                let running =
+                    thread.status == ThreadStatus::Running || thread.current_run.is_some();
                 let tc = thread.clone();
                 events.push(self.emit_durable(Change::Upsert {
                     data: Box::new(EntityView::Thread(tc)),
@@ -3769,7 +3918,8 @@ impl FakeHub {
                 if worktree && let Some(w) = wd.as_mut() {
                     w.worktree = true;
                     if let Some(ref r) = run
-                        && let Some(commit) = self.runs.get(r).and_then(|rv| rv.snapshot_commit.clone())
+                        && let Some(commit) =
+                            self.runs.get(r).and_then(|rv| rv.snapshot_commit.clone())
                     {
                         w.branch = Some(commit);
                     }
@@ -3867,15 +4017,13 @@ impl FakeHub {
                 let target_node = node
                     .or_else(|| self.seat.holder.clone())
                     .unwrap_or_else(|| DeviceId::from("node_mac_studio"));
-                let resolved_path = workdir
-                    .filter(|w| !w.trim().is_empty())
-                    .or_else(|| {
-                        project
-                            .as_ref()
-                            .and_then(|pid| self.projects.get(pid))
-                            .and_then(|p| p.dirs.first())
-                            .map(|d| d.path.clone())
-                    });
+                let resolved_path = workdir.filter(|w| !w.trim().is_empty()).or_else(|| {
+                    project
+                        .as_ref()
+                        .and_then(|pid| self.projects.get(pid))
+                        .and_then(|p| p.dirs.first())
+                        .map(|d| d.path.clone())
+                });
                 let thread = ThreadView {
                     relation: None,
                     parent_lane: None,
@@ -4277,10 +4425,8 @@ impl FakeHub {
                     });
                 }
                 if !ob.meta.mentions.is_empty() {
-                    let feishu_ok = matches!(
-                        ob.channel,
-                        ChannelKind::FeishuChat | ChannelKind::FeishuDm
-                    );
+                    let feishu_ok =
+                        matches!(ob.channel, ChannelKind::FeishuChat | ChannelKind::FeishuDm);
                     let safe_ok = !ob.meta.mentions.iter().any(|m| {
                         text_contains_internal_id(m)
                             || (ob.channel != ChannelKind::FeishuChat
@@ -4295,13 +4441,13 @@ impl FakeHub {
                         } else if !safe_ok {
                             "mentions 包含内部 ID 或私聊不支持的 @all".to_owned()
                         } else {
-                            let names: Vec<String> = ob
-                                .meta
-                                .mentions
-                                .iter()
-                                .map(|m| format!("@{m}"))
-                                .collect();
-                            format!("将真实 @ 提醒：{}（已解析 {} 人）", names.join("、"), names.len())
+                            let names: Vec<String> =
+                                ob.meta.mentions.iter().map(|m| format!("@{m}")).collect();
+                            format!(
+                                "将真实 @ 提醒：{}（已解析 {} 人）",
+                                names.join("、"),
+                                names.len()
+                            )
                         }),
                     });
                 }
@@ -4756,11 +4902,7 @@ impl FakeHub {
                 };
                 let ts = self.now_ms + 1000;
                 self.now_ms = ts;
-                let Some(auto) = proj
-                    .automations
-                    .iter_mut()
-                    .find(|a| a.id == automation_id)
-                else {
+                let Some(auto) = proj.automations.iter_mut().find(|a| a.id == automation_id) else {
                     return Err(api_err(ErrorCode::NotFound, "找不到该运行机制"));
                 };
                 auto.last_at = Some(ts);
@@ -4783,11 +4925,7 @@ impl FakeHub {
                 let Some(proj) = self.projects.get_mut(&project) else {
                     return Err(api_err(ErrorCode::NotFound, "找不到该项目"));
                 };
-                let Some(auto) = proj
-                    .automations
-                    .iter_mut()
-                    .find(|a| a.id == automation_id)
-                else {
+                let Some(auto) = proj.automations.iter_mut().find(|a| a.id == automation_id) else {
                     return Err(api_err(ErrorCode::NotFound, "找不到该运行机制"));
                 };
                 auto.status = if enabled {
@@ -5019,7 +5157,11 @@ impl FakeHub {
                 self.waiting.remove(&wid);
                 Ok((WriteResult::Done, None))
             }
-            Command::EventPromoteProject { event_id, name, group } => {
+            Command::EventPromoteProject {
+                event_id,
+                name,
+                group,
+            } => {
                 let pid = ProjectId(format!("pj_ev_{event_id}"));
                 let view = ProjectView {
                     id: pid.clone(),
@@ -5104,9 +5246,15 @@ impl FakeHub {
                     && d_parts[0].len() == 4
                     && d_parts[1].len() == 2
                     && d_parts[2].len() == 2
-                    && d_parts[0].parse::<i32>().is_ok_and(|y| (1900..=2100).contains(&y))
-                    && d_parts[1].parse::<u32>().is_ok_and(|m| (1..=12).contains(&m))
-                    && d_parts[2].parse::<u32>().is_ok_and(|d| (1..=31).contains(&d));
+                    && d_parts[0]
+                        .parse::<i32>()
+                        .is_ok_and(|y| (1900..=2100).contains(&y))
+                    && d_parts[1]
+                        .parse::<u32>()
+                        .is_ok_and(|m| (1..=12).contains(&m))
+                    && d_parts[2]
+                        .parse::<u32>()
+                        .is_ok_and(|d| (1..=31).contains(&d));
                 let t_parts: Vec<&str> = birth_time.trim().split(':').collect();
                 let valid_time = (t_parts.len() == 2 || t_parts.len() == 3)
                     && t_parts[0].parse::<u32>().is_ok_and(|h| h <= 23)
@@ -5124,10 +5272,7 @@ impl FakeHub {
                     ));
                 }
                 if !matches!(gender.trim(), "male" | "female") {
-                    return Err(api_err(
-                        ErrorCode::BadRequest,
-                        "性别仅支持 male 或 female",
-                    ));
+                    return Err(api_err(ErrorCode::BadRequest, "性别仅支持 male 或 female"));
                 }
                 self.tick();
                 let view = self.demo_owner_chart(&birth_date, &birth_time, &gender);
@@ -5137,7 +5282,10 @@ impl FakeHub {
                 if let Some(tz) = &patch.tz {
                     let t = tz.trim();
                     if t.is_empty() || !t.contains('/') && t != "UTC" {
-                        return Err(api_err(ErrorCode::BadRequest, format!("无效的 IANA 时区：{t}")));
+                        return Err(api_err(
+                            ErrorCode::BadRequest,
+                            format!("无效的 IANA 时区：{t}"),
+                        ));
                     }
                     self.hub_settings.tz = t.to_owned();
                 }
@@ -5157,13 +5305,17 @@ impl FakeHub {
                         .collect();
                     let set: BTreeSet<&str> = clean.iter().map(String::as_str).collect();
                     for chat in &mut self.hub_settings.feishu.known_chats {
-                        chat.muted = set.contains(chat.key.as_str()) || set.contains(chat.name.as_str());
+                        chat.muted =
+                            set.contains(chat.key.as_str()) || set.contains(chat.name.as_str());
                     }
                     self.hub_settings.feishu.mute_chats = clean;
                 }
                 if let Some(s) = patch.feishu_observer_interval_s {
                     if !(10..=86_400).contains(&s) {
-                        return Err(api_err(ErrorCode::BadRequest, "飞书观察轮询间隔需在 10–86400 秒之间"));
+                        return Err(api_err(
+                            ErrorCode::BadRequest,
+                            "飞书观察轮询间隔需在 10–86400 秒之间",
+                        ));
                     }
                     self.hub_settings.feishu.observer_interval_s = s;
                 }
@@ -5189,13 +5341,19 @@ impl FakeHub {
                 }
                 if let Some(s) = patch.triage_interval_s {
                     if !(10..=86_400).contains(&s) {
-                        return Err(api_err(ErrorCode::BadRequest, "语义分拣周期需在 10–86400 秒之间"));
+                        return Err(api_err(
+                            ErrorCode::BadRequest,
+                            "语义分拣周期需在 10–86400 秒之间",
+                        ));
                     }
                     self.hub_settings.triage.interval_s = s;
                 }
                 if let Some(b) = patch.triage_batch {
                     if !(1..=200).contains(&b) {
-                        return Err(api_err(ErrorCode::BadRequest, "语义分拣单批条数需在 1–200 之间"));
+                        return Err(api_err(
+                            ErrorCode::BadRequest,
+                            "语义分拣单批条数需在 1–200 之间",
+                        ));
                     }
                     self.hub_settings.triage.batch = b;
                 }
@@ -5207,7 +5365,10 @@ impl FakeHub {
                 }
                 if let Some(s) = patch.mail_interval_secs {
                     if !(60..=86_400).contains(&s) {
-                        return Err(api_err(ErrorCode::BadRequest, "邮件同步间隔需在 60–86400 秒之间"));
+                        return Err(api_err(
+                            ErrorCode::BadRequest,
+                            "邮件同步间隔需在 60–86400 秒之间",
+                        ));
                     }
                     self.hub_settings.sources.mail_interval_secs = s;
                     for a in &mut self.hub_settings.sources.mail_accounts {
@@ -5222,7 +5383,10 @@ impl FakeHub {
                         .iter_mut()
                         .find(|a| a.id == mp.id)
                     else {
-                        return Err(api_err(ErrorCode::NotFound, format!("找不到邮箱数据源：{}", mp.id)));
+                        return Err(api_err(
+                            ErrorCode::NotFound,
+                            format!("找不到邮箱数据源：{}", mp.id),
+                        ));
                     };
                     if let Some(mf) = mp.max_fetch {
                         acc.max_fetch = mf.clamp(1, 200);
@@ -5282,7 +5446,10 @@ impl FakeHub {
             Command::JobToggle { name, enabled } => {
                 let now = self.tick();
                 let Some(job) = self.hub_settings.jobs.iter_mut().find(|j| j.name == name) else {
-                    return Err(api_err(ErrorCode::NotFound, format!("找不到定时任务：{name}")));
+                    return Err(api_err(
+                        ErrorCode::NotFound,
+                        format!("找不到定时任务：{name}"),
+                    ));
                 };
                 job.enabled = enabled;
                 job.next_run_at = enabled.then_some(now + 3_600_000);
@@ -5294,7 +5461,10 @@ impl FakeHub {
             Command::JobRunNow { name } => {
                 let now = self.tick();
                 let Some(job) = self.hub_settings.jobs.iter_mut().find(|j| j.name == name) else {
-                    return Err(api_err(ErrorCode::NotFound, format!("找不到定时任务：{name}")));
+                    return Err(api_err(
+                        ErrorCode::NotFound,
+                        format!("找不到定时任务：{name}"),
+                    ));
                 };
                 job.last_run_at = Some(now);
                 job.last_error = None;
@@ -5317,10 +5487,15 @@ impl FakeHub {
                     Some("any") => Some(NodeSel::Keyword(NodeKeyword::Any)),
                     Some("hub") => Some(NodeSel::Keyword(NodeKeyword::Hub)),
                     Some(_) => {
-                        return Err(api_err(ErrorCode::BadRequest, "节点策略仅支持 seat、any 或 hub"));
+                        return Err(api_err(
+                            ErrorCode::BadRequest,
+                            "节点策略仅支持 seat、any 或 hub",
+                        ));
                     }
                 };
-                if hub_only && !matches!(parsed_node, None | Some(NodeSel::Keyword(NodeKeyword::Hub))) {
+                if hub_only
+                    && !matches!(parsed_node, None | Some(NodeSel::Keyword(NodeKeyword::Hub)))
+                {
                     return Err(api_err(
                         ErrorCode::BadRequest,
                         "该角色会读取 self/ 个人档案，只能运行在主端节点（hub）",
@@ -5545,7 +5720,10 @@ impl FakeHub {
                     b.water_level = Some(self.water_level.clone());
                 }
                 self.seq += 1;
-                Ok((WriteResult::WaterLevelUpdated(self.water_level.clone()), None))
+                Ok((
+                    WriteResult::WaterLevelUpdated(self.water_level.clone()),
+                    None,
+                ))
             }
             Command::WaitingSnooze { approval, preset } => {
                 let Some(appr) = self.approvals.get(&approval) else {
@@ -5749,7 +5927,9 @@ impl FakeHub {
                             is_ying: true,
                         },
                     ],
-                    summary: format!("问「{q}」得 地天泰 之 地泽临（坤宫·土，子月 甲午日，旬空辰巳，动爻：第 3 爻）。"),
+                    summary: format!(
+                        "问「{q}」得 地天泰 之 地泽临（坤宫·土，子月 甲午日，旬空辰巳，动爻：第 3 爻）。"
+                    ),
                 };
                 let reading = ut_protocol::api::views::ReadingView {
                     id,
@@ -5785,7 +5965,10 @@ impl FakeHub {
             } => {
                 let words = owner_words.trim();
                 if words.is_empty() {
-                    return Err(api_err(ErrorCode::BadRequest, "回看请写一句你自己的真实感受或事实对照"));
+                    return Err(api_err(
+                        ErrorCode::BadRequest,
+                        "回看请写一句你自己的真实感受或事实对照",
+                    ));
                 }
                 let now = self.now_ms;
                 self.next_id += 1;
@@ -5860,7 +6043,10 @@ impl FakeHub {
             } => {
                 let words = owner_words.trim();
                 if words.is_empty() {
-                    return Err(api_err(ErrorCode::BadRequest, "回看请写一句你自己的判断或事实"));
+                    return Err(api_err(
+                        ErrorCode::BadRequest,
+                        "回看请写一句你自己的判断或事实",
+                    ));
                 }
                 let now = self.now_ms;
                 self.next_id += 1;
@@ -5949,12 +6135,7 @@ impl FakeHub {
                 let now = self.now_ms;
                 self.next_id += 1;
                 let rv_id = format!("rv_demo_{}", self.next_id);
-                let Some(ol) = self
-                    .life_workbench
-                    .outlooks
-                    .iter_mut()
-                    .find(|o| o.id == id)
-                else {
+                let Some(ol) = self.life_workbench.outlooks.iter_mut().find(|o| o.id == id) else {
                     return Err(api_err(ErrorCode::NotFound, "找不到前瞻记录"));
                 };
                 let idx = item_index.unwrap_or(0) as usize;
@@ -6041,7 +6222,12 @@ impl FakeHub {
                         owner_reflection: refl_clean.clone(),
                         status: next_status,
                         delivery: Some(
-                            if refl_clean.is_some() { "replied" } else { "sent" }.to_owned(),
+                            if refl_clean.is_some() {
+                                "replied"
+                            } else {
+                                "sent"
+                            }
+                            .to_owned(),
                         ),
                         deadline_at: (kind
                             != ut_protocol::api::views::PersonalReviewKindView::Matter
@@ -6608,7 +6794,11 @@ pub fn text_contains_internal_id(text: &str) -> bool {
 
 /// Returns `true` if a mention entry attempts a broadcast `@all` / `@所有人` ping.
 pub fn is_forbidden_broadcast_mention(raw: &str) -> bool {
-    let norm = raw.trim().trim_start_matches('@').trim().to_ascii_lowercase();
+    let norm = raw
+        .trim()
+        .trim_start_matches('@')
+        .trim()
+        .to_ascii_lowercase();
     matches!(
         norm.as_str(),
         "all" | "everyone" | "here" | "channel" | "所有人" | "全体成员" | "全体"
@@ -7049,7 +7239,9 @@ fn demo_life_workbench(base_ts: TsMs) -> ut_protocol::api::views::LifeWorkbenchV
         waiting_pending: 2,
         proactive_sent_today: 2,
         daily_cap: 6,
-        summary_line: "近 7 天完成任务 7 项；外发批准 5（本人改稿 2、拒绝 1）；未结风险 1 项；待处理 2 项。".to_owned(),
+        summary_line:
+            "近 7 天完成任务 7 项；外发批准 5（本人改稿 2、拒绝 1）；未结风险 1 项；待处理 2 项。"
+                .to_owned(),
     };
     LifeWorkbenchView {
         readings: vec![reading],

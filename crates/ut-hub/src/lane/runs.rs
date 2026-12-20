@@ -244,7 +244,12 @@ pub fn set_session_ref(
                  resolved_cwd = COALESCE(?4, resolved_cwd)
              WHERE lane = ?1 AND attempt = ?2",
         )?
-        .execute(params![fence.lane.0, fence.attempt, session_ref, resolved_cwd])?;
+        .execute(params![
+            fence.lane.0,
+            fence.attempt,
+            session_ref,
+            resolved_cwd
+        ])?;
     if n == 1 {
         tx.emit(EntityKind::Thread, &fence.lane.0, ChangeOp::Upsert)?;
     }
@@ -378,10 +383,7 @@ pub fn end_run(tx: &WriteTx<'_>, run: &RunId, end: &RunEnd) -> Result<bool, Lane
 }
 
 fn truncate_summary(raw: &str, max_chars: usize) -> String {
-    let single: String = raw
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let single: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out = String::new();
     for (i, ch) in single.chars().enumerate() {
         if i >= max_chars {
@@ -402,9 +404,7 @@ pub(crate) fn notify_delegate_parent_run_in_tx(
     status: RunStatus,
 ) -> Result<(), LaneError> {
     let meta: Option<(Option<String>, Option<String>, String)> = tx
-        .prepare_cached(
-            "SELECT parent_lane, title, relationship FROM lanes WHERE id = ?1",
-        )?
+        .prepare_cached("SELECT parent_lane, title, relationship FROM lanes WHERE id = ?1")?
         .query_row([child_lane], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?;
     let Some((Some(parent_lane), title, relationship)) = meta else {
@@ -429,17 +429,18 @@ pub(crate) fn notify_delegate_parent_run_in_tx(
             Ok(if !done.trim().is_empty() { done } else { next })
         })
         .optional()?;
-    let assistant_line: Option<String> = if progress_line.as_deref().is_none_or(|s| s.trim().is_empty()) {
-        tx.prepare_cached(
-            "SELECT text FROM run_items
+    let assistant_line: Option<String> =
+        if progress_line.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            tx.prepare_cached(
+                "SELECT text FROM run_items
              WHERE run_id = ?1 AND kind = 'assistant' AND text IS NOT NULL AND trim(text) <> ''
              ORDER BY id DESC LIMIT 1",
-        )?
-        .query_row([&run.0], |r| r.get(0))
-        .optional()?
-    } else {
-        None
-    };
+            )?
+            .query_row([&run.0], |r| r.get(0))
+            .optional()?
+        } else {
+            None
+        };
     let summary = progress_line
         .filter(|s| !s.trim().is_empty())
         .or(assistant_line)
@@ -514,9 +515,7 @@ pub(crate) fn notify_delegate_parent_approval_in_tx(
 ) -> Result<(), LaneError> {
     tx.emit(EntityKind::Thread, child_lane, ChangeOp::Upsert)?;
     let meta: Option<(Option<String>, Option<String>, String)> = tx
-        .prepare_cached(
-            "SELECT parent_lane, title, relationship FROM lanes WHERE id = ?1",
-        )?
+        .prepare_cached("SELECT parent_lane, title, relationship FROM lanes WHERE id = ?1")?
         .query_row([child_lane], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?;
     let Some((Some(parent_lane), title, relationship)) = meta else {

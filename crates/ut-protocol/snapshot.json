@@ -925,6 +925,20 @@
     },
     "ApprovalView": {
       "properties": {
+        "answer_delivery_error": {
+          "description": "ACP 回答未送达时的人可读原因。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "answer_delivery_status": {
+          "description": "ACP 等待点回答的投递状态。普通审批没有此字段。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "created_at": {
           "format": "int64",
           "type": "integer"

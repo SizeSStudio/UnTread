@@ -505,7 +505,8 @@ impl AutomationRunner {
         let finished_at = now_ms();
         append_log(&log_path, &spec.title, &outcome);
 
-        let (ok, mut summary, notable_event) = summarize_outcome(&spec.title, &outcome, timeout_secs);
+        let (ok, mut summary, notable_event) =
+            summarize_outcome(&spec.title, &outcome, timeout_secs);
         let parsed_drafts = {
             let path = drafts_path.clone();
             if ok {
@@ -1197,6 +1198,9 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(done, "automation triggered from blocking thread must finish");
+        assert!(
+            done,
+            "automation triggered from blocking thread must finish"
+        );
     }
 }

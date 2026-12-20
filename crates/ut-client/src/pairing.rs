@@ -18,9 +18,7 @@ use ut_protocol::api::types::{
 use ut_protocol::api::{ClientFrame, Command, HubFrame, Reply};
 
 use crate::HubProfileKind;
-use crate::connection::{
-    ConnectionError, HubEndpoint, HubProfile, is_loopback_or_tailscale_host,
-};
+use crate::connection::{ConnectionError, HubEndpoint, HubProfile, is_loopback_or_tailscale_host};
 use crate::keystore::{DeviceKeyStore, DeviceKeypair, KeystoreError};
 use crate::session::{HubTransport, default_desktop_version};
 use crate::store::{CacheError, HubCacheStore, is_valid_hub_id};

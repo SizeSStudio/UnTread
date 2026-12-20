@@ -2968,7 +2968,14 @@ async fn at_name_alias_does_not_assign_or_fall_back_to_model_project() {
         },
     )
     .await;
-    r.say("om_fake_following", NEW_CHAT, BAILEY, T0 + 1000, "夜班计划已更新").await;
+    r.say(
+        "om_fake_following",
+        NEW_CHAT,
+        BAILEY,
+        T0 + 1000,
+        "夜班计划已更新",
+    )
+    .await;
     let agent = Scripted::fixed(json!({ "events": [{
         "msgs": [0], "kind": "progress", "level": "watch",
         "summary": "海湾测试项目日报已发", "domain": "work", "project": "pj_morning_star"
@@ -2977,10 +2984,13 @@ async fn at_name_alias_does_not_assign_or_fall_back_to_model_project() {
         "summary": "夜班计划已更新", "domain": "work", "project": "pj_morning_star"
     }] }));
     r.triage(agent).run_once().await.unwrap();
-    assert_eq!(r.event_projects(), vec![
-        ("海湾测试项目日报已发".to_owned(), None),
-        ("夜班计划已更新".to_owned(), some("pj_morning_star")),
-    ]);
+    assert_eq!(
+        r.event_projects(),
+        vec![
+            ("海湾测试项目日报已发".to_owned(), None),
+            ("夜班计划已更新".to_owned(), some("pj_morning_star")),
+        ]
+    );
 }
 
 /// Tier 4: with no binding and no alias, the model's project counts for work events naming an active

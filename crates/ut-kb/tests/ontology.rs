@@ -352,7 +352,8 @@ fn backfill_clean_aliases_merge_and_l3_grounding_work_end_to_end() {
                 status: Some("open".into()),
                 note: None,
                 evidence_artifact: "art:doc:1".into(),
-                evidence_quote: "CR-07 acceptance is blocked by unresolved customs API liability cap".into(),
+                evidence_quote:
+                    "CR-07 acceptance is blocked by unresolved customs API liability cap".into(),
             },
             ut_kb::L3RelationProposal {
                 src: "ent:proj:acme-sim".into(),

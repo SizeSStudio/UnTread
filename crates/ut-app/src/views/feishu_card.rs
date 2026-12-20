@@ -112,9 +112,7 @@ fn section_tint_bg(tone: Option<&str>) -> Option<AdaptiveColor> {
     let raw = tone.map(str::trim).filter(|s| !s.is_empty())?;
     let base = match raw.to_ascii_lowercase().as_str() {
         "blue" | "info" | "wathet" | "sky" | "cyan" => AdaptiveColor::rgb(0x1456F0, 0x60A5FA),
-        "green" | "success" | "ok" | "turquoise" | "teal" => {
-            AdaptiveColor::rgb(0x15803D, 0x4ADE80)
-        }
+        "green" | "success" | "ok" | "turquoise" | "teal" => AdaptiveColor::rgb(0x15803D, 0x4ADE80),
         "orange" | "amber" | "yellow" | "warn" | "warning" => {
             AdaptiveColor::rgb(0xD97706, 0xF59E0B)
         }
@@ -127,7 +125,11 @@ fn section_tint_bg(tone: Option<&str>) -> Option<AdaptiveColor> {
 }
 
 fn is_forbidden_mention_name(raw: &str) -> bool {
-    let norm = raw.trim().trim_start_matches('@').trim().to_ascii_lowercase();
+    let norm = raw
+        .trim()
+        .trim_start_matches('@')
+        .trim()
+        .to_ascii_lowercase();
     matches!(
         norm.as_str(),
         "all" | "everyone" | "here" | "channel" | "所有人" | "全体成员" | "全体"
@@ -190,16 +192,12 @@ pub(crate) fn feishu_card_preview_view(
                 .test_id("feishu-card-preview")
                 .gap_2()
                 .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            text("飞书卡片预览 · 所见即所发（Card 2.0）")
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ui::muted_fg),
-                        ),
+                    view().flex_row().items_center().justify_between().child(
+                        text("飞书卡片预览 · 所见即所发（Card 2.0）")
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ui::muted_fg),
+                    ),
                 )
                 .child(
                     view()
@@ -427,11 +425,9 @@ pub(crate) fn feishu_card_preview_view(
                                                         .child(when(
                                                             move || {
                                                                 m_sig.with(|(_, m)| {
-                                                                    m.hint
-                                                                        .as_deref()
-                                                                        .is_some_and(|h| {
-                                                                            !h.trim().is_empty()
-                                                                        })
+                                                                    m.hint.as_deref().is_some_and(
+                                                                        |h| !h.trim().is_empty(),
+                                                                    )
                                                                 })
                                                             },
                                                             move || {
@@ -548,11 +544,9 @@ pub(crate) fn feishu_card_preview_view(
                                                         .child(when(
                                                             move || {
                                                                 s_sig.with(|(_, s)| {
-                                                                    s.title
-                                                                        .as_deref()
-                                                                        .is_some_and(|t| {
-                                                                            !t.trim().is_empty()
-                                                                        })
+                                                                    s.title.as_deref().is_some_and(
+                                                                        |t| !t.trim().is_empty(),
+                                                                    )
                                                                 })
                                                             },
                                                             move || {
@@ -600,11 +594,9 @@ pub(crate) fn feishu_card_preview_view(
                                                     });
                                                     let has_url = computed(move || {
                                                         a_sig.with(|(_, a)| {
-                                                            a.url
-                                                                .as_deref()
-                                                                .is_some_and(|u| {
-                                                                    !u.trim().is_empty()
-                                                                })
+                                                            a.url.as_deref().is_some_and(|u| {
+                                                                !u.trim().is_empty()
+                                                            })
                                                         })
                                                     });
                                                     view()
@@ -627,9 +619,10 @@ pub(crate) fn feishu_card_preview_view(
                                                             }
                                                         })
                                                         .on_press(move || {
-                                                            let url = a_sig.with_untracked(
-                                                                |(_, a)| a.url.clone(),
-                                                            );
+                                                            let url =
+                                                                a_sig.with_untracked(|(_, a)| {
+                                                                    a.url.clone()
+                                                                });
                                                             if let Some(u) = url
                                                                 && !u.trim().is_empty()
                                                             {
@@ -750,7 +743,9 @@ pub(crate) fn feishu_mentions_editor_bar(
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(section_label("受控真 @人 提醒（由主侧安全映射为飞书 <at>）"))
+                .child(section_label(
+                    "受控真 @人 提醒（由主侧安全映射为飞书 <at>）",
+                ))
                 .child(when(
                     move || has_forbidden.get(),
                     || {
@@ -770,9 +765,8 @@ pub(crate) fn feishu_mentions_editor_bar(
                     |(idx, name): &(usize, String)| format!("{idx}:{name}"),
                     move |m_sig, _| {
                         let id_rm = id_rm.clone();
-                        let bad = computed(move || {
-                            m_sig.with(|(_, n)| is_forbidden_mention_name(n))
-                        });
+                        let bad =
+                            computed(move || m_sig.with(|(_, n)| is_forbidden_mention_name(n)));
                         view()
                             .flex_row()
                             .items_center()
@@ -1829,15 +1823,7 @@ pub(crate) fn auto_layout_feishu_card(raw_text: &str) -> (FeishuCardSpec, String
 fn infer_card_tone_and_tag(text: &str) -> (&'static str, &'static str) {
     let lower = text.to_ascii_lowercase();
     if [
-        "紧急",
-        "阻塞",
-        "告警",
-        "故障",
-        "风险",
-        "urgent",
-        "blocker",
-        "critical",
-        "incident",
+        "紧急", "阻塞", "告警", "故障", "风险", "urgent", "blocker", "critical", "incident",
     ]
     .iter()
     .any(|kw| lower.contains(kw))
@@ -1881,7 +1867,17 @@ fn infer_card_tone_and_tag(text: &str) -> (&'static str, &'static str) {
 }
 
 fn extract_note_line(line: &str) -> Option<String> {
-    for prefix in ["备注：", "备注:", "注：", "注:", "PS：", "PS:", "P.S.", "Note:", "NOTE:"] {
+    for prefix in [
+        "备注：",
+        "备注:",
+        "注：",
+        "注:",
+        "PS：",
+        "PS:",
+        "P.S.",
+        "Note:",
+        "NOTE:",
+    ] {
         if let Some(rest) = line.strip_prefix(prefix) {
             let v = rest.trim();
             if !v.is_empty() {
@@ -1991,7 +1987,16 @@ fn derive_fallback_header(text: &str) -> String {
                 break;
             }
         }
-        for greet in ["Hi ", "Hello ", "大家好，", "大家好,", "各位好，", "各位，", "请帮忙", "请"] {
+        for greet in [
+            "Hi ",
+            "Hello ",
+            "大家好，",
+            "大家好,",
+            "各位好，",
+            "各位，",
+            "请帮忙",
+            "请",
+        ] {
             if let Some(rest) = s.strip_prefix(greet) {
                 let r = rest.trim();
                 if r.chars().count() >= 4 {
@@ -1999,11 +2004,7 @@ fn derive_fallback_header(text: &str) -> String {
                 }
             }
         }
-        let first_clause = s
-            .split(['。', '！', '!', '\n'])
-            .next()
-            .unwrap_or(s)
-            .trim();
+        let first_clause = s.split(['。', '！', '!', '\n']).next().unwrap_or(s).trim();
         let cleaned = clean_title_text(first_clause);
         if cleaned.chars().count() >= 2 {
             return truncate_title(&cleaned, 28);
@@ -2141,9 +2142,18 @@ fn infer_section_tone(title: Option<&str>, markdown: &str) -> Option<String> {
     {
         return Some("red".to_owned());
     }
-    if ["待确认", "行动", "下一步", "截止", "todo", "action", "next step", "confirm"]
-        .iter()
-        .any(|kw| combined.contains(kw))
+    if [
+        "待确认",
+        "行动",
+        "下一步",
+        "截止",
+        "todo",
+        "action",
+        "next step",
+        "confirm",
+    ]
+    .iter()
+    .any(|kw| combined.contains(kw))
     {
         return Some("orange".to_owned());
     }
@@ -2164,21 +2174,20 @@ fn split_body_and_sections(lines: &[String]) -> (String, Vec<FeishuCardSection>)
     let mut in_sections = false;
     let mut in_fence = false;
 
-    let flush_section = |title: &mut Option<String>,
-                         buf: &mut Vec<String>,
-                         out: &mut Vec<FeishuCardSection>| {
-        let md = buf.join("\n").trim().to_owned();
-        if title.is_some() || !md.is_empty() {
-            let t = title.take();
-            let tone = infer_section_tone(t.as_deref(), &md);
-            out.push(FeishuCardSection {
-                title: t,
-                markdown: md,
-                tone,
-            });
-        }
-        buf.clear();
-    };
+    let flush_section =
+        |title: &mut Option<String>, buf: &mut Vec<String>, out: &mut Vec<FeishuCardSection>| {
+            let md = buf.join("\n").trim().to_owned();
+            if title.is_some() || !md.is_empty() {
+                let t = title.take();
+                let tone = infer_section_tone(t.as_deref(), &md);
+                out.push(FeishuCardSection {
+                    title: t,
+                    markdown: md,
+                    tone,
+                });
+            }
+            buf.clear();
+        };
 
     for line in lines {
         let t = line.trim();
@@ -2269,7 +2278,10 @@ mod tests {
         );
         assert_eq!(card.note.as_deref(), Some("如无异议将在周五晚自动归档"));
         assert!(body.contains("@Elena Vance @Marcus Thorne"), "{body}");
-        assert!(body.contains("请确认以下最新合规声明条款是否无误。"), "{body}");
+        assert!(
+            body.contains("请确认以下最新合规声明条款是否无误。"),
+            "{body}"
+        );
         assert!(!body.contains("# 合规声明交付更新"), "{body}");
     }
 

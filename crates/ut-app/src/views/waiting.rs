@@ -3,14 +3,13 @@
 use nsh_core::{keymap::When, platform::Os, prelude::*};
 use ut_client::app_state::{
     DesktopAppState, WaitingFilter, civil_from_days, format_approval_status, format_clock,
-    format_deadline_countdown, format_identity, format_review_verdict,
-    local_day,
+    format_deadline_countdown, format_identity, format_review_verdict, local_day,
 };
 use ut_protocol::api::Decision;
 use ut_protocol::api::types::{ApprovalId, OutboxId, TsMs};
 use ut_protocol::api::views::{
-    ApprovalKind, ApprovalOption, ApprovalStatus, ApprovalView, EntityKind, OutboxStatus, SnoozeOptionView,
-    SnoozePresetKind, WaitingKind, WaitingView,
+    ApprovalKind, ApprovalOption, ApprovalStatus, ApprovalView, EntityKind, OutboxStatus,
+    SnoozeOptionView, SnoozePresetKind, WaitingKind, WaitingView,
 };
 
 use crate::store::AppStore;
@@ -85,7 +84,11 @@ pub(crate) fn snooze_row(
         })
     });
     let options = computed(move || {
-        item.with(|w| w.as_ref().map(|w| w.snooze_options.clone()).unwrap_or_default())
+        item.with(|w| {
+            w.as_ref()
+                .map(|w| w.snooze_options.clone())
+                .unwrap_or_default()
+        })
     });
     let snoozed_id = match host {
         SnoozeHost::Waiting => format!("waiting-snoozed-{approval_id}"),
@@ -295,8 +298,16 @@ pub(crate) fn approval_detail_card(store: AppStore, approval_id: ApprovalId) -> 
                                     } else {
                                         ""
                                     };
+                                    let delivery = match a.answer_delivery_status.as_deref() {
+                                        Some("pending") | Some("sending") | Some("retry") => {
+                                            " · 回答投递中"
+                                        }
+                                        Some("failed") => " · 回答未送达",
+                                        Some("delivered") | Some("forwarded") | None => "",
+                                        Some(_) => " · 回答状态未知",
+                                    };
                                     SharedString::from(format!(
-                                        "{id_str} · v{rendered_v} · {}{fwd}",
+                                        "{id_str} · v{rendered_v} · {}{fwd}{delivery}",
                                         format_approval_status(a.status)
                                     ))
                                 })
@@ -418,11 +429,13 @@ pub(crate) fn approval_detail_card(store: AppStore, approval_id: ApprovalId) -> 
                             .gap_2()
                             .child(action_button(
                                 "appr-approve-btn",
-                                move || SharedString::from(if kind.get() == Some(ApprovalKind::Plan) {
-                                    "批准计划"
-                                } else {
-                                    "批准发送"
-                                }),
+                                move || {
+                                    SharedString::from(if kind.get() == Some(ApprovalKind::Plan) {
+                                        "批准计划"
+                                    } else {
+                                        "批准发送"
+                                    })
+                                },
                                 true,
                                 move || {
                                     has_conflict.get()
@@ -430,7 +443,8 @@ pub(crate) fn approval_detail_card(store: AppStore, approval_id: ApprovalId) -> 
                                         || is_busy.get()
                                         || !is_pending.get()
                                         || (kind.get() == Some(ApprovalKind::Send)
-                                            && !store.read(|app| app.can_approve_send_card(&guard_id)))
+                                            && !store
+                                                .read(|app| app.can_approve_send_card(&guard_id)))
                                 },
                                 move || {
                                     let ver = store.read_untracked(|app| {
@@ -946,7 +960,11 @@ pub(crate) fn waiting_view(store: AppStore) -> impl IntoElement {
                                     &test_id,
                                     move || w.with(|x| SharedString::from(x.title.clone())),
                                     move || {
-                                        w.with(|x| SharedString::from(store.read(|app| app.waiting_label(x))))
+                                        w.with(|x| {
+                                            SharedString::from(
+                                                store.read(|app| app.waiting_label(x)),
+                                            )
+                                        })
                                     },
                                     move || {
                                         selected.with(|sel| {
@@ -1021,7 +1039,11 @@ fn match_selected_waiting(
             },
         ))
         .child(when(
-            move || target_key.with(|t| matches!(t, Some((EntityKind::Waiting, id)) if id.starts_with("event:"))),
+            move || {
+                target_key.with(
+                    |t| matches!(t, Some((EntityKind::Waiting, id)) if id.starts_with("event:")),
+                )
+            },
             move || {
                 let item = computed(move || {
                     store.read(|app| {
@@ -1085,7 +1107,11 @@ fn match_selected_waiting(
                             .flex_wrap()
                             .gap_2()
                             .child(when(
-                                move || item.with(|w| w.as_ref().and_then(|x| x.lane.as_ref()).is_some()),
+                                move || {
+                                    item.with(|w| {
+                                        w.as_ref().and_then(|x| x.lane.as_ref()).is_some()
+                                    })
+                                },
                                 move || {
                                     action_button(
                                         "waiting-mail-open-prep-btn",
@@ -1138,10 +1164,10 @@ fn match_selected_waiting(
                                 false,
                                 || false,
                                 move || {
-                                    if let Some(eid) = item
-                                        .get_untracked()
-                                        .and_then(|w| w.id.strip_prefix("event:").and_then(|s| s.parse::<i64>().ok()))
-                                    {
+                                    if let Some(eid) = item.get_untracked().and_then(|w| {
+                                        w.id.strip_prefix("event:")
+                                            .and_then(|s| s.parse::<i64>().ok())
+                                    }) {
                                         store.resolve_mail_event(eid, "done");
                                     }
                                 },
@@ -1152,10 +1178,10 @@ fn match_selected_waiting(
                                 false,
                                 || false,
                                 move || {
-                                    if let Some(eid) = item
-                                        .get_untracked()
-                                        .and_then(|w| w.id.strip_prefix("event:").and_then(|s| s.parse::<i64>().ok()))
-                                    {
+                                    if let Some(eid) = item.get_untracked().and_then(|w| {
+                                        w.id.strip_prefix("event:")
+                                            .and_then(|s| s.parse::<i64>().ok())
+                                    }) {
                                         store.resolve_mail_event(eid, "dropped");
                                     }
                                 },
@@ -1226,21 +1252,19 @@ pub(crate) fn thread_inline_waiting_strip(store: AppStore) -> impl IntoElement {
                                         true,
                                     )),
                             )
-                            .child(
-                                view().flex_shrink_0().child(action_button(
-                                    &btn_id,
-                                    "处理",
-                                    false,
-                                    || false,
-                                    move || {
-                                        if let Some(ob_id) = outbox_id.clone() {
-                                            store.open_outbox_inspector(ob_id);
-                                        } else {
-                                            store.open_approval_inspector(aid.clone());
-                                        }
-                                    },
-                                )),
-                            )
+                            .child(view().flex_shrink_0().child(action_button(
+                                &btn_id,
+                                "处理",
+                                false,
+                                || false,
+                                move || {
+                                    if let Some(ob_id) = outbox_id.clone() {
+                                        store.open_outbox_inspector(ob_id);
+                                    } else {
+                                        store.open_approval_inspector(aid.clone());
+                                    }
+                                },
+                            )))
                     },
                 ))
         },

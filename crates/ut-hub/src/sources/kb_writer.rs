@@ -912,7 +912,9 @@ mod tests {
         );
         assert!(summary.contains("harbor roster details"), "{summary}");
         assert!(
-            quote.as_deref().is_some_and(|q| q.contains("harbor roster details")),
+            quote
+                .as_deref()
+                .is_some_and(|q| q.contains("harbor roster details")),
             "{quote:?}"
         );
         let archive_path = std::path::PathBuf::from(source_path.expect("source_path"));

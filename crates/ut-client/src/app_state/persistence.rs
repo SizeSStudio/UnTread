@@ -58,7 +58,9 @@ impl DesktopAppState {
                     || local.mentions != local.base_mentions
             }) {
                 // Keep the old base too: saving must not overwrite an unseen AI revision.
-                let msg = format!("草稿已更新至 v{expected_version}，已保留手改。请先复制手改，再加载最新版核对。");
+                let msg = format!(
+                    "草稿已更新至 v{expected_version}，已保留手改。请先复制手改，再加载最新版核对。"
+                );
                 self.notice = Some(msg.clone());
                 self.push_toast(msg, ToastTone::Pending);
                 return;
@@ -81,7 +83,10 @@ impl DesktopAppState {
                 self.stale_approval_banners.remove(&aid);
             }
             self.push_toast(
-                match restored_from { Some(v) => format!("已恢复 v{v}，请核对后发送"), None => format!("AI 已完成改稿（v{expected_version}），请核对后发出") },
+                match restored_from {
+                    Some(v) => format!("已恢复 v{v}，请核对后发送"),
+                    None => format!("AI 已完成改稿（v{expected_version}），请核对后发出"),
+                },
                 ToastTone::Positive,
             );
         } else if ob.draft_version < expected_version {
@@ -130,7 +135,12 @@ impl DesktopAppState {
         }
         for ob_id in ready_ids {
             if let Some(sync) = self.pending_ai_revise_syncs.remove(&ob_id) {
-                self.apply_revised_outbox_sync(ob_id, sync.expected_version, sync.ack_seq, sync.restored_from);
+                self.apply_revised_outbox_sync(
+                    ob_id,
+                    sync.expected_version,
+                    sync.ack_seq,
+                    sync.restored_from,
+                );
             }
         }
         true
@@ -255,38 +265,46 @@ impl DesktopAppState {
                 continue;
             };
             let kind = snapshot.kind.clone();
-            let valid =
-                match kind {
-                    PendingActionKind::OneClickSend {
-                        ref outbox_id,
-                        draft_version,
-                        ref content_hash,
-                        ref approval_id,
-                    } => {
-                        matches!(
+            let valid = match kind {
+                PendingActionKind::OneClickSend {
+                    ref outbox_id,
+                    draft_version,
+                    ref content_hash,
+                    ref approval_id,
+                } => {
+                    matches!(
                             &entry.command,
                             Command::OutboxPreflight { outbox, draft_version: command_version }
                                 if outbox == outbox_id && *command_version == draft_version
-                        ) && self.checked_send_draft(outbox_id, approval_id, draft_version)
-                            .is_ok_and(|ob| ob.content_hash == *content_hash)
-                    }
-                    PendingActionKind::AutoApprove {
-                        ref approval_id,
-                        draft_version,
-                    } => {
-                        matches!(
+                    ) && self
+                        .checked_send_draft(outbox_id, approval_id, draft_version)
+                        .is_ok_and(|ob| ob.content_hash == *content_hash)
+                }
+                PendingActionKind::AutoApprove {
+                    ref approval_id,
+                    draft_version,
+                } => {
+                    matches!(
                             &entry.command,
                             Command::ApprovalDecide {
                                 approval,
                                 draft_version: command_version,
                                 decision: Decision::Approve { text: None },
                             } if approval == approval_id && *command_version == draft_version
-                        ) && self.session.store.approvals.get(approval_id)
-                            .and_then(|card| card.outbox_id.as_ref())
-                            .and_then(|id| self.checked_send_draft(id, approval_id, draft_version).ok())
-                            .is_some_and(|ob| ob.preflight.as_ref().is_some_and(|pf| Self::preflight_matches(ob, pf)))
-                    }
-                };
+                    ) && self
+                        .session
+                        .store
+                        .approvals
+                        .get(approval_id)
+                        .and_then(|card| card.outbox_id.as_ref())
+                        .and_then(|id| self.checked_send_draft(id, approval_id, draft_version).ok())
+                        .is_some_and(|ob| {
+                            ob.preflight
+                                .as_ref()
+                                .is_some_and(|pf| Self::preflight_matches(ob, pf))
+                        })
+                }
+            };
             if valid {
                 match kind {
                     PendingActionKind::OneClickSend {
@@ -295,7 +313,9 @@ impl DesktopAppState {
                         approval_id,
                         ..
                     } => {
-                        self.session.write_queue.bind_preflight(&op_id, &approval_id);
+                        self.session
+                            .write_queue
+                            .bind_preflight(&op_id, &approval_id);
                         self.pending_actions.insert(
                             op_id,
                             PendingWriteAction::PreflightOutbox {

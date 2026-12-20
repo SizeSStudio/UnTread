@@ -501,6 +501,12 @@ pub struct ApprovalView {
     /// 在哪批的：`desktop`、`android`、`feishu`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_via: Option<String>,
+    /// ACP 等待点回答的投递状态。普通审批没有此字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_delivery_status: Option<String>,
+    /// ACP 回答未送达时的人可读原因。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_delivery_error: Option<String>,
 }
 
 /// 外发渠道（与 `ut-project.yaml` 的 `channel.kind` 同名）。

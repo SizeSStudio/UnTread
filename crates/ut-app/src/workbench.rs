@@ -638,9 +638,11 @@ fn command_palette_overlay(store: AppStore) -> impl IntoElement {
                         .border_color(ui::border_color)
                         .bg(ui::card_bg)
                         .child(
-                            text("↑↓ 选择 · Enter 打开 · Esc 清空 / 关闭 · 2 字起搜对话正文与知识库")
-                                .text_xs()
-                                .text_color(ui::muted_fg),
+                            text(
+                                "↑↓ 选择 · Enter 打开 · Esc 清空 / 关闭 · 2 字起搜对话正文与知识库",
+                            )
+                            .text_xs()
+                            .text_color(ui::muted_fg),
                         ),
                 ),
         )
@@ -737,112 +739,108 @@ fn create_project_modal_overlay(store: AppStore) -> impl IntoElement {
                             "直接填名称即可新建条线（自动建目录），也可以选已有代码目录导入",
                         ))
                         // 1. Project name
-                        .child(
-                            view()
-                                .gap_1()
-                                .child(section_label("项目名称"))
-                                .child(ime_input_field(
-                                    "create-project-name-input",
-                                    "例如：占卜玄学条线",
-                                    || false,
-                                    move || store.read(|app| app.create_project_modal.name.clone()),
-                                    move |v| store.set_create_project_name(v.to_owned()),
-                                    move |_| store.submit_create_project(),
-                                )),
-                        )
+                        .child(view().gap_1().child(section_label("项目名称")).child(
+                            ime_input_field(
+                                "create-project-name-input",
+                                "例如：占卜玄学条线",
+                                || false,
+                                move || store.read(|app| app.create_project_modal.name.clone()),
+                                move |v| store.set_create_project_name(v.to_owned()),
+                                move |_| store.submit_create_project(),
+                            ),
+                        ))
                         // 2. Group selector
                         .child(
-                            view()
-                                .gap_1()
-                                .child(section_label("所属分组"))
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(menu_select(
-                                            "create-project-group-select",
-                                            "选择项目分组",
-                                            move || store.read(|app| {
+                            view().gap_1().child(section_label("所属分组")).child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(menu_select(
+                                        "create-project-group-select",
+                                        "选择项目分组",
+                                        move || {
+                                            store.read(|app| {
                                                 let modal = &app.create_project_modal;
                                                 if modal.creating_new_group {
                                                     SharedString::from("新建分组…")
                                                 } else {
-                                                    SharedString::from(modal.group.clone().unwrap_or_else(|| UNGROUPED_PROJECT_LABEL.to_owned()))
+                                                    SharedString::from(
+                                                        modal.group.clone().unwrap_or_else(|| {
+                                                            UNGROUPED_PROJECT_LABEL.to_owned()
+                                                        }),
+                                                    )
                                                 }
-                                            }),
-                                            220.0,
-                                            move || {
-                                                let mut opts = Vec::new();
-                                                store.read(|app| {
-                                                    for g in app.project_group_names() {
-                                                        if g != UNGROUPED_PROJECT_LABEL {
-                                                            opts.push(MenuOption::new(
-                                                                format!("{GROUP_PREFIX}{g}"),
-                                                                g,
-                                                            ));
-                                                        }
+                                            })
+                                        },
+                                        220.0,
+                                        move || {
+                                            let mut opts = Vec::new();
+                                            store.read(|app| {
+                                                for g in app.project_group_names() {
+                                                    if g != UNGROUPED_PROJECT_LABEL {
+                                                        opts.push(MenuOption::new(
+                                                            format!("{GROUP_PREFIX}{g}"),
+                                                            g,
+                                                        ));
                                                     }
-                                                });
-                                                opts.push(MenuOption::new(
-                                                    GROUP_NONE,
-                                                    UNGROUPED_PROJECT_LABEL,
-                                                ));
-                                                opts.push(MenuOption::new(GROUP_NEW, "新建分组…"));
-                                                opts
-                                            },
-                                            move || {
-                                                store.read(|app| {
-                                                    if app.create_project_modal.creating_new_group {
-                                                        Some(GROUP_NEW.to_owned())
-                                                    } else if let Some(g) =
-                                                        &app.create_project_modal.group
-                                                    {
-                                                        Some(format!("{GROUP_PREFIX}{g}"))
-                                                    } else {
-                                                        Some(GROUP_NONE.to_owned())
-                                                    }
-                                                })
-                                            },
-                                            || false,
-                                            move |v: &str| {
-                                                if v == GROUP_NEW {
-                                                    store.begin_create_project_new_group();
-                                                } else if v == GROUP_NONE {
-                                                    store.set_create_project_group(None);
+                                                }
+                                            });
+                                            opts.push(MenuOption::new(
+                                                GROUP_NONE,
+                                                UNGROUPED_PROJECT_LABEL,
+                                            ));
+                                            opts.push(MenuOption::new(GROUP_NEW, "新建分组…"));
+                                            opts
+                                        },
+                                        move || {
+                                            store.read(|app| {
+                                                if app.create_project_modal.creating_new_group {
+                                                    Some(GROUP_NEW.to_owned())
                                                 } else if let Some(g) =
-                                                    v.strip_prefix(GROUP_PREFIX)
+                                                    &app.create_project_modal.group
                                                 {
-                                                    store.set_create_project_group(Some(
-                                                        g.to_owned(),
-                                                    ));
+                                                    Some(format!("{GROUP_PREFIX}{g}"))
+                                                } else {
+                                                    Some(GROUP_NONE.to_owned())
                                                 }
-                                            },
-                                        ))
-                                        .child(when(
-                                            move || creating_new_group.get(),
-                                            move || {
-                                                view().flex_1().child(ime_input_field(
-                                                    "create-project-new-group-input",
-                                                    "输入新分组名称…",
-                                                    || false,
-                                                    move || {
-                                                        store.read(|app| {
-                                                            app.create_project_modal
-                                                                .new_group_name
-                                                                .clone()
-                                                        })
-                                                    },
-                                                    move |v| {
-                                                        store.set_create_project_new_group_name(
-                                                            v.to_owned(),
-                                                        )
-                                                    },
-                                                    move |_| store.submit_create_project(),
-                                                ))
-                                            },
-                                        )),
-                                ),
+                                            })
+                                        },
+                                        || false,
+                                        move |v: &str| {
+                                            if v == GROUP_NEW {
+                                                store.begin_create_project_new_group();
+                                            } else if v == GROUP_NONE {
+                                                store.set_create_project_group(None);
+                                            } else if let Some(g) = v.strip_prefix(GROUP_PREFIX) {
+                                                store.set_create_project_group(Some(g.to_owned()));
+                                            }
+                                        },
+                                    ))
+                                    .child(when(
+                                        move || creating_new_group.get(),
+                                        move || {
+                                            view().flex_1().child(ime_input_field(
+                                                "create-project-new-group-input",
+                                                "输入新分组名称…",
+                                                || false,
+                                                move || {
+                                                    store.read(|app| {
+                                                        app.create_project_modal
+                                                            .new_group_name
+                                                            .clone()
+                                                    })
+                                                },
+                                                move |v| {
+                                                    store.set_create_project_new_group_name(
+                                                        v.to_owned(),
+                                                    )
+                                                },
+                                                move |_| store.submit_create_project(),
+                                            ))
+                                        },
+                                    )),
+                            ),
                         )
                         // 3. Optional workspace directory
                         .child(
@@ -912,12 +910,10 @@ fn create_project_modal_overlay(store: AppStore) -> impl IntoElement {
                         .child(when(
                             move || error.with(Option::is_some),
                             move || {
-                                text(move || {
-                                    SharedString::from(error.get().unwrap_or_default())
-                                })
-                                .test_id("create-project-error")
-                                .text_xs()
-                                .text_color(ui::status_danger_color)
+                                text(move || SharedString::from(error.get().unwrap_or_default()))
+                                    .test_id("create-project-error")
+                                    .text_xs()
+                                    .text_color(ui::status_danger_color)
                             },
                         ))
                         // Footer actions
@@ -1174,8 +1170,7 @@ fn install_presence_heartbeat(store: AppStore) {
     set_interval(PRESENCE_CHECK_PERIOD, move || {
         let viewing = store.read_untracked(viewing_ref);
         let now = epoch_ms();
-        if throttle.with(|t| t.due(&viewing, now))
-            && store.send_presence_heartbeat(viewing.clone())
+        if throttle.with(|t| t.due(&viewing, now)) && store.send_presence_heartbeat(viewing.clone())
         {
             throttle.with(|t| t.record(viewing, now));
         }
@@ -1262,64 +1257,61 @@ fn shortcuts_sheet_overlay(store: AppStore) -> impl IntoElement {
                                     .iter()
                                     .filter(|s| s.category == cat)
                                     .collect();
-                                view()
-                                    .gap_1p5()
-                                    .child(section_label(cat))
-                                    .child(view().gap_1().children(rows.into_iter().map(
-                                        move |item| {
-                                            let keys = if is_mac {
-                                                item.keys_mac
-                                            } else {
-                                                item.keys_other
-                                            };
-                                            view()
-                                                .flex_row()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap_3()
-                                                .px_2p5()
-                                                .py_1p5()
-                                                .rounded(px(6.0))
-                                                .bg(ui::card_bg)
-                                                .border_1()
-                                                .border_color(ui::border_color)
-                                                .child(
-                                                    view()
-                                                        .flex_1()
-                                                        .min_w(px(0.0))
-                                                        .gap_0p5()
-                                                        .child(
-                                                            text(item.action)
-                                                                .text_xs()
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(ui::fg),
-                                                        )
-                                                        .child(
-                                                            text(item.note)
-                                                                .text_xs()
-                                                                .number_of_lines(1)
-                                                                .text_color(ui::muted_fg),
-                                                        ),
-                                                )
-                                                .child(
-                                                    view()
-                                                        .flex_shrink_0()
-                                                        .px_2()
-                                                        .py_0p5()
-                                                        .rounded(px(5.0))
-                                                        .border_1()
-                                                        .border_color(ui::border_color)
-                                                        .bg(ui::surface_bg)
-                                                        .child(
-                                                            text(keys)
-                                                                .text_xs()
-                                                                .font_family("ui-monospace")
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(ui::fg),
-                                                        ),
-                                                )
-                                        },
-                                    )))
+                                view().gap_1p5().child(section_label(cat)).child(
+                                    view().gap_1().children(rows.into_iter().map(move |item| {
+                                        let keys = if is_mac {
+                                            item.keys_mac
+                                        } else {
+                                            item.keys_other
+                                        };
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_3()
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .rounded(px(6.0))
+                                            .bg(ui::card_bg)
+                                            .border_1()
+                                            .border_color(ui::border_color)
+                                            .child(
+                                                view()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .gap_0p5()
+                                                    .child(
+                                                        text(item.action)
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(ui::fg),
+                                                    )
+                                                    .child(
+                                                        text(item.note)
+                                                            .text_xs()
+                                                            .number_of_lines(1)
+                                                            .text_color(ui::muted_fg),
+                                                    ),
+                                            )
+                                            .child(
+                                                view()
+                                                    .flex_shrink_0()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded(px(5.0))
+                                                    .border_1()
+                                                    .border_color(ui::border_color)
+                                                    .bg(ui::surface_bg)
+                                                    .child(
+                                                        text(keys)
+                                                            .text_xs()
+                                                            .font_family("ui-monospace")
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(ui::fg),
+                                                    ),
+                                            )
+                                    })),
+                                )
                             },
                         ))),
                 ),
@@ -1521,9 +1513,10 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
                                 .unwrap_or("main");
                             Some(format!("重启以更新至 {tag}"))
                         }
-                        ut_client::local_updater::LocalUpdatePhase::Available => {
-                            Some(format!("发现新版本（{} 个提交）· 更新", u.behind_count.max(1)))
-                        }
+                        ut_client::local_updater::LocalUpdatePhase::Available => Some(format!(
+                            "发现新版本（{} 个提交）· 更新",
+                            u.behind_count.max(1)
+                        )),
                         ut_client::local_updater::LocalUpdatePhase::WaitingIdle => {
                             Some("查看待应用更新…".to_owned())
                         }
@@ -1736,8 +1729,14 @@ mod unread_ui_tests {
         // Clicking the unread thread opens it and immediately clears project/thread unread badges.
         app.press("id:sidebar-thread-th_harbor_sched")?;
         app.wait_for("id:thread-workbench")?;
-        assert!(!app.screen().matches("id:sidebar-thread-unread-th_harbor_sched")?);
-        assert!(!app.screen().matches("id:project-unread-proj-harbor-roster")?);
+        assert!(
+            !app.screen()
+                .matches("id:sidebar-thread-unread-th_harbor_sched")?
+        );
+        assert!(
+            !app.screen()
+                .matches("id:project-unread-proj-harbor-roster")?
+        );
         app.wait_for("未读 1")?;
 
         // Opening `主对话` clears the remaining unread badge.
@@ -1757,7 +1756,10 @@ mod unread_ui_tests {
         let stub_script = dir.path().join("stub-updater.sh");
         std::fs::write(
             &stub_script,
-            format!("#!/usr/bin/env bash\necho \"$*\" >> '{}'\n", marker_path.display()),
+            format!(
+                "#!/usr/bin/env bash\necho \"$*\" >> '{}'\n",
+                marker_path.display()
+            ),
         )
         .expect("write stub script");
         #[cfg(unix)]

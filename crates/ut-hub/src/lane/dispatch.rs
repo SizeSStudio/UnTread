@@ -333,16 +333,22 @@ pub fn warm_target(
     }))
 }
 
-/// Lane override, else the role's binding (first candidate for `other_than_producer`).
+/// Lane override, else the role's binding. Review candidates avoid the main producer.
 fn lane_agent(row: &LaneRow, roles: &RoleTable) -> AgentSpec {
     let resolved = roles.resolve(row.info.role);
+    let producer = match roles.resolve(RoleName::Main).agent {
+        AgentChoice::Fixed(a) => Some(a),
+        AgentChoice::OtherThanProducer(_) => None,
+    };
     row.agent_override.clone().unwrap_or_else(|| AgentSpec {
         agent: match &resolved.agent {
             AgentChoice::Fixed(a) => a.clone(),
             AgentChoice::OtherThanProducer(o) => o
                 .other_than_producer
-                .first()
+                .iter()
+                .find(|candidate| producer.as_ref() != Some(candidate))
                 .cloned()
+                .or_else(|| o.other_than_producer.first().cloned())
                 .unwrap_or_else(|| "agy".into()),
         },
         model: resolved.model.clone(),

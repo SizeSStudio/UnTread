@@ -492,7 +492,7 @@ fn v5_to_v6_migration_is_lossless_and_adds_projects_group_name() {
 /// sha256 of each landed migration section (trailing whitespace trimmed, so appending the next marker
 /// after a blank line or not does not count as an edit). Landed sections never change: to alter the
 /// schema, append `-- @migration <n>` at the end of `schema.sql` and add its hash here.
-const FROZEN_SECTIONS: [&str; 21] = [
+const FROZEN_SECTIONS: [&str; 22] = [
     "6d1a88a9bcf011c1e48b65ab59eec6d479cb1763dd28962b527a4f6385d99049",
     "e24a91eb9be873c88232bb3a8533c73cffdff4d6e165b3e77791a1bc269ca3ad",
     // 3: outbox status/lock/fixed-column triggers + outbox.retries (#364, round 3).
@@ -533,6 +533,8 @@ const FROZEN_SECTIONS: [&str; 21] = [
     "4f81262d2025fef6e387daf2e5e0d2e75cbde03feb13c2a980b0f76632e1b4a6",
     // 21: ACP session configuration application/rejection provenance.
     "4ba1cf3ad2b7aafacec7abbaaeaf73dfedd1c3881e0cd73e5c84e7681cfd4157",
+    // 22: ACP waiting-answer class and durable delivery retry state.
+    "29d1e216774a76fd962f42b38dc1ef1c9b23565232d48652ad29e453d81e3ee3",
 ];
 
 fn section_hash(sql: &str) -> String {

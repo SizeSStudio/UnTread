@@ -541,8 +541,8 @@ mod tests {
             ],
         );
 
-        let term = TerminalSession::spawn_command(prog, &args, &dir, 12, 80)
-            .expect("PTY spawns cleanly");
+        let term =
+            TerminalSession::spawn_command(prog, &args, &dir, 12, 80).expect("PTY spawns cleanly");
         term.resize(16, 90).expect("resize succeeds");
 
         let deadline = Instant::now() + Duration::from_secs(5);

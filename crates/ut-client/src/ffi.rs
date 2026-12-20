@@ -244,10 +244,7 @@ mod android_jni {
                 .new_object(
                     "android/security/keystore/KeyGenParameterSpec$Builder",
                     "(Ljava/lang/String;I)V",
-                    &[
-                        JValue::Object(&alias),
-                        JValue::Int(PURPOSE_ENCRYPT_DECRYPT),
-                    ],
+                    &[JValue::Object(&alias), JValue::Int(PURPOSE_ENCRYPT_DECRYPT)],
                 )
                 .map_err(|e| jni_err(env, "KeyGenParameterSpec.Builder 失败", e))?;
 

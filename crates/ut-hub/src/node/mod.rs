@@ -186,6 +186,13 @@ enum Pending {
         lane: LaneId,
         deadline: TsMs,
     },
+    Answer {
+        approval_id: String,
+        /// The durable delivery claim this command belongs to. A late result from an older command
+        /// must not change the state of a newer retry.
+        delivery_attempt: i64,
+        deadline: TsMs,
+    },
 }
 
 /// How long the hub keeps waiting for a `Compact` answer (the node's own compaction budget is 3 min).
@@ -317,8 +324,12 @@ impl NodeHub {
         self.inner.api.get()
     }
 
-    fn store(&self) -> &Store {
+    pub(crate) fn store(&self) -> &Store {
         &self.inner.store
+    }
+
+    pub(crate) fn lanes(&self) -> &Lanes {
+        &self.inner.lanes
     }
 
     pub fn current_epoch(&self) -> Epoch {
@@ -341,6 +352,35 @@ impl NodeHub {
 
     /// Queues a command; `false` if the node is not connected or its queue is full (callers retry or give
     /// the work back).
+    pub(crate) fn send_answer(
+        &self,
+        approval_id: String,
+        delivery_attempt: i64,
+        request_id: String,
+        fence: Fence,
+        answer: ut_protocol::node::WaitAnswer,
+    ) -> bool {
+        let Some((node, session)) = self.lane_session(&fence.lane) else {
+            return false;
+        };
+        if session.fence != fence {
+            return false;
+        }
+        self.send_cmd(
+            &node,
+            NodeCmd::Answer {
+                fence,
+                request_id,
+                answer,
+            },
+            Pending::Answer {
+                approval_id,
+                delivery_attempt,
+                deadline: now_ms() + self.inner.opts.ack_ms * 4,
+            },
+        )
+    }
+
     fn send_cmd(&self, node: &DeviceId, cmd: NodeCmd, pending: Pending) -> bool {
         let id = self.next_cmd_id();
         let out = lock(&self.inner.links).get(node).map(|l| l.out.clone());
@@ -532,6 +572,7 @@ impl NodeHub {
         self.reconcile_grants(holder.as_ref(), grant.as_ref());
         warm::maybe_warm(self, holder.as_ref());
         self.expire_commands().await;
+        crate::outbox::hooks::retry_answer_deliveries(self.clone()).await;
         events::flush_streams(self, None).await;
         self.sweep_orphans().await?;
         if changed {
@@ -592,9 +633,9 @@ impl NodeHub {
                 .iter()
                 .filter(|(_, p)| match &p.what {
                     // A one-shot runs a whole agent turn; its caller sets how long it waits.
-                    Pending::OneShot { deadline, .. } | Pending::Compact { deadline, .. } => {
-                        now > *deadline
-                    }
+                    Pending::OneShot { deadline, .. }
+                    | Pending::Compact { deadline, .. }
+                    | Pending::Answer { deadline, .. } => now > *deadline,
                     _ => now - p.sent_at > ack_ms,
                 })
                 .map(|(id, _)| id.clone())
@@ -613,6 +654,30 @@ impl NodeHub {
                 Pending::Interject(req) => launch::not_applied(self, &req).await,
                 Pending::Warm(fence) => warm::lost(self, &fence).await,
                 Pending::Other(_) => {}
+                Pending::Answer {
+                    approval_id,
+                    delivery_attempt,
+                    ..
+                } => {
+                    tracing::warn!(approval = %approval_id, delivery_attempt, "node answer command timed out");
+                    let id = approval_id.clone();
+                    let store = self.store().clone();
+                    tokio::spawn(async move {
+                        let _ = store
+                            .write(move |tx| {
+                                tx.execute(
+                                    "UPDATE approvals SET answer_delivery_status = 'retry',
+                                            answer_delivery_error = 'node answer command timed out',
+                                            answer_delivery_updated_at = ?2
+                                     WHERE id = ?1 AND answer_delivery_status = 'sending'
+                                       AND answer_delivery_attempts = ?3",
+                                    rusqlite::params![id, tx.now(), delivery_attempt],
+                                )?;
+                                Ok::<_, StoreError>(())
+                            })
+                            .await;
+                    });
+                }
                 Pending::Compact { lane, .. } => {
                     tracing::info!(lane = %lane.0, "node never answered a compaction");
                 }
@@ -791,6 +856,10 @@ impl NodeHub {
         );
         self.inner.poke.notify_one();
         self.inner.lanes.wake();
+        let nodes = self.clone();
+        tokio::spawn(async move {
+            crate::outbox::hooks::retry_answer_deliveries(nodes).await;
+        });
         // Its user-level rule files are behind the hub's (or missing): bring them up to date.
         if let Some(rules) = self.rules_for(conn.hello.rules_hash.as_deref()).await {
             self.send_cmd(
@@ -1107,8 +1176,9 @@ impl NodeEntry for NodeHub {
         timeout: Duration,
     ) -> Pin<
         Box<
-            dyn Future<Output = Result<Vec<ut_protocol::api::views::ExternalSessionSummary>, String>>
-                + Send,
+            dyn Future<
+                    Output = Result<Vec<ut_protocol::api::views::ExternalSessionSummary>, String>,
+                > + Send,
         >,
     > {
         let hub = self.clone();

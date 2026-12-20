@@ -102,7 +102,10 @@ fn board_view_renders_five_columns_filters_and_navigates_to_card_target() -> Res
     // drafts land in 待定夺.
     app.wait_for("id:board-col-decide >> text:/^外发草稿 → /")?;
     app.wait_for(&format!("id:board-col-review >> text:{HARBOR_THREAD}"))?;
-    assert!(!app.screen().matches(&format!("id:board-col-done >> text:{HARBOR_THREAD}"))?);
+    assert!(
+        !app.screen()
+            .matches(&format!("id:board-col-done >> text:{HARBOR_THREAD}"))?
+    );
     app.wait_for(&format!("id:board-col-done >> text:{HANDBOOK_THREAD}"))?;
     app.wait_for(&format!("id:board-columns >> text:{HARBOR_THREAD}"))?;
     app.wait_for(&format!("id:board-columns >> text:{HANDBOOK_THREAD}"))?;

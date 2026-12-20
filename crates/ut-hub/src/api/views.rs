@@ -103,7 +103,12 @@ fn latest_session_info(c: &Connection, lane: &str) -> rusqlite::Result<LatestSes
             let agent = serde_json::from_str::<AgentSpec>(&agent_json)
                 .ok()
                 .map(|spec| spec.agent);
-            Ok((Some(session_ref), Some(DeviceId(node_id)), agent, resolved_cwd))
+            Ok((
+                Some(session_ref),
+                Some(DeviceId(node_id)),
+                agent,
+                resolved_cwd,
+            ))
         }
         None => Ok((None, None, None, None)),
     }
@@ -524,7 +529,8 @@ pub fn streaming_items(c: &Connection) -> rusqlite::Result<Vec<TimelineItem>> {
 const APPROVAL_COLS: &str =
     "a.id, a.kind, a.status, a.origin_lane, a.task_id, a.outbox_id, a.review_id,
     a.forwarded, a.draft_version, a.created_at, a.expires_at, a.title, a.detail, a.options_json,
-    a.decided_at, a.decided_via, (SELECT identity FROM outbox o WHERE o.id = a.outbox_id)";
+    a.decided_at, a.decided_via, (SELECT identity FROM outbox o WHERE o.id = a.outbox_id),
+    a.answer_delivery_status, a.answer_delivery_error";
 
 fn approval_row(r: &Row<'_>) -> rusqlite::Result<ApprovalView> {
     let kind = wire_parse(&r.get::<_, String>(1)?).unwrap_or(ApprovalKind::Glance);
@@ -559,6 +565,8 @@ fn approval_row(r: &Row<'_>) -> rusqlite::Result<ApprovalView> {
         options: serde_json::from_str(&r.get::<_, String>(13)?).unwrap_or_default(),
         decided_at: r.get(14)?,
         decided_via: r.get(15)?,
+        answer_delivery_status: r.get(17)?,
+        answer_delivery_error: r.get(18)?,
     })
 }
 
@@ -600,7 +608,10 @@ const OUTBOX_COLS: &str = "id, project_id, origin_lane, origin_kind, origin_labe
     identity, body, meta_json, draft_version, content_hash, status, confirm_required, preflight_json,
     approval_id, attempts, send_by, sent_at, error_json, created_at, updated_at";
 
-fn outbox_revisions_for(c: &Connection, outbox_id: &str) -> rusqlite::Result<Vec<OutboxRevisionView>> {
+fn outbox_revisions_for(
+    c: &Connection,
+    outbox_id: &str,
+) -> rusqlite::Result<Vec<OutboxRevisionView>> {
     let mut st = c.prepare_cached(
         "SELECT draft_version, body, content_hash, by_kind, ts
          FROM outbox_revisions
@@ -1036,10 +1047,7 @@ pub fn project(c: &Connection, id: &str) -> rusqlite::Result<Option<ProjectView>
         && let Some(home_dir) = std::path::Path::new(db_path).parent()
     {
         let kb_db = home_dir.join("ut-kb.sqlite");
-        let aliases: Vec<String> = file
-            .as_ref()
-            .map(|f| f.aliases.clone())
-            .unwrap_or_default();
+        let aliases: Vec<String> = file.as_ref().map(|f| f.aliases.clone()).unwrap_or_default();
         if kb_db.is_file()
             && crate::kb::ontology_view::has_project_ontology(&kb_db, &id, &name, &aliases)
         {
@@ -1558,12 +1566,9 @@ pub fn project_events(
                     active_waiting_mail_pe_ids.insert(pe_id);
                 }
                 if !meta.mail_id.is_empty() {
-                    active_waiting_mail_pe_ids.insert(
-                        crate::sources::kb_writer::project_event_id(&format!(
-                            "feishu:mail:{}",
-                            meta.mail_id
-                        )),
-                    );
+                    active_waiting_mail_pe_ids.insert(crate::sources::kb_writer::project_event_id(
+                        &format!("feishu:mail:{}", meta.mail_id),
+                    ));
                 }
             }
         }
@@ -1676,10 +1681,9 @@ pub fn project_events(
             {
                 continue;
             }
-            if let Some(meta) = meta_raw
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<crate::sources::mail_lifecycle::MailEventMeta>(s).ok())
-            {
+            if let Some(meta) = meta_raw.as_deref().and_then(|s| {
+                serde_json::from_str::<crate::sources::mail_lifecycle::MailEventMeta>(s).ok()
+            }) {
                 let linked_pe_seen = meta
                     .unassigned_event_id
                     .as_deref()

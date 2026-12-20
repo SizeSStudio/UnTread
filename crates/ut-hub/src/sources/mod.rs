@@ -363,25 +363,26 @@ pub fn spawn_loop_with_reload(
             .map(|(i, u)| (u, initial_start + Duration::from_secs(5 * i as u64), 0))
             .collect();
 
-        let rebuild_due = |old: Vec<(Unit, Instant, u32)>, fresh: Vec<Unit>| -> Vec<(Unit, Instant, u32)> {
-            let mut prev: BTreeMap<String, (Instant, u32)> = old
-                .into_iter()
-                .map(|(u, at, fails)| (u.key(), (at, fails)))
-                .collect();
-            let now = Instant::now();
-            fresh
-                .into_iter()
-                .enumerate()
-                .map(|(i, u)| {
-                    if let Some((at, fails)) = prev.remove(&u.key()) {
-                        let capped = at.min(now + u.interval());
-                        (u, capped, fails)
-                    } else {
-                        (u, now + Duration::from_secs(2 + 3 * i as u64), 0)
-                    }
-                })
-                .collect()
-        };
+        let rebuild_due =
+            |old: Vec<(Unit, Instant, u32)>, fresh: Vec<Unit>| -> Vec<(Unit, Instant, u32)> {
+                let mut prev: BTreeMap<String, (Instant, u32)> = old
+                    .into_iter()
+                    .map(|(u, at, fails)| (u.key(), (at, fails)))
+                    .collect();
+                let now = Instant::now();
+                fresh
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, u)| {
+                        if let Some((at, fails)) = prev.remove(&u.key()) {
+                            let capped = at.min(now + u.interval());
+                            (u, capped, fails)
+                        } else {
+                            (u, now + Duration::from_secs(2 + 3 * i as u64), 0)
+                        }
+                    })
+                    .collect()
+            };
 
         loop {
             if *shutdown.borrow() {
@@ -392,7 +393,11 @@ pub fn spawn_loop_with_reload(
                 last_rev = cur_rev;
                 if let Some(fresh) = load_units(&ctx.home) {
                     due = rebuild_due(due, fresh);
-                    tracing::info!(units = due.len(), rev = last_rev, "sources.yaml hot-reloaded");
+                    tracing::info!(
+                        units = due.len(),
+                        rev = last_rev,
+                        "sources.yaml hot-reloaded"
+                    );
                 }
             }
             let Some((idx, at)) = due

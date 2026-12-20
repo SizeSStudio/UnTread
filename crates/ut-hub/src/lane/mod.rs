@@ -66,11 +66,11 @@ pub use inbox::{
     reorder_input_in_tx, resume_interrupted_in_tx, resume_run_in_tx, set_queue_paused_in_tx,
     withdraw_in_tx,
 };
+pub(crate) use runs::notify_delegate_parent_approval_in_tx;
 pub use runs::{
     Accept, RunEnd, StaleWhy, accept_event, check_fence, close_session, end_run, finish_run,
     interject_result, note_side_effect, open_session, open_warm_session, set_session_ref,
 };
-pub(crate) use runs::notify_delegate_parent_approval_in_tx;
 
 /// The owner's main conversation (`console:main`, schema.md `lanes.id`).
 pub const MAIN_LANE: &str = ut_protocol::api::policy::MAIN_LANE_ID;

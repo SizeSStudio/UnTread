@@ -117,9 +117,18 @@ async fn e2e_case1_owner_reply_closure_and_no_raw_internal_ids() {
         before_json.contains("排班协调项目") && before_json.contains("联调阻断"),
         "briefing must actually render the seeded blocker: {before_json}"
     );
-    assert!(!before_json.contains("oc_fake_room_01"), "raw chat id leaked: {before_json}");
-    assert!(!before_json.contains("ou_fake_peer_01"), "raw user id leaked: {before_json}");
-    assert!(!before_json.contains("om_fake_msg_01"), "raw msg id leaked: {before_json}");
+    assert!(
+        !before_json.contains("oc_fake_room_01"),
+        "raw chat id leaked: {before_json}"
+    );
+    assert!(
+        !before_json.contains("ou_fake_peer_01"),
+        "raw user id leaked: {before_json}"
+    );
+    assert!(
+        !before_json.contains("om_fake_msg_01"),
+        "raw msg id leaked: {before_json}"
+    );
 
     // Owner replies elsewhere (captured live or via reconnect backfill) -> REAL `triage::close_answered`
     // closes the open event and records `done_by = 'owner@feishu'`.
@@ -138,7 +147,10 @@ async fn e2e_case1_owner_reply_closure_and_no_raw_internal_ids() {
         })
         .await
         .unwrap();
-    assert_eq!(closed, 1, "triage::close_answered must close the answered open event");
+    assert_eq!(
+        closed, 1,
+        "triage::close_answered must close the answered open event"
+    );
 
     let (state, done_by): (String, Option<String>) = store
         .read(|c| {
@@ -230,7 +242,10 @@ async fn e2e_case2_outbox_hash_lock_revision_restore_and_auth_renewal_exact_once
         })
         .await
         .unwrap();
-    assert!(receipt.approval_id.is_some(), "owner outbound must require approval card");
+    assert!(
+        receipt.approval_id.is_some(),
+        "owner outbound must require approval card"
+    );
     let approval_id = receipt.approval_id.unwrap();
     let ob_id = receipt.outbox_id.clone();
 
@@ -270,7 +285,10 @@ async fn e2e_case2_outbox_hash_lock_revision_restore_and_auth_renewal_exact_once
         })
         .await
         .unwrap();
-    assert_eq!(h1, h3, "restoring v1 body must produce identical content_hash");
+    assert_eq!(
+        h1, h3,
+        "restoring v1 body must produce identical content_hash"
+    );
     let active_approval = v3.approval_id.clone().unwrap_or(approval_id.clone());
 
     // Stale approval click on version 1 must NOT apply.
@@ -322,13 +340,18 @@ async fn e2e_case2_outbox_hash_lock_revision_restore_and_auth_renewal_exact_once
         },
     );
     let p1 = sender.pass().await.unwrap();
-    assert_eq!(p1.sent, 0, "pass 1 must park in awaiting_auth instead of sending");
+    assert_eq!(
+        p1.sent, 0,
+        "pass 1 must park in awaiting_auth instead of sending"
+    );
     let parked_status: String = store
         .read({
             let oid = ob_id.clone();
             move |c| {
-                c.query_row("SELECT status FROM outbox WHERE id = ?1", [&oid], |r| r.get(0))
-                    .map_err(StoreError::from)
+                c.query_row("SELECT status FROM outbox WHERE id = ?1", [&oid], |r| {
+                    r.get(0)
+                })
+                .map_err(StoreError::from)
             }
         })
         .await
@@ -340,7 +363,10 @@ async fn e2e_case2_outbox_hash_lock_revision_restore_and_auth_renewal_exact_once
     tokio::time::sleep(Duration::from_millis(15)).await;
     let p2 = sender.pass().await.unwrap();
     let p3 = sender.pass().await.unwrap();
-    assert_eq!(p2.sent, 1, "pass 2 must wake parked awaiting_auth row and send once");
+    assert_eq!(
+        p2.sent, 1,
+        "pass 2 must wake parked awaiting_auth row and send once"
+    );
     assert_eq!(p3.sent, 0, "pass 3 must not double-send");
 
     let sent_bodies = sent_state.lock().unwrap().2.clone();
@@ -426,8 +452,12 @@ async fn e2e_case3_seat_failover_vps_and_mac_recovery_monotonic_epoch() {
     vps_later.last_heartbeat = 70_000;
     let g2 = store
         .write({
-            let (mac_off, vps_later, agents, cfg) =
-                (mac_off.clone(), vps_later.clone(), agents.clone(), cfg.clone());
+            let (mac_off, vps_later, agents, cfg) = (
+                mac_off.clone(),
+                vps_later.clone(),
+                agents.clone(),
+                cfg.clone(),
+            );
             move |tx| {
                 seat::tick(tx, 70_000, &[mac_off, vps_later], &agents, &cfg)
                     .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))
@@ -435,7 +465,10 @@ async fn e2e_case3_seat_failover_vps_and_mac_recovery_monotonic_epoch() {
         })
         .await
         .unwrap();
-    assert!(g2.iter().any(|o| matches!(o, SeatOut::Grant { node, .. } if node.0 == "node-vps")));
+    assert!(
+        g2.iter()
+            .any(|o| matches!(o, SeatOut::Grant { node, .. } if node.0 == "node-vps"))
+    );
 
     // Mac returns online stably -> seat returns to Mac primary with strictly larger epoch.
     let mut mac_back = mac.clone();
@@ -446,8 +479,12 @@ async fn e2e_case3_seat_failover_vps_and_mac_recovery_monotonic_epoch() {
     vps_back.last_heartbeat = 72_000;
     let g3 = store
         .write({
-            let (mac_back, vps_back, agents, cfg) =
-                (mac_back.clone(), vps_back.clone(), agents.clone(), cfg.clone());
+            let (mac_back, vps_back, agents, cfg) = (
+                mac_back.clone(),
+                vps_back.clone(),
+                agents.clone(),
+                cfg.clone(),
+            );
             move |tx| {
                 seat::tick(tx, 72_000, &[mac_back, vps_back], &agents, &cfg)
                     .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))
@@ -513,12 +550,14 @@ async fn e2e_case4_self_and_wave3_privacy_isolation_invariants() {
                     &tz,
                 )
                 .unwrap();
-                let ev_cnt: i64 =
-                    tx.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
+                let ev_cnt: i64 = tx.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
                 let cl_cnt: i64 =
                     tx.query_row("SELECT COUNT(*) FROM change_log", [], |r| r.get(0))?;
                 assert_eq!(ev_cnt, 0, "Wave 3 personal writes must never enter events");
-                assert_eq!(cl_cnt, 0, "Wave 3 personal writes must never enter change_log");
+                assert_eq!(
+                    cl_cnt, 0,
+                    "Wave 3 personal writes must never enter change_log"
+                );
                 Ok(())
             }
         })
@@ -617,43 +656,45 @@ async fn e2e_case5_dream_rollback_conflict_forget_and_water_level() {
     // Pick a deterministic daytime timezone for the current wall clock (10:00 or 14:00 local)
     // so the test is immune to running late at night in any CI/local timezone.
     let (soft, urgent) = store
-        .write(move |tx| -> Result<(PushDecision, PushDecision), StoreError> {
-            let utc_hour = jiff::Timestamp::from_millisecond(tx.now())
-                .unwrap()
-                .to_zoned_datetime(TimeZone::UTC)
-                .hour() as i32;
-            let offset_h: i8 = if utc_hour >= 14 {
-                (14 - utc_hour) as i8
-            } else {
-                (10 - utc_hour) as i8
-            };
-            let day_tz = TimeZone::fixed(Offset::constant(offset_h));
-            let (_, soft) = soul::evaluate_and_record_push_in_tx(
-                tx,
-                PushCategory::Notice,
-                Some("notice:demo"),
-                "一般动态",
-                "知道就好",
-                Some("console:main"),
-                None,
-                None,
-                false,
-                &day_tz,
-            )?;
-            let (_, urgent) = soul::evaluate_and_record_push_in_tx(
-                tx,
-                PushCategory::Approval,
-                Some("approval:demo_urgent"),
-                "紧急审批",
-                "请批示",
-                Some("console:main"),
-                None,
-                None,
-                false,
-                &day_tz,
-            )?;
-            Ok((soft, urgent))
-        })
+        .write(
+            move |tx| -> Result<(PushDecision, PushDecision), StoreError> {
+                let utc_hour = jiff::Timestamp::from_millisecond(tx.now())
+                    .unwrap()
+                    .to_zoned_datetime(TimeZone::UTC)
+                    .hour() as i32;
+                let offset_h: i8 = if utc_hour >= 14 {
+                    (14 - utc_hour) as i8
+                } else {
+                    (10 - utc_hour) as i8
+                };
+                let day_tz = TimeZone::fixed(Offset::constant(offset_h));
+                let (_, soft) = soul::evaluate_and_record_push_in_tx(
+                    tx,
+                    PushCategory::Notice,
+                    Some("notice:demo"),
+                    "一般动态",
+                    "知道就好",
+                    Some("console:main"),
+                    None,
+                    None,
+                    false,
+                    &day_tz,
+                )?;
+                let (_, urgent) = soul::evaluate_and_record_push_in_tx(
+                    tx,
+                    PushCategory::Approval,
+                    Some("approval:demo_urgent"),
+                    "紧急审批",
+                    "请批示",
+                    Some("console:main"),
+                    None,
+                    None,
+                    false,
+                    &day_tz,
+                )?;
+                Ok((soft, urgent))
+            },
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -823,16 +864,21 @@ async fn e2e_case6_wave3_life_and_wave4_delivery_auto_closure() {
         })
         .await
         .unwrap();
-    assert_eq!(upsert_count, 1, "pending delivery must emit Waiting Upsert in change_log");
+    assert_eq!(
+        upsert_count, 1,
+        "pending delivery must emit Waiting Upsert in change_log"
+    );
 
     // Still pending in「等你 N」before both components report build_seq >= 100.
     let w_before = store
         .read(|c| waiting(c).map_err(StoreError::from))
         .await
         .unwrap();
-    assert!(w_before.iter().any(|w| {
-        w.id == entity_id && w.kind == WaitingKind::NotInstalled
-    }));
+    assert!(
+        w_before
+            .iter()
+            .any(|w| { w.id == entity_id && w.kind == WaitingKind::NotInstalled })
+    );
 
     // Hub boots on build 100, then desktop client connects on build 101 -> closes automatically!
     store
@@ -864,7 +910,10 @@ async fn e2e_case6_wave3_life_and_wave4_delivery_auto_closure() {
                     externals: vec![],
                 },
             )?;
-            assert_eq!(s2, 1, "must auto-settle delivery once all components upgrade");
+            assert_eq!(
+                s2, 1,
+                "must auto-settle delivery once all components upgrade"
+            );
             Ok(())
         })
         .await
@@ -884,7 +933,10 @@ async fn e2e_case6_wave3_life_and_wave4_delivery_auto_closure() {
         })
         .await
         .unwrap();
-    assert_eq!(delete_count, 1, "settled delivery must emit Waiting Delete in change_log");
+    assert_eq!(
+        delete_count, 1,
+        "settled delivery must emit Waiting Delete in change_log"
+    );
 
     let w_after = store
         .read(|c| waiting(c).map_err(StoreError::from))

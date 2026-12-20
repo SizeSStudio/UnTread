@@ -14,9 +14,9 @@ use sha2::{Digest, Sha256};
 
 use crate::api::types::{AgentSpec, OutboundId, ProjectId, RoleName, TsMs};
 use crate::api::views::{
-    BodyEntryKindView, ChannelKind, CrosscheckSourcesView, Identity, LearningDomainView, OutboxMeta,
-    OutlookHorizonView, PersonalReviewKindView, PersonalReviewStatusView, RevisitFeelingView,
-    SelfItemKindView, SelfItemPolarityView, SelfItemStatusView,
+    BodyEntryKindView, ChannelKind, CrosscheckSourcesView, Identity, LearningDomainView,
+    OutboxMeta, OutlookHorizonView, PersonalReviewKindView, PersonalReviewStatusView,
+    RevisitFeelingView, SelfItemKindView, SelfItemPolarityView, SelfItemStatusView,
 };
 use crate::node::ManagedRules;
 
@@ -1153,7 +1153,10 @@ mod tests {
         let create = McpTool::ProjectCreate.input_schema();
         let create_props = create["properties"].as_object().unwrap();
         for key in ["name", "group", "summary", "root_path", "aliases", "pinned"] {
-            assert!(create_props.contains_key(key), "project_create missing `{key}`");
+            assert!(
+                create_props.contains_key(key),
+                "project_create missing `{key}`"
+            );
         }
 
         let update = McpTool::ProjectUpdate.input_schema();
@@ -1167,7 +1170,10 @@ mod tests {
             "aliases",
             "pinned",
         ] {
-            assert!(update_props.contains_key(key), "project_update missing `{key}`");
+            assert!(
+                update_props.contains_key(key),
+                "project_update missing `{key}`"
+            );
         }
         let req: Vec<&str> = update["required"]
             .as_array()

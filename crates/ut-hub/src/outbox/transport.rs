@@ -452,7 +452,12 @@ pub(crate) fn feishu_card_payload_with_catalog(
             MentionRenderMode::CardMarkdown,
             allow_at_all,
         );
-        let content = match section.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let content = match section
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(title) if !rendered_md.is_empty() => format!("**{title}**\n{rendered_md}"),
             Some(title) => format!("**{title}**"),
             None => rendered_md,
@@ -549,7 +554,12 @@ pub(crate) fn feishu_card_payload_with_catalog(
     }
 
     // 7. Footer note (Card 2.0 notation markdown).
-    if let Some(note) = card.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(note) = card
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         elements.push(json!({
             "tag": "markdown",
             "text_size": "notation",

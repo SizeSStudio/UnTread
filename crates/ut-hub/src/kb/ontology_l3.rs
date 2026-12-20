@@ -312,7 +312,7 @@ mod tests {
   "merges": []
 }
 ```"#
-            .into(),
+                .into(),
         };
         let agent = AgentSpec {
             agent: "agy".into(),

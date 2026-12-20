@@ -382,10 +382,13 @@ impl DesktopAppState {
         let outcome = match pending.rx.try_recv() {
             Ok(res) => res,
             Err(mpsc::TryRecvError::Empty)
-                if pending.started_at.elapsed() < KEYCHAIN_LOAD_TIMEOUT => return false,
-            Err(mpsc::TryRecvError::Empty) => Err(
-                "系统钥匙串读取超时，请检查钥匙串权限后重新配对".to_owned(),
-            ),
+                if pending.started_at.elapsed() < KEYCHAIN_LOAD_TIMEOUT =>
+            {
+                return false;
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                Err("系统钥匙串读取超时，请检查钥匙串权限后重新配对".to_owned())
+            }
             Err(mpsc::TryRecvError::Disconnected) => {
                 Err("钥匙串后台读取意外中止，请重新配对".to_owned())
             }
@@ -847,7 +850,8 @@ impl DesktopAppState {
             .map(|t| t.id.clone())
             .unwrap_or_else(|| LaneId::from("console:main"));
         self.switch_active_lane(main_lane.clone());
-        self.session.set_cached_active_location(None, Some(main_lane));
+        self.session
+            .set_cached_active_location(None, Some(main_lane));
     }
 
     // ---------------------------------------------------------------- Right-hand `活页` (Inspector)
@@ -1444,7 +1448,8 @@ impl DesktopAppState {
     /// project dossier (so background replies in any thread are flagged unread).
     pub fn currently_viewed_lane(&self) -> Option<LaneId> {
         match &self.route {
-            DesktopRoute::MainChat | DesktopRoute::Project {
+            DesktopRoute::MainChat
+            | DesktopRoute::Project {
                 mode: ProjectMode::Thread,
                 ..
             } => Some(self.active_lane.clone()),
@@ -2101,10 +2106,14 @@ impl DesktopAppState {
         self.user_navigated_since_startup = true;
         if self.currently_viewed_lane().as_ref() != Some(&lane) {
             // Progress follows sibling switches, but a file or diff belongs to its original lane.
-            let follows = matches!(self.inspector, Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Progress)))
-                && matches!(&self.route, DesktopRoute::Project { project_id, mode: ProjectMode::Thread }
+            let follows = matches!(
+                self.inspector,
+                Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Progress))
+            ) && matches!(&self.route, DesktopRoute::Project { project_id, mode: ProjectMode::Thread }
                     if thread.project_id.as_ref() == Some(project_id));
-            if !follows { self.close_inspector(); }
+            if !follows {
+                self.close_inspector();
+            }
             self.artifact_browser = Default::default();
         }
         let cached_project = thread.project_id.clone();
@@ -3552,7 +3561,14 @@ impl DesktopAppState {
         restore_attachments: Vec<AttachmentMeta>,
         skipped_empty: usize,
     ) -> bool {
-        self.send_thread_message_with_mode(lane, text, blob_refs, restore_attachments, skipped_empty, None)
+        self.send_thread_message_with_mode(
+            lane,
+            text,
+            blob_refs,
+            restore_attachments,
+            skipped_empty,
+            None,
+        )
     }
 
     pub(crate) fn send_thread_message_with_mode(

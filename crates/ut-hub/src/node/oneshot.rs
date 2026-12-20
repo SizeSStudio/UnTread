@@ -141,7 +141,10 @@ impl NodeHub {
         if !self.send_cmd(node, cmd, Pending::OneShot { call_id, deadline }) {
             return None;
         }
-        tokio::time::timeout(timeout, rx).await.ok().and_then(Result::ok)
+        tokio::time::timeout(timeout, rx)
+            .await
+            .ok()
+            .and_then(Result::ok)
     }
 
     /// Queries a live working-directory git diff on `preferred_node` (or the seat holder / first online node).
@@ -155,7 +158,10 @@ impl NodeHub {
             .filter(|n| self.online(n))
             .or_else(|| lock(&self.inner.holder).clone().filter(|h| self.online(h)))
             .or_else(|| lock(&self.inner.links).keys().next().cloned())?;
-        match self.rpc_node_cmd(&target, NodeCmd::GitDiff(req), timeout).await {
+        match self
+            .rpc_node_cmd(&target, NodeCmd::GitDiff(req), timeout)
+            .await
+        {
             Some(CommandOutcome::Diff(diff)) => Some(diff),
             _ => None,
         }

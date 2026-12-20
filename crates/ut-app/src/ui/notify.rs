@@ -88,7 +88,10 @@ pub(crate) fn format_local_update_notification(
             "main 有 {} 个新提交：{short} · {subj}",
             snap.behind_count.max(1)
         )),
-        _ => format!("main 有 {} 个新提交（{short}），点侧栏更新", snap.behind_count.max(1)),
+        _ => format!(
+            "main 有 {} 个新提交（{short}），点侧栏更新",
+            snap.behind_count.max(1)
+        ),
     };
     let notif_id = local_update_notification_id(target);
     let silent = matches!(mode, NotificationMode::Banner);
@@ -100,7 +103,9 @@ pub(crate) fn format_local_update_notification(
 
 /// Extracts the underlying waiting item ID from a pressed notification ID.
 pub(crate) fn parse_waiting_notification_id(notif_id: &str) -> Option<&str> {
-    notif_id.strip_prefix(WAITING_NOTIF_PREFIX).filter(|id| !id.is_empty())
+    notif_id
+        .strip_prefix(WAITING_NOTIF_PREFIX)
+        .filter(|id| !id.is_empty())
 }
 
 /// Short human-readable title for a waiting kind.
@@ -195,7 +200,12 @@ pub(crate) fn install_desktop_notifications(store: AppStore) {
             (
                 live,
                 app.preferences.notification_mode,
-                app.session.store.waiting_sorted().into_iter().cloned().collect::<Vec<_>>(),
+                app.session
+                    .store
+                    .waiting_sorted()
+                    .into_iter()
+                    .cloned()
+                    .collect::<Vec<_>>(),
             )
         });
 
@@ -291,9 +301,9 @@ pub(crate) fn install_desktop_notifications(store: AppStore) {
         if is_demo {
             return;
         }
-        let next = snap.as_ref().and_then(|s| {
-            format_local_update_notification(s, &running, mode, update_mode)
-        });
+        let next = snap
+            .as_ref()
+            .and_then(|s| format_local_update_notification(s, &running, mode, update_mode));
         match next {
             None => {
                 if let Some(prev) = shown_update_notif.with(Option::take) {
@@ -301,7 +311,8 @@ pub(crate) fn install_desktop_notifications(store: AppStore) {
                 }
             }
             Some((notif_id, notif)) => {
-                let already = shown_update_notif.with(|cur| cur.as_deref() == Some(notif_id.as_str()));
+                let already =
+                    shown_update_notif.with(|cur| cur.as_deref() == Some(notif_id.as_str()));
                 if already {
                     return;
                 }
@@ -408,7 +419,10 @@ mod tests {
         assert_eq!(parse_waiting_notification_id(&nid), Some("approval:ap_42"));
         assert_eq!(parse_waiting_notification_id("other:id"), None);
         assert_eq!(parse_waiting_notification_id("ut-waiting:"), None);
-        assert_eq!(parse_waiting_notification_id("ut-waiting:approval:Ab:C"), Some("approval:Ab:C"));
+        assert_eq!(
+            parse_waiting_notification_id("ut-waiting:approval:Ab:C"),
+            Some("approval:Ab:C")
+        );
     }
 
     #[test]

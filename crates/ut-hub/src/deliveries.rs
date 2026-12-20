@@ -23,7 +23,10 @@ pub const HUB_VERSION_DEVICE_ID: &str = "hub";
 /// Derives the authoritative component name for `device_id` from the database (`devices.role` and
 /// `devices.platform`), refusing removed or unknown devices so a peer cannot spoof another role or
 /// inject version reports after revocation.
-fn authoritative_component(conn: &Connection, device_id: &str) -> rusqlite::Result<Option<&'static str>> {
+fn authoritative_component(
+    conn: &Connection,
+    device_id: &str,
+) -> rusqlite::Result<Option<&'static str>> {
     if device_id == HUB_VERSION_DEVICE_ID {
         return Ok(Some("hub"));
     }
@@ -139,7 +142,11 @@ pub fn record_delivery_in_tx(
         .prepare_cached("SELECT status FROM deliveries WHERE id = ?1")?
         .query_row([id], |r| r.get(0))?;
     if own_status == "pending" {
-        tx.emit(EntityKind::Waiting, &format!("delivery:{id}"), ChangeOp::Upsert)?;
+        tx.emit(
+            EntityKind::Waiting,
+            &format!("delivery:{id}"),
+            ChangeOp::Upsert,
+        )?;
     }
     Ok(id)
 }
@@ -147,10 +154,7 @@ pub fn record_delivery_in_tx(
 /// Evaluates all pending non-triage rows in `deliveries` against the latest `version_reports` of
 /// every active (non-removed) device plus `"hub"`. Marks satisfied rows `installed` and deletes
 /// their `delivery:{id}` waiting entry.
-pub fn settle_deliveries_in_tx(
-    tx: &WriteTx<'_>,
-    trigger_device: &str,
-) -> rusqlite::Result<usize> {
+pub fn settle_deliveries_in_tx(tx: &WriteTx<'_>, trigger_device: &str) -> rusqlite::Result<usize> {
     settle_deliveries_in_tx_inner(tx, trigger_device, None)
 }
 
@@ -210,7 +214,11 @@ fn settle_deliveries_in_tx_inner(
             )?
             .execute(params![id, dev, now])?;
             if skip_delete_emit_id != Some(id) {
-                tx.emit(EntityKind::Waiting, &format!("delivery:{id}"), ChangeOp::Delete)?;
+                tx.emit(
+                    EntityKind::Waiting,
+                    &format!("delivery:{id}"),
+                    ChangeOp::Delete,
+                )?;
             }
             settled += 1;
         }

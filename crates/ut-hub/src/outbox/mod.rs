@@ -924,7 +924,9 @@ pub(crate) fn resolve_mentions_in_tx(
     for raw in mentions_list {
         let name = raw.trim().trim_start_matches('@').trim();
         if name.is_empty() {
-            return Err(OutboxError::Invalid("mentions contains an empty name".into()));
+            return Err(OutboxError::Invalid(
+                "mentions contains an empty name".into(),
+            ));
         }
         check_text("mentions", name)?;
         check_single_line("mentions", name)?;
@@ -1023,8 +1025,7 @@ pub(crate) fn meta_contains_internal_id(meta: &OutboxMeta) -> bool {
                     || s.tone.as_deref().is_some_and(contains_internal_id)
             })
             || card.actions.iter().any(|a| {
-                contains_internal_id(&a.label)
-                    || a.url.as_deref().is_some_and(contains_internal_id)
+                contains_internal_id(&a.label) || a.url.as_deref().is_some_and(contains_internal_id)
             }))
     {
         return true;
@@ -1054,7 +1055,9 @@ fn validate_content(
         for mention in &meta.mentions {
             let trimmed = mention.trim().trim_start_matches('@').trim();
             if trimmed.is_empty() {
-                return Err(OutboxError::Invalid("mentions contains an empty name".into()));
+                return Err(OutboxError::Invalid(
+                    "mentions contains an empty name".into(),
+                ));
             }
             if mentions::is_at_all_name(trimmed) && channel != ChannelKind::FeishuChat {
                 return Err(OutboxError::Invalid(
@@ -1591,10 +1594,8 @@ pub(crate) fn enqueue_in_tx(
         && !git_comment::has_bot_credentials(req.channel);
     let broadcast_at_all =
         req.channel == ChannelKind::FeishuChat && requests_at_all_mention(&req.meta, &req.body);
-    let confirm = req.identity == Identity::Owner
-        || req.confirm
-        || git_missing_bot_creds
-        || broadcast_at_all;
+    let confirm =
+        req.identity == Identity::Owner || req.confirm || git_missing_bot_creds || broadcast_at_all;
     let meta_json = serde_json::to_string(&req.meta)?;
     let hash = content_hash(
         req.identity,
@@ -1674,7 +1675,8 @@ pub(crate) fn enqueue_in_tx(
             "UPDATE outbox SET approval_id = ?2 WHERE id = ?1",
             params![id, ap],
         )?;
-        let _ = crate::lane::notify_delegate_parent_approval_in_tx(tx, &req.origin_lane, &ap, &title);
+        let _ =
+            crate::lane::notify_delegate_parent_approval_in_tx(tx, &req.origin_lane, &ap, &title);
         approval_id = Some(ap);
     }
     Ok(SendReceipt {
@@ -1873,6 +1875,11 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<(DecideOutcome, bool)
     if matches!(kind.as_str(), "glance" | "ask")
         && let Some(run_id) = &run_id
     {
+        let forwarded: bool = tx.query_row(
+            "SELECT forwarded FROM approvals WHERE id = ?1",
+            [&click.approval_id],
+            |r| r.get(0),
+        )?;
         let valid: Option<(String, i64, i64, String)> = tx
             .query_row(
                 "SELECT lane, attempt, COALESCE(epoch, -1), status FROM runs WHERE id = ?1",
@@ -1880,11 +1887,12 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<(DecideOutcome, bool)
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let valid = valid.is_some_and(|(lane, current_attempt, _epoch, lifecycle)| {
-            lane == origin_lane
-                && attempt == Some(current_attempt as u32)
-                && matches!(lifecycle.as_str(), "starting" | "running")
-        });
+        let valid = forwarded
+            || valid.is_some_and(|(lane, current_attempt, _epoch, lifecycle)| {
+                lane == origin_lane
+                    && attempt == Some(current_attempt as u32)
+                    && matches!(lifecycle.as_str(), "starting" | "running")
+            });
         if !valid {
             return refuse(NotApplied::AlreadyDecided(ApprovalStatus::Voided));
         }
@@ -2332,7 +2340,11 @@ pub(crate) fn preflight_in_tx(
                 Ok(list) => {
                     let names: Vec<String> =
                         list.iter().map(|m| format!("@{}", m.display)).collect();
-                    format!("将真实 @ 提醒：{}（已解析 {} 人）", names.join("、"), list.len())
+                    format!(
+                        "将真实 @ 提醒：{}（已解析 {} 人）",
+                        names.join("、"),
+                        list.len()
+                    )
                 }
                 Err(e) => e.to_string(),
             }),
@@ -2598,9 +2610,10 @@ pub fn ingest_script_drafts_in_tx(
         let Some(spec) = file.outbound.iter().find(|o| match o {
             OutboundSpec::Owner { id, .. } | OutboundSpec::Bot { id, .. } => id.0 == oid,
         }) else {
-            report
-                .rejected
-                .push(format!("draft #{}: 未在 ut-project.yaml 声明渠道 `{oid}`", idx + 1));
+            report.rejected.push(format!(
+                "draft #{}: 未在 ut-project.yaml 声明渠道 `{oid}`",
+                idx + 1
+            ));
             continue;
         };
 
@@ -2639,7 +2652,12 @@ pub fn ingest_script_drafts_in_tx(
             continue;
         }
 
-        let raw_idem = match entry.idem_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let raw_idem = match entry
+            .idem_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(k) => {
                 if k.len() > MAX_SCRIPT_IDEM_KEY_BYTES || k.chars().any(char::is_control) {
                     report.rejected.push(format!(

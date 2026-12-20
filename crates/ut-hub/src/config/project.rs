@@ -241,7 +241,10 @@ pub fn validate_project(f: &ProjectFile) -> Result<Option<PatrolCadence>, Config
                 if let Err(e) = validate_html_view_path(path) {
                     issues.push(format!("view `{id}`: {e}"));
                 }
-                if let Some(act) = refresh_action.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                if let Some(act) = refresh_action
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     && !action_ids.contains(act)
                     && !automation_ids.contains(act)
                 {
@@ -272,7 +275,10 @@ pub fn validate_project(f: &ProjectFile) -> Result<Option<PatrolCadence>, Config
                 {
                     issues.push(format!("view `{id}`: {e}"));
                 }
-                if let Some(act) = start_action.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                if let Some(act) = start_action
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     && !action_ids.contains(act)
                     && !automation_ids.contains(act)
                 {

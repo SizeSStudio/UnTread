@@ -1187,9 +1187,7 @@ fn reading_card(store: AppStore, row: ReadSignal<ReadingView>) -> impl IntoEleme
         ))
         .child(revisit_form(
             format!("reading-{id}"),
-            move |feeling, words| {
-                store.revisit_reading(row.with(|r| r.id.clone()), feeling, words)
-            },
+            move |feeling, words| store.revisit_reading(row.with(|r| r.id.clone()), feeling, words),
         ))
 }
 
@@ -2322,9 +2320,7 @@ pub(crate) fn five_rings_view(store: AppStore) -> AnyElement {
                     ))
                     .children(LIFE_RINGS.map(|ring| {
                         when(
-                            move || {
-                                connected.get() && focus.with(|f| f.as_deref() == Some(ring))
-                            },
+                            move || connected.get() && focus.with(|f| f.as_deref() == Some(ring)),
                             move || life_panel(store, ring),
                         )
                     })),

@@ -192,14 +192,8 @@ async fn hub_settings_roundtrip_preserves_sensitive_fields_and_hot_reloads() {
         .await
         .unwrap();
 
-    let handle = RuntimeSettingsHandle::new(
-        home.clone(),
-        &settings,
-        store.clone(),
-        lanes,
-        roles,
-        true,
-    );
+    let handle =
+        RuntimeSettingsHandle::new(home.clone(), &settings, store.clone(), lanes, roles, true);
     handle.attach_timers(timers.clone());
     let mut rx = handle.subscribe();
 
@@ -214,7 +208,13 @@ async fn hub_settings_roundtrip_preserves_sensitive_fields_and_hot_reloads() {
     assert_eq!(initial.feishu.known_chats.len(), 1);
     assert_eq!(initial.feishu.known_chats[0].name, "港湾交付群");
     assert!(!initial.feishu.known_chats[0].muted);
-    assert!(initial.feishu.observer_status.as_ref().is_some_and(|s| s.ok && s.inserted == 5));
+    assert!(
+        initial
+            .feishu
+            .observer_status
+            .as_ref()
+            .is_some_and(|s| s.ok && s.inserted == 5)
+    );
     assert_eq!(initial.sources.plugins.len(), 1);
     assert_eq!(initial.sources.plugins[0].id, "custom-poller");
     assert_eq!(initial.jobs.len(), 2);
@@ -277,7 +277,9 @@ async fn hub_settings_roundtrip_preserves_sensitive_fields_and_hot_reloads() {
     assert_eq!(live.feishu_observer_interval.as_secs(), 90);
     assert!(!live.feishu_stream_replies);
     assert_eq!(
-        live.feishu_ack_reaction.as_ref().map(|c| (c.working.as_str(), c.done.as_deref())),
+        live.feishu_ack_reaction
+            .as_ref()
+            .map(|c| (c.working.as_str(), c.done.as_deref())),
         Some(("THUMBSUP", Some("DONE")))
     );
     assert!(!live.triage_enabled);
@@ -290,7 +292,13 @@ async fn hub_settings_roundtrip_preserves_sensitive_fields_and_hot_reloads() {
     assert_eq!(updated.feishu.ack_done_emoji.as_deref(), Some("DONE"));
     assert!(updated.sources.mail_enabled);
     assert_eq!(updated.sources.mail_accounts[0].max_fetch, 45);
-    assert!(updated.sources.git.as_ref().is_some_and(|g| g.enabled && !g.scan_local_projects));
+    assert!(
+        updated
+            .sources
+            .git
+            .as_ref()
+            .is_some_and(|g| g.enabled && !g.scan_local_projects)
+    );
     assert!(!updated.sources.plugins[0].enabled);
 
     // Untouched sensitive/advanced fields in hub.yaml & sources.yaml MUST be preserved intact.
@@ -309,7 +317,10 @@ async fn hub_settings_roundtrip_preserves_sensitive_fields_and_hot_reloads() {
         reloaded_sources.mail.accounts[0].exclude_senders,
         vec!["noreply@localhost".to_owned()]
     );
-    assert_eq!(reloaded_sources.git.gh_bin.as_deref(), Some("/opt/custom/gh"));
+    assert_eq!(
+        reloaded_sources.git.gh_bin.as_deref(),
+        Some("/opt/custom/gh")
+    );
     assert_eq!(
         reloaded_sources.plugins[0].command,
         vec!["/usr/bin/env".to_owned(), "true".to_owned()]
@@ -337,7 +348,10 @@ async fn hub_settings_roundtrip_preserves_sensitive_fields_and_hot_reloads() {
             })
             .await
             .unwrap();
-        assert_ne!(due_before, due_after, "cron due_at must recompute on IANA timezone change");
+        assert_ne!(
+            due_before, due_after,
+            "cron due_at must recompute on IANA timezone change"
+        );
     }
 
     // 3. Clearing done_emoji via Some("") removes it cleanly without touching other fields.
@@ -429,9 +443,15 @@ async fn hub_settings_security_boundaries_jobs_and_roles_hot_swap() {
     assert!(job_row.enabled);
     assert!(job_row.next_run_at.is_some());
 
-    handle.run_job_now("morning_brief", "op-test-1").await.unwrap();
+    handle
+        .run_job_now("morning_brief", "op-test-1")
+        .await
+        .unwrap();
     // Replaying same client_op_id dedupes cleanly via source_msg_id.
-    handle.run_job_now("morning_brief", "op-test-1").await.unwrap();
+    handle
+        .run_job_now("morning_brief", "op-test-1")
+        .await
+        .unwrap();
     let queued_count: i64 = store
         .read(|c| {
             c.query_row(
@@ -574,7 +594,11 @@ async fn hub_settings_security_boundaries_jobs_and_roles_hot_swap() {
         assert!(after_unmute.contains("oc_hidden_no_name"));
 
         // 4d2. Comment-only hub.yaml and roles.yaml parse cleanly instead of failing deserialization.
-        fs::write(home.config_dir().join("hub.yaml"), "# comment-only hub config\n").unwrap();
+        fs::write(
+            home.config_dir().join("hub.yaml"),
+            "# comment-only hub config\n",
+        )
+        .unwrap();
         let after_comment = handle
             .apply_patch(&HubSettingsPatch {
                 triage_enabled: Some(true),
@@ -584,7 +608,11 @@ async fn hub_settings_security_boundaries_jobs_and_roles_hot_swap() {
             .unwrap();
         assert!(after_comment.triage.enabled);
 
-        fs::write(home.config_dir().join("roles.yaml"), "# comment-only roles config\n").unwrap();
+        fs::write(
+            home.config_dir().join("roles.yaml"),
+            "# comment-only roles config\n",
+        )
+        .unwrap();
         let after_roles = handle
             .update_role_binding(RoleName::Title, "claude-agent-acp", None, Some("any"))
             .await

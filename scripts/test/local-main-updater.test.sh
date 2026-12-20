@@ -84,7 +84,12 @@ echo "open $* detached=${UT_LOCAL_UPDATER_DETACHED:-unset} deploy=${UT_LOCAL_DEP
 EOF
 cat > "$STUB_BIN/sqlite3" <<'EOF'
 #!/usr/bin/env bash
-if [ -f "${TEST_ACTIVE_RUNS_FILE:-}" ]; then
+if [ "${TEST_SQLITE_FAIL:-0}" = "1" ]; then
+    exit 1
+fi
+if [ -n "${TEST_SQLITE_OUTPUT:-}" ]; then
+    printf '%s\n' "$TEST_SQLITE_OUTPUT"
+elif [ -f "${TEST_ACTIVE_RUNS_FILE:-}" ]; then
     cat "$TEST_ACTIVE_RUNS_FILE"
 else
     echo "0"
@@ -130,6 +135,8 @@ run_updater() {
     PATH="$STUB_BIN:$PATH" \
     TEST_LOG_DIR="$LOG_DIR" \
     TEST_ACTIVE_RUNS_FILE="$TMP_ROOT/active-runs" \
+    TEST_SQLITE_FAIL="${TEST_SQLITE_FAIL:-0}" \
+    TEST_SQLITE_OUTPUT="${TEST_SQLITE_OUTPUT:-}" \
     UT_HOME="$UT_HOME" \
     UT_BIN_DIR="$BIN_DIR" \
     UT_APP_BUNDLE="$APP_BUNDLE" \
@@ -239,7 +246,39 @@ assert_eq "$(tr -d '[:space:]' < "$BIN_DIR/.hashes/ut-app.commit")" "$UI_SHA" "h
 run_updater --check >/dev/null
 assert_eq "$(json_field phase)" "up_to_date" "follow-up check after hub-only stays up_to_date"
 
-# 5. NotifyOnly mode in preferences.json: --tick checks only (`available`) without compiling.
+# 5. Unknown active-run state is fail-closed: a SQLite failure never hot-swaps a backend.
+echo "// backend safety probe" >> "$WORK_REPO/crates/ut-hub/src/main.rs"
+git -C "$WORK_REPO" commit -am "test: preserve backend when activity is unknown" >/dev/null
+git -C "$WORK_REPO" push origin main >/dev/null 2>&1
+UNKNOWN_SHA=$(git -C "$WORK_REPO" rev-parse HEAD)
+printf '0\n' > "$TMP_ROOT/active-runs"
+reset_logs
+TEST_SQLITE_FAIL=1 run_updater --tick >/dev/null
+assert_eq "$(json_field phase)" "waiting_idle" "sqlite failure waits instead of installing backend"
+assert_eq "$(json_field active_runs_known)" "False" "sqlite failure records unknown activity"
+assert_eq "$(json_field message | grep -c '无法确认')" "1" "sqlite failure explains why backend is deferred"
+assert_eq "$(wc -l < "$LOG_DIR/launchctl.log" | tr -d ' ')" "0" "sqlite failure never restarts backend"
+TEST_SQLITE_FAIL=0 run_updater --tick >/dev/null
+assert_eq "$(json_field phase)" "up_to_date" "known idle retry installs deferred backend"
+assert_eq "$(json_field auto_installed_sha)" "$UNKNOWN_SHA" "deferred backend records installed sha"
+
+# Missing database is also unknown, not an empty database.
+echo "// missing database probe" >> "$WORK_REPO/crates/ut-hub/src/main.rs"
+git -C "$WORK_REPO" commit -am "test: fail closed without activity database" >/dev/null
+git -C "$WORK_REPO" push origin main >/dev/null 2>&1
+MISSING_DB_SHA=$(git -C "$WORK_REPO" rev-parse HEAD)
+rm -f "$UT_HOME/ut.db"
+reset_logs
+run_updater --tick >/dev/null
+assert_eq "$(json_field phase)" "waiting_idle" "missing database waits instead of installing backend"
+assert_eq "$(json_field active_runs_known)" "False" "missing database records unknown activity"
+assert_eq "$(wc -l < "$LOG_DIR/launchctl.log" | tr -d ' ')" "0" "missing database never restarts backend"
+touch "$UT_HOME/ut.db"
+run_updater --tick >/dev/null
+assert_eq "$(json_field phase)" "up_to_date" "database recovery installs deferred backend"
+assert_eq "$(json_field auto_installed_sha)" "$MISSING_DB_SHA" "database recovery records installed sha"
+
+# 6. NotifyOnly mode in preferences.json: --tick checks only (`available`) without compiling.
 echo "// another ui tweak" >> "$WORK_REPO/crates/ut-app/src/main.rs"
 git -C "$WORK_REPO" commit -am "feat(ut-app): notify-only test" >/dev/null
 git -C "$WORK_REPO" push origin main >/dev/null 2>&1
@@ -250,14 +289,14 @@ run_updater --tick >/dev/null
 assert_eq "$(json_field phase)" "available" "notify_only tick stops at available"
 assert_eq "$(wc -l < "$LOG_DIR/cargo.log" | tr -d ' ')" "0" "notify_only tick never runs cargo build"
 
-# 6. Off mode in preferences.json: --tick is a complete no-op.
+# 7. Off mode in preferences.json: --tick is a complete no-op.
 printf '{"local_update_mode":"off"}\n' > "$PREFS_FILE"
 reset_logs
 run_updater --tick >/dev/null
 assert_eq "$(json_field phase)" "available" "off mode leaves previous state untouched"
 assert_eq "$(wc -l < "$LOG_DIR/cargo.log" | tr -d ' ')" "0" "off mode runs zero builds"
 
-# 7. Regression: even if caller leaked UT_LOCAL_UPDATER_DETACHED=1 (e.g. older UnTread.app),
+# 8. Regression: even if caller leaked UT_LOCAL_UPDATER_DETACHED=1 (e.g. older UnTread.app),
 #    `--apply --app-only --detached` STILL detaches via nohup, logs to updater.log, restarts app,
 #    and never leaks UT_LOCAL_UPDATER_DETACHED / UT_LOCAL_DEPLOY_DETACHED / UT_LOCAL_UPDATE_STATE
 #    into the relaunched app's environment.

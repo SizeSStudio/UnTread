@@ -128,8 +128,9 @@ pub trait NodeEntry: Send + Sync + 'static {
         _timeout: Duration,
     ) -> Pin<
         Box<
-            dyn Future<Output = Result<Vec<ut_protocol::api::views::ExternalSessionSummary>, String>>
-                + Send,
+            dyn Future<
+                    Output = Result<Vec<ut_protocol::api::views::ExternalSessionSummary>, String>,
+                > + Send,
         >,
     > {
         Box::pin(async { Ok(Vec::new()) })
@@ -339,7 +340,8 @@ struct Inner {
     /// Serializes on-demand `Command::SourcesSync` runs so concurrent button clicks never pile up.
     sources_sync_lock: tokio::sync::Mutex<()>,
     /// Live hot-reloading hub settings handle (attached by `Boot::start`, or lazily built for standalone tests).
-    runtime_settings: std::sync::RwLock<Option<Arc<crate::boot::runtime_settings::RuntimeSettingsHandle>>>,
+    runtime_settings:
+        std::sync::RwLock<Option<Arc<crate::boot::runtime_settings::RuntimeSettingsHandle>>>,
 }
 
 impl std::fmt::Debug for Api {

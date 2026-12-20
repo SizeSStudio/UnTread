@@ -184,7 +184,8 @@ mod desktop {
         }
 
         fn current_api(self) -> Option<Rc<TerminalApi>> {
-            self.term_ref.with(|r| r.as_ref().and_then(|c| c.api::<TerminalApi>()))
+            self.term_ref
+                .with(|r| r.as_ref().and_then(|c| c.api::<TerminalApi>()))
         }
 
         fn poll(self) {

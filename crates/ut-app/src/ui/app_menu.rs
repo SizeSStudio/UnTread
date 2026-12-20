@@ -53,14 +53,21 @@ pub(crate) fn build_app_menu(state: AppMenuState, store: AppStore) -> Vec<MenuIt
     let update_menu_item = match (state.local_update_available, state.local_update_phase) {
         (true, Some(LocalUpdatePhase::Ready)) => MenuItem::new("重启以更新 UnTread")
             .on_select(move || store.apply_local_update(false, false)),
-        (true, Some(LocalUpdatePhase::Available)) => MenuItem::new("更新 UnTread（基于 main）")
-            .on_select(move || store.sync_local_updates()),
-        (true, Some(LocalUpdatePhase::Building | LocalUpdatePhase::Checking | LocalUpdatePhase::Applying)) => {
-            MenuItem::new("正在更新 UnTread…")
-                .on_select(move || store.open_settings(SettingsSection::Diagnostics))
+        (true, Some(LocalUpdatePhase::Available)) => {
+            MenuItem::new("更新 UnTread（基于 main）").on_select(move || store.sync_local_updates())
         }
-        (true, _) => MenuItem::new("检查 main 更新…")
-            .on_select(move || store.check_local_updates()),
+        (
+            true,
+            Some(
+                LocalUpdatePhase::Building
+                | LocalUpdatePhase::Checking
+                | LocalUpdatePhase::Applying,
+            ),
+        ) => MenuItem::new("正在更新 UnTread…")
+            .on_select(move || store.open_settings(SettingsSection::Diagnostics)),
+        (true, _) => {
+            MenuItem::new("检查 main 更新…").on_select(move || store.check_local_updates())
+        }
         (false, _) => MenuItem::new("版本与诊断…")
             .on_select(move || store.open_settings(SettingsSection::Diagnostics)),
     };
@@ -128,8 +135,7 @@ pub(crate) fn build_app_menu(state: AppMenuState, store: AppStore) -> Vec<MenuIt
                             .checked(state.theme_mode == ThemeMode::Dark)
                             .on_select(move || store.set_theme_mode(ThemeMode::Dark)),
                         MenuItem::separator(),
-                        MenuItem::new("切换浅色 / 深色")
-                            .on_select(move || store.toggle_theme()),
+                        MenuItem::new("切换浅色 / 深色").on_select(move || store.toggle_theme()),
                     ],
                 ),
                 MenuItem::separator(),
@@ -202,7 +208,8 @@ mod tests {
 
     #[component]
     fn MenuProbeApp() -> impl IntoElement {
-        let store = AppStore::from_state(ut_client::app_state::DesktopAppState::new_connected_demo());
+        let store =
+            AppStore::from_state(ut_client::app_state::DesktopAppState::new_connected_demo());
         install_app_menu(store);
         view().test_id("menu-probe-root").child(text("ok"))
     }
