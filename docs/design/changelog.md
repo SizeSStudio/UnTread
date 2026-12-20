@@ -5,7 +5,8 @@
 - **Derived**：UT 已有 `agent-home`、项目巡检、`suggestions`、`NeedsYou`、每 lane 单 run 和 worktree，因此吸收这些工作方法不需要新增 bot、账号池、插件商店或 War Room 实体。普通任务默认单 agent 串行，只有验收标准、文件边界、依赖和回退点明确时才并行，合并前重新验证。长期规则、用户事实、Hub 任务记录和工作区交接缓存也各自有明确职责，巡检活动与业务活动在项目趋势中分开。
 - **Verified**：本轮将本机更新器的活动任务查询改为 fail-closed，数据库缺失、SQLite 失败或非法输出时只进入 `waiting_idle`，不替换后端；桌面端保留独立 app-only 路径。节点排空现在统一拦截新任务入口、保存截止时间并保留取消、回答、释放和心跳等控制路径。项目侧栏和看板不再把巡检失败或巡检时间当成业务异常或业务活动，失败巡检也保留上一次成功状态页。
 - **Verified**：等待点的第一段原 ACP 回答闭环已接通。节点保存原始 responder，以 `request_id` 注册 Ask，向 Hub 发出等待事件，Hub 在审批提交后按 `run_id`、`attempt` 和 fence 向原节点发送 `NodeCmd::Answer`，节点一次性消费 responder 并让同一轮继续。等待期间暂停普通 prompt timeout，取消和旧 fence 会清理或拒绝回答。fake ACP 已覆盖 Ask → 回答 → 同一轮继续。
-- **Candidate**：`patrol` 目前仍需节点侧严格只读能力来保证“只能读源、写状态页和建议”，不能只依赖提示词或前后差异审计。等待点的断线 durable delivery、节点重连后的可靠重发、session replacement 后的 re-ask、forwarded 卡转入新 session、排空超时后的进程交接、统一 Needs you 聚合、并发额度和每轮资源预算仍需代码验证，暂不宣称已实现。
+- **Verified**：等待点决定已进入 durable delivery 队列，节点离线、重连和命令超时会保留重试状态。每次投递有独立 attempt，旧命令的迟到成功或失败回执不能覆盖新尝试的状态。审批视图和桌面等待页显示投递中、未送达或已转交新席位，ACP responder 的重复回答、取消清理和 session replacement 清理有回归覆盖。`elicitation/create` 会使用 requestedSchema 的第一字段承载单条回答。
+- **Candidate**：`patrol` 目前仍需节点侧严格只读能力来保证“只能读源、写状态页和建议”，不能只依赖提示词或前后差异审计。多字段 elicitation 表单、forwarded 卡真正被新 session 执行、Hub 重启后的完整端到端恢复、ACP transport failure 后的用户可操作补救、统一 Needs you 聚合、并发额度和每轮资源预算仍需代码验证，暂不宣称已实现。
 
 ### v0.30 UI/UX 验收标准（2026-12-20）
 - 新增 `docs/design/11-ux-acceptance.md`，把“好用”定义成可执行门槛。硬门槛覆盖核心任务完成、事实与推断分离、状态来源可解释、失败可恢复、真实源码窗口走查和自动化回归。质量评分覆盖任务效率、信息架构、可信表达、视觉层次、密度可读性和可访问性。

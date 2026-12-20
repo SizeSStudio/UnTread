@@ -1683,6 +1683,8 @@ mod tests {
                 task_id: None,
                 review_id: None,
                 decided_via: None,
+                answer_delivery_status: None,
+                answer_delivery_error: None,
             },
         );
         app.session.store.waiting.insert(

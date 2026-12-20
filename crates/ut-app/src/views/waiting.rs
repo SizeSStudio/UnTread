@@ -298,8 +298,16 @@ pub(crate) fn approval_detail_card(store: AppStore, approval_id: ApprovalId) -> 
                                     } else {
                                         ""
                                     };
+                                    let delivery = match a.answer_delivery_status.as_deref() {
+                                        Some("pending") | Some("sending") | Some("retry") => {
+                                            " · 回答投递中"
+                                        }
+                                        Some("failed") => " · 回答未送达",
+                                        Some("delivered") | Some("forwarded") | None => "",
+                                        Some(_) => " · 回答状态未知",
+                                    };
                                     SharedString::from(format!(
-                                        "{id_str} · v{rendered_v} · {}{fwd}",
+                                        "{id_str} · v{rendered_v} · {}{fwd}{delivery}",
                                         format_approval_status(a.status)
                                     ))
                                 })

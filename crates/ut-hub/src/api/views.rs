@@ -529,7 +529,8 @@ pub fn streaming_items(c: &Connection) -> rusqlite::Result<Vec<TimelineItem>> {
 const APPROVAL_COLS: &str =
     "a.id, a.kind, a.status, a.origin_lane, a.task_id, a.outbox_id, a.review_id,
     a.forwarded, a.draft_version, a.created_at, a.expires_at, a.title, a.detail, a.options_json,
-    a.decided_at, a.decided_via, (SELECT identity FROM outbox o WHERE o.id = a.outbox_id)";
+    a.decided_at, a.decided_via, (SELECT identity FROM outbox o WHERE o.id = a.outbox_id),
+    a.answer_delivery_status, a.answer_delivery_error";
 
 fn approval_row(r: &Row<'_>) -> rusqlite::Result<ApprovalView> {
     let kind = wire_parse(&r.get::<_, String>(1)?).unwrap_or(ApprovalKind::Glance);
@@ -564,6 +565,8 @@ fn approval_row(r: &Row<'_>) -> rusqlite::Result<ApprovalView> {
         options: serde_json::from_str(&r.get::<_, String>(13)?).unwrap_or_default(),
         decided_at: r.get(14)?,
         decided_via: r.get(15)?,
+        answer_delivery_status: r.get(17)?,
+        answer_delivery_error: r.get(18)?,
     })
 }
 

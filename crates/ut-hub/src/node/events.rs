@@ -547,14 +547,18 @@ fn apply(
                 )?;
             }
             if agent.is_some() || config_status.is_some() {
-                tx.execute(
-                    "UPDATE runs SET effective_agent_json = ?2, config_status = ?3 WHERE id = ?1",
-                    params![
-                        ev.fence.run.0,
-                        agent.as_ref().map(serde_json::to_string).transpose()?,
-                        config_status
-                    ],
-                )?;
+                if let Some(agent) = agent {
+                    tx.execute(
+                        "UPDATE runs SET effective_agent_json = ?2 WHERE id = ?1",
+                        params![ev.fence.run.0, serde_json::to_string(agent)?],
+                    )?;
+                }
+                if let Some(config_status) = config_status {
+                    tx.execute(
+                        "UPDATE runs SET config_status = ?2 WHERE id = ?1",
+                        params![ev.fence.run.0, config_status],
+                    )?;
+                }
                 tx.emit(EntityKind::Run, &ev.fence.run.0, ChangeOp::Upsert)?;
             }
         }
@@ -739,7 +743,16 @@ fn apply(
                     kind: ApprovalOptionKind::AllowClassInTask,
                 });
             }
-            card(tx, ev, "glance", request_id, title, detail, &o)?;
+            card(
+                tx,
+                ev,
+                "glance",
+                request_id,
+                title,
+                detail,
+                &o,
+                class.as_deref(),
+            )?;
         }
         AgentEvent::Ask {
             request_id,
@@ -752,7 +765,7 @@ fn apply(
                 label: "回复".into(),
                 kind: ApprovalOptionKind::Reply,
             });
-            card(tx, ev, "ask", request_id, question, question, &o)?;
+            card(tx, ev, "ask", request_id, question, question, &o, None)?;
         }
         AgentEvent::InterjectResult { input, applied } => {
             let _ = interject_result(tx, &ev.fence, input, *applied)?;
@@ -843,6 +856,7 @@ fn apply(
                         label: "知道了".into(),
                         kind: ApprovalOptionKind::Ack,
                     }],
+                    None,
                 )?;
             }
             // Record a timeline notice without queuing a lane input, so an error never appears as
@@ -993,6 +1007,7 @@ pub(crate) fn set_lane_context(
     Ok(n > 0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn card(
     tx: &WriteTx<'_>,
     ev: &AgentEventFrame,
@@ -1001,6 +1016,7 @@ fn card(
     title: &str,
     detail: &str,
     opts: &[ApprovalOption],
+    class: Option<&str>,
 ) -> Result<(), LaneError> {
     let exists: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM approvals WHERE run_id = ?1 AND request_id = ?2)",
@@ -1014,8 +1030,8 @@ fn card(
     let clipped_title: String = title.chars().take(200).collect();
     tx.execute(
         "INSERT INTO approvals(id, kind, status, origin_lane, run_id, request_id, attempt, title, detail,
-                               options_json, created_at)
-         VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                               options_json, class, created_at)
+         VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             ap_id,
             kind,
@@ -1026,6 +1042,7 @@ fn card(
             clipped_title,
             detail,
             serde_json::to_string(opts)?,
+            class,
             tx.now()
         ],
     )?;
@@ -1605,15 +1622,43 @@ async fn result(hub: &NodeHub, r: CommandResult) {
         compacted(hub, lane, r.outcome).await;
         return;
     }
-    if let Pending::Answer { approval_id, .. } = &pending.what {
-        match r.outcome {
-            CommandOutcome::Ok => {
-                tracing::info!(approval = %approval_id, "waiting answer delivered")
+    if let Pending::Answer {
+        approval_id,
+        delivery_attempt,
+        ..
+    } = &pending.what
+    {
+        let (status, error) = match r.outcome {
+            CommandOutcome::Ok => ("delivered", "".to_owned()),
+            CommandOutcome::Rejected { reason } => {
+                ("failed", format!("node rejected answer: {reason}"))
             }
-            other => {
-                tracing::warn!(approval = %approval_id, outcome = ?other, "waiting answer rejected by node")
+            CommandOutcome::Failed { message, .. } => {
+                ("failed", format!("node failed to answer: {message}"))
             }
-        }
+            other => (
+                "failed",
+                format!("node returned unexpected answer result: {other:?}"),
+            ),
+        };
+        let id = approval_id.clone();
+        let attempt = *delivery_attempt;
+        let store = hub.store().clone();
+        let status = status.to_owned();
+        tokio::spawn(async move {
+            let _ = store
+                .write(move |tx| {
+                    tx.execute(
+                        "UPDATE approvals SET answer_delivery_status = ?2, answer_delivery_error = ?3,
+                                answer_delivery_updated_at = ?4
+                         WHERE id = ?1 AND answer_delivery_status = 'sending'
+                           AND answer_delivery_attempts = ?5",
+                        params![id, status, (!error.is_empty()).then_some(error), tx.now(), attempt],
+                    )?;
+                    Ok::<_, StoreError>(())
+                })
+                .await;
+        });
         return;
     }
     let failed = match &r.outcome {

@@ -1149,6 +1149,8 @@ impl FakeHub {
                 ],
                 decided_at: None,
                 decided_via: None,
+                answer_delivery_status: None,
+                answer_delivery_error: None,
             },
         );
         approvals.insert(
@@ -1182,6 +1184,8 @@ impl FakeHub {
                 ],
                 decided_at: None,
                 decided_via: None,
+                answer_delivery_status: None,
+                answer_delivery_error: None,
             },
         );
         approvals.insert(
@@ -1215,6 +1219,8 @@ impl FakeHub {
                 ],
                 decided_at: Some(base_ts - 1_450_000),
                 decided_via: Some("desktop".to_owned()),
+                answer_delivery_status: None,
+                answer_delivery_error: None,
             },
         );
         approvals.insert(
@@ -1242,6 +1248,8 @@ impl FakeHub {
                 }],
                 decided_at: None,
                 decided_via: None,
+                answer_delivery_status: None,
+                answer_delivery_error: None,
             },
         );
         approvals.insert(
@@ -1270,6 +1278,8 @@ impl FakeHub {
                 }],
                 decided_at: None,
                 decided_via: None,
+                answer_delivery_status: None,
+                answer_delivery_error: None,
             },
         );
 

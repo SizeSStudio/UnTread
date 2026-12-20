@@ -198,9 +198,84 @@ async fn ask_waits_for_external_answer_and_resumes_same_turn() {
                     },
                 )
                 .unwrap();
+            let duplicate = waits
+                .answer(
+                    &request_id,
+                    &ut_protocol::node::WaitAnswer::Option {
+                        option: "no".into(),
+                    },
+                )
+                .expect_err("an ACP responder must be consumed exactly once");
+            assert!(duplicate.contains("unknown or already answered"));
             let out = task.await.unwrap();
             assert!(out.error.is_none(), "{:?}", out.error);
             assert_eq!(out.text, "ask:yesdone");
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn ask_wait_is_cancelled_and_removed_when_lane_is_cancelled() {
+    common::run_bounded(
+        "ask_wait_is_cancelled_and_removed_when_lane_is_cancelled",
+        async move {
+            let dir = TempDir::new().unwrap();
+            let script = json!({"turns": [[
+                {"ask": {"question": "Continue?", "options": [{"id": "yes", "label": "Yes"}]}},
+                {"chunk": "must-not-run"}
+            ]]});
+            let mut lane = Lane::connect(fake(script), dir.path()).await.unwrap();
+            lane.new_session(&SessionSpec {
+                cwd: dir.path().to_path_buf(),
+                mcp_servers: vec![],
+                persona: None,
+            })
+            .await
+            .unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let policy = SharedPermissionPolicy::new(PermissionPolicy::AutoAllowAlways);
+            let redactor = Redactor::new();
+            let handle = lane.handle();
+            let waits = handle.waits();
+            let task = tokio::spawn(async move {
+                lane.prompt_streamed(
+                    vec![agent_client_protocol::v1::schema::ContentBlock::Text(
+                        agent_client_protocol::v1::schema::TextContent::new("go"),
+                    )],
+                    &policy,
+                    Duration::from_secs(10),
+                    Some(&tx),
+                    &redactor,
+                )
+                .await
+            });
+            let request_id = loop {
+                if let Some(AgentEvent::Ask { request_id, .. }) = rx.recv().await {
+                    break request_id;
+                }
+            };
+            assert!(waits.is_pending());
+            handle.cancel().unwrap();
+            assert!(
+                !waits.is_pending(),
+                "cancel must remove the old ACP responder"
+            );
+            let duplicate = waits
+                .answer(
+                    &request_id,
+                    &ut_protocol::node::WaitAnswer::Reply {
+                        text: "late".into(),
+                    },
+                )
+                .expect_err("cancelled responder must not be answerable");
+            assert!(duplicate.contains("unknown or already answered"));
+            let out = task.await.unwrap();
+            assert!(
+                out.error.is_none(),
+                "cancelled turn should finish cleanly: {:?}",
+                out.error
+            );
         },
     )
     .await;

@@ -240,6 +240,9 @@ impl ManagedLane {
     }
 
     fn update_from_lane(&self, new_lane: &Lane) {
+        // A rollover creates a new ACP session. Any responder left in the old registry belongs to
+        // that old session and must be cancelled before the handle is replaced.
+        self.current_handle().clear_waits();
         if let Ok(mut h) = self.handle.write() {
             *h = new_lane.handle();
         }

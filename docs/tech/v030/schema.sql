@@ -1386,3 +1386,11 @@ PRAGMA user_version = 21;
 -- 同一次会话可跨多轮切换模型，旧记录没有节点回报时保留 NULL。
 ALTER TABLE runs ADD COLUMN effective_agent_json TEXT;
 ALTER TABLE runs ADD COLUMN config_status TEXT;
+
+-- @migration 22：等待点回答投递状态。决定已落库后可在节点离线、Hub 重启或命令超时后继续投递。
+PRAGMA user_version = 22;
+ALTER TABLE approvals ADD COLUMN class TEXT;
+ALTER TABLE approvals ADD COLUMN answer_delivery_status TEXT;
+ALTER TABLE approvals ADD COLUMN answer_delivery_attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE approvals ADD COLUMN answer_delivery_error TEXT;
+ALTER TABLE approvals ADD COLUMN answer_delivery_updated_at INTEGER;

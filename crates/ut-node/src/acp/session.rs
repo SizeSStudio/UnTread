@@ -182,6 +182,8 @@ pub struct PendingWait {
     pub method: String,
     pub question: String,
     pub options: Vec<(String, String)>,
+    /// Form fields from an ACP `requestedSchema`; the first field receives the single UT answer.
+    pub response_keys: Vec<String>,
 }
 
 struct WaitEntry {
@@ -228,10 +230,14 @@ impl WaitRegistry {
     }
 
     fn cancel_all(&mut self, error: agent_client_protocol::Error) {
+        let had_entries = !self.entries.is_empty();
         for (_, entry) in self.entries.drain() {
             if let Some(responder) = entry.responder {
                 let _ = responder.respond_with_error(error.clone());
             }
+        }
+        if had_entries {
+            self.changed.notify_waiters();
         }
     }
 
@@ -283,9 +289,13 @@ impl WaitHandle {
             .take()
             .ok_or_else(|| format!("request already answered: {request_id}"))?;
         let response = response_for_wait(&entry.meta, answer);
-        responder
-            .respond(response)
-            .map_err(|e| format!("send ACP answer: {e}"))
+        if let Err(e) = responder.respond(response) {
+            // The SDK responder is one-shot and cannot be retried after it was consumed. Keep the
+            // registry honest by returning a delivery failure, while the ACP drop guard has already
+            // emitted the transport error to the agent when possible.
+            return Err(format!("send ACP answer: {e}"));
+        }
+        Ok(())
     }
 
     pub fn reject(
@@ -1261,7 +1271,7 @@ impl Lane {
                             .respond_with_error(agent_client_protocol::Error::invalid_request());
                         return;
                     }
-                    let Some((question, options)) = parse_ask(&params) else {
+                    let Some((question, options, response_keys)) = parse_ask(&params) else {
                         let _ = responder
                             .respond_with_error(agent_client_protocol::Error::invalid_params());
                         return;
@@ -1272,6 +1282,7 @@ impl Lane {
                         method: method.clone(),
                         question: question.clone(),
                         options: options.clone(),
+                        response_keys,
                     };
                     if !waits.register_request(meta, responder) {
                         return;
@@ -1351,7 +1362,9 @@ fn is_ask_method(method: &str) -> bool {
     )
 }
 
-fn parse_ask(params: &Value) -> Option<(String, Vec<(String, String)>)> {
+type AskShape = (String, Vec<(String, String)>, Vec<String>);
+
+fn parse_ask(params: &Value) -> Option<AskShape> {
     let question = params
         .get("message")
         .or_else(|| params.get("question"))
@@ -1389,17 +1402,27 @@ fn parse_ask(params: &Value) -> Option<(String, Vec<(String, String)>)> {
                 .collect()
         })
         .unwrap_or_default();
-    Some((question, options))
+    let response_keys = params
+        .pointer("/requestedSchema/properties")
+        .and_then(Value::as_object)
+        .map(|properties| properties.keys().cloned().collect())
+        .unwrap_or_default();
+    Some((question, options, response_keys))
 }
 
 fn response_for_wait(meta: &PendingWait, answer: &ut_protocol::node::WaitAnswer) -> Value {
     match meta.method.as_str() {
         "elicitation/create" => match answer {
-            ut_protocol::node::WaitAnswer::Reply { text } => {
-                json!({ "action": "accept", "content": { "question_0": text } })
-            }
-            ut_protocol::node::WaitAnswer::Option { option } => {
-                json!({ "action": "accept", "content": { "question_0": option } })
+            ut_protocol::node::WaitAnswer::Reply { text }
+            | ut_protocol::node::WaitAnswer::Option { option: text } => {
+                let key = meta
+                    .response_keys
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "question_0".to_owned());
+                let mut content = serde_json::Map::new();
+                content.insert(key, Value::String(text.clone()));
+                json!({ "action": "accept", "content": content })
             }
             ut_protocol::node::WaitAnswer::Reject => json!({ "action": "cancel" }),
             ut_protocol::node::WaitAnswer::AllowClass { .. } => json!({ "action": "cancel" }),

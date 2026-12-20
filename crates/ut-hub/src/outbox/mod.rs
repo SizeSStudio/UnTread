@@ -1875,6 +1875,11 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<(DecideOutcome, bool)
     if matches!(kind.as_str(), "glance" | "ask")
         && let Some(run_id) = &run_id
     {
+        let forwarded: bool = tx.query_row(
+            "SELECT forwarded FROM approvals WHERE id = ?1",
+            [&click.approval_id],
+            |r| r.get(0),
+        )?;
         let valid: Option<(String, i64, i64, String)> = tx
             .query_row(
                 "SELECT lane, attempt, COALESCE(epoch, -1), status FROM runs WHERE id = ?1",
@@ -1882,11 +1887,12 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<(DecideOutcome, bool)
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let valid = valid.is_some_and(|(lane, current_attempt, _epoch, lifecycle)| {
-            lane == origin_lane
-                && attempt == Some(current_attempt as u32)
-                && matches!(lifecycle.as_str(), "starting" | "running")
-        });
+        let valid = forwarded
+            || valid.is_some_and(|(lane, current_attempt, _epoch, lifecycle)| {
+                lane == origin_lane
+                    && attempt == Some(current_attempt as u32)
+                    && matches!(lifecycle.as_str(), "starting" | "running")
+            });
         if !valid {
             return refuse(NotApplied::AlreadyDecided(ApprovalStatus::Voided));
         }
