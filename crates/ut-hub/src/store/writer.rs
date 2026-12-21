@@ -6,10 +6,8 @@ use std::thread::JoinHandle;
 
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use tokio::sync::{mpsc, watch};
-use ut_protocol::api::types::Seq;
-use ut_protocol::api::views::EntityKind;
 
-use super::{ChangeOp, StoreError, entity_str, now_ms};
+use super::{ChangeOp, EntityKind, Seq, StoreError, entity_str, now_ms};
 
 pub(super) type Job = Box<dyn FnOnce(&mut Connection, &watch::Sender<Seq>) + Send>;
 

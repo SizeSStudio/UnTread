@@ -18,13 +18,12 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use ut_protocol::api::views::EntityKind;
 
 use super::SourceError;
 use super::digest;
 use super::hubdb::HubDb;
 use super::kb_writer::{ProjectIndex, project_event_id};
-use crate::store::{ChangeOp, entity_str, now_ms};
+use crate::store::{ChangeOp, EntityKind, entity_str, now_ms};
 
 /// Surface name used in `messages` for work emails routed into unified semantic Triage.
 pub const MAIL_SURFACE: &str = "feishu_mail";

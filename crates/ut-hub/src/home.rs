@@ -70,8 +70,7 @@ impl UtHome {
         self.config_dir().join("relay.token")
     }
 
-    /// The current pairing link made on this machine (0600, one line). Never printed; removed once used
-    /// or expired ([`crate::pair_link`]).
+    /// The current pairing link made on this machine (0600, one line).
     pub fn pair_link(&self) -> PathBuf {
         self.root.join("pair-link")
     }

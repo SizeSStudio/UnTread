@@ -1,12 +1,9 @@
-//! `ut` CLI.
-//! - `ut status`: read straight from `ut.db` (read-only, never migrates or creates it) plus the running hub's
-//!   `run/status.json` (Feishu, relay, nodes). Prints states, counts and names only, never a secret.
-//! - `ut sources status|sync [--only mail|git|plugins]`: external sources from `$UT_HOME/sources.yaml` —
-//!   what is configured and how each last ran, or one immediate sync pass. Never prints an env value.
-//! - `ut pair-link [--node]`: asks the running hub for a pairing link; says which 0600 file it is in and
-//!   never prints the link (stdout ends up in logs and scrollback).
-//! - `ut update [--status|--check|--sync|--apply|--tick|--install-launchagent|--uninstall-launchagent]`:
-//!   delegates to the local `main`-tracking updater (`local-main-updater.sh`), T3 Code `t3 update` style.
+//! `ut` CLI — UnTread knowledge-base, read-only MCP server, and multi-source collector CLI.
+//! - `ut kb status|import|ingest|parity|ontology [--build|--l3]|mcp ...`: native `ut-kb` operations
+//!   and standalone read-only stdio MCP server.
+//! - `ut sources status|sync [--only mail|git|plugins] [--home DIR] [--json]`: external sources from
+//!   `$UT_HOME/sources.yaml` — what is configured and how each last ran, or one immediate sync pass.
+//! - `ut status`: read-only summary of `UT_HOME`, `ut-kb`, external sources, and optional `ut.db`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -22,22 +19,25 @@ use ut_hub::store::rusqlite::{Connection, OpenFlags};
 use ut_kb::importer::{ImportReport, Importer};
 use ut_kb::ingest::IngestReport;
 
+const UT_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|mcp ... | ut sources status|sync [--only mail|git|plugins] | ut status | ut --version";
+const KB_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|mcp ...";
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("status") => status(),
         Some("kb") => kb_command(&args[1..]),
         Some("sources") => sources_command(&args[1..]),
-        Some("pair-link") => pair_link(args.get(1).map(String::as_str)),
-        Some("update") => update_command(&args[1..]),
         Some("--version" | "-V") => {
             ut_hub::print_bootstrap_banner("ut");
             ExitCode::SUCCESS
         }
+        Some("--help" | "-h") => {
+            println!("{UT_USAGE}");
+            ExitCode::SUCCESS
+        }
         _ => {
-            eprintln!(
-                "usage: ut status | ut kb status|import|ingest|parity|ontology|mcp ... | ut sources status|sync [--only mail|git|plugins] | ut pair-link [--node] | ut update [--status|--check|--sync|--apply|--install-launchagent|--uninstall-launchagent] | ut --version"
-            );
+            eprintln!("{UT_USAGE}");
             ExitCode::from(2)
         }
     }
@@ -60,10 +60,14 @@ struct CaptureState {
 
 fn kb_command(args: &[String]) -> ExitCode {
     let Some(subcommand) = args.first().map(String::as_str) else {
-        eprintln!("usage: ut kb status|import|ingest|parity|ontology|mcp ...");
+        eprintln!("{KB_USAGE}");
         return ExitCode::from(2);
     };
     match subcommand {
+        "-h" | "--help" => {
+            println!("{KB_USAGE}");
+            ExitCode::SUCCESS
+        }
         "status" => kb_status(&args[1..]),
         "import" => kb_import(&args[1..]),
         "ingest" => kb_ingest(&args[1..]),
@@ -71,7 +75,7 @@ fn kb_command(args: &[String]) -> ExitCode {
         "ontology" => kb_ontology(&args[1..]),
         "mcp" => kb_mcp(&args[1..]),
         other => {
-            eprintln!("ut kb: unknown subcommand {other}");
+            eprintln!("ut kb: unknown subcommand {other}\n{KB_USAGE}");
             ExitCode::from(2)
         }
     }
@@ -1153,213 +1157,55 @@ fn fail_code(message: String) -> ExitCode {
     ExitCode::FAILURE
 }
 
-fn pair_link(flag: Option<&str>) -> ExitCode {
-    let role = match flag {
-        None => ut_protocol::api::types::DeviceRole::Client,
-        Some("--node") => ut_protocol::api::types::DeviceRole::Node,
-        Some(other) => {
-            eprintln!("ut pair-link: unknown option {other}");
-            return ExitCode::from(2);
-        }
-    };
-    let Some(home) = UtHome::from_env() else {
-        eprintln!("ut: set UT_HOME (or HOME)");
-        return ExitCode::FAILURE;
-    };
-    match ut_hub::pair_link::request(&home, role, std::time::Duration::from_secs(10)) {
-        Ok(Some(path)) => {
-            println!("pairing link (10 min, single use) in {}", path.display());
-            ExitCode::SUCCESS
-        }
-        Ok(None) => {
-            eprintln!(
-                "ut pair-link: no answer from ut-hub within 10 s; is it running with this UT_HOME?"
-            );
-            ExitCode::FAILURE
-        }
-        Err(e) => {
-            eprintln!("ut pair-link: {e}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
 fn status() -> ExitCode {
     let Some(home) = UtHome::from_env() else {
         eprintln!("ut: set UT_HOME (or HOME)");
         return ExitCode::FAILURE;
     };
-    let db = home.db();
     println!("home     {}", home.root().display());
-    print_live(&home);
-    if !db.exists() {
-        println!("db       missing (start ut-hub once to create it)");
-        return ExitCode::FAILURE;
-    }
-    match read_status(&db) {
-        Ok(lines) => {
-            for (k, v) in lines {
-                println!("{k:<8} {v}");
-            }
-            let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).ok();
-            println!(
-                "sources  {}",
-                ut_hub::boot::status::sources_line(home.root(), conn.as_ref())
-            );
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("ut: reading {}: {e}", db.display());
-            ExitCode::FAILURE
-        }
-    }
-}
-
-/// The running hub's own view (`run/status.json`), or that it is not running.
-fn print_live(home: &UtHome) {
-    use ut_hub::boot::status;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    let Some(s) = status::read(&status::path(home)) else {
-        println!("hub      not running (no run/status.json)");
-        return;
-    };
-    if !s.pid_alive() {
-        println!("hub      not running (pid {} is gone)", s.pid);
-        return;
-    }
-    if !s.is_fresh(now) {
-        println!(
-            "hub      not running (last seen {} s ago)",
-            (now - s.updated_at) / 1000
-        );
-        return;
-    }
-    let on = |b: bool| if b { "on" } else { "off" };
+    let pending = ut_hub::kb::count_pending_capture(home.root());
+    let native = NativeKbBridge::from_env_or(home.root(), pending).status(KbScope::Owner);
     println!(
-        "hub      running (pid {}, v{}, up {} s)",
-        s.pid,
-        s.version,
-        (now - s.started_at) / 1000
+        "kb       {} ({})",
+        if native.available {
+            "available"
+        } else {
+            "offline"
+        },
+        native.path
     );
-    println!("feishu   {}", s.feishu);
-    println!("relay    {}", s.relay);
-    if let Some(direct) = &s.direct {
-        println!("direct   {direct} (tailscale, Noise NK)");
-    }
-    let nodes = if s.nodes.is_empty() {
-        "none paired".to_owned()
-    } else {
-        s.nodes
-            .iter()
-            .map(|n| {
-                if n.online && n.warm_sessions > 0 {
-                    format!(
-                        "{} online ({} busy, {} warm)",
-                        n.name, n.running_sessions, n.warm_sessions
-                    )
-                } else if n.online {
-                    format!("{} online ({} sessions)", n.name, n.running_sessions)
-                } else {
-                    format!("{} offline", n.name)
+    let db = home.db();
+    let conn = if db.exists() {
+        match Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            Ok(c) => {
+                if let Ok(version) = c.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+                {
+                    println!(
+                        "ut.db    schema v{version} (this build v{})",
+                        ut_hub::store::SCHEMA_VERSION
+                    );
                 }
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    println!("nodes    {nodes}");
-    println!(
-        "kb       {} (capture pending {})",
-        s.kb_engine, s.kb_capture_queue_pending
-    );
-    println!(
-        "services sender {}, cards {}, triage {}, card stream {}, agent-home {}",
-        on(s.outbox_sender),
-        on(s.approval_cards),
-        on(s.triage),
-        on(s.card_stream),
-        on(s.agent_home)
-    );
-}
-
-fn read_status(
-    db: &std::path::Path,
-) -> ut_hub::store::rusqlite::Result<Vec<(&'static str, String)>> {
-    let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let one =
-        |sql: &str| -> ut_hub::store::rusqlite::Result<i64> { c.query_row(sql, [], |r| r.get(0)) };
-    let version: u32 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    let seat: Option<(String, i64, Option<String>, String)> = c
-        .query_row(
-            "SELECT phase, epoch, holder_node, slot FROM seat WHERE role = 'main'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .ok();
-    let seat = match seat {
-        Some((phase, epoch, holder, slot)) => format!(
-            "{phase} epoch {epoch} on {} ({slot})",
-            holder.as_deref().unwrap_or("-")
-        ),
-        None => "not initialised".into(),
-    };
-    Ok(vec![
-        (
-            "schema",
-            format!("v{version} (this build v{})", ut_hub::store::SCHEMA_VERSION),
-        ),
-        (
-            "seq",
-            one("SELECT COALESCE(MAX(seq), 0) FROM change_log")?.to_string(),
-        ),
-        (
-            "lanes",
-            one("SELECT count(*) FROM lanes WHERE archived = 0")?.to_string(),
-        ),
-        (
-            "running",
-            one("SELECT count(*) FROM runs WHERE status IN ('starting','running')")?.to_string(),
-        ),
-        (
-            "inbox",
-            one("SELECT count(*) FROM inputs WHERE status = 'received' AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.passive') END IS NOT 1")?.to_string(),
-        ),
-        (
-            "waiting",
-            one("SELECT count(*) FROM approvals WHERE status = 'pending'")?.to_string(),
-        ),
-        ("outbox", outbox_line(&c)?),
-        (
-            "devices",
-            one("SELECT count(*) FROM devices WHERE removed_at IS NULL")?.to_string(),
-        ),
-        ("seat", seat),
-    ])
-}
-
-/// Unfinished outbox rows by status (`queued_unsent` waits for approval or the sender).
-fn outbox_line(c: &Connection) -> ut_hub::store::rusqlite::Result<String> {
-    let mut st = c.prepare(
-        "SELECT status, count(*) FROM outbox
-         WHERE status IN ('queued_unsent', 'approved', 'sending', 'awaiting_auth', 'unknown')
-         GROUP BY status ORDER BY status",
-    )?;
-    let parts = st
-        .query_map([], |r| {
-            Ok(format!(
-                "{} {}",
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?
-            ))
-        })?
-        .collect::<ut_hub::store::rusqlite::Result<Vec<_>>>()?;
-    Ok(if parts.is_empty() {
-        "empty".into()
+                Some(c)
+            }
+            Err(e) => {
+                eprintln!("ut: reading {}: {e}", db.display());
+                return ExitCode::FAILURE;
+            }
+        }
     } else {
-        parts.join(", ")
-    })
+        println!("ut.db    not present (optional; KB & sources operate standalone)");
+        None
+    };
+    let cfg = ut_hub::sources::SourcesConfig::load(home.root()).ok().flatten();
+    let statuses = conn
+        .as_ref()
+        .and_then(|c| ut_hub::sources::read_statuses(c).ok())
+        .unwrap_or_default();
+    println!(
+        "sources  {}",
+        ut_hub::sources::status_summary(cfg.as_ref(), &statuses, ut_hub::store::now_ms())
+    );
+    ExitCode::SUCCESS
 }
 
 fn sources_command(args: &[String]) -> ExitCode {
@@ -1520,9 +1366,7 @@ fn sources_sync(
     only: Option<ut_hub::sources::Only>,
     json: bool,
 ) -> ExitCode {
-    let lark_home = ut_hub::boot::Settings::load(home)
-        .map(|s| s.lark_cli_home())
-        .unwrap_or_else(|_| home.root().join("lark"));
+    let lark_home = ut_hub::boot::lark_cli_home(home);
     let ctx = ut_hub::sources::SourcesContext::for_cli(home.root(), lark_home);
     if ctx.hub.is_none() && !json {
         println!("note: no ut.db yet; items go to the KB unattributed and no run state is kept");
@@ -1572,55 +1416,5 @@ fn sources_sync(
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
-    }
-}
-
-fn update_command(args: &[String]) -> ExitCode {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(p) = std::env::var_os("UT_LOCAL_UPDATER_SCRIPT") {
-        candidates.push(PathBuf::from(p));
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        candidates.push(dir.join("local-main-updater.sh"));
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        candidates.push(PathBuf::from(home).join(".local/share/ut-rs/bin/local-main-updater.sh"));
-    }
-    let Some(script) = candidates.into_iter().find(|p| p.is_file()) else {
-        eprintln!(
-            "ut update: 未找到 local-main-updater.sh（请在仓库里运行 bash scripts/local-main-updater.sh --install-launchagent）"
-        );
-        return ExitCode::FAILURE;
-    };
-
-    let has_mode = args.iter().any(|a| {
-        matches!(
-            a.as_str(),
-            "--status"
-                | "--check"
-                | "--sync"
-                | "--apply"
-                | "--tick"
-                | "--install-launchagent"
-                | "--uninstall-launchagent"
-                | "-h"
-                | "--help"
-        )
-    });
-    let mut cmd = std::process::Command::new("/usr/bin/env");
-    cmd.arg("bash").arg(&script);
-    if !has_mode {
-        cmd.arg("--sync");
-    }
-    cmd.args(args);
-    match cmd.status() {
-        Ok(s) if s.success() => ExitCode::SUCCESS,
-        Ok(s) => ExitCode::from(s.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1)),
-        Err(e) => {
-            eprintln!("ut update: 执行 {} 失败: {e}", script.display());
-            ExitCode::FAILURE
-        }
     }
 }

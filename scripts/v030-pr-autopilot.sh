@@ -8,8 +8,7 @@
 #                            auto squash-merge green PRs, report red/conflicting/held PRs
 #                            (deduped per head_sha).
 #   --sync-local             If local ~/.local/share/ut-rs/bin/COMMIT lags origin/main,
-#                            build release binaries in a clean detached worktree and install via
-#                            scripts/install-local-v030.sh (stable macOS cert signing + rollback).
+#                            build the release `ut` binary in a clean detached worktree into $BIN_DIR.
 #   --install-launchagent    Install a 5-min macOS LaunchAgent running `--sweep` (zero LLM cost).
 #   --uninstall-launchagent  Unload and remove the LaunchAgent.
 #
@@ -434,21 +433,12 @@ run_sync_local() {
         (cd "$BUILD_WT" && git fetch origin "$BASE_BRANCH" --quiet && git checkout --detach "$remote_sha")
     fi
 
-    (cd "$BUILD_WT" && UT_BUILD_COMMIT="$remote_sha" UT_GIT_COMMIT="$remote_sha" UT_GIT_SHA="$remote_sha" cargo build --release --bin ut-hub --bin ut-node --bin ut --bin ut-app)
+    (cd "$BUILD_WT" && UT_BUILD_COMMIT="$remote_sha" UT_GIT_COMMIT="$remote_sha" UT_GIT_SHA="$remote_sha" cargo build --release --bin ut)
 
-    if [ "$FORCE_SYNC" -eq 0 ] && [ -f "$UT_HOME/ut.db" ] && command -v sqlite3 >/dev/null 2>&1; then
-        local active
-        active=$(sqlite3 "$UT_HOME/ut.db" "SELECT COUNT(*) FROM runs WHERE status IN ('starting', 'running');" 2>/dev/null || echo 0)
-        if [ "${active:-0}" -gt 0 ]; then
-            printf '[%s] [SYNC] %s active run(s) in ut.db; re-run with --force or when idle to restart services\n' "$(ts)" "$active"
-            return 0
-        fi
-    fi
-
-    local args=(--target-dir "$BUILD_WT/target/release" --sha "$remote_sha")
-    [ "$RESTART_APP" -eq 1 ] && args+=(--restart-app)
-    [ "$DETACHED" -eq 1 ] && args+=(--detached)
-    sh "$BUILD_WT/scripts/install-local-v030.sh" "${args[@]}"
+    mkdir -p "$BIN_DIR"
+    install -m 0755 "$BUILD_WT/target/release/ut" "$BIN_DIR/ut"
+    printf '%s\n' "$remote_sha" > "$BIN_DIR/COMMIT"
+    printf '[%s] [SYNC] installed ut @ %s -> %s/ut\n' "$(ts)" "${remote_sha:0:8}" "$BIN_DIR"
 }
 
 run_install_launchagent() {

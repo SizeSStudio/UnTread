@@ -24,8 +24,8 @@ use super::{
     ExternalPluginConfig, SourceStatus, SourcesContext, SyncLine, clean_error_with,
     plugin_cursor_key, plugin_status_key,
 };
-use crate::feishu::redact::Redactor;
 use crate::kb::timeline::parse_ts;
+use crate::redact::Redactor;
 
 pub const MAX_ITEMS: usize = 500;
 pub const MAX_STDOUT: usize = 8 * 1024 * 1024;

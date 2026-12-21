@@ -20,13 +20,33 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
-use ut_protocol::api::types::Seq;
-use ut_protocol::api::views::EntityKind;
 
 pub use rusqlite;
 pub use schema::SCHEMA_VERSION;
 pub use writer::WriteTx;
+
+/// Monotonic `change_log.seq`.
+pub type Seq = i64;
+
+/// Entity kind recorded in `change_log.entity` (`snake_case` wire-compatible with `ut.db`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntityKind {
+    Thread,
+    Run,
+    Input,
+    Item,
+    Approval,
+    Outbox,
+    Task,
+    Project,
+    Waiting,
+    Device,
+    Node,
+    Seat,
+}
 
 use readers::ReadPool;
 use writer::Job;

@@ -15,8 +15,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use super::private_file::{FileError, Strictness, read_checked};
-use crate::feishu::redact::{Redactor, SecretString};
-use crate::mcp::redact::SecretRegistry;
+use crate::redact::{Redactor, SecretString};
 
 /// Key names the hub reads (same names as the TS `secrets.env`; `docs/tech/v030/ut-home.md`).
 pub mod keys {
@@ -212,14 +211,7 @@ impl Secrets {
             )
     }
 
-    /// Teaches the MCP scrubber every value (values under 8 bytes are ignored there, as in TS).
-    pub fn register(&self, registry: &SecretRegistry) {
-        for v in self.scrub_list() {
-            registry.register(v);
-        }
-    }
-
-    /// A Feishu-side redactor that also knows every value.
+    /// A redactor that also knows every loaded secret value.
     pub fn redactor(&self) -> Redactor {
         Redactor::new(self.scrub_list().map(str::to_owned))
     }
@@ -325,9 +317,6 @@ mod tests {
             !r.redact(&format!("x {FAKE_SECRET} y"))
                 .contains(FAKE_SECRET)
         );
-        let reg = SecretRegistry::new();
-        s.register(&reg);
-        assert!(reg.contains_secret(&format!("leak:{FAKE_SECRET}")));
     }
 
     #[test]
@@ -361,9 +350,11 @@ mod tests {
         let s = Secrets::parse("FakeBase64LoneLineXyz987=\n");
         assert_eq!(s.other_key_count(), 1);
         assert!(!format!("{s:?}").contains("FakeBase64"));
-        let reg = SecretRegistry::new();
-        s.register(&reg);
-        assert!(reg.contains_secret("FakeBase64LoneLineXyz987"));
+        assert!(
+            !s.redactor()
+                .redact("FakeBase64LoneLineXyz987")
+                .contains("FakeBase64")
+        );
         // Unclosed quote with no closing line anywhere: only that line is skipped.
         let s = Secrets::parse("A=\"oops\nFEISHU_APP_ID=cli_fake_app\n");
         assert!(s.has(keys::FEISHU_APP_ID));

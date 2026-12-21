@@ -19,7 +19,6 @@ use ut_kb::model::Sensitivity;
 use ut_kb::store::{
     Store as KbStore, StoreError as KbStoreError, index_chunk_fts, unindex_chunk_fts,
 };
-use ut_protocol::api::views::EntityKind;
 
 use super::SourceError;
 use super::config::{EventSinkConfig, SourceDomain};
@@ -29,7 +28,7 @@ use super::hubdb::HubDb;
 use crate::config::project::{
     ProjectSourceBindings, mentions_alias, project_aliases, project_source_bindings,
 };
-use crate::store::{ChangeOp, entity_str};
+use crate::store::{ChangeOp, EntityKind, entity_str};
 
 /// Body text kept per item in KB chunks/FTS; lossless copies are archived on disk.
 pub const MAX_BODY_BYTES: usize = 32 * 1024;

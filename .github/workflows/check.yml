@@ -20,24 +20,19 @@ jobs:
           sh_files=$(git ls-files '*.sh')
           if [ -z "$sh_files" ]; then echo "::error::shell scripts: git ls-files matched 0 files"; exit 1; fi
           for f in $sh_files; do bash -n "$f"; done
-      - name: install-local-v030 (per-binary hash skip-restart & rollback; stubbed launchctl/codesign)
-        run: bash scripts/test/install-local-v030.test.sh
-      - name: local-main-updater (incremental main tracking, waiting_idle, notify_only/off modes)
-        run: bash scripts/test/local-main-updater.test.sh
+      - name: collector plugin unit tests
+        run: python3 -m unittest discover -s deploy/v030/plugins/tests -v
       - name: v030-pr-autopilot (sensitivity gate, CI verdict classification, sweep dedupe)
         run: bash scripts/test/v030-pr-autopilot.test.sh
 
   rust:
-    # v0.30 full-stack Rust workspace gate (docs/tech/12-rust-migration.md).
+    # Slimmed Rust workspace gate (`ut-kb` + `ut-hub`/`ut` CLI & MCP).
     runs-on: ubuntu-latest
-    # The job ran ~24.5 min with the cache save; the real-binary e2e tests (s1_wiring_e2e) add ~45 s.
-    timeout-minutes: 40
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-tags: true
-      - name: install Linux desktop & D-Bus dev headers (nsh-platform-linux + secret-service)
-        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libdbus-1-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -48,17 +43,9 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: cargo test
         run: cargo test --workspace
-      # The real ut-deploy (throwaway key baked in at compile time) against stand-in systemctl / journalctl / curl, in
-      # temp dirs only: install.sh's real path unprivileged, then the root half (owners, flock, recover) under sudo.
-      - name: v0.30 deploy end to end (install.sh + real ut-deploy; root half under sudo)
-        run: |
-          set -euo pipefail
-          bash deploy/v030/test/build-test-deployer.sh "$RUNNER_TEMP/ut-e2e"
-          UT_E2E="$RUNNER_TEMP/ut-e2e" bash deploy/v030/test/install.test.sh
-          sudo env UT_E2E="$RUNNER_TEMP/ut-e2e" bash deploy/v030/test/root.test.sh
 
   rust-windows:
-    # Verify Windows-only FFI (`ShellExecuteW`) and Windows platform bindings compile.
+    # Verify Windows compilation of the slimmed workspace (`ut-kb` + `ut`).
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
@@ -67,13 +54,11 @@ jobs:
           fetch-tags: true
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: cargo check -p ut-client (Windows)
-        run: cargo check -p ut-client
+      - name: cargo check --workspace --all-targets (Windows)
+        run: cargo check --workspace --all-targets
 
   release-toolchain:
-    # The release builds with a pinned toolchain (release-v030.yml RUSTUP_TOOLCHAIN), not the `stable` above: build the
-    # shipped bins with that exact pin on the release's runner image, so a pin that no longer builds fails here on the
-    # PR instead of at tag time. The pin is read from release-v030.yml so there is one place to bump it.
+    # Verify the shipped `ut` binary builds with the pinned release toolchain from release-v030.yml.
     runs-on: ubuntu-22.04
     timeout-minutes: 25
     steps:
@@ -93,9 +78,9 @@ jobs:
           set -euo pipefail
           cargo --version
           bins=$(cargo metadata --no-deps --format-version 1 --locked |
-            jq -r '.packages[] | select(.name | IN("ut-hub", "ut-relay", "ut-node", "ut-deploy"))
+            jq -r '.packages[] | select(.name == "ut-hub")
                    | .targets[] | select(.kind == ["bin"]) | .name' |
-            grep -vx -e fake-acp | sort)
+            sort)
           args=(); for b in $bins; do args+=(--bin "$b"); done
           echo "building: $bins"
           cargo build --locked "${args[@]}"
