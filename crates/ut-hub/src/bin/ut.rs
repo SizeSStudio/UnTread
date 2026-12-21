@@ -19,8 +19,8 @@ use ut_hub::store::rusqlite::{Connection, OpenFlags};
 use ut_kb::importer::{ImportReport, Importer};
 use ut_kb::ingest::IngestReport;
 
-const UT_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|mcp ... | ut sources status|sync [--only mail|git|plugins] | ut status | ut --version";
-const KB_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|mcp ...";
+const UT_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|override|mcp ... | ut sources status|sync [--only mail|git|plugins] | ut status | ut --version";
+const KB_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|override|mcp ...";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -73,6 +73,7 @@ fn kb_command(args: &[String]) -> ExitCode {
         "ingest" => kb_ingest(&args[1..]),
         "parity" => kb_parity(&args[1..]),
         "ontology" => kb_ontology(&args[1..]),
+        "override" => kb_override(&args[1..]),
         "mcp" => kb_mcp(&args[1..]),
         other => {
             eprintln!("ut kb: unknown subcommand {other}\n{KB_USAGE}");
@@ -130,10 +131,18 @@ fn kb_mcp(args: &[String]) -> ExitCode {
 }
 
 const KB_ONTOLOGY_USAGE: &str = "usage: ut kb ontology [--home <dir> | --kb-db <path>] \
-[--build] [--l3 [--max-packs <N>] [--dry-run] [--project <filter>] [--force] \
+[--build] [--relink [--aliases <path>] [--mount <id>] [--dry-run] [--force]] \
+[--merge <src> --to <dst> [--reason <text>] [--dry-run]] \
+[--l3 [--max-packs <N>] [--dry-run] [--project <filter>] [--force] \
 [--max-chars <N>] [--timeout-secs <N>] [--l3-cmd <cmd> | --l3-api-base <url> --l3-model <model>]] \
 [--stats] [--export-packs <dir>] [--apply-l3 <file|dir>] [--clean-aliases] \
 [--backfill-legacy <path>] [--entity <id|name> [--to <id|name>]] [--people [--query <name>]] [--json]";
+
+const KB_OVERRIDE_USAGE: &str = "usage: ut kb override set --key <target_key> --kind <artifact|doc|entity|relation|event|claim|view> \
+--verdict <keep|confirm|noise|override> [--lifecycle <canonical|draft|legacy|superseded>] [--pin] \
+[--entity <entity_id>] [--note <text>] [--home <dir> | --kb-db <path>] [--json] | \
+ut kb override list [--kind <kind>] [--key <prefix>] [--limit <N>] [--home <dir> | --kb-db <path>] [--json] | \
+ut kb override delete --key <target_key> [--home <dir> | --kb-db <path>] [--json]";
 
 #[derive(Debug)]
 struct OntologyL3Args {
@@ -426,9 +435,354 @@ fn print_ontology_l3_text(output: &OntologyL3CliOutput) {
     }
 }
 
+fn kb_ontology_relink(args: &[String]) -> ExitCode {
+    if has_flag(args, "-h") || has_flag(args, "--help") {
+        println!("{KB_ONTOLOGY_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let home_opt = flag_value(args, "--home")
+        .map(UtHome::new)
+        .or_else(UtHome::from_env);
+    let kb_db = if let Some(path) = flag_value(args, "--kb-db") {
+        path
+    } else if flag_value(args, "--home").is_none()
+        && let Some(env_db) = std::env::var_os("UT_KB_DB").filter(|v| !v.is_empty())
+    {
+        PathBuf::from(env_db)
+    } else if let Some(h) = &home_opt {
+        h.root().join("ut-kb.sqlite")
+    } else {
+        return fail_code("ut kb ontology --relink: pass --kb-db or --home (or set UT_HOME)".into());
+    };
+
+    let home_root = home_opt
+        .as_ref()
+        .map(|h| h.root().to_path_buf())
+        .or_else(|| kb_db.parent().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let hub = ut_hub::sources::HubDb::existing(&home_root);
+    let aliases_path = flag_value(args, "--aliases");
+    let projects = match ut_hub::sources::kb_writer::ProjectIndex::load_for_home(
+        &home_root,
+        hub.as_ref(),
+        aliases_path.as_deref(),
+    ) {
+        Ok(p) => p,
+        Err(e) => return fail_code(format!("ut kb ontology --relink: {e}")),
+    };
+
+    let mounts = flag_values(args, "--mount");
+    let opts = ut_hub::kb::relink::RelinkOptions {
+        dry_run: has_flag(args, "--dry-run"),
+        force: has_flag(args, "--force"),
+        mounts,
+    };
+    let report = match ut_hub::kb::relink::relink_unattributed(&kb_db, &projects, &opts) {
+        Ok(r) => r,
+        Err(e) => return fail_code(format!("ut kb ontology --relink: {e}")),
+    };
+    if has_flag(args, "--json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        println!("kb_db              {}", report.kb_db);
+        println!(
+            "mode               {} (force={}, projects_loaded={})",
+            if report.dry_run { "dry-run" } else { "apply" },
+            report.force,
+            report.projects_loaded
+        );
+        println!(
+            "scanned            {} | matched={} unmatched={} skipped_private={}",
+            report.scanned, report.matched, report.unmatched, report.skipped_private
+        );
+        if !report.dry_run {
+            println!(
+                "updated            artifacts={} chunks={} events={}",
+                report.updated_artifacts, report.updated_chunks, report.updated_events
+            );
+        }
+        println!(
+            "overall            {}/{} ({:.1}%) -> {}/{} ({:.1}%)",
+            report.overall_before.linked,
+            report.overall_before.total,
+            report.overall_before.rate_pct,
+            report.overall_after.linked,
+            report.overall_after.total,
+            report.overall_after.rate_pct
+        );
+        if !report.by_mount.is_empty() {
+            println!("by_mount:");
+            for m in report.by_mount.iter().filter(|m| m.newly_linked > 0).take(15) {
+                println!(
+                    "  {:<24} {}/{} ({:.1}%) -> {}/{} ({:.1}%) [+{}]",
+                    m.mount_id,
+                    m.linked_before,
+                    m.total,
+                    m.rate_before_pct,
+                    m.linked_after,
+                    m.total,
+                    m.rate_after_pct,
+                    m.newly_linked
+                );
+            }
+        }
+        if !report.by_project.is_empty() {
+            println!("by_project:");
+            for p in report.by_project.iter().take(20) {
+                println!("  {:<32} {:>4}  {}", p.entity_id, p.matched, p.name);
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn kb_ontology_merge(args: &[String], kb_db: &std::path::Path) -> ExitCode {
+    let src = flag_value(args, "--merge")
+        .filter(|p| !p.to_string_lossy().starts_with("--"))
+        .or_else(|| flag_value(args, "--entity"));
+    let dst = flag_value(args, "--to");
+    let (Some(src), Some(dst)) = (src, dst) else {
+        eprintln!(
+            "ut kb ontology --merge: requires `<src> --to <dst>`\n{KB_ONTOLOGY_USAGE}"
+        );
+        return ExitCode::from(2);
+    };
+    let src_str = src.to_string_lossy().into_owned();
+    let dst_str = dst.to_string_lossy().into_owned();
+    let reason = flag_value(args, "--reason")
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "manual CLI merge".into());
+    let dry_run = has_flag(args, "--dry-run");
+    let as_json = has_flag(args, "--json");
+
+    let report = if dry_run {
+        let pool = match ut_kb::ReadPool::open(kb_db) {
+            Ok(p) => p,
+            Err(e) => return fail_code(format!("ut kb ontology --merge: opening {}: {e}", kb_db.display())),
+        };
+        match ut_kb::preview_merge_entity(&pool, &src_str, &dst_str) {
+            Ok(r) => r,
+            Err(e) => return fail_code(format!("ut kb ontology --merge: {e}")),
+        }
+    } else {
+        let store = match ut_kb::Store::open(kb_db) {
+            Ok(s) => s,
+            Err(e) => return fail_code(format!("ut kb ontology --merge: opening {}: {e}", kb_db.display())),
+        };
+        match ut_kb::merge_entity_detailed(
+            &store,
+            &src_str,
+            &dst_str,
+            &reason,
+            ut_kb::RelationConfidence::Confirmed,
+            None,
+        ) {
+            Ok(r) => r,
+            Err(e) => return fail_code(format!("ut kb ontology --merge: {e}")),
+        }
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+        );
+    } else if report.merged {
+        println!(
+            "{} {} -> {} (artifacts={}, chunks={}, events={}, claims={}, views={}, relations={}, self_loops_dropped={}, overrides={}, aliases_added={:?})",
+            if report.dry_run { "would merge" } else { "merged" },
+            report.alias_id,
+            report.canonical_id,
+            report.artifacts_updated,
+            report.chunks_updated,
+            report.events_updated,
+            report.claims_updated,
+            report.views_updated,
+            report.relations_rewritten,
+            report.self_loops_dropped,
+            report.overrides_updated,
+            report.aliases_added
+        );
+    } else {
+        eprintln!(
+            "ut kb ontology --merge: refused or no-op merging `{}` -> `{}` (verify both entities exist, have compatible kinds, share privacy domain, and are not identical or ent:person:owner)",
+            src_str, dst_str
+        );
+    }
+
+    if report.merged {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn kb_override(args: &[String]) -> ExitCode {
+    let Some(sub) = args.first().map(String::as_str) else {
+        eprintln!("{KB_OVERRIDE_USAGE}");
+        return ExitCode::from(2);
+    };
+    if matches!(sub, "-h" | "--help") || has_flag(args, "-h") || has_flag(args, "--help") {
+        println!("{KB_OVERRIDE_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let rest = &args[1..];
+    let kb_db = if let Some(path) = flag_value(rest, "--kb-db") {
+        path
+    } else if flag_value(rest, "--home").is_none()
+        && let Some(env_db) = std::env::var_os("UT_KB_DB").filter(|v| !v.is_empty())
+    {
+        PathBuf::from(env_db)
+    } else if let Ok(home) = kb_home(rest) {
+        home.root().join("ut-kb.sqlite")
+    } else {
+        return fail_code("ut kb override: pass --kb-db or --home (or set UT_HOME)".into());
+    };
+    let as_json = has_flag(rest, "--json");
+
+    match sub {
+        "set" => {
+            let Some(key) = flag_value(rest, "--key").map(|p| p.to_string_lossy().into_owned())
+            else {
+                eprintln!("ut kb override set: --key is required\n{KB_OVERRIDE_USAGE}");
+                return ExitCode::from(2);
+            };
+            let Some(kind) = flag_value(rest, "--kind").map(|p| p.to_string_lossy().into_owned())
+            else {
+                eprintln!("ut kb override set: --kind is required\n{KB_OVERRIDE_USAGE}");
+                return ExitCode::from(2);
+            };
+            let verdict = flag_value(rest, "--verdict")
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "override".into());
+            let input = ut_kb::OverrideInput {
+                target_key: key,
+                target_kind: kind,
+                verdict,
+                override_lifecycle: flag_value(rest, "--lifecycle")
+                    .map(|p| p.to_string_lossy().into_owned()),
+                pin_canonical: has_flag(rest, "--pin"),
+                note: flag_value(rest, "--note")
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                entity_id: flag_value(rest, "--entity").map(|p| p.to_string_lossy().into_owned()),
+            };
+            let store = match ut_kb::Store::open(&kb_db) {
+                Ok(s) => s,
+                Err(e) => return fail_code(format!("ut kb override set: opening {}: {e}", kb_db.display())),
+            };
+            let saved = match ut_kb::set_override(&store, &input) {
+                Ok(v) => v,
+                Err(e) => return fail_code(format!("ut kb override set: {e}")),
+            };
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&saved).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!(
+                    "saved override {} (kind={}, verdict={}, pin={}, lifecycle={:?}, updated_at={})",
+                    saved.target_key,
+                    saved.target_kind,
+                    saved.verdict,
+                    saved.pin_canonical,
+                    saved.override_lifecycle,
+                    saved.updated_at
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        "list" => {
+            let kind = flag_value(rest, "--kind").map(|p| p.to_string_lossy().into_owned());
+            let prefix = flag_value(rest, "--key").map(|p| p.to_string_lossy().into_owned());
+            let limit = flag_value(rest, "--limit")
+                .and_then(|p| p.to_string_lossy().parse::<u32>().ok())
+                .unwrap_or(100);
+            let pool = match ut_kb::ReadPool::open(&kb_db) {
+                Ok(p) => p,
+                Err(e) => return fail_code(format!("ut kb override list: opening {}: {e}", kb_db.display())),
+            };
+            let rows = match ut_kb::list_overrides(&pool, kind.as_deref(), prefix.as_deref(), limit)
+            {
+                Ok(r) => r,
+                Err(e) => return fail_code(format!("ut kb override list: {e}")),
+            };
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".into())
+                );
+            } else if rows.is_empty() {
+                println!("(no human_overrides)");
+            } else {
+                for r in rows {
+                    println!(
+                        "{}  [{}] verdict={} pin={} lifecycle={} updated={}  {}",
+                        r.target_key,
+                        r.target_kind,
+                        r.verdict,
+                        r.pin_canonical,
+                        r.override_lifecycle.as_deref().unwrap_or("-"),
+                        r.updated_at,
+                        r.note
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        "delete" => {
+            let Some(key) = flag_value(rest, "--key").map(|p| p.to_string_lossy().into_owned())
+            else {
+                eprintln!("ut kb override delete: --key is required\n{KB_OVERRIDE_USAGE}");
+                return ExitCode::from(2);
+            };
+            let store = match ut_kb::Store::open(&kb_db) {
+                Ok(s) => s,
+                Err(e) => {
+                    return fail_code(format!(
+                        "ut kb override delete: opening {}: {e}",
+                        kb_db.display()
+                    ));
+                }
+            };
+            let deleted = match ut_kb::delete_override(&store, &key) {
+                Ok(d) => d,
+                Err(e) => return fail_code(format!("ut kb override delete: {e}")),
+            };
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"target_key": key, "deleted": deleted}))
+                        .unwrap_or_else(|_| "{}".into())
+                );
+            } else if deleted {
+                println!("deleted override {key}");
+            } else {
+                println!("override not found: {key}");
+            }
+            if deleted {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        other => {
+            eprintln!("ut kb override: unknown subcommand {other}\n{KB_OVERRIDE_USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn kb_ontology(args: &[String]) -> ExitCode {
     if has_flag(args, "--l3") {
         return kb_ontology_l3(args);
+    }
+    if has_flag(args, "--relink") {
+        return kb_ontology_relink(args);
     }
     if has_flag(args, "-h") || has_flag(args, "--help") {
         println!("{KB_ONTOLOGY_USAGE}");
@@ -436,11 +790,18 @@ fn kb_ontology(args: &[String]) -> ExitCode {
     }
     let kb_db = if let Some(path) = flag_value(args, "--kb-db") {
         path
+    } else if flag_value(args, "--home").is_none()
+        && let Some(env_db) = std::env::var_os("UT_KB_DB").filter(|v| !v.is_empty())
+    {
+        PathBuf::from(env_db)
     } else if let Ok(home) = kb_home(args) {
         home.root().join("ut-kb.sqlite")
     } else {
         return fail_code("ut kb ontology: pass --kb-db or set UT_HOME / --home".into());
     };
+    if has_flag(args, "--merge") {
+        return kb_ontology_merge(args, &kb_db);
+    }
     let as_json = has_flag(args, "--json");
     if let Some(legacy_path) = flag_value(args, "--backfill-legacy") {
         let store = match ut_kb::Store::open(&kb_db) {
@@ -721,6 +1082,13 @@ fn flag_value(args: &[String], name: &str) -> Option<PathBuf> {
     args.windows(2)
         .find(|pair| pair[0] == name)
         .map(|pair| PathBuf::from(&pair[1]))
+}
+
+fn flag_values(args: &[String], name: &str) -> Vec<String> {
+    args.windows(2)
+        .filter(|pair| pair[0] == name)
+        .map(|pair| pair[1].clone())
+        .collect()
 }
 
 fn has_flag(args: &[String], name: &str) -> bool {

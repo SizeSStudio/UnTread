@@ -60,6 +60,11 @@ impl UtHome {
         self.config_dir().join("roles.yaml")
     }
 
+    /// Optional external project routing & alias overlay (`$UT_HOME/config/project-aliases.yaml`).
+    pub fn project_aliases_yaml(&self) -> PathBuf {
+        self.config_dir().join("project-aliases.yaml")
+    }
+
     /// The hub's Noise static keypair (0600); `hub_id` is derived from its public half (G5).
     pub fn hub_key(&self) -> PathBuf {
         self.root.join("hub.key")

@@ -14,6 +14,9 @@ pub mod search;
 pub mod store;
 pub mod vault;
 
+pub use curation::{
+    HumanOverride, OverrideInput, delete_override, list_overrides, set_override,
+};
 pub use importer::{ImportError, ImportReport, Importer, VaultVerification};
 pub use ingest::{
     IngestError, IngestMount, IngestRecord, IngestReport, Ingestor, ingest_mount, ingest_record,
@@ -23,10 +26,11 @@ pub use model::{
     Lifecycle, Provenance, Relation, RelationConfidence, Sensitivity, View,
 };
 pub use ontology::{
-    AliasWarning, EdgeView, EntityCard, GraphEdge, GraphNode, GraphPath, GraphQuery, GraphView,
-    LegacyBackfillReport, OntologyReport, PersonSummary, RelationInput,
+    AliasWarning, EdgeView, EntityCard, EntityMergeReport, GraphEdge, GraphNode, GraphPath,
+    GraphQuery, GraphView, LegacyBackfillReport, OntologyReport, PersonSummary, RelationInput,
     backfill_legacy_graph_edges, clean_generic_aliases, detect_generic_aliases, entity_card,
-    graph_view, materialize_skeleton, merge_entity, people_directory, upsert_relation,
+    graph_view, materialize_skeleton, merge_entity, merge_entity_detailed, people_directory,
+    preview_merge_entity, upsert_relation,
 };
 pub use ontology_l3::{
     CanonicalEntityHint, L3_PROMPT_VERSION, L3ApplyReport, L3EntityProposal, L3ExtractionPayload,

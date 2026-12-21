@@ -396,3 +396,108 @@ fn backfill_clean_aliases_merge_and_l3_grounding_work_end_to_end() {
     assert_eq!(stats.entities_by_kind.get("deliverable"), Some(&1));
     assert_eq!(stats.entities_by_kind.get("tension"), Some(&1));
 }
+
+#[test]
+fn merge_entity_detailed_migrates_all_tables_relations_and_overrides_without_conflicts() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::create(dir.path().join("ut-kb.sqlite")).unwrap();
+    store
+        .transaction(|tx| {
+            tx.execute_batch(
+                "INSERT INTO entities(id,kind,domain,name,summary,aliases_json,updated_at) VALUES
+                   ('ent:proj:alpha-old','project','work:demo','Alpha Old','Old summary','[\"AO-1\",\"FMS\"]','2026-11-01'),
+                   ('ent:proj:alpha-v2','project','work:demo','Alpha v2','Canonical summary','[\"AV2\"]','2026-12-01'),
+                   ('ent:person:pat','person','work:demo','Pat','Engineer','[]','2026-12-01');
+                 INSERT INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,lifecycle,content_sha256) VALUES
+                   ('art:1','markdown','repo_doc','work:demo','ent:proj:alpha-old','m','file:///1.md','Doc 1','s',1765000000,'standard','canonical','sha1');
+                 INSERT INTO chunks(artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens) VALUES
+                   ('art:1','work:demo','ent:proj:alpha-old',0,'H','body',5);
+                 INSERT INTO events(event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity) VALUES
+                   ('ev:1','note','work:demo','ent:proj:alpha-old','2026-12-01','a','s','art:1','standard');
+                 INSERT INTO claims(claim_key,domain,entity_id,topic,text,status,source_artifact,doc_date,confidence,sensitivity) VALUES
+                   ('cl:1','work:demo','ent:proj:alpha-old','scope','Claim 1','active','art:1','2026-12-01',0.9,'standard');
+                 INSERT INTO views(view_key,domain,entity_id,observer,topic,text,source_artifact,sensitivity) VALUES
+                   ('vw:1','work:demo','ent:proj:alpha-old','rev','arch','View 1','art:1','standard');
+                 INSERT INTO relations(src,dst,rel,weight,confidence,evidence_artifact,evidence_quote,meta_json,first_seen,last_seen) VALUES
+                   ('ent:person:pat','ent:proj:alpha-old','participates_in',0.9,'observed','art:1','pat old','{}','2026-10-01','2026-11-15'),
+                   ('ent:person:pat','ent:proj:alpha-v2','participates_in',0.6,'inferred','art:1','pat v2','{}','2026-12-01','2026-12-10'),
+                   ('ent:proj:alpha-old','ent:proj:alpha-v2','depends_on',1.0,'inferred','art:1','self loop','{}','2026-11-01','2026-11-02');
+                 INSERT INTO human_overrides(target_key,target_kind,verdict,note,updated_at) VALUES
+                   ('rel:ent:person:pat|participates_in|ent:proj:alpha-old','relation','confirm','verified','2026-12-15'),
+                   ('entity:ent:proj:alpha-old','entity','override','Human curated summary','2026-12-15');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let pool = store.read_pool().unwrap();
+    let preview = ut_kb::preview_merge_entity(&pool, "ent:proj:alpha-old", "ent:proj:alpha-v2").unwrap();
+    assert!(preview.merged && preview.dry_run);
+    assert_eq!(preview.artifacts_updated, 1);
+    assert_eq!(preview.chunks_updated, 1);
+    assert_eq!(preview.events_updated, 1);
+    assert_eq!(preview.claims_updated, 1);
+    assert_eq!(preview.views_updated, 1);
+    assert_eq!(preview.relations_rewritten, 1);
+    assert_eq!(preview.self_loops_dropped, 1);
+
+    let report = ut_kb::merge_entity_detailed(
+        &store,
+        "ent:proj:alpha-old",
+        "ent:proj:alpha-v2",
+        "consolidate duplicate project",
+        RelationConfidence::Confirmed,
+        None,
+    )
+    .unwrap();
+    assert!(report.merged);
+    assert_eq!(report.artifacts_updated, 1);
+    assert_eq!(report.chunks_updated, 1);
+    assert_eq!(report.events_updated, 1);
+    assert_eq!(report.claims_updated, 1);
+    assert_eq!(report.views_updated, 1);
+    assert_eq!(report.relations_rewritten, 1);
+    assert_eq!(report.self_loops_dropped, 1);
+    assert_eq!(report.overrides_updated, 2);
+    // Generic alias "FMS" is skipped; real aliases are folded.
+    assert!(report.aliases_added.contains(&"Alpha Old".to_owned()));
+    assert!(report.aliases_added.contains(&"AO-1".to_owned()));
+    assert!(!report.aliases_added.iter().any(|a| a.eq_ignore_ascii_case("fms")));
+
+    let conn = pool.connection().unwrap();
+    // Old entity deleted and recorded in entity_merges with non-empty timestamp.
+    let old_exists: bool = conn
+        .query_row("SELECT EXISTS(SELECT 1 FROM entities WHERE id='ent:proj:alpha-old')", [], |r| r.get(0))
+        .unwrap();
+    assert!(!old_exists);
+    let (canon_id, ts): (String, String) = conn
+        .query_row(
+            "SELECT canonical_id, updated_at FROM entity_merges WHERE alias_id='ent:proj:alpha-old'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(canon_id, "ent:proj:alpha-v2");
+    assert!(!ts.is_empty());
+
+    // Merged relation preserved earliest first_seen ('2026-10-01') and highest weight/confidence.
+    let (first_seen, last_seen, weight, conf): (String, String, f64, String) = conn
+        .query_row(
+            "SELECT first_seen, last_seen, weight, confidence FROM relations WHERE src='ent:person:pat' AND dst='ent:proj:alpha-v2' AND rel='participates_in'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(first_seen, "2026-10-01");
+    assert_eq!(last_seen, "2026-12-10");
+    assert!((weight - 0.9).abs() < 1e-6);
+    assert_eq!(conf, "observed");
+
+    // Migrated entity override is automatically consumed by entity_card!
+    let card = entity_card(&pool, AccessScope::WorkOnly, "ent:proj:alpha-old", 20, true)
+        .unwrap()
+        .expect("merged alias resolves to canonical");
+    assert_eq!(card.entity.id, "ent:proj:alpha-v2");
+    assert_eq!(card.entity.summary, "Human curated summary");
+    assert!(card.incoming.iter().any(|e| e.src == "ent:person:pat" && e.confidence == "confirmed"));
+}

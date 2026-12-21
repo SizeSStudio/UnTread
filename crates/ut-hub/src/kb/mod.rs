@@ -11,6 +11,7 @@ pub mod mcp_stdio;
 pub mod ontology_l3;
 pub mod ontology_view;
 pub mod person_profiles;
+pub mod relink;
 mod router;
 pub mod sync;
 pub mod timeline;

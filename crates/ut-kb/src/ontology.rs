@@ -9,7 +9,7 @@
 //! - Private sources (`private_self`, `study:personal`, `personal:*`, `self`, `feishu_dm`) never
 //!   enter work ontology relations or leak across `AccessScope`.
 
-use crate::curation::noise_sql;
+use crate::curation::{current_utc_rfc3339, entity_noise_sql, entity_summary_sql, noise_sql};
 use crate::model::{AccessScope, Entity, RelationConfidence};
 use crate::search::{artifact_filter, claims, event_filter, version_sql};
 use crate::store::{ReadPool, Store, StoreError};
@@ -238,6 +238,24 @@ pub struct LegacyBackfillReport {
     pub skipped_missing_entity: u64,
     pub skipped_private: u64,
     pub by_rel: BTreeMap<String, u64>,
+}
+
+/// Detailed audit report for a controlled entity merge (`alias_id -> canonical_id`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EntityMergeReport {
+    pub merged: bool,
+    pub dry_run: bool,
+    pub alias_id: String,
+    pub canonical_id: String,
+    pub aliases_added: Vec<String>,
+    pub artifacts_updated: u64,
+    pub chunks_updated: u64,
+    pub events_updated: u64,
+    pub claims_updated: u64,
+    pub views_updated: u64,
+    pub relations_rewritten: u64,
+    pub self_loops_dropped: u64,
+    pub overrides_updated: u64,
 }
 
 /// Inserts or updates a single ontology edge while preserving earliest `first_seen` and
@@ -904,8 +922,8 @@ pub fn clean_generic_aliases(store: &Store) -> Result<Vec<AliasWarning>, StoreEr
     })
 }
 
-/// Merges `alias_id` into `canonical_id`, rewriting relations and artifact/event/claim
-/// foreign references and recording an audit row in `entity_merges`.
+/// Merges `alias_id` into `canonical_id`, rewriting relations and artifact/chunk/event/claim/view
+/// foreign references, migrating entity/relation overrides, and recording an audit row in `entity_merges`.
 pub fn merge_entity(
     store: &Store,
     alias_id: &str,
@@ -914,17 +932,177 @@ pub fn merge_entity(
     confidence: RelationConfidence,
     evidence_artifact: Option<&str>,
 ) -> Result<bool, StoreError> {
+    let report = merge_entity_detailed(
+        store,
+        alias_id,
+        canonical_id,
+        reason,
+        confidence,
+        evidence_artifact,
+    )?;
+    Ok(report.merged)
+}
+
+/// Controlled entity merge returning exact row migration counts across all referencing tables.
+pub fn merge_entity_detailed(
+    store: &Store,
+    alias_id: &str,
+    canonical_id: &str,
+    reason: &str,
+    confidence: RelationConfidence,
+    evidence_artifact: Option<&str>,
+) -> Result<EntityMergeReport, StoreError> {
+    let now = current_utc_rfc3339();
     store.transaction(|tx| {
-        merge_entity_tx(
+        merge_entity_tx_detailed(
             tx,
             alias_id,
             canonical_id,
             reason,
             confidence,
             evidence_artifact,
-            "",
+            &now,
         )
     })
+}
+
+/// Read-only dry-run preview of merging `alias_id` into `canonical_id`.
+pub fn preview_merge_entity(
+    pool: &ReadPool,
+    alias_id: &str,
+    canonical_id: &str,
+) -> Result<EntityMergeReport, StoreError> {
+    let conn = pool.connection()?;
+    let alias_id = alias_id.trim();
+    let canonical_id = canonical_id.trim();
+    if alias_id.is_empty()
+        || canonical_id.is_empty()
+        || alias_id == canonical_id
+        || alias_id == "ent:person:owner"
+    {
+        return Ok(EntityMergeReport {
+            dry_run: true,
+            alias_id: alias_id.to_owned(),
+            canonical_id: canonical_id.to_owned(),
+            ..Default::default()
+        });
+    }
+    let merges = load_entity_merges_map(&conn)?;
+    let resolved_canonical = follow_merge_map(&merges, canonical_id).to_owned();
+    if resolved_canonical == alias_id {
+        return Ok(EntityMergeReport {
+            dry_run: true,
+            alias_id: alias_id.to_owned(),
+            canonical_id: resolved_canonical,
+            ..Default::default()
+        });
+    }
+    let Some(alias_ent) = conn
+        .query_row(
+            "SELECT id,kind,domain,name,summary,aliases_json FROM entities WHERE id=?1",
+            [alias_id],
+            row_to_entity,
+        )
+        .optional()?
+    else {
+        return Ok(EntityMergeReport {
+            dry_run: true,
+            alias_id: alias_id.to_owned(),
+            canonical_id: resolved_canonical,
+            ..Default::default()
+        });
+    };
+    let Some(canon_ent) = conn
+        .query_row(
+            "SELECT id,kind,domain,name,summary,aliases_json FROM entities WHERE id=?1",
+            [&resolved_canonical],
+            row_to_entity,
+        )
+        .optional()?
+    else {
+        return Ok(EntityMergeReport {
+            dry_run: true,
+            alias_id: alias_id.to_owned(),
+            canonical_id: resolved_canonical,
+            ..Default::default()
+        });
+    };
+    if !compatible_merge_kinds(&alias_ent.kind, &canon_ent.kind)
+        || is_private_domain(&alias_ent.domain) != is_private_domain(&canon_ent.domain)
+    {
+        return Ok(EntityMergeReport {
+            dry_run: true,
+            alias_id: alias_id.to_owned(),
+            canonical_id: resolved_canonical,
+            ..Default::default()
+        });
+    }
+    let aliases_added = compute_added_aliases(&canon_ent, &alias_ent);
+    let count_for = |table: &str| -> Result<u64, StoreError> {
+        let n: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE entity_id=?1"),
+            [alias_id],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as u64)
+    };
+    let mut rel_stmt = conn.prepare("SELECT src, dst FROM relations WHERE src=?1 OR dst=?1")?;
+    let mut relations_rewritten = 0u64;
+    let mut self_loops_dropped = 0u64;
+    for row in rel_stmt.query_map([alias_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (src, dst) = row?;
+        let new_src = if src == alias_id {
+            resolved_canonical.as_str()
+        } else {
+            src.as_str()
+        };
+        let new_dst = if dst == alias_id {
+            resolved_canonical.as_str()
+        } else {
+            dst.as_str()
+        };
+        if new_src == new_dst {
+            self_loops_dropped += 1;
+        } else {
+            relations_rewritten += 1;
+        }
+    }
+    Ok(EntityMergeReport {
+        merged: true,
+        dry_run: true,
+        alias_id: alias_id.to_owned(),
+        canonical_id: resolved_canonical,
+        aliases_added,
+        artifacts_updated: count_for("artifacts")?,
+        chunks_updated: count_for("chunks")?,
+        events_updated: count_for("events")?,
+        claims_updated: count_for("claims")?,
+        views_updated: count_for("views")?,
+        relations_rewritten,
+        self_loops_dropped,
+        overrides_updated: 0,
+    })
+}
+
+fn compute_added_aliases(canon_ent: &Entity, alias_ent: &Entity) -> Vec<String> {
+    let mut seen: HashSet<String> = canon_ent
+        .aliases
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    seen.insert(canon_ent.name.trim().to_ascii_lowercase());
+    let mut added = Vec::new();
+    for candidate in std::iter::once(&alias_ent.name).chain(alias_ent.aliases.iter()) {
+        let trimmed = candidate.trim();
+        let norm = trimmed.to_ascii_lowercase();
+        if !trimmed.is_empty() && !GENERIC_ALIAS_TERMS.contains(&norm.as_str()) && seen.insert(norm)
+        {
+            added.push(trimmed.to_owned());
+        }
+    }
+    added
 }
 
 pub(crate) fn merge_entity_tx(
@@ -936,20 +1114,53 @@ pub(crate) fn merge_entity_tx(
     evidence_artifact: Option<&str>,
     updated_at: &str,
 ) -> Result<bool, StoreError> {
+    Ok(merge_entity_tx_detailed(
+        tx,
+        alias_id,
+        canonical_id,
+        reason,
+        confidence,
+        evidence_artifact,
+        updated_at,
+    )?
+    .merged)
+}
+
+fn merge_entity_tx_detailed(
+    tx: &rusqlite::Transaction<'_>,
+    alias_id: &str,
+    canonical_id: &str,
+    reason: &str,
+    confidence: RelationConfidence,
+    evidence_artifact: Option<&str>,
+    updated_at: &str,
+) -> Result<EntityMergeReport, StoreError> {
     let alias_id = alias_id.trim();
     let canonical_id = canonical_id.trim();
+    let effective_ts = if updated_at.trim().is_empty() {
+        current_utc_rfc3339()
+    } else {
+        updated_at.trim().to_owned()
+    };
+    let empty_report = EntityMergeReport {
+        merged: false,
+        dry_run: false,
+        alias_id: alias_id.to_owned(),
+        canonical_id: canonical_id.to_owned(),
+        ..Default::default()
+    };
     if alias_id.is_empty()
         || canonical_id.is_empty()
         || alias_id == canonical_id
         || alias_id == "ent:person:owner"
     {
-        return Ok(false);
+        return Ok(empty_report);
     }
 
     let merges = load_entity_merges_map(tx)?;
     let resolved_canonical = follow_merge_map(&merges, canonical_id).to_owned();
     if resolved_canonical == alias_id {
-        return Ok(false);
+        return Ok(empty_report);
     }
 
     let Some(alias_ent) = tx
@@ -960,7 +1171,7 @@ pub(crate) fn merge_entity_tx(
         )
         .optional()?
     else {
-        return Ok(false);
+        return Ok(empty_report);
     };
     let Some(canon_ent) = tx
         .query_row(
@@ -970,31 +1181,20 @@ pub(crate) fn merge_entity_tx(
         )
         .optional()?
     else {
-        return Ok(false);
+        return Ok(empty_report);
     };
 
     if !compatible_merge_kinds(&alias_ent.kind, &canon_ent.kind) {
-        return Ok(false);
+        return Ok(empty_report);
     }
     if is_private_domain(&alias_ent.domain) != is_private_domain(&canon_ent.domain) {
-        return Ok(false);
+        return Ok(empty_report);
     }
 
     // 1. Fold alias name + aliases into canonical entity's aliases_json.
+    let aliases_added = compute_added_aliases(&canon_ent, &alias_ent);
     let mut merged_aliases: Vec<String> = canon_ent.aliases.clone();
-    let mut seen: HashSet<String> = merged_aliases
-        .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .collect();
-    seen.insert(canon_ent.name.trim().to_ascii_lowercase());
-    for candidate in std::iter::once(alias_ent.name.clone()).chain(alias_ent.aliases) {
-        let trimmed = candidate.trim();
-        let norm = trimmed.to_ascii_lowercase();
-        if !trimmed.is_empty() && !GENERIC_ALIAS_TERMS.contains(&norm.as_str()) && seen.insert(norm)
-        {
-            merged_aliases.push(trimmed.to_owned());
-        }
-    }
+    merged_aliases.extend(aliases_added.iter().cloned());
     let merged_aliases_json =
         serde_json::to_string(&merged_aliases).unwrap_or_else(|_| "[]".into());
     let summary = if canon_ent.summary.trim().is_empty() {
@@ -1003,13 +1203,19 @@ pub(crate) fn merge_entity_tx(
         canon_ent.summary.clone()
     };
     tx.execute(
-        "UPDATE entities SET aliases_json=?1, summary=?2 WHERE id=?3",
-        params![merged_aliases_json, summary, resolved_canonical],
+        "UPDATE entities SET aliases_json=?1, summary=?2, updated_at=?3 WHERE id=?4",
+        params![
+            merged_aliases_json,
+            summary,
+            effective_ts,
+            resolved_canonical
+        ],
     )?;
 
-    // 2. Rewrite outgoing and incoming relations safely via upsert (avoiding PK conflicts).
+    // 2. Rewrite outgoing and incoming relations safely via upsert (avoiding PK conflicts
+    //    and preserving earliest first_seen).
     let mut rel_stmt = tx.prepare(
-        "SELECT src, dst, rel, weight, confidence, evidence_artifact, evidence_quote, meta_json, last_seen
+        "SELECT src, dst, rel, weight, confidence, evidence_artifact, evidence_quote, meta_json, first_seen, last_seen
          FROM relations WHERE src=?1 OR dst=?1",
     )?;
     let rels = rel_stmt
@@ -1024,13 +1230,16 @@ pub(crate) fn merge_entity_tx(
                 r.get::<_, String>(6)?,
                 r.get::<_, String>(7)?,
                 r.get::<_, String>(8)?,
+                r.get::<_, String>(9)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(rel_stmt);
 
     tx.execute("DELETE FROM relations WHERE src=?1 OR dst=?1", [alias_id])?;
-    for (src, dst, rel, weight, conf, ev_art, ev_quote, meta_json, last_seen) in rels {
+    let mut relations_rewritten = 0u64;
+    let mut self_loops_dropped = 0u64;
+    for (src, dst, rel, weight, conf, ev_art, ev_quote, meta_json, first_seen, last_seen) in rels {
         let new_src = if src == alias_id {
             resolved_canonical.clone()
         } else {
@@ -1042,14 +1251,15 @@ pub(crate) fn merge_entity_tx(
             dst
         };
         if new_src == new_dst {
+            self_loops_dropped += 1;
             continue;
         }
         upsert_relation_tx(
             tx,
             &RelationInput {
-                src: new_src,
-                dst: new_dst,
-                rel,
+                src: new_src.clone(),
+                dst: new_dst.clone(),
+                rel: rel.clone(),
                 weight,
                 confidence: RelationConfidence::parse(&conf),
                 evidence_artifact: ev_art,
@@ -1058,17 +1268,46 @@ pub(crate) fn merge_entity_tx(
                 observed_at: last_seen,
             },
         )?;
+        if !first_seen.is_empty() {
+            tx.execute(
+                "UPDATE relations
+                 SET first_seen = CASE
+                   WHEN first_seen = '' OR ?1 < first_seen THEN ?1
+                   ELSE first_seen
+                 END
+                 WHERE src = ?2 AND dst = ?3 AND rel = ?4",
+                params![first_seen, new_src, new_dst, rel],
+            )?;
+        }
+        relations_rewritten += 1;
     }
 
     // 3. Rewrite foreign entity_id references on artifacts/chunks/events/claims/views.
-    for table in ["artifacts", "chunks", "events", "claims", "views"] {
-        tx.execute(
-            &format!("UPDATE {table} SET entity_id=?1 WHERE entity_id=?2"),
-            params![resolved_canonical, alias_id],
-        )?;
-    }
+    let artifacts_updated = tx.execute(
+        "UPDATE artifacts SET entity_id=?1 WHERE entity_id=?2",
+        params![resolved_canonical, alias_id],
+    )? as u64;
+    let chunks_updated = tx.execute(
+        "UPDATE chunks SET entity_id=?1 WHERE entity_id=?2",
+        params![resolved_canonical, alias_id],
+    )? as u64;
+    let events_updated = tx.execute(
+        "UPDATE events SET entity_id=?1 WHERE entity_id=?2",
+        params![resolved_canonical, alias_id],
+    )? as u64;
+    let claims_updated = tx.execute(
+        "UPDATE claims SET entity_id=?1 WHERE entity_id=?2",
+        params![resolved_canonical, alias_id],
+    )? as u64;
+    let views_updated = tx.execute(
+        "UPDATE views SET entity_id=?1 WHERE entity_id=?2",
+        params![resolved_canonical, alias_id],
+    )? as u64;
 
-    // 4. Record merge lineage and remove redundant alias entity row.
+    // 4. Migrate entity / relation human_overrides referencing alias_id without PK collisions.
+    let overrides_updated = migrate_overrides_for_merge(tx, alias_id, &resolved_canonical)?;
+
+    // 5. Record merge lineage and remove redundant alias entity row.
     tx.execute(
         "INSERT OR REPLACE INTO entity_merges(alias_id, canonical_id, reason, confidence, evidence_artifact, updated_at)
          VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
@@ -1078,7 +1317,7 @@ pub(crate) fn merge_entity_tx(
             reason,
             confidence.as_str(),
             evidence_artifact,
-            updated_at
+            effective_ts
         ],
     )?;
     tx.execute(
@@ -1086,7 +1325,108 @@ pub(crate) fn merge_entity_tx(
         params![resolved_canonical, alias_id],
     )?;
     tx.execute("DELETE FROM entities WHERE id=?1", [alias_id])?;
-    Ok(true)
+    Ok(EntityMergeReport {
+        merged: true,
+        dry_run: false,
+        alias_id: alias_id.to_owned(),
+        canonical_id: resolved_canonical,
+        aliases_added,
+        artifacts_updated,
+        chunks_updated,
+        events_updated,
+        claims_updated,
+        views_updated,
+        relations_rewritten,
+        self_loops_dropped,
+        overrides_updated,
+    })
+}
+
+fn migrate_overrides_for_merge(
+    tx: &rusqlite::Transaction<'_>,
+    alias_id: &str,
+    canonical_id: &str,
+) -> Result<u64, StoreError> {
+    let mut updated = 0u64;
+    let entity_keys = [format!("entity:{alias_id}"), alias_id.to_owned()];
+    for old_key in entity_keys {
+        let new_key = format!("entity:{canonical_id}");
+        let row: Option<(String, String, Option<String>, i64, String, String)> = tx
+            .query_row(
+                "SELECT target_kind, verdict, override_lifecycle, pin_canonical, note, updated_at
+                 FROM human_overrides WHERE target_key=?1",
+                [&old_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        if let Some((tk, v, lc, pin, note, ts)) = row {
+            tx.execute("DELETE FROM human_overrides WHERE target_key=?1", [&old_key])?;
+            let changed = tx.execute(
+                "INSERT OR IGNORE INTO human_overrides(target_key, target_kind, verdict, override_lifecycle, pin_canonical, note, updated_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![new_key, tk, v, lc, pin, note, ts],
+            )?;
+            if changed > 0 {
+                updated += 1;
+            }
+        }
+    }
+
+    let mut rel_stmt = tx.prepare(
+        "SELECT target_key, target_kind, verdict, override_lifecycle, pin_canonical, note, updated_at
+         FROM human_overrides WHERE target_key LIKE 'rel:%'",
+    )?;
+    let rel_rows = rel_stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(rel_stmt);
+
+    for (old_key, tk, v, lc, pin, note, ts) in rel_rows {
+        let Some(rest) = old_key.strip_prefix("rel:") else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split('|').collect();
+        if parts.len() != 3 {
+            continue;
+        }
+        if parts[0] != alias_id && parts[2] != alias_id {
+            continue;
+        }
+        tx.execute("DELETE FROM human_overrides WHERE target_key=?1", [&old_key])?;
+        let new_src = if parts[0] == alias_id {
+            canonical_id
+        } else {
+            parts[0]
+        };
+        let new_dst = if parts[2] == alias_id {
+            canonical_id
+        } else {
+            parts[2]
+        };
+        if new_src == new_dst {
+            continue;
+        }
+        let new_key = format!("rel:{new_src}|{}|{new_dst}", parts[1]);
+        let changed = tx.execute(
+            "INSERT OR IGNORE INTO human_overrides(target_key, target_kind, verdict, override_lifecycle, pin_canonical, note, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![new_key, tk, v, lc, pin, note, ts],
+        )?;
+        if changed > 0 {
+            updated += 1;
+        }
+    }
+    Ok(updated)
 }
 
 fn compatible_merge_kinds(a: &str, b: &str) -> bool {
@@ -1439,10 +1779,12 @@ pub fn people_directory(
 ) -> Result<Vec<PersonSummary>, StoreError> {
     let conn = pool.connection()?;
     let ent_scope = entity_scope_sql(scope, "e");
+    let ent_summary = entity_summary_sql("e");
+    let ent_noise = entity_noise_sql("e");
     let mut stmt = conn.prepare(&format!(
-        "SELECT e.id, e.domain, e.name, e.summary, e.aliases_json
+        "SELECT e.id, e.domain, e.name, {ent_summary}, e.aliases_json
          FROM entities e
-         WHERE e.kind = 'person' AND {ent_scope}
+         WHERE e.kind = 'person' AND {ent_scope} AND NOT {ent_noise}
          ORDER BY e.name ASC"
     ))?;
     let q_lower = query
@@ -1639,13 +1981,14 @@ fn resolve_entity(
         return Ok(None);
     }
     let scope_sql = entity_scope_sql(scope, "e");
+    let summary_sql = entity_summary_sql("e");
     // 1. Exact ID match (including merged alias IDs when entity_merges exists).
     let merges = load_entity_merges_map(conn)?;
     let target_id = follow_merge_map(&merges, q);
     if let Some(ent) = conn
         .query_row(
             &format!(
-                "SELECT e.id,e.kind,e.domain,e.name,e.summary,e.aliases_json
+                "SELECT e.id,e.kind,e.domain,e.name,{summary_sql},e.aliases_json
                  FROM entities e WHERE e.id=?1 AND {scope_sql}"
             ),
             [target_id],
@@ -1658,7 +2001,7 @@ fn resolve_entity(
     // 2. Name or alias lookup (exact > alias > substring)
     let ql = q.to_lowercase();
     let mut stmt = conn.prepare(&format!(
-        "SELECT e.id,e.kind,e.domain,e.name,e.summary,e.aliases_json
+        "SELECT e.id,e.kind,e.domain,e.name,{summary_sql},e.aliases_json
          FROM entities e WHERE {scope_sql}"
     ))?;
     let all = stmt
@@ -1829,8 +2172,9 @@ fn load_graph_nodes(
 ) -> Result<Vec<GraphNode>, StoreError> {
     let mut out = Vec::new();
     let scope_sql = entity_scope_sql(scope, "e");
+    let summary_sql = entity_summary_sql("e");
     let mut stmt = conn.prepare(&format!(
-        "SELECT e.id,e.kind,e.domain,e.name,e.summary FROM entities e WHERE e.id=?1 AND {scope_sql}"
+        "SELECT e.id,e.kind,e.domain,e.name,{summary_sql} FROM entities e WHERE e.id=?1 AND {scope_sql}"
     ))?;
     for id in ids {
         if let Some(node) = stmt

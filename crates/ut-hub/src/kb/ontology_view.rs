@@ -581,13 +581,16 @@ fn find_project_roots(
 }
 
 fn load_non_private_entities(conn: &Connection) -> Result<HashMap<String, EntRow>, String> {
+    let summary_sql = ut_kb::curation::entity_summary_sql("e");
+    let noise_sql = ut_kb::curation::entity_noise_sql("e");
     let mut stmt = conn
-        .prepare(
-            "SELECT id, kind, domain, name, summary, aliases_json FROM entities
-             WHERE domain NOT IN ('study:personal', 'self')
-               AND domain NOT LIKE 'personal:%'
-               AND domain NOT LIKE 'study:%'",
-        )
+        .prepare(&format!(
+            "SELECT e.id, e.kind, e.domain, e.name, {summary_sql}, e.aliases_json FROM entities e
+             WHERE e.domain NOT IN ('study:personal', 'self')
+               AND e.domain NOT LIKE 'personal:%'
+               AND e.domain NOT LIKE 'study:%'
+               AND NOT {noise_sql}"
+        ))
         .map_err(|e| e.to_string())?;
     let mut map = HashMap::new();
     let rows = stmt
