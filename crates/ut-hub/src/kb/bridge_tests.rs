@@ -130,6 +130,72 @@ fn native_reads_bind_versions_and_report_mount_loss_and_recovery() {
 }
 
 #[test]
+fn legacy_static_archive_mounts_stay_live_while_unhealthy_active_mount_alerts_stale() {
+    use serde_json::json;
+    use std::fs;
+    use ut_kb::importer::Importer;
+    use ut_kb::{IngestMount, Store, ingest_mount};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let legacy_path = tmp.path().join("legacy.sqlite");
+    let legacy = Connection::open(&legacy_path).unwrap();
+    legacy
+        .execute_batch(
+            "CREATE TABLE entities(id TEXT PRIMARY KEY, kind TEXT, domain TEXT, name TEXT, summary TEXT, aliases_json TEXT, updated_at TEXT);
+             CREATE TABLE artifacts(id TEXT PRIMARY KEY, kind TEXT, category TEXT, domain TEXT, entity_id TEXT, mount_id TEXT, uri TEXT, title TEXT, summary TEXT, mtime INTEGER, sensitivity TEXT, doc_class TEXT, doc_class_confidence REAL, entity_confidence REAL, classification_source TEXT, doc_family_id TEXT, version_rank TEXT, version_label TEXT, lifecycle_status TEXT, superseded_by TEXT, blob_key TEXT, blob_sha256 TEXT, vault_status TEXT);
+             CREATE TABLE chunks(cid INTEGER PRIMARY KEY, artifact_id TEXT, domain TEXT, entity_id TEXT, ord INTEGER, heading TEXT, raw_text TEXT, est_tokens INTEGER);
+             INSERT INTO artifacts VALUES('leg:1','markdown','repo_doc','work:demo',NULL,'archive-legacy','file:///leg.md','历史归档','旧文档',1796800000123,'public_work','doc',0.9,0.9,'l2_rule','','{}','','canonical',NULL,'','','none');
+             INSERT INTO chunks VALUES(1,'leg:1','work:demo',NULL,0,'历史归档','历史归档正文内容',8);",
+        )
+        .unwrap();
+    drop(legacy);
+
+    let store = Store::create(tmp.path().join("native.sqlite")).unwrap();
+    Importer::default()
+        .import_legacy(&legacy_path, &store)
+        .unwrap();
+
+    let router = KbRouter::new(Some(NativeKbBridge::new(store.path())), None);
+    let status = router.status(KbScope::WorkOnly);
+    assert!(status.available);
+    assert_eq!(status.provenance.freshness, BridgeFreshness::Live);
+    assert_eq!(status.provenance.stale_reason, None);
+    assert_eq!(
+        status.provenance.last_updated_at.as_deref(),
+        Some("1796800000")
+    );
+    let search = router
+        .call(
+            KbScope::WorkOnly,
+            "kb_search",
+            &json!({"query": "历史归档"}),
+        )
+        .unwrap();
+    assert_eq!(search["provenance"]["freshness"], "live");
+    assert_eq!(search["data"]["completeness"]["status"], "complete");
+
+    // An unhealthy active mount must still accurately alert Stale / source_unhealthy.
+    let active_dir = tmp.path().join("active-missing");
+    fs::create_dir(&active_dir).unwrap();
+    fs::write(active_dir.join("live.md"), "# 活跃文档\n\n实时同步内容").unwrap();
+    let mount = IngestMount::new("active-live", &active_dir);
+    ingest_mount(&store, &mount).unwrap();
+    assert_eq!(
+        router.status(KbScope::WorkOnly).provenance.freshness,
+        BridgeFreshness::Live
+    );
+
+    fs::remove_dir_all(&active_dir).unwrap();
+    ingest_mount(&store, &mount).unwrap();
+    let broken = router.status(KbScope::WorkOnly);
+    assert_eq!(broken.provenance.freshness, BridgeFreshness::Stale);
+    assert_eq!(
+        broken.provenance.stale_reason.as_deref(),
+        Some("source_unhealthy")
+    );
+}
+
+#[test]
 fn legacy_snapshot_enforces_overrides_versions_and_total_cost() {
     use serde_json::json;
     let (_tmp, path) = db();

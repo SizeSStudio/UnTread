@@ -1,6 +1,8 @@
 //! Idempotent twelve-stage importer for legacy TS KB and migration captures.
 
-use crate::store::{Store, StoreError, rebuild_fts};
+use crate::store::{
+    Store, StoreError, normalize_epoch_secs, rebuild_fts, seed_legacy_archive_freshness,
+};
 use crate::vault::verify_blob_bytes;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -296,7 +298,8 @@ impl Importer {
                 ))
             })? {
                 let v = row?;
-                tx.execute("INSERT OR REPLACE INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,doc_class,doc_class_confidence,entity_confidence,classification_source,doc_family_id,version_rank,version_label,lifecycle,lifecycle_source,superseded_by,blob_key,blob_sha256,vault_status,content_sha256) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'legacy_import',?,?,?,?,?)",params![v.0,v.1,v.2,v.3,v.4,v.5,v.6,v.7,v.8,v.9,v.10,v.11,v.12,v.13,v.14,v.15,v.16,v.17,v.18,v.19,v.20,v.21,v.22,v.23])?;
+                let mtime_secs = normalize_epoch_secs(v.9);
+                tx.execute("INSERT OR REPLACE INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,doc_class,doc_class_confidence,entity_confidence,classification_source,doc_family_id,version_rank,version_label,lifecycle,lifecycle_source,superseded_by,blob_key,blob_sha256,vault_status,content_sha256) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'legacy_import',?,?,?,?,?)",params![v.0,v.1,v.2,v.3,v.4,v.5,v.6,v.7,v.8,mtime_secs,v.10,v.11,v.12,v.13,v.14,v.15,v.16,v.17,v.18,v.19,v.20,v.21,v.22,v.23])?;
                 r.artifacts += 1;
             }
         }
@@ -305,9 +308,10 @@ impl Importer {
             let mut stmt=src.prepare("SELECT artifact_id,version_no,blob_key,blob_sha256,mtime,title,pinned,created_at FROM artifact_versions")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
+                let mtime_secs = normalize_epoch_secs(row.get::<_, i64>(4)?);
                 tx.execute("INSERT INTO artifact_versions(artifact_id,version_no,blob_key,blob_sha256,mtime,title,pinned,created_at) VALUES(?,?,?,?,?,?,?,?)
                     ON CONFLICT(artifact_id,blob_sha256) DO UPDATE SET version_no=excluded.version_no,blob_key=excluded.blob_key,mtime=excluded.mtime,title=excluded.title,pinned=excluded.pinned,created_at=excluded.created_at",
-                    params![row.get::<_,String>(0)?,row.get::<_,i64>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,i64>(4)?,row.get::<_,String>(5)?,row.get::<_,i64>(6)?,row.get::<_,String>(7)?])?;
+                    params![row.get::<_,String>(0)?,row.get::<_,i64>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,mtime_secs,row.get::<_,String>(5)?,row.get::<_,i64>(6)?,row.get::<_,String>(7)?])?;
             }
         }
         r.families = tx.query_row(
@@ -399,8 +403,8 @@ impl Importer {
                 } else {
                     let occupied: Option<Option<String>> =
                         check_ev.query_row([v.0], |r| r.get(0)).optional()?;
-                    let collides = occupied.is_some()
-                        && (v.1.is_none() || occupied.as_ref() != Some(&v.1));
+                    let collides =
+                        occupied.is_some() && (v.1.is_none() || occupied.as_ref() != Some(&v.1));
                     if collides {
                         tx.execute(
                             "INSERT INTO events(event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity) VALUES(?,?,?,?,?,?,?,?,?)",
@@ -456,8 +460,8 @@ impl Importer {
                 } else {
                     let occupied: Option<Option<String>> =
                         check_cl.query_row([v.0], |r| r.get(0)).optional()?;
-                    let collides = occupied.is_some()
-                        && (v.1.is_none() || occupied.as_ref() != Some(&v.1));
+                    let collides =
+                        occupied.is_some() && (v.1.is_none() || occupied.as_ref() != Some(&v.1));
                     if collides {
                         tx.execute(
                             "INSERT INTO claims(claim_key,domain,entity_id,topic,text,status,superseded_by,source_artifact,doc_date,confidence,sensitivity) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
@@ -510,8 +514,8 @@ impl Importer {
                 } else {
                     let occupied: Option<Option<String>> =
                         check_vw.query_row([v.0], |r| r.get(0)).optional()?;
-                    let collides = occupied.is_some()
-                        && (v.1.is_none() || occupied.as_ref() != Some(&v.1));
+                    let collides =
+                        occupied.is_some() && (v.1.is_none() || occupied.as_ref() != Some(&v.1));
                     if collides {
                         tx.execute(
                             "INSERT INTO views(view_key,domain,entity_id,observer,topic,text,source_artifact,sensitivity) VALUES(?,?,?,?,?,?,?,?)",
@@ -631,6 +635,7 @@ impl Importer {
             [],
         )?;
         crate::curation::apply_overrides(tx, None)?;
+        seed_legacy_archive_freshness(tx)?;
         rebuild_fts(tx)?;
         Ok(())
     }

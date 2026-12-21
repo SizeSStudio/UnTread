@@ -257,7 +257,9 @@ pub fn ingest_configured_projects(
             };
             let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
             let source_id = format!("project:{slug}:{idx}");
-            let mount = IngestMount::new(source_id.clone(), &canonical).with_domain(domain.clone());
+            let mount = IngestMount::new(source_id.clone(), &canonical)
+                .with_domain(domain.clone())
+                .with_entity_id(format!("ent:proj:{slug}"));
             let report = ut_kb::ingest::ingest_mount(kb, &mount)?;
             // An absent mount is still a failed observation. Keep its last good index and mark it stale.
             if missing {
@@ -325,10 +327,11 @@ pub fn drain_capture_into_kb(home: &Path, kb_db: &Path) -> Result<CaptureDrainRe
         return Ok(report);
     }
 
+    let run_projects = load_run_project_lookup(home);
     let store = open_or_create_kb(kb_db)?;
     let mut highest_rowid = cursor_before;
     for row in &rows {
-        let (record, is_private) = build_capture_record(row);
+        let (record, is_private) = build_capture_record(row, &run_projects);
         let single = ut_kb::ingest::ingest_record(&store, &record)?;
         report.drained += 1;
         report.added += single.added;
@@ -472,7 +475,7 @@ pub fn sync_ontology_skeleton_if_needed(
             )
             .ok();
         match native_version.as_deref() {
-            Some("1" | "2" | "3" | "4") => {}
+            Some("1" | "2" | "3" | "4" | "5") => {}
             _ => return Ok(None),
         }
 
@@ -691,7 +694,110 @@ fn add_report(total: &mut IngestReport, part: &IngestReport) {
     total.errors += part.errors;
 }
 
-fn build_capture_record(row: &CaptureRow) -> (IngestRecord, bool) {
+#[derive(Debug, Default)]
+struct RunProjectLookup {
+    /// `run_id -> project_slug`
+    by_run_id: std::collections::HashMap<String, String>,
+    /// `project_id -> project_slug`
+    by_project_id: std::collections::HashMap<String, String>,
+}
+
+impl RunProjectLookup {
+    fn slug_for_capture<'a>(
+        &'a self,
+        row: &CaptureRow,
+        payload: Option<&'a Value>,
+    ) -> Option<&'a str> {
+        if let Some(Value::Object(map)) = payload {
+            if let Some(slug) = map
+                .get("project_slug")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(slug);
+            }
+            if let Some(pid) = map
+                .get("project_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Some(slug) = self.by_project_id.get(pid)
+            {
+                return Some(slug.as_str());
+            }
+            if let Some(run_id) = map
+                .get("run_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Some(slug) = self.by_run_id.get(run_id)
+            {
+                return Some(slug.as_str());
+            }
+        }
+        if let Some(run_id) = row.source_identity.trim().strip_prefix("run:")
+            && let Some(slug) = self.by_run_id.get(run_id.trim())
+        {
+            return Some(slug.as_str());
+        }
+        None
+    }
+}
+
+/// Best-effort read-only lookup from `<home>/ut.db` mapping `run_id` and `project_id` to
+/// `projects.slug` so work captures (`session_turn`, `patrol`) attach `entity_id = ent:proj:<slug>`.
+fn load_run_project_lookup(home: &Path) -> RunProjectLookup {
+    let ut_db = home.join(HUB_DB_NAME);
+    let Ok(conn) = open_readonly(&ut_db) else {
+        return RunProjectLookup::default();
+    };
+    if !table_exists(&conn, "projects").unwrap_or(false) {
+        return RunProjectLookup::default();
+    }
+    let mut lookup = RunProjectLookup::default();
+    if let Ok(mut stmt) = conn.prepare("SELECT id, slug FROM projects WHERE slug != ''")
+        && let Ok(rows) =
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+    {
+        for (pid, slug) in rows.flatten() {
+            lookup.by_project_id.insert(pid, slug);
+        }
+    }
+    if table_exists(&conn, "runs").unwrap_or(false) && table_exists(&conn, "lanes").unwrap_or(false)
+    {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT r.id, p.slug
+             FROM runs r
+             JOIN lanes l ON l.id = r.lane
+             JOIN projects p ON p.id = l.project_id
+             WHERE p.slug != ''",
+        ) && let Ok(rows) =
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        {
+            for (rid, slug) in rows.flatten() {
+                lookup.by_run_id.insert(rid, slug);
+            }
+        }
+        // Patrol runs use `lane = 'patrol:<project_id>'` even when no `lanes` row exists.
+        if let Ok(mut stmt) = conn.prepare("SELECT id, lane FROM runs WHERE lane LIKE 'patrol:%'")
+            && let Ok(rows) =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        {
+            for (rid, lane) in rows.flatten() {
+                if !lookup.by_run_id.contains_key(&rid)
+                    && let Some(pid) = lane.strip_prefix("patrol:")
+                    && let Some(slug) = lookup.by_project_id.get(pid.trim())
+                {
+                    lookup.by_run_id.insert(rid, slug.clone());
+                }
+            }
+        }
+    }
+    lookup
+}
+
+fn build_capture_record(row: &CaptureRow, run_projects: &RunProjectLookup) -> (IngestRecord, bool) {
     let parsed: Option<Value> = serde_json::from_str(&row.payload_json).ok();
     let is_private = is_private_self_capture(row, parsed.as_ref());
     let kind_slug = sanitize_slug_segment(&row.source_kind, "capture");
@@ -701,10 +807,19 @@ fn build_capture_record(row: &CaptureRow) -> (IngestRecord, bool) {
     } else {
         row.capture_id.trim().to_owned()
     };
-    let (domain, sensitivity) = if is_private {
-        ("self".to_owned(), Sensitivity::PrivateSelf)
+    let project_slug = (!is_private)
+        .then(|| run_projects.slug_for_capture(row, parsed.as_ref()))
+        .flatten();
+    let (domain, entity_id, sensitivity) = if is_private {
+        ("self".to_owned(), None, Sensitivity::PrivateSelf)
+    } else if let Some(slug) = project_slug {
+        (
+            format!("work:project:{slug}"),
+            Some(format!("ent:proj:{slug}")),
+            Sensitivity::Standard,
+        )
     } else {
-        (format!("work:{kind_slug}"), Sensitivity::Standard)
+        (format!("work:{kind_slug}"), None, Sensitivity::Standard)
     };
     let title = capture_title(row, parsed.as_ref());
     let body = capture_body(row, parsed.as_ref(), &title);
@@ -717,12 +832,15 @@ fn build_capture_record(row: &CaptureRow) -> (IngestRecord, bool) {
         .with_domain(domain)
         .with_sensitivity(sensitivity)
         .with_kind(kind);
+    if let Some(eid) = entity_id {
+        record = record.with_entity_id(eid);
+    }
     record.observed_at = Some(format_timestamp_iso(row.observed_at));
     (record, is_private)
 }
 
 fn build_project_event_record(row: &ProjectEventRow) -> IngestRecord {
-    let domain = match (
+    let (domain, entity_id) = match (
         row.project_slug
             .as_deref()
             .map(str::trim)
@@ -732,9 +850,18 @@ fn build_project_event_record(row: &ProjectEventRow) -> IngestRecord {
             .map(str::trim)
             .filter(|s| !s.is_empty()),
     ) {
-        (Some(slug), _) => format!("work:project:{slug}"),
-        (None, Some(pid)) => format!("work:project:{}", sanitize_slug_segment(pid, "unknown")),
-        (None, None) => "work:inbox".to_owned(),
+        (Some(slug), _) => (
+            format!("work:project:{slug}"),
+            Some(format!("ent:proj:{slug}")),
+        ),
+        (None, Some(pid)) => {
+            let seg = sanitize_slug_segment(pid.strip_prefix("proj_").unwrap_or(pid), "unknown");
+            (
+                format!("work:project:{seg}"),
+                Some(format!("ent:proj:{seg}")),
+            )
+        }
+        (None, None) => ("work:inbox".to_owned(), None),
     };
     let title = first_non_empty(&[row.title.as_str(), row.summary.as_str()])
         .map(|s| first_line_trimmed(s, 140))
@@ -772,11 +899,15 @@ fn build_project_event_record(row: &ProjectEventRow) -> IngestRecord {
     } else {
         row.category.trim()
     };
-    IngestRecord::new("hub:project_events", &row.id, title, body)
+    let mut record = IngestRecord::new("hub:project_events", &row.id, title, body)
         .with_domain(domain)
         .with_sensitivity(Sensitivity::Standard)
         .with_kind("project_event")
-        .as_event(category, format_timestamp_iso(row.occurred_at))
+        .as_event(category, format_timestamp_iso(row.occurred_at));
+    if let Some(eid) = entity_id {
+        record = record.with_entity_id(eid);
+    }
+    record
 }
 
 fn is_private_domain(domain: &str) -> bool {
@@ -1398,17 +1529,74 @@ mod tests {
         assert_eq!(inbox_ev_hits.hits.len(), 1);
         assert_eq!(inbox_ev_hits.hits[0].domain, "work:inbox");
 
-        // Events table also populated via `as_event`.
-        let event_count: i64 = pool
+        // Events table also populated via `as_event` with project entity_id linked.
+        let (event_count, linked_art_entity, linked_ev_entity): (i64, Option<String>, Option<String>) = pool
             .with_connection(|conn| {
-                Ok(conn.query_row(
+                let cnt = conn.query_row(
                     "SELECT count(*) FROM events WHERE event_key LIKE 'hub:project_events:%'",
                     [],
                     |r| r.get(0),
-                )?)
+                )?;
+                let art_e = conn.query_row(
+                    "SELECT entity_id FROM artifacts WHERE domain='work:project:harbor-roster' AND mount_id='hub:project_events' LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let ev_e = conn.query_row(
+                    "SELECT entity_id FROM events WHERE event_key='hub:project_events:pe_1'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((cnt, art_e, ev_e))
             })
             .unwrap();
         assert_eq!(event_count, 2);
+        assert_eq!(linked_art_entity.as_deref(), Some("ent:proj:harbor-roster"));
+        assert_eq!(linked_ev_entity.as_deref(), Some("ent:proj:harbor-roster"));
+
+        // Capture session_turn linked through ut.db runs -> lanes -> projects populates entity_id,
+        // while private_self captures remain isolated without project entity_id.
+        hub_store
+            .write_blocking(|tx| {
+                tx.execute(
+                    "INSERT INTO lanes(id, kind, domain, title, project_id, role, created_at)
+                     VALUES ('th_harbor_1', 'general', 'work', 'Harbor thread', 'pj_1', 'main', 1000)",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO runs(id, lane, attempt, origin_kind, origin_label, role, agent_json, status, started_at)
+                     VALUES ('r_harbor_turn', 'th_harbor_1', 1, 'owner', 'desktop', 'main', '{}', 'done', 1000)",
+                    [],
+                )?;
+                Ok::<_, HubStoreError>(())
+            })
+            .unwrap();
+        let queue = CaptureQueue::from_home(home.path()).unwrap();
+        queue
+            .append_payload(
+                "session-turn:r_harbor_turn:1",
+                "run:r_harbor_turn",
+                "session_turn",
+                "mac-1",
+                1_765_000_020_000,
+                "v1",
+                "rust-v030",
+                r#"{"run_id":"r_harbor_turn","event_seq":1,"event":"turn_ended"}"#,
+            )
+            .unwrap();
+        let cap_rep = drain_capture_into_kb(home.path(), &kb_db).unwrap();
+        assert_eq!(cap_rep.added, 1);
+        let (cap_domain, cap_entity): (String, Option<String>) = pool
+            .with_connection(|conn| {
+                Ok(conn.query_row(
+                    "SELECT domain, entity_id FROM artifacts WHERE mount_id='capture:session_turn' LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(cap_domain, "work:project:harbor-roster");
+        assert_eq!(cap_entity.as_deref(), Some("ent:proj:harbor-roster"));
 
         // Re-run is a no-op.
         let ev2 = sync_project_events_into_kb(home.path(), &kb_db).unwrap();

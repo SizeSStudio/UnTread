@@ -25,7 +25,9 @@ use super::SourceError;
 use super::config::SourceDomain;
 use super::digest::{self, ArchiveDocument};
 use super::hubdb::HubDb;
-use crate::config::project::{mentions_alias, project_aliases};
+use crate::config::project::{
+    ProjectSourceBindings, mentions_alias, project_aliases, project_source_bindings,
+};
 use crate::store::{ChangeOp, entity_str};
 
 /// Body text kept per item in KB chunks/FTS; lossless copies are archived on disk.
@@ -97,17 +99,83 @@ pub struct ProjectRef {
     pub config_json: Option<String>,
 }
 
-/// Long enough to mean something in free text (same idea as the KB timeline's distinctive aliases).
+/// Short 2–3 character ASCII words that are too generic to match free text as project acronyms.
+const SHORT_ASCII_STOPWORDS: &[&str] = &[
+    "to", "in", "on", "at", "by", "is", "it", "or", "as", "an", "of", "be", "do", "no", "so", "up",
+    "we", "he", "me", "us", "if", "my", "re", "fw", "cc", "am", "pm", "ok", "id", "pr", "mr", "go",
+    "vs", "the", "and", "for", "are", "but", "not", "you", "all", "can", "was", "one", "our",
+    "out", "new", "now", "see", "via", "per", "api", "ops", "dev", "doc", "fix", "add", "log",
+    "run", "set", "web", "app", "src", "git", "bot", "job", "key", "url", "pdf", "ppt", "csv",
+    "xml", "sql", "env", "tmp", "var",
+];
+
+/// Long enough to mean something in free text. Allows 2–3 char ASCII project acronyms/codes
+/// (e.g. `PoF`, `PNC`, `PSA`, `TLD`, `AA`, `CHI`, `CRA`, `EY`, `EL4`) at word boundaries while
+/// rejecting pure numeric slugs (e.g. `"20"`) and common stopwords.
 fn distinctive(key: &str) -> bool {
-    let n = key.trim().chars().count();
-    if key.is_ascii() { n >= 4 } else { n >= 2 }
+    let k = key.trim();
+    let n = k.chars().count();
+    if !k.is_ascii() {
+        return n >= 2;
+    }
+    if n < 2 {
+        return false;
+    }
+    if !k.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    if n >= 4 {
+        return true;
+    }
+    !SHORT_ASCII_STOPWORDS.contains(&k.to_ascii_lowercase().as_str())
+}
+
+/// True for structured project code aliases such as `PRJ-01`, `PRJ-9001`, `PRJ25077`, `RZ-4412`,
+/// `BO2600303` (ASCII identifier >= 4 chars containing both letters and digits).
+fn is_structured_project_code(key: &str) -> bool {
+    let k = key.trim();
+    k.len() >= 4
+        && k.is_ascii()
+        && k.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && k.bytes().any(|b| b.is_ascii_alphabetic())
+        && k.bytes().any(|b| b.is_ascii_digit())
+}
+
+fn normalize_repo_ref(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) || !trimmed.contains('/') {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    Some(parts.join("/").to_ascii_lowercase())
 }
 
 impl ProjectRef {
-    fn exact_keys(&self) -> impl Iterator<Item = &str> {
-        [self.id.as_str(), self.slug.as_str(), self.name.as_str()]
-            .into_iter()
-            .chain(self.aliases.iter().map(String::as_str))
+    fn source_bindings(&self) -> ProjectSourceBindings {
+        self.config_json
+            .as_deref()
+            .map(project_source_bindings)
+            .unwrap_or_default()
+    }
+    fn id_or_slug_keys(&self) -> [&str; 2] {
+        [self.id.as_str(), self.slug.as_str()]
+    }
+    fn name_and_alias_keys(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.name.as_str()).chain(self.aliases.iter().map(String::as_str))
+    }
+    fn code_and_slug_keys(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.slug.as_str())
+            .filter(|k| distinctive(k))
+            .chain(
+                self.aliases
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|k| is_structured_project_code(k)),
+            )
     }
     fn text_keys(&self) -> impl Iterator<Item = &str> {
         [self.slug.as_str(), self.name.as_str()]
@@ -120,6 +188,20 @@ impl ProjectRef {
 #[derive(Debug, Clone, Default)]
 pub struct ProjectIndex {
     pub projects: Vec<ProjectRef>,
+}
+
+enum TierMatch<'a> {
+    None,
+    One(&'a ProjectRef),
+    Tie,
+}
+
+fn pick_unique<'a>(hits: Vec<&'a ProjectRef>) -> TierMatch<'a> {
+    match hits.as_slice() {
+        [] => TierMatch::None,
+        [one] => TierMatch::One(one),
+        _ => TierMatch::Tie,
+    }
 }
 
 impl ProjectIndex {
@@ -156,32 +238,170 @@ impl ProjectIndex {
         Ok(Self { projects })
     }
 
-    /// The one project `hint` names exactly (id, slug, name, alias), else the one project whose slug, name
-    /// or distinctive alias `hint`/`text` mention at word edges. Two candidates = no answer.
+    /// Resolves a single project using priority tiers:
+    /// 1. Explicit repo/source binding (`sources:` `github`/`gitlab`/`feishu_chat`/`email_label`);
+    /// 2. Exact project id/slug > exact name/alias > repo basename of `owner/repo` hint;
+    /// 3. Free-text mention in `hint` (code/slug > distinctive alias);
+    /// 4. Mention in `title` (code/slug > distinctive alias);
+    /// 5. Mention in `body` (code/slug > distinctive alias, only when `title` had no matches).
+    ///
+    /// Genuine ties at the winning tier return `None` so callers fall back to `work:main`.
     pub fn resolve(&self, hint: Option<&str>, text: &str) -> Option<&ProjectRef> {
-        let hint = hint.map(str::trim).filter(|h| !h.is_empty());
-        if let Some(h) = hint {
-            let exact: Vec<&ProjectRef> = self
-                .projects
-                .iter()
-                .filter(|p| p.exact_keys().any(|k| k.trim().eq_ignore_ascii_case(h)))
-                .collect();
-            match exact.as_slice() {
-                [one] => return Some(one),
-                [] => {}
-                _ => return None,
-            }
+        let (title, body) = text.split_once('\n').unwrap_or((text, ""));
+        self.resolve_parts(hint, title, body)
+    }
+
+    /// Structured form of [`Self::resolve`] keeping `title` and `body` separate for disambiguation.
+    pub fn resolve_parts(
+        &self,
+        hint: Option<&str>,
+        title: &str,
+        body: &str,
+    ) -> Option<&ProjectRef> {
+        if self.projects.is_empty() {
+            return None;
         }
-        let hay = format!("{}\n{text}", hint.unwrap_or(""));
-        let hits: Vec<&ProjectRef> = self
+        let bindings: Vec<ProjectSourceBindings> = self
             .projects
             .iter()
-            .filter(|p| p.text_keys().any(|k| mentions_alias(&hay, k)))
+            .map(ProjectRef::source_bindings)
             .collect();
-        match hits.as_slice() {
-            [one] => Some(one),
-            _ => None,
+        let hint = hint.map(str::trim).filter(|h| !h.is_empty());
+
+        // Tier 1: Explicit repo / source binding from `ut-project.yaml` (`sources:`).
+        if let Some(h) = hint {
+            let h_repo = normalize_repo_ref(h);
+            let matched: Vec<&ProjectRef> = self
+                .projects
+                .iter()
+                .zip(&bindings)
+                .filter(|(_, b)| {
+                    h_repo
+                        .as_deref()
+                        .is_some_and(|r| b.repos.iter().any(|br| br == r))
+                        || b.channels.iter().any(|c| c.eq_ignore_ascii_case(h))
+                })
+                .map(|(p, _)| p)
+                .collect();
+            match pick_unique(matched) {
+                TierMatch::One(p) => return Some(p),
+                TierMatch::Tie => return None,
+                TierMatch::None => {}
+            }
         }
+        for field in [title, body] {
+            let field = field.trim();
+            if field.is_empty() {
+                continue;
+            }
+            let matched: Vec<&ProjectRef> = self
+                .projects
+                .iter()
+                .zip(&bindings)
+                .filter(|(_, b)| b.repos.iter().any(|r| mentions_alias(field, r)))
+                .map(|(p, _)| p)
+                .collect();
+            match pick_unique(matched) {
+                TierMatch::One(p) => return Some(p),
+                TierMatch::Tie => return None,
+                TierMatch::None => {}
+            }
+        }
+
+        // Tier 2: Exact id/slug, exact name/alias, or repo segment of `owner/repo` in `hint`.
+        if let Some(h) = hint {
+            match pick_unique(
+                self.projects
+                    .iter()
+                    .filter(|p| {
+                        p.id_or_slug_keys()
+                            .into_iter()
+                            .any(|k| !k.trim().is_empty() && k.trim().eq_ignore_ascii_case(h))
+                    })
+                    .collect(),
+            ) {
+                TierMatch::One(p) => return Some(p),
+                TierMatch::Tie => return None,
+                TierMatch::None => {}
+            }
+            match pick_unique(
+                self.projects
+                    .iter()
+                    .filter(|p| {
+                        p.name_and_alias_keys()
+                            .any(|k| !k.trim().is_empty() && k.trim().eq_ignore_ascii_case(h))
+                    })
+                    .collect(),
+            ) {
+                TierMatch::One(p) => return Some(p),
+                TierMatch::Tie => return None,
+                TierMatch::None => {}
+            }
+            // For `owner/repo` hints (e.g. `SizeSStudio/UnTread`), match the repo segment first so
+            // an org alias on another project (`sizesstudio`) never collides and drops the item.
+            if let Some(norm_repo) = normalize_repo_ref(h)
+                && let Some(repo_name) = norm_repo.rsplit('/').next()
+            {
+                match pick_unique(
+                    self.projects
+                        .iter()
+                        .filter(|p| {
+                            p.id_or_slug_keys().into_iter().any(|k| {
+                                !k.trim().is_empty() && k.trim().eq_ignore_ascii_case(repo_name)
+                            })
+                        })
+                        .collect(),
+                ) {
+                    TierMatch::One(p) => return Some(p),
+                    TierMatch::Tie => return None,
+                    TierMatch::None => {}
+                }
+                match pick_unique(
+                    self.projects
+                        .iter()
+                        .filter(|p| {
+                            p.name_and_alias_keys().any(|k| {
+                                !k.trim().is_empty() && k.trim().eq_ignore_ascii_case(repo_name)
+                            })
+                        })
+                        .collect(),
+                ) {
+                    TierMatch::One(p) => return Some(p),
+                    TierMatch::Tie => return None,
+                    TierMatch::None => {}
+                }
+            }
+        }
+
+        // Tiers 3 -> 4 -> 5: mention in `hint`, then `title`, then `body`.
+        // Within each field, exact project code/slug outranks general aliases.
+        for field in [hint.unwrap_or(""), title, body] {
+            let field = field.trim();
+            if field.is_empty() {
+                continue;
+            }
+            match pick_unique(
+                self.projects
+                    .iter()
+                    .filter(|p| p.code_and_slug_keys().any(|k| mentions_alias(field, k)))
+                    .collect(),
+            ) {
+                TierMatch::One(p) => return Some(p),
+                TierMatch::Tie => return None,
+                TierMatch::None => {}
+            }
+            match pick_unique(
+                self.projects
+                    .iter()
+                    .filter(|p| p.text_keys().any(|k| mentions_alias(field, k)))
+                    .collect(),
+            ) {
+                TierMatch::One(p) => return Some(p),
+                TierMatch::Tie => return None,
+                TierMatch::None => {}
+            }
+        }
+        None
     }
 }
 
@@ -210,9 +430,13 @@ fn place(item: &SourceItem, projects: &ProjectIndex) -> Placement {
             project: None,
         },
         SourceDomain::Work => {
-            let text = format!("{}\n{}", item.title, item.summary);
+            let body_for_routing = if item.summary.trim().is_empty() {
+                item.body.as_str()
+            } else {
+                item.summary.as_str()
+            };
             let project = projects
-                .resolve(item.project_hint.as_deref(), &text)
+                .resolve_parts(item.project_hint.as_deref(), &item.title, body_for_routing)
                 .cloned();
             let domain = project.as_ref().map_or_else(
                 || "work:main".to_owned(),
@@ -266,6 +490,19 @@ fn sha_hex(parts: &[&str]) -> String {
         h.update([0x1f]);
     }
     hex::encode(h.finalize())
+}
+
+/// Strips volatile poll/snapshot heartbeat lines (e.g. `数据快照时间：...`) when computing the
+/// content-deduplication hash so periodic heartbeats do not cause full rewrites when substantive
+/// content is unchanged.
+fn dedupe_body(body: &str) -> String {
+    body.lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            !trimmed.starts_with("数据快照时间：") && !trimmed.starts_with("数据快照时间:")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Deterministic `project_events.id` for a source item.
@@ -337,6 +574,9 @@ struct TimelineRow {
     source_path: Option<String>,
     source_url: Option<String>,
     occurred_at: i64,
+    /// When the KB item itself was unchanged, keep any existing `occurred_at` on conflict so
+    /// polling timestamp drift does not churn `project_events` or `change_log`.
+    preserve_existing_occurred_at: bool,
 }
 
 fn upsert_into_kb(
@@ -382,34 +622,11 @@ fn upsert_into_kb(
                 digest::distill_excerpt(&title, raw_body, MAX_QUOTE_CHARS)
             };
             let body = clip_bytes(raw_body, MAX_BODY_BYTES);
-            let source_path = if raw_body.is_empty() {
-                None
-            } else {
-                match digest::write_source_archive(&ArchiveDocument {
-                    kb_db,
-                    domain: &p.domain,
-                    kind: &item.kind,
-                    mtime_secs,
-                    item_id: &item.id,
-                    title: &title,
-                    url: item.url.as_deref(),
-                    raw_body,
-                }) {
-                    Ok(path) => Some(path.to_string_lossy().into_owned()),
-                    Err(err) => {
-                        tracing::warn!(
-                            item_id = %item.id,
-                            error = %err,
-                            "writing lossless source archive failed"
-                        );
-                        None
-                    }
-                }
-            };
             let cat = category(item);
             let event_kind = cat.clone().unwrap_or_else(|| item.kind.clone());
-            // A source without a time must not look changed on every run just because `now` moved.
-            let ts_s = item.ts_ms.map(|t| t.to_string()).unwrap_or_default();
+            // Exclude observation/heartbeat `ts` and volatile snapshot-time headers from the
+            // deduplication hash: only substantive content/title/routing changes trigger rewrites.
+            let hash_body = dedupe_body(&body);
             let hash = sha_hex(&[
                 &p.domain,
                 p.sensitivity.as_str(),
@@ -417,14 +634,13 @@ fn upsert_into_kb(
                 &item.kind,
                 &title,
                 &summary,
-                &body,
+                &hash_body,
                 item.url.as_deref().unwrap_or(""),
-                &ts_s,
                 &event_kind,
             ]);
             let mount = mount_id(&item.kind);
             let artifact_id = (!body.is_empty()).then(|| item.id.clone());
-            let state = match &artifact_id {
+            let (state, existing_mtime) = match &artifact_id {
                 Some(id) => upsert_artifact(
                     tx,
                     &ArtifactRow {
@@ -445,7 +661,69 @@ fn upsert_into_kb(
                         sensitivity: p.sensitivity,
                     },
                 )?,
-                None => event_state(tx, &item.id, &hash)?,
+                None => (event_state(tx, &item.id, &hash)?, None),
+            };
+            let archive_mtime_secs = if state == RowState::Unchanged {
+                existing_mtime.unwrap_or(mtime_secs)
+            } else {
+                mtime_secs
+            };
+            let source_path = if raw_body.is_empty() {
+                None
+            } else if state == RowState::Unchanged {
+                let candidate = digest::archive_file_path(
+                    kb_db,
+                    &p.domain,
+                    &item.kind,
+                    archive_mtime_secs,
+                    &item.id,
+                    &title,
+                );
+                if candidate.is_file() {
+                    Some(candidate.to_string_lossy().into_owned())
+                } else {
+                    match digest::write_source_archive(&ArchiveDocument {
+                        kb_db,
+                        domain: &p.domain,
+                        kind: &item.kind,
+                        mtime_secs: archive_mtime_secs,
+                        item_id: &item.id,
+                        title: &title,
+                        url: item.url.as_deref(),
+                        raw_body,
+                    }) {
+                        Ok(path) => Some(path.to_string_lossy().into_owned()),
+                        Err(err) => {
+                            tracing::warn!(
+                                item_id = %item.id,
+                                error = %err,
+                                "writing lossless source archive failed"
+                            );
+                            None
+                        }
+                    }
+                }
+            } else {
+                match digest::write_source_archive(&ArchiveDocument {
+                    kb_db,
+                    domain: &p.domain,
+                    kind: &item.kind,
+                    mtime_secs: archive_mtime_secs,
+                    item_id: &item.id,
+                    title: &title,
+                    url: item.url.as_deref(),
+                    raw_body,
+                }) {
+                    Ok(path) => Some(path.to_string_lossy().into_owned()),
+                    Err(err) => {
+                        tracing::warn!(
+                            item_id = %item.id,
+                            error = %err,
+                            "writing lossless source archive failed"
+                        );
+                        None
+                    }
+                }
             };
             if let Some(id)=&artifact_id {
                 ut_kb::curation::apply_record_override(tx,id)?;
@@ -514,6 +792,7 @@ fn upsert_into_kb(
                     source_path,
                     source_url: item.url.clone(),
                     occurred_at: ts,
+                    preserve_existing_occurred_at: state == RowState::Unchanged,
                 });
             } else {
                 removed.insert(project_event_id(&item.id));
@@ -557,16 +836,21 @@ struct ArtifactRow<'a> {
     sensitivity: Sensitivity,
 }
 
-fn upsert_artifact(c: &Connection, a: &ArtifactRow<'_>) -> Result<RowState, KbStoreError> {
-    let old: Option<String> = c
+fn upsert_artifact(
+    c: &Connection,
+    a: &ArtifactRow<'_>,
+) -> Result<(RowState, Option<i64>), KbStoreError> {
+    let old: Option<(String, i64)> = c
         .query_row(
-            "SELECT content_sha256 FROM artifacts WHERE id=?",
+            "SELECT content_sha256, mtime FROM artifacts WHERE id=?",
             [a.id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    if old.as_deref() == Some(a.hash) {
-        return Ok(RowState::Unchanged);
+    if let Some((old_hash, old_mtime)) = &old
+        && old_hash == a.hash
+    {
+        return Ok((RowState::Unchanged, Some(*old_mtime)));
     }
     c.execute(
         "INSERT INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,source_size,
@@ -624,11 +908,14 @@ fn upsert_artifact(c: &Connection, a: &ArtifactRow<'_>) -> Result<RowState, KbSt
         )?;
         index_chunk_fts(c, c.last_insert_rowid(), &heading, &text)?;
     }
-    Ok(if old.is_some() {
-        RowState::Updated
-    } else {
-        RowState::Added
-    })
+    Ok((
+        if old.is_some() {
+            RowState::Updated
+        } else {
+            RowState::Added
+        },
+        None,
+    ))
 }
 
 /// For event-only items the content hash rides in `agent` (`<mount>#<hash>`).
@@ -699,7 +986,7 @@ fn write_project_events(c: &Connection, now: i64, rows: &[TimelineRow]) -> rusql
              ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, category = excluded.category,
                title = excluded.title, summary = excluded.summary, quote = excluded.quote,
                source_path = excluded.source_path, source_url = excluded.source_url,
-               occurred_at = excluded.occurred_at
+               occurred_at = CASE WHEN ?12 THEN project_events.occurred_at ELSE excluded.occurred_at END
              WHERE project_events.project_id IS NOT excluded.project_id
                 OR project_events.category IS NOT excluded.category
                 OR project_events.title IS NOT excluded.title
@@ -707,7 +994,7 @@ fn write_project_events(c: &Connection, now: i64, rows: &[TimelineRow]) -> rusql
                 OR project_events.quote IS NOT excluded.quote
                 OR project_events.source_path IS NOT excluded.source_path
                 OR project_events.source_url IS NOT excluded.source_url
-                OR project_events.occurred_at IS NOT excluded.occurred_at",
+                OR (NOT ?12 AND project_events.occurred_at IS NOT excluded.occurred_at)",
             params![
                 r.id,
                 r.project_id,
@@ -719,7 +1006,8 @@ fn write_project_events(c: &Connection, now: i64, rows: &[TimelineRow]) -> rusql
                 r.source_path,
                 r.source_url,
                 r.occurred_at,
-                now
+                now,
+                r.preserve_existing_occurred_at
             ],
         )?;
         if changed > 0 {
@@ -1049,5 +1337,291 @@ mod tests {
             .query_row("SELECT domain FROM artifacts", [], |r| r.get(0))
             .unwrap();
         assert_eq!(d, "work:main");
+    }
+
+    #[test]
+    fn identical_content_with_different_ts_is_noop_and_preserves_mtime() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let kb_db = dir.path().join("ut-kb.sqlite");
+        let first_ts = 1_797_800_000_000i64;
+        let second_ts = first_ts + 1_800_000; // +30m heartbeat
+
+        let mut item = SourceItem {
+            id: "plugin:sdlc_8580:proj:pof".into(),
+            kind: "sdlc_item".into(),
+            title: "[8580] PoF：B (78.0)".into(),
+            summary: "SDLC B (78.0) · 提交 12".into(),
+            body: "# [8580] PoF\n\n数据快照时间：2026-12-21 10:00（来源：8580 实时看板索引）\n健康度：B (78.0) · 提交数：12".into(),
+            url: Some("http://10.66.64.79:8580/#proj/pof".into()),
+            ts_ms: Some(first_ts),
+            domain: SourceDomain::Work,
+            project_hint: None,
+            category: Some("progress".into()),
+            emit_project_event: false,
+        };
+        let r1 = upsert_source_record(&kb_db, None, &item).unwrap();
+        assert_eq!((r1.added, r1.updated, r1.unchanged), (1, 0, 0));
+
+        // Same content with a newer ts_ms -> noop, mtime stays at first_ts/1000.
+        item.ts_ms = Some(second_ts);
+        let r2 = upsert_source_record(&kb_db, None, &item).unwrap();
+        assert_eq!((r2.added, r2.updated, r2.unchanged), (0, 0, 1));
+
+        // Newer ts_ms AND updated volatile `数据快照时间：` header line -> still noop.
+        item.ts_ms = Some(second_ts + 1_800_000);
+        item.body = "# [8580] PoF\n\n数据快照时间：2026-12-21 11:00（来源：8580 实时看板索引）\n健康度：B (78.0) · 提交数：12".into();
+        let r3 = upsert_source_record(&kb_db, None, &item).unwrap();
+        assert_eq!((r3.added, r3.updated, r3.unchanged), (0, 0, 1));
+
+        let conn = ut_kb::store::ReadPool::open(&kb_db)
+            .unwrap()
+            .connection()
+            .unwrap();
+        let mtime_before: i64 = conn
+            .query_row(
+                "SELECT mtime FROM artifacts WHERE id='plugin:sdlc_8580:proj:pof'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mtime_before, first_ts / 1000);
+
+        // Substantive content change -> updates artifact and refreshes mtime.
+        let third_ts = second_ts + 3_600_000;
+        item.ts_ms = Some(third_ts);
+        item.body = "# [8580] PoF\n\n数据快照时间：2026-12-21 11:30（来源：8580 实时看板索引）\n健康度：A (85.0) · 提交数：18".into();
+        let r4 = upsert_source_record(&kb_db, None, &item).unwrap();
+        assert_eq!((r4.added, r4.updated, r4.unchanged), (0, 1, 0));
+        let mtime_after: i64 = conn
+            .query_row(
+                "SELECT mtime FROM artifacts WHERE id='plugin:sdlc_8580:proj:pof'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mtime_after, third_ts / 1000);
+    }
+
+    #[test]
+    fn resolve_handles_repo_bindings_org_collisions_short_acronyms_and_priority_tiers() {
+        let idx =
+            ProjectIndex {
+                projects: vec![
+                ProjectRef {
+                    id: "proj_tradition-tools".into(),
+                    slug: "tradition-tools".into(),
+                    name: "Size's Studio & 传统修学工具".into(),
+                    aliases: vec!["sizesstudio".into(), "zhouyi-site".into()],
+                    root_path: String::new(),
+                    config_json: None,
+                },
+                ProjectRef {
+                    id: "proj_untread".into(),
+                    slug: "untread".into(),
+                    name: "UnTread v0.30".into(),
+                    aliases: vec!["UnTread".into(), "SStudioBot".into()],
+                    root_path: String::new(),
+                    config_json: Some(
+                        serde_json::json!({
+                            "version": 1,
+                            "name": "UnTread v0.30",
+                            "sources": [
+                                {"kind": "github", "id": "gh", "repo": "SizeSStudio/UnTread"}
+                            ]
+                        })
+                        .to_string(),
+                    ),
+                },
+                ProjectRef {
+                    id: "proj_sstudiotv".into(),
+                    slug: "sstudiotv".into(),
+                    name: "SStudioTV".into(),
+                    aliases: vec!["SStudioTV".into(), "tvbox-ui".into()],
+                    root_path: String::new(),
+                    config_json: None,
+                },
+                ProjectRef {
+                    id: "proj_reewell-v2".into(),
+                    slug: "reewell-v2".into(),
+                    name: "ReeWell 2.0".into(),
+                    aliases: vec!["PRJ-03".into(), "Hymala".into(), "LOSA".into()],
+                    root_path: String::new(),
+                    config_json: Some(
+                        serde_json::json!({
+                            "version": 1,
+                            "name": "ReeWell 2.0",
+                            "sources": [
+                                {"kind": "gitlab", "id": "gl", "project": "reewell/reewell-share"}
+                            ]
+                        })
+                        .to_string(),
+                    ),
+                },
+                ProjectRef {
+                    id: "proj_pof-uk".into(),
+                    slug: "pof-uk".into(),
+                    name: "英国 Felixstowe (PoF)".into(),
+                    aliases: vec!["Felixstowe".into(), "PoF".into()],
+                    root_path: String::new(),
+                    config_json: None,
+                },
+                ProjectRef {
+                    id: "proj_busan-pnc".into(),
+                    slug: "busan-pnc".into(),
+                    name: "韩国釜山 PNC".into(),
+                    aliases: vec!["PNC".into(), "釜山PNC".into()],
+                    root_path: String::new(),
+                    config_json: None,
+                },
+                ProjectRef {
+                    id: "proj_psa".into(),
+                    slug: "psa".into(),
+                    name: "PSA 新加坡招标".into(),
+                    aliases: vec!["PSA".into(), "BO2600303".into()],
+                    root_path: String::new(),
+                    config_json: None,
+                },
+                ProjectRef {
+                    id: "proj_compliance-cra".into(),
+                    slug: "compliance-cra".into(),
+                    name: "安全与合规".into(),
+                    aliases: vec!["Compliance".into(), "CRA".into(), "PSA".into(), "合规".into()],
+                    root_path: String::new(),
+                    config_json: None,
+                },
+                ProjectRef {
+                    id: "proj_tld-cooperation".into(),
+                    slug: "tld-cooperation".into(),
+                    name: "TLD 战略合作".into(),
+                    aliases: vec!["TLD".into()],
+                    root_path: String::new(),
+                    config_json: None,
+                },
+                ProjectRef {
+                    id: "proj_aa-aet-cargo".into(),
+                    slug: "aa-aet-cargo".into(),
+                    name: "香港 AA 机场".into(),
+                    aliases: vec!["PRJ25077".into(), "AA".into(), "AET-Cargo".into()],
+                    root_path: String::new(),
+                    config_json: None,
+                },
+                ProjectRef {
+                    id: "pj_jinan".into(),
+                    slug: "20".into(),
+                    name: "济南机场20台无人驾驶牵引车项目".into(),
+                    aliases: vec!["济南机场".into()],
+                    root_path: String::new(),
+                    config_json: None,
+                },
+            ],
+            };
+
+        // 1. Explicit GitHub/GitLab repo bindings route directly, never colliding with org alias `sizesstudio`.
+        assert_eq!(
+            idx.resolve_parts(
+                Some("SizeSStudio/UnTread"),
+                "fix: clippy",
+                "PR SizeSStudio/UnTread#520"
+            )
+            .unwrap()
+            .id,
+            "proj_untread"
+        );
+        assert_eq!(
+            idx.resolve_parts(Some("reewell/reewell-share"), "MR !12", "")
+                .unwrap()
+                .id,
+            "proj_reewell-v2"
+        );
+        // Even without explicit sources: entry, `owner/repo` matches repo segment `SStudioTV` without org collision.
+        assert_eq!(
+            idx.resolve_parts(
+                Some("SizeSStudio/SStudioTV"),
+                "feat: player",
+                "PR SizeSStudio/SStudioTV#14"
+            )
+            .unwrap()
+            .id,
+            "proj_sstudiotv"
+        );
+        // Group/repo where repo segment has no match falls back to unique org alias (`hymala` -> reewell-v2).
+        assert_eq!(
+            idx.resolve_parts(Some("hymala/scheduler"), "fix: dispatch", "")
+                .unwrap()
+                .id,
+            "proj_reewell-v2"
+        );
+
+        // 2. 2-3 letter ASCII acronyms match at word boundaries case-insensitively without substring false positives.
+        assert_eq!(
+            idx.resolve_parts(None, "AT Cyber Security SOP 【pof】", "")
+                .unwrap()
+                .id,
+            "proj_pof-uk"
+        );
+        assert_eq!(
+            idx.resolve_parts(None, "Re: 釜山PNC 生产调度日报", "")
+                .unwrap()
+                .id,
+            "proj_busan-pnc"
+        );
+        assert_eq!(
+            idx.resolve_parts(None, "TLD 战略合作 MOU 修订", "")
+                .unwrap()
+                .id,
+            "proj_tld-cooperation"
+        );
+        assert_eq!(
+            idx.resolve_parts(None, "香港 AA 机场交付评审", "")
+                .unwrap()
+                .id,
+            "proj_aa-aet-cargo"
+        );
+        assert!(
+            idx.resolve_parts(None, "spoofed packet inspection", "")
+                .is_none()
+        );
+        assert!(
+            idx.resolve_parts(None, "SaaS platform rollout", "")
+                .is_none()
+        );
+        assert!(idx.resolve_parts(None, "psaux diagnostics", "").is_none());
+        // Pure numeric slug `"20"` must never match ordinary numbers in prose.
+        assert!(
+            idx.resolve_parts(None, "2026 年第 20 周进展汇报", "")
+                .is_none()
+        );
+
+        // 3. Priority disambiguation:
+        //    - Exact project slug (`psa`) beats shared alias (`PSA` on compliance-cra).
+        assert_eq!(
+            idx.resolve_parts(None, "PSA 新加坡招标答疑", "")
+                .unwrap()
+                .id,
+            "proj_psa"
+        );
+        //    - Structured project code (`PRJ-03`) in title beats plain alias (`合规`) in title.
+        assert_eq!(
+            idx.resolve_parts(None, "PRJ-03 合规评审纪要", "")
+                .unwrap()
+                .id,
+            "proj_reewell-v2"
+        );
+        //    - Title match beats body match (no cross-project drop when body mentions another project).
+        assert_eq!(
+            idx.resolve_parts(None, "PoF 现场运维周报", "参考 Compliance 模板更新")
+                .unwrap()
+                .id,
+            "proj_pof-uk"
+        );
+        //    - Body match works when title has no project signal.
+        assert_eq!(
+            idx.resolve_parts(None, "本周交付同步", "已更新 TLD 合作备忘录")
+                .unwrap()
+                .id,
+            "proj_tld-cooperation"
+        );
+        //    - Genuine same-tier tie falls back to None (`work:main`).
+        assert!(idx.resolve_parts(None, "PoF 与 PNC 联合复盘", "").is_none());
     }
 }

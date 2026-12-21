@@ -6,6 +6,25 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
+/// Threshold distinguishing Unix milliseconds (~1.7e12) from Unix seconds (~1.7e9).
+/// 100_000_000_000 seconds is year 5138; 100_000_000_000 ms is March 1973.
+pub const EPOCH_MS_THRESHOLD: i64 = 100_000_000_000;
+
+/// Marker `migration_epoch` recorded in `freshness` for one-shot legacy static archive mounts.
+pub const LEGACY_STATIC_ARCHIVE_EPOCH: &str = "legacy-static-archive";
+
+/// Marker `lifecycle_source` recorded on temporary worktree duplicate artifacts downgraded in v5.
+pub const WORKTREE_CLEANUP_LIFECYCLE_SOURCE: &str = "migration_v5_worktree_cleanup";
+
+/// Normalizes a Unix timestamp that may be expressed in milliseconds into Unix seconds.
+pub const fn normalize_epoch_secs(ts: i64) -> i64 {
+    if ts > EPOCH_MS_THRESHOLD {
+        ts / 1000
+    } else {
+        ts
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("sqlite: {0}")]
@@ -227,7 +246,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
             [],
             |r| r.get(0),
         )?;
-        if !matches!(schema.as_str(), "1" | "2" | "3" | "4") {
+        if !matches!(schema.as_str(), "1" | "2" | "3" | "4" | "5") {
             return Err(StoreError::Invalid(format!(
                 "unsupported KB schema {schema}"
             )));
@@ -235,9 +254,10 @@ pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
         if schema == "1" {
             rebuild_fts(conn)?;
         }
-        if schema != "4" {
+        if schema != "5" {
+            migrate_to_v5(conn)?;
             conn.execute(
-                "INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version','4')",
+                "INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version','5')",
                 [],
             )?;
         }
@@ -253,6 +273,159 @@ pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
             Err(e)
         }
     }
+}
+
+/// Idempotent Schema v5 migration:
+/// 1. Normalizes millisecond `mtime` values (> 1e11) to Unix seconds in `artifacts` and
+///    `artifact_versions`, keeping existing `'mtime:...'` version bindings intact.
+/// 2. Seeds baseline `freshness` rows for historical `legacy_import` static archive mounts so they
+///    do not permanently trigger false `Stale / sync_unknown` alerts.
+/// 3. Marks obsolete temporary `repo:SStudioBot-*` worktree duplicates (excluding main
+///    `repo:SStudioBot` and human-pinned canonical overrides) as `lifecycle = 'legacy'`.
+/// 4. Backfills missing `entity_id` (`ent:proj:<slug>`) on `work:project:<slug>` artifacts, chunks,
+///    and events.
+fn migrate_to_v5(conn: &Connection) -> Result<(), StoreError> {
+    // 1a. Keep currently-bound mtime-based versions aligned before dividing artifacts.mtime by 1000.
+    let threshold = EPOCH_MS_THRESHOLD;
+    conn.execute(
+        "UPDATE claims
+         SET source_version = (
+             SELECT 'mtime:' || (a.mtime / 1000) || ':' || a.version_label
+             FROM artifacts a WHERE a.id = claims.source_artifact
+         )
+         WHERE source_artifact IS NOT NULL
+           AND EXISTS (
+             SELECT 1 FROM artifacts a
+             WHERE a.id = claims.source_artifact
+               AND a.mtime > ?1
+               AND COALESCE(NULLIF(a.content_sha256,''), NULLIF(a.blob_sha256,'')) IS NULL
+               AND claims.source_version = 'mtime:' || a.mtime || ':' || a.version_label
+           )",
+        [threshold],
+    )?;
+    conn.execute(
+        "UPDATE events
+         SET source_version = (
+             SELECT 'mtime:' || (a.mtime / 1000) || ':' || a.version_label
+             FROM artifacts a WHERE a.id = events.artifact_id
+         )
+         WHERE artifact_id IS NOT NULL
+           AND EXISTS (
+             SELECT 1 FROM artifacts a
+             WHERE a.id = events.artifact_id
+               AND a.mtime > ?1
+               AND COALESCE(NULLIF(a.content_sha256,''), NULLIF(a.blob_sha256,'')) IS NULL
+               AND events.source_version = 'mtime:' || a.mtime || ':' || a.version_label
+           )",
+        [threshold],
+    )?;
+    conn.execute(
+        "UPDATE relations
+         SET evidence_version = (
+             SELECT 'mtime:' || (a.mtime / 1000) || ':' || a.version_label
+             FROM artifacts a WHERE a.id = relations.evidence_artifact
+         )
+         WHERE evidence_artifact IS NOT NULL
+           AND EXISTS (
+             SELECT 1 FROM artifacts a
+             WHERE a.id = relations.evidence_artifact
+               AND a.mtime > ?1
+               AND COALESCE(NULLIF(a.content_sha256,''), NULLIF(a.blob_sha256,'')) IS NULL
+               AND relations.evidence_version = 'mtime:' || a.mtime || ':' || a.version_label
+           )",
+        [threshold],
+    )?;
+
+    // 1b. Normalize millisecond mtimes to Unix seconds.
+    conn.execute(
+        "UPDATE artifacts SET mtime = mtime / 1000 WHERE mtime > ?1",
+        [threshold],
+    )?;
+    conn.execute(
+        "UPDATE artifact_versions SET mtime = mtime / 1000 WHERE mtime > ?1",
+        [threshold],
+    )?;
+
+    // 2. Seed baseline freshness rows for legacy static archive mounts (never overwrites active rows).
+    seed_legacy_archive_freshness(conn)?;
+
+    // 3. Downgrade duplicate temporary SStudioBot worktree clones to legacy, preserving main repo
+    //    and any explicit human canonical pin.
+    conn.execute(
+        "UPDATE artifacts
+         SET lifecycle = 'legacy',
+             lifecycle_source = ?1,
+             superseded_by = NULL
+         WHERE mount_id LIKE 'repo:SStudioBot-%'
+           AND mount_id != 'repo:SStudioBot'
+           AND lifecycle != 'legacy'
+           AND NOT EXISTS (
+             SELECT 1 FROM human_overrides h
+             WHERE h.target_key IN ('doc:' || artifacts.id, 'artifact:' || artifacts.id, artifacts.id)
+               AND (h.pin_canonical = 1 OR h.override_lifecycle = 'canonical')
+           )",
+        [WORKTREE_CLEANUP_LIFECYCLE_SOURCE],
+    )?;
+
+    // 4. Backfill missing entity_id on work:project:<slug> records.
+    conn.execute(
+        "UPDATE artifacts
+         SET entity_id = 'ent:proj:' || substr(domain, 14)
+         WHERE domain LIKE 'work:project:%'
+           AND length(domain) > 13
+           AND (entity_id IS NULL OR entity_id = '')",
+        [],
+    )?;
+    conn.execute(
+        "UPDATE chunks
+         SET entity_id = 'ent:proj:' || substr(domain, 14)
+         WHERE domain LIKE 'work:project:%'
+           AND length(domain) > 13
+           AND (entity_id IS NULL OR entity_id = '')",
+        [],
+    )?;
+    conn.execute(
+        "UPDATE events
+         SET entity_id = 'ent:proj:' || substr(domain, 14)
+         WHERE domain LIKE 'work:project:%'
+           AND length(domain) > 13
+           AND (entity_id IS NULL OR entity_id = '')",
+        [],
+    )?;
+    Ok(())
+}
+
+/// Inserts baseline `freshness` rows for one-shot legacy static archive mounts that do not yet
+/// have an entry in `freshness`. Existing rows (such as active live sources) are untouched.
+pub fn seed_legacy_archive_freshness(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO freshness(
+             id,
+             last_source_seen_at,
+             last_ingested_at,
+             last_successful_sync_at,
+             last_indexed_at,
+             stale_reason,
+             migration_epoch
+         )
+         SELECT
+             mount_id,
+             CAST(CASE WHEN MAX(mtime) > 0 THEN MAX(mtime) ELSE unixepoch() END AS TEXT),
+             CAST(CASE WHEN MAX(mtime) > 0 THEN MAX(mtime) ELSE unixepoch() END AS TEXT),
+             CAST(CASE WHEN MAX(mtime) > 0 THEN MAX(mtime) ELSE unixepoch() END AS TEXT),
+             CAST(CASE WHEN MAX(mtime) > 0 THEN MAX(mtime) ELSE unixepoch() END AS TEXT),
+             NULL,
+             ?1
+         FROM artifacts
+         WHERE mount_id != ''
+           AND lifecycle_source IN ('legacy_import', ?2)
+         GROUP BY mount_id",
+        params![
+            LEGACY_STATIC_ARCHIVE_EPOCH,
+            WORKTREE_CLEANUP_LIFECYCLE_SOURCE
+        ],
+    )?;
+    Ok(())
 }
 
 pub fn rebuild_fts(conn: &Connection) -> Result<(), StoreError> {
@@ -370,5 +543,178 @@ mod tests {
             })
             .unwrap();
         assert_eq!(hits("\"roster\""), 0);
+    }
+
+    #[test]
+    fn schema_v5_migration_normalizes_mtimes_seeds_freshness_and_downgrades_worktrees() {
+        let d = tempfile::TempDir::new().unwrap();
+        let p = d.path().join("kb.sqlite");
+        let store = Store::create(&p).unwrap();
+
+        // Simulate a v4 database with mixed ms/s mtimes, mtime-bound relation versions,
+        // missing freshness on legacy mounts, duplicate SStudioBot-* worktree mounts, and
+        // work:project:* artifacts missing entity_id.
+        store
+            .transaction(|tx| {
+                tx.execute_batch(
+                    "INSERT INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,doc_class,version_label,lifecycle,lifecycle_source) VALUES
+                       ('art:legacy:ms','markdown','repo_doc','work:demo',NULL,'westwell-projects','file:///old.md','Old Doc','old',1796800000123,'public_work','doc','v1','canonical','legacy_import'),
+                       ('art:live:sec','feishu_mail','external_source','work:demo',NULL,'source:feishu_mail','source://m1','New Mail','new',1797822700,'public_work','mail','','canonical','source_sync'),
+                       ('art:main:repo','markdown','repo_doc','work:untread',NULL,'repo:SStudioBot','file:///main.md','Main Repo','main',1796800000456,'public_work','doc','','canonical','legacy_import'),
+                       ('art:wt:dup','markdown','repo_doc','work:untread',NULL,'repo:SStudioBot-d363','file:///dup.md','Worktree Dup','dup',1796800000789,'public_work','doc','','canonical','legacy_import'),
+                       ('art:wt:pinned','markdown','repo_doc','work:untread',NULL,'repo:SStudioBot-f4','file:///pin.md','Pinned Dup','pin',1796800000999,'public_work','doc','','canonical','legacy_import'),
+                       ('art:proj:noent','project_event','structured','work:project:untread',NULL,'hub:project_events','record://hub/1','Event','ev',1797822300,'standard','structured','','canonical','ingest');
+                     INSERT INTO artifact_versions(artifact_id,version_no,blob_key,blob_sha256,mtime,title,pinned,created_at) VALUES
+                       ('art:legacy:ms',1,'k1','sha1',1796800000123,'Old Doc',0,'2026-12-09');
+                     INSERT INTO chunks(artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens) VALUES
+                       ('art:proj:noent','work:project:untread',NULL,0,'Event','body',5);
+                     INSERT INTO events(event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity,source_version) VALUES
+                       ('ev:ms','note','work:demo',NULL,'2026-12-09','agent','s','art:legacy:ms','public_work','mtime:1796800000123:v1'),
+                       ('ev:proj','decision','work:project:untread',NULL,'2026-12-21','hub','s','art:proj:noent','standard','sha');
+                     INSERT INTO relations(src,dst,rel,weight,confidence,evidence_artifact,evidence_version) VALUES
+                       ('ent:a','ent:b','relates_to',1.0,'observed','art:legacy:ms','mtime:1796800000123:v1');
+                     INSERT INTO human_overrides(target_key,target_kind,verdict,pin_canonical,updated_at) VALUES
+                       ('doc:art:wt:pinned','artifact','keep',1,'2026-12-20');
+                     INSERT INTO freshness(id,last_source_seen_at,last_ingested_at,last_successful_sync_at,last_indexed_at,stale_reason,migration_epoch) VALUES
+                       ('source:feishu_mail','1797822700','1797822700','1797822700','1797822700',NULL,'rust-v030');
+                     UPDATE meta SET value='4' WHERE key='schema_version';",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+
+        // Opening upgrades v4 -> v5.
+        let store = Store::open(&p).unwrap();
+        let conn = store.read_pool().unwrap().connection().unwrap();
+
+        let schema: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key='schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(schema, "5");
+
+        // 1. All mtimes normalized to seconds, newest is now art:live:sec.
+        let ms_left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM artifacts WHERE mtime > ?1",
+                [EPOCH_MS_THRESHOLD],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ms_left, 0);
+        let av_ms_left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM artifact_versions WHERE mtime > ?1",
+                [EPOCH_MS_THRESHOLD],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(av_ms_left, 0);
+        let top_id: String = conn
+            .query_row(
+                "SELECT id FROM artifacts ORDER BY mtime DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(top_id, "art:live:sec");
+
+        // mtime-based versions stayed bound after ms->s normalization.
+        let ev_ver: String = conn
+            .query_row(
+                "SELECT source_version FROM events WHERE event_key='ev:ms'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ev_ver, "mtime:1796800000:v1");
+        let rel_ver: String = conn
+            .query_row(
+                "SELECT evidence_version FROM relations WHERE src='ent:a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rel_ver, "mtime:1796800000:v1");
+
+        // 2. Legacy mounts received baseline freshness without touching active source:feishu_mail.
+        let (leg_indexed, leg_epoch): (String, String) = conn
+            .query_row(
+                "SELECT last_indexed_at, migration_epoch FROM freshness WHERE id='westwell-projects'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(leg_indexed, "1796800000");
+        assert_eq!(leg_epoch, LEGACY_STATIC_ARCHIVE_EPOCH);
+        let mail_epoch: String = conn
+            .query_row(
+                "SELECT migration_epoch FROM freshness WHERE id='source:feishu_mail'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mail_epoch, "rust-v030");
+
+        // 3. Duplicate worktree downgraded to legacy; main repo and human-pinned row preserved.
+        let life = |id: &str| -> String {
+            conn.query_row("SELECT lifecycle FROM artifacts WHERE id=?", [id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(life("art:main:repo"), "canonical");
+        assert_eq!(life("art:wt:dup"), "legacy");
+        assert_eq!(life("art:wt:pinned"), "canonical");
+
+        // 4. work:project:untread missing entity_id backfilled across artifacts, chunks, events.
+        let art_ent: String = conn
+            .query_row(
+                "SELECT entity_id FROM artifacts WHERE id='art:proj:noent'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let chunk_ent: String = conn
+            .query_row(
+                "SELECT entity_id FROM chunks WHERE artifact_id='art:proj:noent'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let ev_ent: String = conn
+            .query_row(
+                "SELECT entity_id FROM events WHERE event_key='ev:proj'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(art_ent, "ent:proj:untread");
+        assert_eq!(chunk_ent, "ent:proj:untread");
+        assert_eq!(ev_ent, "ent:proj:untread");
+
+        // Idempotent if re-triggered.
+        drop(conn);
+        store
+            .transaction(|tx| {
+                tx.execute("UPDATE meta SET value='4' WHERE key='schema_version'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        let store2 = Store::open(&p).unwrap();
+        let conn2 = store2.read_pool().unwrap().connection().unwrap();
+        let legacy_mtime: i64 = conn2
+            .query_row(
+                "SELECT mtime FROM artifacts WHERE id='art:legacy:ms'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_mtime, 1_796_800_000);
     }
 }

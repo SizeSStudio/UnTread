@@ -390,3 +390,50 @@ fn legacy_import_preserves_native_rows_on_numeric_id_collision() {
         1
     );
 }
+
+#[test]
+fn legacy_import_normalizes_ms_mtimes_and_seeds_static_archive_freshness() {
+    let dir = TempDir::new().unwrap();
+    let source = legacy_db(&dir);
+    let src_conn = Connection::open(&source).unwrap();
+    src_conn
+        .execute_batch(
+            "CREATE TABLE artifact_versions(id INTEGER PRIMARY KEY, artifact_id TEXT, version_no INTEGER, blob_key TEXT, blob_sha256 TEXT, mtime INTEGER, title TEXT, pinned INTEGER, created_at TEXT);
+             UPDATE artifacts SET mtime = 1796800000456 WHERE id = 'a-work';
+             INSERT INTO artifact_versions VALUES(1,'a-work',1,'k1','sha1',1796800000456,'工作方案',0,'2026-12-09');",
+        )
+        .unwrap();
+    drop(src_conn);
+
+    let destination = Store::create(dir.path().join("ut-kb.sqlite")).unwrap();
+    Importer::default()
+        .import_legacy(&source, &destination)
+        .unwrap();
+
+    let conn = destination.read_pool().unwrap().connection().unwrap();
+    let art_mtime: i64 = conn
+        .query_row("SELECT mtime FROM artifacts WHERE id='a-work'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let ver_mtime: i64 = conn
+        .query_row(
+            "SELECT mtime FROM artifact_versions WHERE artifact_id='a-work'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(art_mtime, 1_796_800_000);
+    assert_eq!(ver_mtime, 1_796_800_000);
+
+    let (last_indexed, stale_reason, epoch): (String, Option<String>, String) = conn
+        .query_row(
+            "SELECT last_indexed_at, stale_reason, migration_epoch FROM freshness WHERE id='mount'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(last_indexed, "1796800000");
+    assert_eq!(stale_reason, None);
+    assert_eq!(epoch, ut_kb::store::LEGACY_STATIC_ARCHIVE_EPOCH);
+}

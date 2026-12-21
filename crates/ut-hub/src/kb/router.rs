@@ -95,7 +95,21 @@ impl NativeKbBridge {
         let (last, stale, count): (Option<i64>, Option<String>, i64) = conn
             .query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .map_err(|e| e.to_string())?;
-        let unknown:bool=conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM artifacts a WHERE {visible} AND NOT EXISTS(SELECT 1 FROM freshness f WHERE f.id=a.mount_id))"),[],|r|r.get(0)).map_err(|e|e.to_string())?;
+        let unknown: bool = conn
+            .query_row(
+                &format!(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM artifacts a
+                        WHERE {visible}
+                          AND a.lifecycle != 'legacy'
+                          AND a.lifecycle_source NOT IN ('legacy_import', 'migration_v5_worktree_cleanup')
+                          AND NOT EXISTS(SELECT 1 FROM freshness f WHERE f.id=a.mount_id)
+                    )"
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
         let mut provenance =
             self.provenance(scope, BridgeFreshness::Live, last.map(|v| v.to_string()));
         provenance.stale_reason = stale
