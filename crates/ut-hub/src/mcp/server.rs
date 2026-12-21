@@ -1128,18 +1128,7 @@ fn visible_tools(run: &VerifiedRun) -> impl Iterator<Item = ToolId> + '_ {
         .filter(|&tool| evaluate_tool(run.origin_kind, run.self_scope, tool).is_allowed())
 }
 
-const KB_TOOL_NAMES: [&str; 10] = [
-    "kb_overview",
-    "kb_search",
-    "kb_browse",
-    "kb_outline",
-    "kb_read_chunk",
-    "kb_claims",
-    "kb_evidence_bundle",
-    "kb_entity",
-    "kb_graph",
-    "kb_people",
-];
+const KB_TOOL_NAMES: [&str; 13] = crate::kb::mcp_stdio::KB_MCP_TOOL_NAMES;
 
 fn kb_tool_name(raw: &str) -> Option<&'static str> {
     let bare = raw.trim().strip_prefix("untread.").unwrap_or(raw.trim());
@@ -1157,108 +1146,8 @@ fn kb_ceiling(run: &VerifiedRun) -> Result<KbScope, String> {
     evaluate_kb_scope(origin, lane_domain, self_scope)
 }
 
-fn kb_schema(name: &str) -> Value {
-    let mut props = serde_json::Map::new();
-    props.insert(
-        "scope".into(),
-        json!({"type":"string","enum":["owner","non_sensitive","work_only"]}),
-    );
-    match name {
-        "kb_search" => {
-            props.insert("query".into(), json!({"type":"string"}));
-            props.insert("domain".into(), json!({"type":"string"}));
-            props.insert(
-                "limit".into(),
-                json!({"type":"integer","minimum":1,"maximum":50}),
-            );
-            props.insert("token_budget".into(), json!({"type":"integer","minimum":1}));
-        }
-        "kb_browse" => {
-            for key in ["entity_id", "domain", "kind", "lifecycle"] {
-                props.insert(key.into(), json!({"type":"string"}));
-            }
-            props.insert(
-                "limit".into(),
-                json!({"type":"integer","minimum":1,"maximum":100}),
-            );
-        }
-        "kb_outline" | "kb_read_chunk" => {
-            props.insert("artifact_id".into(), json!({"type":"string"}));
-            props.insert(
-                "expected_version".into(),
-                json!({"type":"string","description":"Use the version from the kb_search hit (search.version) to read the same revision."}),
-            );
-            if name == "kb_read_chunk" {
-                props.insert("chunk_id".into(), json!({"type":"integer"}));
-            }
-        }
-        "kb_claims" => {
-            props.insert("entity_id".into(), json!({"type":"string"}));
-            props.insert("artifact_id".into(), json!({"type":"string"}));
-            props.insert(
-                "limit".into(),
-                json!({"type":"integer","minimum":1,"maximum":200}),
-            );
-        }
-        "kb_evidence_bundle" => {
-            props.insert("entity_id".into(), json!({"type":"string"}));
-            props.insert(
-                "max_docs".into(),
-                json!({"type":"integer","minimum":1,"maximum":50}),
-            );
-        }
-        "kb_entity" => {
-            props.insert("entity_id".into(), json!({"type":"string"}));
-            props.insert("query".into(), json!({"type":"string"}));
-            props.insert("include_inferred".into(), json!({"type":"boolean"}));
-            props.insert(
-                "limit".into(),
-                json!({"type":"integer","minimum":1,"maximum":100}),
-            );
-        }
-        "kb_graph" => {
-            props.insert("entity_id".into(), json!({"type":"string"}));
-            props.insert("query".into(), json!({"type":"string"}));
-            props.insert("target_entity_id".into(), json!({"type":"string"}));
-            props.insert(
-                "depth".into(),
-                json!({"type":"integer","minimum":1,"maximum":2}),
-            );
-            props.insert(
-                "rel_types".into(),
-                json!({"type":"array","items":{"type":"string"}}),
-            );
-            props.insert("include_inferred".into(), json!({"type":"boolean"}));
-            props.insert(
-                "limit".into(),
-                json!({"type":"integer","minimum":1,"maximum":120}),
-            );
-        }
-        "kb_people" => {
-            props.insert("query".into(), json!({"type":"string"}));
-            props.insert(
-                "limit".into(),
-                json!({"type":"integer","minimum":1,"maximum":100}),
-            );
-        }
-        _ => {}
-    }
-    json!({"type":"object","properties":props,"additionalProperties":false})
-}
-
 fn tool_definition_kb(name: &str) -> Tool {
-    let mut tool = Tool::new(
-        Cow::Owned(name.to_owned()),
-        Cow::Borrowed(
-            "Read-only KB query, native Rust first with legacy fallback. For kb_outline and kb_read_chunk, pass the kb_search hit's version as expected_version.",
-        ),
-        Arc::new(match kb_schema(name) {
-            Value::Object(m) => m,
-            _ => Default::default(),
-        }),
-    );
-    tool.annotations = Some(ToolAnnotations::new().read_only(true));
-    tool
+    crate::kb::mcp_stdio::kb_tool_definition(name)
 }
 
 /// An [`rmcp::ServerHandler`] session bound to one run's [`SecretToken`].

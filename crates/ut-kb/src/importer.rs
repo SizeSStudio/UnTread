@@ -2,7 +2,7 @@
 
 use crate::store::{Store, StoreError, rebuild_fts};
 use crate::vault::verify_blob_bytes;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -231,7 +231,7 @@ impl Importer {
         tx: &rusqlite::Transaction<'_>,
         r: &mut ImportReport,
     ) -> Result<(), ImportError> {
-        // 1 entities
+        // 1 entities — preserve richer native ontology fields when already populated
         if table_exists(src, "entities")? {
             let mut s = src.prepare(
                 "SELECT id,kind,domain,name,summary,aliases_json,updated_at FROM entities",
@@ -248,7 +248,17 @@ impl Importer {
                 ))
             })? {
                 let (id, kind, domain, name, summary, aliases, updated) = row?;
-                tx.execute("INSERT OR REPLACE INTO entities(id,kind,domain,name,summary,aliases_json,updated_at) VALUES(?,?,?,?,?,?,?)",params![id,kind,domain,name,summary,aliases,updated])?;
+                tx.execute(
+                    "INSERT INTO entities(id,kind,domain,name,summary,aliases_json,updated_at) VALUES(?,?,?,?,?,?,?)
+                     ON CONFLICT(id) DO UPDATE SET
+                       kind=CASE WHEN entities.kind='' THEN excluded.kind ELSE entities.kind END,
+                       domain=CASE WHEN entities.domain='' THEN excluded.domain ELSE entities.domain END,
+                       name=CASE WHEN entities.name='' THEN excluded.name ELSE entities.name END,
+                       summary=CASE WHEN entities.summary='' THEN excluded.summary ELSE entities.summary END,
+                       aliases_json=CASE WHEN entities.aliases_json IN ('','[]') THEN excluded.aliases_json ELSE entities.aliases_json END,
+                       updated_at=CASE WHEN excluded.updated_at > entities.updated_at THEN excluded.updated_at ELSE entities.updated_at END",
+                    params![id, kind, domain, name, summary, aliases, updated],
+                )?;
                 r.entities += 1;
             }
         }
@@ -305,9 +315,29 @@ impl Importer {
             [],
             |x| x.get::<_, i64>(0),
         )? as u64;
-        // 4 chunks, then 5 FTS rebuild below
+        // 4 chunks, then 5 FTS rebuild below.
+        // Delete existing chunks ONLY for artifacts present in the legacy source so re-ingested
+        // legacy artifacts never duplicate chunks, and allocate a fresh rowid whenever a legacy
+        // cid collides with a different native Rust artifact's chunk id.
         if table_exists(src, "chunks")? {
-            let mut s=src.prepare("SELECT cid,artifact_id,domain,entity_id,ord,heading,raw_text,est_tokens FROM chunks")?;
+            {
+                let mut art_stmt = src.prepare("SELECT DISTINCT artifact_id FROM chunks")?;
+                let mut del_stmt = tx.prepare("DELETE FROM chunks WHERE artifact_id = ?")?;
+                for art_id in art_stmt.query_map([], |x| x.get::<_, String>(0))? {
+                    let art_id = art_id?;
+                    del_stmt.execute([&art_id])?;
+                }
+            }
+            let mut s = src.prepare(
+                "SELECT cid,artifact_id,domain,entity_id,ord,heading,raw_text,est_tokens FROM chunks ORDER BY cid",
+            )?;
+            let mut check_id = tx.prepare("SELECT 1 FROM chunks WHERE id = ?")?;
+            let mut ins_with_id = tx.prepare(
+                "INSERT INTO chunks(id,artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens) VALUES(?,?,?,?,?,?,?,?)",
+            )?;
+            let mut ins_auto_id = tx.prepare(
+                "INSERT INTO chunks(artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens) VALUES(?,?,?,?,?,?,?)",
+            )?;
             for row in s.query_map([], |x| {
                 Ok((
                     x.get::<_, i64>(0)?,
@@ -321,13 +351,25 @@ impl Importer {
                 ))
             })? {
                 let v = row?;
-                tx.execute("INSERT OR REPLACE INTO chunks(id,artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens) VALUES(?,?,?,?,?,?,?,?)",params![v.0,v.1,v.2,v.3,v.4,v.5,v.6,v.7])?;
+                let id_taken = check_id.exists([v.0])?;
+                if id_taken {
+                    ins_auto_id.execute(params![v.1, v.2, v.3, v.4, v.5, v.6, v.7])?;
+                } else {
+                    ins_with_id.execute(params![v.0, v.1, v.2, v.3, v.4, v.5, v.6, v.7])?;
+                }
                 r.chunks += 1;
             }
         }
-        // 6 events, 7 claims, 8 views
+        // 6 events, 7 claims, 8 views — avoid overwriting native rows on numeric id collision
         if table_exists(src, "events")? {
-            let mut s=src.prepare("SELECT id,event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity FROM events")?;
+            let mut s = src.prepare(
+                "SELECT id,event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity FROM events ORDER BY id",
+            )?;
+            let mut check_ev = tx.prepare("SELECT event_key FROM events WHERE id = ?")?;
+            let mut check_ev_key = tx.prepare("SELECT id FROM events WHERE event_key = ?")?;
+            let mut check_ev_null = tx.prepare(
+                "SELECT id FROM events WHERE event_key IS NULL AND kind=? AND domain=? AND ts=? AND agent=? AND summary=? AND artifact_id IS ? LIMIT 1",
+            )?;
             for row in s.query_map([], |x| {
                 Ok((
                     x.get::<_, i64>(0)?,
@@ -343,12 +385,46 @@ impl Importer {
                 ))
             })? {
                 let v = row?;
-                tx.execute("INSERT OR REPLACE INTO events(id,event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity) VALUES(?,?,?,?,?,?,?,?,?,?)",params![v.0,v.1,v.2,v.3,v.4,v.5,v.6,v.7,v.8,v.9])?;
+                let existing_id: Option<i64> = match v.1.as_deref() {
+                    Some(k) => check_ev_key.query_row([k], |r| r.get(0)).optional()?,
+                    None => check_ev_null
+                        .query_row(params![v.2, v.3, v.5, v.6, v.7, v.8], |r| r.get(0))
+                        .optional()?,
+                };
+                if let Some(target_id) = existing_id {
+                    tx.execute(
+                        "UPDATE events SET kind=?,domain=?,entity_id=?,ts=?,agent=?,summary=?,artifact_id=?,sensitivity=?,source_version='' WHERE id=?",
+                        params![v.2, v.3, v.4, v.5, v.6, v.7, v.8, v.9, target_id],
+                    )?;
+                } else {
+                    let occupied: Option<Option<String>> =
+                        check_ev.query_row([v.0], |r| r.get(0)).optional()?;
+                    let collides = occupied.is_some()
+                        && (v.1.is_none() || occupied.as_ref() != Some(&v.1));
+                    if collides {
+                        tx.execute(
+                            "INSERT INTO events(event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity) VALUES(?,?,?,?,?,?,?,?,?)",
+                            params![v.1, v.2, v.3, v.4, v.5, v.6, v.7, v.8, v.9],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO events(id,event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                            params![v.0, v.1, v.2, v.3, v.4, v.5, v.6, v.7, v.8, v.9],
+                        )?;
+                    }
+                }
                 r.events += 1;
             }
         }
         if table_exists(src, "claims")? {
-            let mut s=src.prepare("SELECT id,claim_key,domain,entity_id,topic,text,status,superseded_by,source_artifact,doc_date,confidence,sensitivity FROM claims")?;
+            let mut s = src.prepare(
+                "SELECT id,claim_key,domain,entity_id,topic,text,status,superseded_by,source_artifact,doc_date,confidence,sensitivity FROM claims ORDER BY id",
+            )?;
+            let mut check_cl = tx.prepare("SELECT claim_key FROM claims WHERE id = ?")?;
+            let mut check_cl_key = tx.prepare("SELECT id FROM claims WHERE claim_key = ?")?;
+            let mut check_cl_null = tx.prepare(
+                "SELECT id FROM claims WHERE claim_key IS NULL AND domain=? AND topic=? AND text=? AND source_artifact IS ? AND doc_date=? LIMIT 1",
+            )?;
             for row in s.query_map([], |x| {
                 Ok((
                     x.get::<_, i64>(0)?,
@@ -366,12 +442,46 @@ impl Importer {
                 ))
             })? {
                 let v = row?;
-                tx.execute("INSERT OR REPLACE INTO claims(id,claim_key,domain,entity_id,topic,text,status,superseded_by,source_artifact,doc_date,confidence,sensitivity) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",params![v.0,v.1,v.2,v.3,v.4,v.5,v.6,v.7,v.8,v.9,v.10,v.11])?;
+                let existing_id: Option<i64> = match v.1.as_deref() {
+                    Some(k) => check_cl_key.query_row([k], |r| r.get(0)).optional()?,
+                    None => check_cl_null
+                        .query_row(params![v.2, v.4, v.5, v.8, v.9], |r| r.get(0))
+                        .optional()?,
+                };
+                if let Some(target_id) = existing_id {
+                    tx.execute(
+                        "UPDATE claims SET domain=?,entity_id=?,topic=?,text=?,status=?,superseded_by=?,source_artifact=?,doc_date=?,confidence=?,sensitivity=?,source_version='' WHERE id=?",
+                        params![v.2, v.3, v.4, v.5, v.6, v.7, v.8, v.9, v.10, v.11, target_id],
+                    )?;
+                } else {
+                    let occupied: Option<Option<String>> =
+                        check_cl.query_row([v.0], |r| r.get(0)).optional()?;
+                    let collides = occupied.is_some()
+                        && (v.1.is_none() || occupied.as_ref() != Some(&v.1));
+                    if collides {
+                        tx.execute(
+                            "INSERT INTO claims(claim_key,domain,entity_id,topic,text,status,superseded_by,source_artifact,doc_date,confidence,sensitivity) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                            params![v.1, v.2, v.3, v.4, v.5, v.6, v.7, v.8, v.9, v.10, v.11],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO claims(id,claim_key,domain,entity_id,topic,text,status,superseded_by,source_artifact,doc_date,confidence,sensitivity) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                            params![v.0, v.1, v.2, v.3, v.4, v.5, v.6, v.7, v.8, v.9, v.10, v.11],
+                        )?;
+                    }
+                }
                 r.claims += 1;
             }
         }
         if table_exists(src, "views")? {
-            let mut s=src.prepare("SELECT id,view_key,domain,entity_id,observer,topic,text,source_artifact,sensitivity FROM views")?;
+            let mut s = src.prepare(
+                "SELECT id,view_key,domain,entity_id,observer,topic,text,source_artifact,sensitivity FROM views ORDER BY id",
+            )?;
+            let mut check_vw = tx.prepare("SELECT view_key FROM views WHERE id = ?")?;
+            let mut check_vw_key = tx.prepare("SELECT id FROM views WHERE view_key = ?")?;
+            let mut check_vw_null = tx.prepare(
+                "SELECT id FROM views WHERE view_key IS NULL AND domain=? AND observer=? AND topic=? AND text=? AND source_artifact IS ? LIMIT 1",
+            )?;
             for row in s.query_map([], |x| {
                 Ok((
                     x.get::<_, i64>(0)?,
@@ -386,7 +496,34 @@ impl Importer {
                 ))
             })? {
                 let v = row?;
-                tx.execute("INSERT OR REPLACE INTO views(id,view_key,domain,entity_id,observer,topic,text,source_artifact,sensitivity) VALUES(?,?,?,?,?,?,?,?,?)",params![v.0,v.1,v.2,v.3,v.4,v.5,v.6,v.7,v.8])?;
+                let existing_id: Option<i64> = match v.1.as_deref() {
+                    Some(k) => check_vw_key.query_row([k], |r| r.get(0)).optional()?,
+                    None => check_vw_null
+                        .query_row(params![v.2, v.4, v.5, v.6, v.7], |r| r.get(0))
+                        .optional()?,
+                };
+                if let Some(target_id) = existing_id {
+                    tx.execute(
+                        "UPDATE views SET domain=?,entity_id=?,observer=?,topic=?,text=?,source_artifact=?,sensitivity=? WHERE id=?",
+                        params![v.2, v.3, v.4, v.5, v.6, v.7, v.8, target_id],
+                    )?;
+                } else {
+                    let occupied: Option<Option<String>> =
+                        check_vw.query_row([v.0], |r| r.get(0)).optional()?;
+                    let collides = occupied.is_some()
+                        && (v.1.is_none() || occupied.as_ref() != Some(&v.1));
+                    if collides {
+                        tx.execute(
+                            "INSERT INTO views(view_key,domain,entity_id,observer,topic,text,source_artifact,sensitivity) VALUES(?,?,?,?,?,?,?,?)",
+                            params![v.1, v.2, v.3, v.4, v.5, v.6, v.7, v.8],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO views(id,view_key,domain,entity_id,observer,topic,text,source_artifact,sensitivity) VALUES(?,?,?,?,?,?,?,?,?)",
+                            params![v.0, v.1, v.2, v.3, v.4, v.5, v.6, v.7, v.8],
+                        )?;
+                    }
+                }
                 r.views += 1;
             }
         }
@@ -467,6 +604,31 @@ impl Importer {
         tx.execute(
             "INSERT OR REPLACE INTO meta(key,value) VALUES('migration_epoch',?)",
             [&self.migration_epoch],
+        )?;
+        // Re-bind claims/events whose source_version is empty or still matches an artifact's
+        // previous blob_sha256 after content_sha256 backfill.
+        let ver_expr = crate::search::version_sql("a");
+        tx.execute(
+            &format!(
+                "UPDATE claims SET source_version=(SELECT {ver_expr} FROM artifacts a WHERE a.id=claims.source_artifact)
+                 WHERE source_artifact IS NOT NULL AND EXISTS(
+                   SELECT 1 FROM artifacts a WHERE a.id=claims.source_artifact
+                   AND (claims.source_version='' OR claims.source_version IS NULL
+                        OR (a.blob_sha256!='' AND claims.source_version=a.blob_sha256 AND a.content_sha256!=''))
+                 )"
+            ),
+            [],
+        )?;
+        tx.execute(
+            &format!(
+                "UPDATE events SET source_version=(SELECT {ver_expr} FROM artifacts a WHERE a.id=events.artifact_id)
+                 WHERE artifact_id IS NOT NULL AND EXISTS(
+                   SELECT 1 FROM artifacts a WHERE a.id=events.artifact_id
+                   AND (events.source_version='' OR events.source_version IS NULL
+                        OR (a.blob_sha256!='' AND events.source_version=a.blob_sha256 AND a.content_sha256!=''))
+                 )"
+            ),
+            [],
         )?;
         crate::curation::apply_overrides(tx, None)?;
         rebuild_fts(tx)?;

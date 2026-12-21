@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};
 
 use super::{BridgeFreshness, KbCounts, KbScope, LegacyKbBridge, Provenance};
@@ -197,7 +197,7 @@ impl NativeKbBridge {
                             .and_then(Value::as_str)
                             .ok_or("kb_search requires query")?,
                         args.get("domain").and_then(Value::as_str),
-                        args.get("limit").and_then(Value::as_u64).unwrap_or(8) as u32,
+                        u32_arg(args, "limit", 8),
                         args.get("token_budget")
                             .and_then(Value::as_i64)
                             .unwrap_or(4000),
@@ -205,21 +205,153 @@ impl NativeKbBridge {
                     .map_err(|e| e.to_string())?,
                 )
                 .map_err(|e| e.to_string())?,
-                "kb_browse" => serde_json::to_value(
-                    search::browse(
+                "kb_recent" => serde_json::to_value(
+                    search::recent(
                         pool,
                         native_scope,
-                        args.get("entity_id").and_then(Value::as_str),
-                        args.get("domain").and_then(Value::as_str),
-                        args.get("kind").and_then(Value::as_str),
-                        args.get("lifecycle")
-                            .and_then(Value::as_str)
-                            .map(Lifecycle::parse),
-                        args.get("limit").and_then(Value::as_u64).unwrap_or(30) as u32,
+                        &search::RecentQuery {
+                            days: args.get("days").and_then(Value::as_u64).unwrap_or(7),
+                            category: args.get("category").and_then(Value::as_str),
+                            domain: args.get("domain").and_then(Value::as_str),
+                            entity_id: args.get("entity_id").and_then(Value::as_str),
+                            include_legacy: args
+                                .get("include_legacy")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            include_superseded: args
+                                .get("include_superseded")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            include_drafts: args
+                                .get("include_drafts")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            limit: u32_arg(args, "limit", 20),
+                            now_ms: None,
+                        },
                     )
                     .map_err(|e| e.to_string())?,
                 )
                 .map_err(|e| e.to_string())?,
+                "kb_timeline" => serde_json::to_value(
+                    search::timeline(
+                        pool,
+                        native_scope,
+                        &search::TimelineQuery {
+                            kind: args.get("kind").and_then(Value::as_str),
+                            agent: args.get("agent").and_then(Value::as_str),
+                            domain: args.get("domain").and_then(Value::as_str),
+                            entity_id: args.get("entity_id").and_then(Value::as_str),
+                            decisions_only: args
+                                .get("decisions_only")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            query: args
+                                .get("query")
+                                .and_then(Value::as_str)
+                                .or_else(|| args.get("q").and_then(Value::as_str)),
+                            include_legacy: args
+                                .get("include_legacy")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            include_superseded: args
+                                .get("include_superseded")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            include_drafts: args
+                                .get("include_drafts")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            limit: u32_arg(args, "limit", 40),
+                        },
+                    )
+                    .map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?,
+                "kb_views" => serde_json::to_value(
+                    search::views(
+                        pool,
+                        native_scope,
+                        args.get("topic").and_then(Value::as_str),
+                        args.get("observer").and_then(Value::as_str),
+                        args.get("domain").and_then(Value::as_str),
+                        u32_arg(args, "limit", 120),
+                    )
+                    .map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?,
+                "kb_browse" => {
+                    let mut entity_id = args
+                        .get("entity_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let mut domain = args
+                        .get("domain")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    if entity_id.is_none()
+                        && domain.is_none()
+                        && let Some(target) = args
+                            .get("target")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    {
+                        let art_scope = match scope {
+                            KbScope::Owner => "1=1",
+                            KbScope::NonSensitive => {
+                                "sensitivity != 'private_self' AND domain != 'study:personal'"
+                            }
+                            KbScope::WorkOnly => {
+                                "domain LIKE 'work:%' AND sensitivity != 'private_self'"
+                            }
+                        };
+                        let is_domain: bool = conn
+                            .query_row(
+                                &format!(
+                                    "SELECT EXISTS(SELECT 1 FROM artifacts WHERE domain = ? AND {art_scope})"
+                                ),
+                                [target],
+                                |r| r.get(0),
+                            )
+                            .map_err(|e| e.to_string())?;
+                        if is_domain {
+                            domain = Some(target.to_owned());
+                        } else {
+                            let ent_scope = match scope {
+                                KbScope::Owner => "1=1",
+                                KbScope::NonSensitive => "domain != 'study:personal'",
+                                KbScope::WorkOnly => "domain LIKE 'work:%'",
+                            };
+                            let matched_entity: Option<String> = conn
+                                .query_row(
+                                    &format!(
+                                        "SELECT id FROM entities WHERE (id = ? OR lower(name) = lower(?)) AND {ent_scope} LIMIT 1"
+                                    ),
+                                    [target, target],
+                                    |r| r.get(0),
+                                )
+                                .optional()
+                                .map_err(|e| e.to_string())?;
+                            entity_id = Some(matched_entity.unwrap_or_else(|| target.to_owned()));
+                        }
+                    }
+                    serde_json::to_value(
+                        search::browse(
+                            pool,
+                            native_scope,
+                            entity_id.as_deref(),
+                            domain.as_deref(),
+                            args.get("kind").and_then(Value::as_str),
+                            args.get("lifecycle")
+                                .and_then(Value::as_str)
+                                .map(Lifecycle::parse),
+                            u32_arg(args, "limit", 30),
+                        )
+                        .map_err(|e| e.to_string())?,
+                    )
+                    .map_err(|e| e.to_string())?
+                }
                 "kb_outline" => serde_json::to_value(
                     search::outline_version(
                         pool,
@@ -250,24 +382,68 @@ impl NativeKbBridge {
                         json!([])
                     }
                 }
-                "kb_claims" => serde_json::to_value(
-                    search::claims(
-                        pool,
-                        native_scope,
-                        args.get("entity_id").and_then(Value::as_str),
-                        args.get("artifact_id").and_then(Value::as_str),
-                        args.get("limit").and_then(Value::as_u64).unwrap_or(120) as u32,
-                    )
-                    .map_err(|e| e.to_string())?,
-                )
-                .map_err(|e| e.to_string())?,
+                "kb_claims" => {
+                    let has_extended = args.get("topic").is_some()
+                        || args.get("status").is_some()
+                        || args.get("include_rejected").is_some()
+                        || args.get("domain").is_some()
+                        || args.get("include_legacy").is_some()
+                        || args.get("include_superseded").is_some()
+                        || args.get("include_drafts").is_some();
+                    if has_extended {
+                        serde_json::to_value(
+                            search::claims_filtered(
+                                pool,
+                                native_scope,
+                                &search::ClaimsQuery {
+                                    topic: args.get("topic").and_then(Value::as_str),
+                                    status: args.get("status").and_then(Value::as_str),
+                                    include_rejected: args
+                                        .get("include_rejected")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(true),
+                                    domain: args.get("domain").and_then(Value::as_str),
+                                    entity_id: args.get("entity_id").and_then(Value::as_str),
+                                    artifact_id: args.get("artifact_id").and_then(Value::as_str),
+                                    include_legacy: args
+                                        .get("include_legacy")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false),
+                                    include_superseded: args
+                                        .get("include_superseded")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false),
+                                    include_drafts: args
+                                        .get("include_drafts")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false),
+                                    limit: u32_arg(args, "limit", 120),
+                                },
+                            )
+                            .map_err(|e| e.to_string())?,
+                        )
+                        .map_err(|e| e.to_string())?
+                    } else {
+                        serde_json::to_value(
+                            search::claims(
+                                pool,
+                                native_scope,
+                                args.get("entity_id").and_then(Value::as_str),
+                                args.get("artifact_id").and_then(Value::as_str),
+                                u32_arg(args, "limit", 120),
+                            )
+                            .map_err(|e| e.to_string())?,
+                        )
+                        .map_err(|e| e.to_string())?
+                    }
+                }
                 "kb_evidence_bundle" => search::evidence_bundle(
                     pool,
                     native_scope,
                     args.get("entity_id")
                         .and_then(Value::as_str)
                         .ok_or("kb_evidence_bundle requires entity_id")?,
-                    args.get("max_docs").and_then(Value::as_u64).unwrap_or(16) as u32,
+                    u32_arg(args, "max_docs", 16),
                 )
                 .map_err(|e| e.to_string())?,
                 "kb_entity" => {
@@ -276,7 +452,7 @@ impl NativeKbBridge {
                         .and_then(Value::as_str)
                         .or_else(|| args.get("query").and_then(Value::as_str))
                         .ok_or("kb_entity requires entity_id or query")?;
-                    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(25) as u32;
+                    let limit = u32_arg(args, "limit", 25);
                     let include_inferred = args
                         .get("include_inferred")
                         .and_then(Value::as_bool)
@@ -319,7 +495,7 @@ impl NativeKbBridge {
                         .get("include_inferred")
                         .and_then(Value::as_bool)
                         .unwrap_or(true);
-                    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(40) as u32;
+                    let limit = u32_arg(args, "limit", 40);
                     let rels: Option<Vec<String>> = args
                         .get("rel_types")
                         .and_then(Value::as_array)
@@ -352,7 +528,7 @@ impl NativeKbBridge {
                         pool,
                         native_scope,
                         args.get("query").and_then(Value::as_str),
-                        args.get("limit").and_then(Value::as_u64).unwrap_or(30) as u32,
+                        u32_arg(args, "limit", 30),
                     )
                     .map_err(|e| e.to_string())?;
                     let mut val = serde_json::to_value(&list).map_err(|e| e.to_string())?;
@@ -544,7 +720,8 @@ impl KbRouter {
                         .ok_or("kb_evidence_bundle requires entity_id")?,
                     args.get("max_docs").and_then(Value::as_u64).unwrap_or(16) as u32,
                 ),
-                "kb_entity" | "kb_graph" | "kb_people" => Err(format!(
+                "kb_entity" | "kb_graph" | "kb_people" | "kb_recent" | "kb_timeline"
+                | "kb_views" => Err(format!(
                     "{name} requires native ut-kb.sqlite (run `ut kb import` and `ut kb ontology --build`)"
                 )),
                 _ => Err(format!("unknown KB tool: {name}")),
@@ -611,4 +788,10 @@ pub fn router_from_home(home: &Path) -> KbRouter {
     let native = NativeKbBridge::from_env_or(home, capture);
     let legacy = LegacyKbBridge::from_env_or(home).with_capture_pending(capture);
     KbRouter::new(Some(native), Some(legacy)).with_home(home)
+}
+
+fn u32_arg(args: &Value, key: &str, default: u32) -> u32 {
+    args.get(key)
+        .and_then(Value::as_u64)
+        .map_or(default, |v| u32::try_from(v).unwrap_or(u32::MAX))
 }

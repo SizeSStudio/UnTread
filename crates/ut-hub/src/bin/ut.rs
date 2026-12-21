@@ -36,7 +36,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: ut status | ut kb status|import|ingest|parity|ontology ... | ut sources status|sync [--only mail|git|plugins] | ut pair-link [--node] | ut update [--status|--check|--sync|--apply|--install-launchagent|--uninstall-launchagent] | ut --version"
+                "usage: ut status | ut kb status|import|ingest|parity|ontology|mcp ... | ut sources status|sync [--only mail|git|plugins] | ut pair-link [--node] | ut update [--status|--check|--sync|--apply|--install-launchagent|--uninstall-launchagent] | ut --version"
             );
             ExitCode::from(2)
         }
@@ -60,7 +60,7 @@ struct CaptureState {
 
 fn kb_command(args: &[String]) -> ExitCode {
     let Some(subcommand) = args.first().map(String::as_str) else {
-        eprintln!("usage: ut kb status|import|ingest|parity|ontology ...");
+        eprintln!("usage: ut kb status|import|ingest|parity|ontology|mcp ...");
         return ExitCode::from(2);
     };
     match subcommand {
@@ -69,10 +69,59 @@ fn kb_command(args: &[String]) -> ExitCode {
         "ingest" => kb_ingest(&args[1..]),
         "parity" => kb_parity(&args[1..]),
         "ontology" => kb_ontology(&args[1..]),
+        "mcp" => kb_mcp(&args[1..]),
         other => {
             eprintln!("ut kb: unknown subcommand {other}");
             ExitCode::from(2)
         }
+    }
+}
+
+fn kb_mcp(args: &[String]) -> ExitCode {
+    if has_flag(args, "--help") || has_flag(args, "-h") {
+        eprintln!(
+            "usage: ut kb mcp [--home <dir> | --kb-db <path>] [--vault-dir <path>] [--scope owner|non_sensitive|work_only]"
+        );
+        return ExitCode::SUCCESS;
+    }
+    let scope_raw = flag_value(args, "--scope")
+        .map(|p| p.to_string_lossy().into_owned())
+        .or_else(|| std::env::var("UNTREAD_KB_SCOPE").ok());
+    let ceiling = match scope_raw.as_deref() {
+        Some(raw) => match ut_hub::kb::mcp_stdio::parse_kb_scope(raw) {
+            Ok(s) => s,
+            Err(e) => return fail_code(format!("ut kb mcp: {e}")),
+        },
+        None => KbScope::Owner,
+    };
+
+    let home = kb_home(args).ok();
+    let mut bridge = if let Some(kb_db) = flag_value(args, "--kb-db") {
+        let mut b = NativeKbBridge::new(kb_db);
+        if let Some(h) = &home {
+            b = b.with_home(h.root());
+        }
+        b
+    } else if let Some(h) = &home {
+        NativeKbBridge::from_env_or(h.root(), 0)
+    } else {
+        return fail_code("ut kb mcp: pass --home <dir> or --kb-db <path> (or set UT_HOME)".into());
+    };
+
+    if let Some(vault_dir) = flag_value(args, "--vault-dir") {
+        bridge = bridge.with_vault_dir(vault_dir);
+    }
+
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => return fail_code(format!("ut kb mcp: tokio runtime init failed: {e}")),
+    };
+    match rt.block_on(ut_hub::kb::mcp_stdio::serve_stdio(bridge, ceiling)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => fail_code(e),
     }
 }
 

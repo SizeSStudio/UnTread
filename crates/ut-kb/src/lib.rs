@@ -34,5 +34,8 @@ pub use ontology_l3::{
     apply_l3_extraction, build_l3_packs, ontology_stats, parse_l3_json, verify_quote_grounding,
 };
 pub use parity::{ParityCounts, ParityError, ParityReport, compare, compare_with_vault};
-pub use search::{ClaimRow, Completeness, Outline, Overview, SearchError, SearchHit, SearchResult};
+pub use search::{
+    ClaimRow, ClaimsQuery, Completeness, Outline, Overview, RecentItem, RecentQuery, SearchError,
+    SearchHit, SearchResult, TimelineItem, TimelineQuery, TimelineResult, ViewRow,
+};
 pub use store::{ReadPool, Store, StoreError};
