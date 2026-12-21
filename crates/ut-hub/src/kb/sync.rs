@@ -20,9 +20,46 @@ use ut_kb::ingest::{IngestError, IngestMount, IngestRecord, IngestReport};
 use ut_kb::model::Sensitivity;
 use ut_kb::parity::ParityReport;
 use ut_kb::store::{Store as KbStore, StoreError as KbStoreError};
-use ut_protocol::api::project::ProjectFile;
 
-use crate::mcp::{is_birth_profile_path, is_private_memory_path};
+use crate::config::project::ProjectFile;
+
+fn fold_path(s: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    s.nfc()
+        .collect::<String>()
+        .to_lowercase()
+        .replace('ſ', "s")
+        .nfc()
+        .collect()
+}
+
+fn is_private_memory_path(rel_path: &str) -> bool {
+    let folded = fold_path(rel_path);
+    let p = folded.trim_start_matches("./");
+    let under = |dir: &str| p == dir || p.starts_with(&format!("{dir}/"));
+    if p == "voice.md"
+        || under("self")
+        || under("studies")
+        || under("body")
+        || under("private/body")
+    {
+        return true;
+    }
+    p.split('/').any(|seg| {
+        seg == "self.yaml"
+            || seg == "self.yml"
+            || seg.starts_with("timeline")
+            || seg.starts_with("birth")
+    })
+}
+
+fn is_birth_profile_path(rel_path: &str) -> bool {
+    let p = fold_path(rel_path);
+    matches!(
+        p.as_str(),
+        "self.yaml" | "self.yml" | "self/profile.yaml" | "self/profile.yml"
+    ) || p.split('/').any(|seg| seg.starts_with("birth"))
+}
 
 const STATE_FILE_NAME: &str = "kb-ingest-state.json";
 const CAPTURE_DB_NAME: &str = "migration-capture.sqlite";

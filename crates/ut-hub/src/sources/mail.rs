@@ -28,7 +28,21 @@ use super::{
     MailAccountConfig, SourceDomain, SourceStatus, SourcesContext, SyncLine, mail_status_key,
 };
 use crate::kb::timeline::parse_ts;
-use crate::timers::TimerClock;
+
+fn resolve_tz() -> jiff::tz::TimeZone {
+    if let Ok(name) = std::env::var("UT_TZ") {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            match jiff::tz::TimeZone::get(trimmed) {
+                Ok(tz) => return tz,
+                Err(e) => {
+                    tracing::warn!(tz = trimmed, error = %e, "UT_TZ is not a usable time zone; falling back to system zone");
+                }
+            }
+        }
+    }
+    jiff::tz::TimeZone::system()
+}
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const FETCH_BATCH: usize = 20;
@@ -650,7 +664,7 @@ async fn lark_pass(
         lifecycle_records.extend(sent_records);
 
         if !lifecycle_records.is_empty() {
-            let tz = TimerClock::from_env().tz;
+            let tz = resolve_tz();
             let res = tokio::task::spawn_blocking(move || {
                 ingest_mail_records(&hub, &lifecycle_records, &owner, &tz)
             })

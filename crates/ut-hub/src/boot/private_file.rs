@@ -69,12 +69,11 @@ pub(crate) fn read_checked(
 /// Result of [`read_regular_bounded`].
 pub(crate) struct BoundedFile {
     pub bytes: Vec<u8>,
-    pub mtime_ms: Option<i64>,
 }
 
 /// Reads any regular file (without requiring `0600` mode) without a check-then-read gap: opens
 /// once with `O_NOFOLLOW | O_NONBLOCK`, verifies regular file on the opened fd (`fstat`), reads at
-/// most `max` bytes, and returns bytes + `mtime_ms` (or `None` when not found).
+/// most `max` bytes, and returns bytes (or `None` when not found).
 pub(crate) fn read_regular_bounded(
     path: &Path,
     max: u64,
@@ -103,11 +102,6 @@ pub(crate) fn read_regular_bounded(
             path: path.to_owned(),
         });
     }
-    let mtime_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64);
     let mut bytes = Vec::new();
     file.take(max + 1).read_to_end(&mut bytes).map_err(io)?;
     if bytes.len() as u64 > max {
@@ -116,7 +110,7 @@ pub(crate) fn read_regular_bounded(
             max,
         });
     }
-    Ok(Some(BoundedFile { bytes, mtime_ms }))
+    Ok(Some(BoundedFile { bytes }))
 }
 
 #[cfg(unix)]

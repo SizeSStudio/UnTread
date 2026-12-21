@@ -1,8 +1,6 @@
-# v0.30 server release (docs/tech/12-rust-migration.md §7.2 G1: the VPS never compiles).
-# Tag `ut-v<version>` → Linux x86_64 / aarch64 binaries + SHA256SUMS + Ed25519 signature on a GitHub release.
-# Formats, owner setup and key rotation: deploy/v030/RELEASE.md. `ut-deploy` (deploy/v030/) consumes the release.
-# Never marked "latest" on GitHub: ut-deploy picks the highest `ut-v` tag itself, so client releases can't shadow it.
-name: release v0.30 (server)
+# v0.30 release (slimmed to the standalone `ut` CLI/MCP binary in Wave 3C).
+# Tag `ut-v<version>` → Linux x86_64 / aarch64 `ut` binary + SHA256SUMS + Ed25519 signature on a GitHub release.
+name: release v0.30 (ut)
 
 on:
   push:
@@ -47,13 +45,11 @@ jobs:
         id: bins
         run: |
           set -euo pipefail
-          # Every bin target of the server-side crates, so a new server bin ships without editing this file; test-only
-          # bins never ship. ut-deploy is required: the server updates itself only through the release's own deployer.
           bins=$(cargo metadata --no-deps --format-version 1 --locked |
-            jq -r '.packages[] | select(.name | IN("ut-hub", "ut-relay", "ut-node", "ut-deploy"))
+            jq -r '.packages[] | select(.name == "ut-hub")
                    | .targets[] | select(.kind == ["bin"]) | .name' |
-            grep -vx -e fake-acp | sort | tr '\n' ' ')
-          for need in ut ut-hub ut-relay ut-node ut-deploy; do
+            sort | tr '\n' ' ')
+          for need in ut; do
             case " $bins " in *" $need "*) ;; *) echo "::error::missing bin $need"; exit 1 ;; esac
           done
           echo "list=$bins" >> "$GITHUB_OUTPUT"
@@ -63,9 +59,6 @@ jobs:
           BINS: ${{ steps.bins.outputs.list }}
         run: |
           set -euo pipefail
-          # Tests bake a throwaway release key into ut-deploy through this variable (ut-deploy/src/key.rs); a release
-          # build must only ever bake deploy/v030/release-signing.pub.
-          if [ -n "${UT_DEPLOY_TEST_KEYS+x}" ]; then echo "::error::UT_DEPLOY_TEST_KEYS is set; refusing to build a release"; exit 1; fi
           args=(); for b in $BINS; do args+=(--bin "$b"); done
           cargo build --release --locked "${args[@]}"
       - name: stage
@@ -186,15 +179,5 @@ jobs:
           # Strip the prefix first: `ut-v` itself contains a `-`.
           case "${GITHUB_REF_NAME#ut-v}" in *-*) pre=true ;; esac
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --latest=false --prerelease="$pre" \
-            --title "$GITHUB_REF_NAME (server)" \
-            --notes "Linux x86_64 / aarch64 server binaries for $GITHUB_SHA. Install and verify: deploy/v030/README.md."
-
-  # macOS desktop packaging (12 §7.2 G4): sign inside-out, notarize, bake the nsh-updater key. Slot only; it ships with
-  # the desktop client (ut-app). Secrets it will need are listed in deploy/v030/RELEASE.md and do not exist yet.
-  macos-desktop:
-    # Disabled until then; `vars.UT_MACOS_DESKTOP` is never set today.
-    if: ${{ vars.UT_MACOS_DESKTOP == 'enabled' }}
-    needs: build
-    runs-on: macos-15
-    steps:
-      - run: echo "not yet"
+            --title "$GITHUB_REF_NAME (ut)" \
+            --notes "Linux x86_64 / aarch64 ut CLI/MCP binaries for $GITHUB_SHA."

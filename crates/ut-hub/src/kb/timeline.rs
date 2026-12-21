@@ -13,9 +13,24 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags, params_from_iter};
-use ut_protocol::api::views::ProjectStatusSnapshot;
+use serde::{Deserialize, Serialize};
 
 use crate::sources::digest;
+
+/// Latest state snapshot for a project (e.g. SDLC / Jira / Site-Ops status), separated from
+/// chronological timeline events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectStatusSnapshot {
+    pub id: String,
+    pub label: String,
+    pub summary: String,
+    pub source: String,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+}
 
 /// Rows scanned per call, before parsing and dedup (a project with years of history stays cheap).
 const SCAN_FACTOR: u32 = 4;

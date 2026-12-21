@@ -383,18 +383,25 @@ fn v7_to_v8_adds_lane_context_columns_without_touching_rows() {
     }
     const { assert!(SCHEMA_VERSION >= 8) };
     let store = Store::open(&path, StoreOptions::default()).unwrap();
-    let before = store
+    let before: (u32, Option<String>, Option<i64>, Option<i64>, Option<String>) = store
         .read_blocking(|c| {
-            Ok::<_, StoreError>((
-                schema::user_version(c)?,
-                crate::api::views::thread(c, "th_old")?.expect("thread"),
-            ))
+            let (title, used, size, cmds): (
+                Option<String>,
+                Option<i64>,
+                Option<i64>,
+                Option<String>,
+            ) = c.query_row(
+                "SELECT title, context_used, context_size, available_commands_json FROM lanes WHERE id = 'th_old'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            Ok::<_, StoreError>((schema::user_version(c)?, title, used, size, cmds))
         })
         .unwrap();
     assert_eq!(before.0, SCHEMA_VERSION);
-    assert_eq!(before.1.title.as_deref(), Some("Old thread"));
-    assert_eq!((before.1.context_used, before.1.context_size), (None, None));
-    assert!(before.1.available_commands.is_empty());
+    assert_eq!(before.1.as_deref(), Some("Old thread"));
+    assert_eq!((before.2, before.3), (None, None));
+    assert!(before.4.is_none());
 
     let seq_before = store.current_seq();
     store
@@ -408,21 +415,24 @@ fn v7_to_v8_adds_lane_context_columns_without_touching_rows() {
             Ok::<_, StoreError>(())
         })
         .unwrap();
-    let (after, emitted) = store
+    let (used, size, cmds, emitted): (Option<i64>, Option<i64>, Option<String>, i64) = store
         .read_blocking(move |c| {
-            Ok::<_, StoreError>((
-                crate::api::views::thread(c, "th_old")?.expect("thread"),
-                c.query_row(
-                    "SELECT count(*) FROM change_log WHERE entity = 'thread' AND ref = 'th_old' AND seq > ?1",
-                    [seq_before],
-                    |r| r.get::<_, i64>(0),
-                )?,
-            ))
+            let (used, size, cmds): (Option<i64>, Option<i64>, Option<String>) = c.query_row(
+                "SELECT context_used, context_size, available_commands_json FROM lanes WHERE id = 'th_old'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let emitted: i64 = c.query_row(
+                "SELECT count(*) FROM change_log WHERE entity = 'thread' AND ref = 'th_old' AND seq > ?1",
+                [seq_before],
+                |r| r.get(0),
+            )?;
+            Ok::<_, StoreError>((used, size, cmds, emitted))
         })
         .unwrap();
-    assert_eq!(after.context_used, Some(1200));
-    assert_eq!(after.context_size, Some(200000));
-    assert_eq!(after.available_commands, vec!["compact", "review"]);
+    assert_eq!(used, Some(1200));
+    assert_eq!(size, Some(200000));
+    assert_eq!(cmds.as_deref(), Some("[\"compact\",\"review\"]"));
     assert_eq!(
         emitted, 1,
         "a context change is a thread change for subscribers"
@@ -449,25 +459,20 @@ fn v5_to_v6_migration_is_lossless_and_adds_projects_group_name() {
     }
     const { assert!(SCHEMA_VERSION >= 7) };
     let store = Store::open(&path, StoreOptions::default()).unwrap();
-    let (version, name, group_col, view_group): (u32, String, Option<String>, Option<String>) =
-        store
-            .read_blocking(|c| {
-                let (name, group_col): (String, Option<String>) = c.query_row(
-                    "SELECT name, group_name FROM projects WHERE id = 'pj_old'",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?;
-                let view = crate::api::views::project(c, "pj_old")?.expect("project view");
-                Ok::<_, StoreError>((schema::user_version(c)?, name, group_col, view.group))
-            })
-            .unwrap();
+    let (version, name, group_col): (u32, String, Option<String>) = store
+        .read_blocking(|c| {
+            let (name, group_col): (String, Option<String>) = c.query_row(
+                "SELECT name, group_name FROM projects WHERE id = 'pj_old'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok::<_, StoreError>((schema::user_version(c)?, name, group_col))
+        })
+        .unwrap();
     assert_eq!(version, SCHEMA_VERSION);
     assert_eq!(name, "Old Project");
     assert_eq!(group_col, None);
-    // Falls back to `file.group` when `projects.group_name` is NULL.
-    assert_eq!(view_group.as_deref(), Some("YAML组"));
 
-    // Updating `group_name` overrides the YAML fallback.
     store
         .write_blocking(|tx| {
             tx.execute(
@@ -477,13 +482,13 @@ fn v5_to_v6_migration_is_lossless_and_adds_projects_group_name() {
             Ok::<_, StoreError>(())
         })
         .unwrap();
-    let updated_group = store
+    let updated_group: Option<String> = store
         .read_blocking(|c| {
-            Ok::<_, StoreError>(
-                crate::api::views::project(c, "pj_old")?
-                    .expect("project view")
-                    .group,
-            )
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT group_name FROM projects WHERE id = 'pj_old'",
+                [],
+                |r| r.get(0),
+            )?)
         })
         .unwrap();
     assert_eq!(updated_group.as_deref(), Some("自定义组"));

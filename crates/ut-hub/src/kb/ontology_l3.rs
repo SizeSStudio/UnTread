@@ -1,4 +1,4 @@
-//! L3 semantic ontology extraction runners and background refresher.
+//! L3 semantic ontology extraction runners (`ut kb ontology --l3`).
 //!
 //! Architecture:
 //! - Extraction strictly runs in three phases so SQLite write locks are never held during model or
@@ -7,46 +7,36 @@
 //!   2. Lock-free model / command invocation via [`L3Runner`].
 //!   3. Short transactional persistence via `ut_kb::apply_l3_extraction` (enforces
 //!      `verify_quote_grounding` and records `ontology_l3_runs`).
-//! - Standalone CLI (`ut kb ontology --l3`) supports two lock-free backends without `ut-hub` or
-//!   `ut-node`:
+//! - Standalone CLI (`ut kb ontology --l3`) supports two lock-free backends:
 //!   - Mode A: OpenAI-compatible / LiteLLM HTTP Chat Completions API ([`OpenAiCompatRunner`]).
 //!   - Mode B: External command stdin->stdout callback ([`CommandL3Runner`]).
-//! - Legacy hub background loop (`spawn_kb_l3_loop`) remains intact via [`OneShotL3Runner`] until
-//!   Wave 3C removes the hub daemon.
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
-use tokio::sync::watch;
 use ut_kb::search::estimate_tokens;
 use ut_kb::{
     L3ApplyReport, L3Pack, PackBuildOptions, ReadPool, Store, apply_l3_extraction, build_l3_packs,
     parse_l3_json,
 };
-use ut_protocol::api::roles::AgentChoice;
-use ut_protocol::api::types::{AgentSpec, RoleName};
 
 use crate::boot::secrets::Secrets;
-use crate::boot::triage::OneShotPort;
-use crate::config::roles::RolesHandle;
-use crate::feishu::openapi::BoxFut;
-use crate::feishu::redact::SecretString;
-use crate::store::Store as HubStore;
+use crate::redact::SecretString;
 
-pub const DEFAULT_KB_L3_SECS: u64 = 900;
+/// Boxed `Send` future returned by async [`L3Runner`] methods.
+pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
 pub const DEFAULT_L3_MAX_PACKS: usize = 2;
 pub const DEFAULT_L3_TIMEOUT_SECS: u64 = 180;
 pub const DEFAULT_L3_MAX_RETRIES: u32 = 2;
 
-const KB_L3_INITIAL_DELAY: Duration = Duration::from_secs(90);
-const KB_L3_CALL_TIMEOUT: Duration = Duration::from_secs(DEFAULT_L3_TIMEOUT_SECS);
-const KB_L3_PACKS_PER_TICK: usize = DEFAULT_L3_MAX_PACKS;
 const MAX_CMD_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CMD_STDERR_BYTES: usize = 256 * 1024;
 const MAX_ERROR_SNIPPET_CHARS: usize = 400;
@@ -80,17 +70,6 @@ pub trait L3Runner: Send + Sync {
         pack: &'a L3Pack,
         timeout: Duration,
     ) -> BoxFut<'a, Result<L3RunOutput, String>>;
-}
-
-/// Legacy background tick summary retained for `spawn_kb_l3_loop` compatibility.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct L3TickSummary {
-    pub packs_attempted: usize,
-    pub packs_succeeded: usize,
-    pub entities_created: u64,
-    pub relations_written: u64,
-    pub merges_applied: u64,
-    pub rejected_ungrounded: u64,
 }
 
 /// Planned pack summary emitted in dry-run and standalone JSON reports.
@@ -509,46 +488,6 @@ impl L3Runner for CommandL3Runner {
     }
 }
 
-/// Adapter preserving the legacy `OneShotPort` path for `ut-hub`'s background loop.
-struct OneShotL3Runner<'a> {
-    port: &'a dyn OneShotPort,
-    agent: AgentSpec,
-}
-
-impl L3Runner for OneShotL3Runner<'_> {
-    fn backend_name(&self) -> &str {
-        "one_shot"
-    }
-
-    fn model_hint(&self) -> Option<&str> {
-        self.agent
-            .model
-            .as_deref()
-            .or(Some(self.agent.agent.0.as_str()))
-    }
-
-    fn run<'a>(
-        &'a self,
-        pack: &'a L3Pack,
-        timeout: Duration,
-    ) -> BoxFut<'a, Result<L3RunOutput, String>> {
-        Box::pin(async move {
-            let reply = self
-                .port
-                .one_shot(self.agent.clone(), pack.prompt.clone(), timeout)
-                .await?;
-            Ok(L3RunOutput {
-                raw_output: reply.output,
-                model: self
-                    .agent
-                    .model
-                    .clone()
-                    .or_else(|| Some(self.agent.agent.0.clone())),
-            })
-        })
-    }
-}
-
 /// Resolves the standalone L3 runner from CLI overrides, environment variables, and `$UT_HOME/secrets.env`.
 pub fn resolve_standalone_runner(
     overrides: &L3BackendOverrides,
@@ -822,151 +761,6 @@ pub async fn run_l3_standalone(
     Ok(report)
 }
 
-pub fn parse_kb_l3_secs(raw: Option<&str>) -> Option<Duration> {
-    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty());
-    let Some(val) = trimmed else {
-        return Some(Duration::from_secs(DEFAULT_KB_L3_SECS));
-    };
-    match val.parse::<u64>() {
-        Ok(0) => None,
-        Ok(secs) => Some(Duration::from_secs(secs)),
-        Err(_) => {
-            tracing::warn!(
-                value = val,
-                default_secs = DEFAULT_KB_L3_SECS,
-                "UT_KB_L3_SECS is invalid; falling back to default"
-            );
-            Some(Duration::from_secs(DEFAULT_KB_L3_SECS))
-        }
-    }
-}
-
-fn resolve_l3_agent(roles: &RolesHandle) -> AgentSpec {
-    let snapshot = roles.current();
-    let role = snapshot.resolve(RoleName::Triage);
-    let agent = match &role.agent {
-        AgentChoice::Fixed(a) => a.clone(),
-        AgentChoice::OtherThanProducer(o) => o
-            .other_than_producer
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "agy".into()),
-    };
-    AgentSpec {
-        agent,
-        model: role.model.clone(),
-        thinking: None,
-    }
-}
-
-/// Runs one bounded L3 incremental extraction tick against `kb_db` using `port`.
-pub async fn run_l3_tick(
-    kb_db: &Path,
-    port: &dyn OneShotPort,
-    agent: &AgentSpec,
-    max_packs: usize,
-    timeout: Duration,
-) -> Result<L3TickSummary, String> {
-    if !kb_db.is_file() || max_packs == 0 {
-        return Ok(L3TickSummary::default());
-    }
-    let runner = OneShotL3Runner {
-        port,
-        agent: agent.clone(),
-    };
-    let opts = L3RunOptions {
-        pack_opts: PackBuildOptions::default(),
-        max_packs,
-        timeout,
-        dry_run: false,
-    };
-    let report = run_l3_standalone(kb_db, Some(&runner), &opts).await?;
-    for err in &report.errors {
-        tracing::warn!(
-            pack_key = %err.pack_key,
-            stage = %err.stage,
-            error = %err.error,
-            "L3 background pack failed; will retry next tick"
-        );
-    }
-    Ok(L3TickSummary {
-        packs_attempted: report.packs_attempted,
-        packs_succeeded: report.packs_succeeded,
-        entities_created: report.entities_added,
-        relations_written: report.relations_added,
-        merges_applied: report.merges,
-        rejected_ungrounded: report.rejected_ungrounded,
-    })
-}
-
-/// Spawns the idle-aware background L3 ontology refresher.
-pub fn spawn_kb_l3_loop(
-    hub_store: HubStore,
-    kb_db: PathBuf,
-    port: Arc<dyn OneShotPort>,
-    roles: RolesHandle,
-    interval: Duration,
-    mut shutdown: watch::Receiver<bool>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        if *shutdown.borrow() {
-            return;
-        }
-        tokio::select! {
-            () = tokio::time::sleep(KB_L3_INITIAL_DELAY) => {}
-            _ = shutdown.changed() => return,
-        }
-        loop {
-            if *shutdown.borrow() {
-                break;
-            }
-            let busy = hub_store
-                .read(|conn| {
-                    let cnt: i64 = conn.query_row(
-                        "SELECT COUNT(*) FROM runs WHERE status IN ('starting', 'running')",
-                        [],
-                        |r| r.get(0),
-                    )?;
-                    Ok::<_, crate::store::StoreError>(cnt > 0)
-                })
-                .await
-                .unwrap_or(true);
-            if !busy && kb_db.is_file() {
-                let agent = resolve_l3_agent(&roles);
-                match run_l3_tick(
-                    &kb_db,
-                    port.as_ref(),
-                    &agent,
-                    KB_L3_PACKS_PER_TICK,
-                    KB_L3_CALL_TIMEOUT,
-                )
-                .await
-                {
-                    Ok(sum) if sum.packs_attempted > 0 => {
-                        tracing::info!(
-                            attempted = sum.packs_attempted,
-                            succeeded = sum.packs_succeeded,
-                            entities_created = sum.entities_created,
-                            relations_written = sum.relations_written,
-                            merges_applied = sum.merges_applied,
-                            rejected_ungrounded = sum.rejected_ungrounded,
-                            "background KB L3 ontology tick complete"
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        tracing::warn!(error = %err, "background KB L3 ontology tick failed");
-                    }
-                }
-            }
-            tokio::select! {
-                () = tokio::time::sleep(interval) => {}
-                _ = shutdown.changed() => break,
-            }
-        }
-    })
-}
-
 fn normalize_chat_completions_url(api_base: &str) -> Result<String, String> {
     let trimmed = api_base.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -1098,32 +892,38 @@ fn truncate_snippet(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::node::OneShotReply;
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    struct FakeL3Port {
+    struct StaticL3Runner {
         response: String,
     }
 
-    impl OneShotPort for FakeL3Port {
-        fn one_shot(
-            &self,
-            _agent: AgentSpec,
-            _prompt: String,
+    impl L3Runner for StaticL3Runner {
+        fn backend_name(&self) -> &str {
+            "static_test"
+        }
+
+        fn model_hint(&self) -> Option<&str> {
+            Some("test-model")
+        }
+
+        fn run<'a>(
+            &'a self,
+            _pack: &'a L3Pack,
             _timeout: Duration,
-        ) -> BoxFut<'_, Result<OneShotReply, String>> {
+        ) -> BoxFut<'a, Result<L3RunOutput, String>> {
             let out = self.response.clone();
             Box::pin(async move {
-                Ok(OneShotReply {
-                    output: out,
-                    node: ut_protocol::api::types::DeviceId::from("node-fake-1"),
-                    native_tools_open: false,
-                    cost_usd: None,
+                Ok(L3RunOutput {
+                    raw_output: out,
+                    model: Some("test-model".into()),
                 })
             })
         }
@@ -1274,29 +1074,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn l3_tick_extracts_grounded_relations_and_skips_when_already_done() {
+    async fn standalone_l3_extracts_grounded_relations_and_skips_when_already_done() {
         let dir = TempDir::new().unwrap();
         let kb_db = seed_alpha_kb(&dir);
 
-        let fake = FakeL3Port {
+        let runner = StaticL3Runner {
             response: sample_alpha_l3_json().into(),
         };
-        let agent = AgentSpec {
-            agent: "agy".into(),
-            model: Some("test-model".into()),
-            thinking: None,
+        let opts = L3RunOptions {
+            timeout: Duration::from_secs(10),
+            ..Default::default()
         };
-        let first = run_l3_tick(&kb_db, &fake, &agent, 2, Duration::from_secs(10))
+        let first = run_l3_standalone(&kb_db, Some(&runner), &opts)
             .await
             .unwrap();
         assert_eq!(first.packs_attempted, 1);
         assert_eq!(first.packs_succeeded, 1);
-        assert_eq!(first.entities_created, 2);
-        assert_eq!(first.relations_written, 1);
+        assert_eq!(first.entities_added, 2);
+        assert_eq!(first.relations_added, 1);
         assert_eq!(first.rejected_ungrounded, 1);
 
         // Second run skips the unchanged pack completely.
-        let second = run_l3_tick(&kb_db, &fake, &agent, 2, Duration::from_secs(10))
+        let second = run_l3_standalone(&kb_db, Some(&runner), &opts)
             .await
             .unwrap();
         assert_eq!(second.packs_attempted, 0);

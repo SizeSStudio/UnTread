@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::boot::private_file::{Strictness, read_checked};
-use crate::feishu::redact::Redactor;
+use crate::redact::Redactor;
 
 pub const FILE_NAME: &str = "sources.yaml";
 const MAX_BYTES: u64 = 256 * 1024;

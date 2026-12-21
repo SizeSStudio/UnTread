@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::config::EventSinkConfig;
-use crate::feishu::redact::Redactor;
+use crate::redact::Redactor;
 
 /// Maximum UTF-8 byte length kept in `SinkEvent.text` so a single NDJSON line never explodes.
 pub const MAX_EVENT_TEXT_BYTES: usize = 4 * 1024;
