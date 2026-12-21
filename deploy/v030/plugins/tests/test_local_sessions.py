@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Unit tests for deploy/v030/plugins/local-sessions.py."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+PLUGIN_PATH = Path(__file__).resolve().parents[1] / "local-sessions.py"
+
+
+class LocalSessionsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _base_env(self) -> dict[str, str]:
+        return {
+            "PATH": os.environ.get("PATH", ""),
+            "UT_HOME": str(self.root / "ut-home"),
+            "LOCAL_SESSIONS_CLAUDE_DIR": str(self.root / "claude"),
+            "LOCAL_SESSIONS_CODEX_DIR": str(self.root / "codex"),
+            "LOCAL_SESSIONS_ORCA_AGY_DIR": str(self.root / "orca-agy"),
+            "LOCAL_SESSIONS_ANTIGRAVITY_DIR": str(self.root / "antigravity"),
+        }
+
+    def test_scans_all_four_tools_infers_project_respects_privacy_and_cursor_incrementally(self) -> None:
+        # 1. Claude Code session in SStudioBot workspace (default private_self)
+        claude_proj = self.root / "claude" / "-Users-dev-workspaces-SStudioBot-wave3a"
+        claude_proj.mkdir(parents=True)
+        claude_file = claude_proj / "sess-claude-1.jsonl"
+        claude_file.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "user",
+                            "sessionId": "sess-claude-1",
+                            "cwd": "/Users/dev/workspaces/SStudioBot/wave3a",
+                            "gitBranch": "wave3a",
+                            "timestamp": "2026-12-21T03:00:00Z",
+                            "message": {"role": "user", "content": "帮我排查 event_sink 权限隔离边界"},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "assistant",
+                            "sessionId": "sess-claude-1",
+                            "timestamp": "2026-12-21T03:02:00Z",
+                            "message": {
+                                "role": "assistant",
+                                "content": [{"type": "text", "text": "已确认 p2p 强制标记 private_self。"}],
+                            },
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # Noise probe directory -> must be skipped
+        noise_dir = self.root / "claude" / "-Users-dev-cache-probe-cwd"
+        noise_dir.mkdir(parents=True)
+        (noise_dir / "noise.jsonl").write_text(
+            json.dumps({"type": "user", "message": {"role": "user", "content": "probe"}}) + "\n",
+            encoding="utf-8",
+        )
+
+        # 2. Codex session mapped to explicit work project -> standard
+        codex_dir = self.root / "codex" / "2026" / "12" / "21"
+        codex_dir.mkdir(parents=True)
+        codex_file = codex_dir / "rollout-codex-1.jsonl"
+        codex_file.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "session_meta",
+                            "timestamp": "2026-12-21T03:10:00Z",
+                            "payload": {
+                                "session_id": "codex-pof-1",
+                                "cwd": "/Users/dev/repos/PoF",
+                                "git": {"branch": "main"},
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "response_item",
+                            "timestamp": "2026-12-21T03:11:00Z",
+                            "payload": {
+                                "type": "message",
+                                "role": "user",
+                                "content": [{"type": "input_text", "text": "核对 PoF 码头联调清单"}],
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "response_item",
+                            "timestamp": "2026-12-21T03:12:00Z",
+                            "payload": {
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": "已完成 12 项检查，无阻塞。"}],
+                            },
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # 3. Orca Antigravity transcript
+        orca_log = (
+            self.root
+            / "orca-agy"
+            / "profile-1"
+            / "brain"
+            / "conv-orca-1"
+            / ".system_generated"
+            / "logs"
+            / "transcript.jsonl"
+        )
+        orca_log.parent.mkdir(parents=True)
+        orca_log.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "USER_INPUT",
+                            "created_at": "2026-12-21T03:20:00Z",
+                            "content": "Command Working Directory: /Users/dev/workspaces/UnTread/feat-x\n<USER_REQUEST>\n整理本周架构复盘\n</USER_REQUEST>",
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "created_at": "2026-12-21T03:21:00Z",
+                            "content": "已输出架构复盘草稿。",
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # 4. Standalone Antigravity transcript
+        agy_log = (
+            self.root
+            / "antigravity"
+            / "conv-agy-1"
+            / ".system_generated"
+            / "logs"
+            / "transcript.jsonl"
+        )
+        agy_log.parent.mkdir(parents=True)
+        agy_log.write_text(
+            json.dumps(
+                {
+                    "type": "USER_INPUT",
+                    "created_at": "2026-12-21T03:25:00Z",
+                    "content": "个人读书笔记整理",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        env = self._base_env()
+        env["LOCAL_SESSIONS_WORK_PROJECTS"] = "PoF"
+
+        # First run: all 4 valid sessions emitted (noise skipped).
+        p1 = subprocess.run(
+            [sys.executable, str(PLUGIN_PATH)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        recs1 = {json.loads(l)["id"]: json.loads(l) for l in p1.stdout.splitlines() if l.strip()}
+        self.assertEqual(
+            set(recs1.keys()),
+            {"claude:sess-claude-1", "codex:codex-pof-1", "orca:conv-orca-1", "antigravity:conv-agy-1"},
+        )
+
+        # Privacy & project_hint checks
+        self.assertEqual(recs1["claude:sess-claude-1"]["project_hint"], "SStudioBot")
+        self.assertEqual(recs1["claude:sess-claude-1"]["sensitivity"], "private_self")
+        self.assertEqual(recs1["codex:codex-pof-1"]["project_hint"], "PoF")
+        self.assertEqual(recs1["codex:codex-pof-1"]["sensitivity"], "standard")
+        self.assertEqual(recs1["orca:conv-orca-1"]["project_hint"], "UnTread")
+        self.assertEqual(recs1["orca:conv-orca-1"]["sensitivity"], "private_self")
+        self.assertEqual(recs1["antigravity:conv-agy-1"]["sensitivity"], "private_self")
+        self.assertNotIn("project_hint", recs1["antigravity:conv-agy-1"])
+
+        # Second run with no file modifications -> 0 records emitted (cursor skips unchanged files).
+        p2 = subprocess.run(
+            [sys.executable, str(PLUGIN_PATH)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(p2.stdout.strip(), "")
+
+        # Appending a new turn to claude session updates size/mtime -> only that session re-emits.
+        with claude_file.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "type": "user",
+                        "sessionId": "sess-claude-1",
+                        "timestamp": "2026-12-21T04:00:00Z",
+                        "message": {"role": "user", "content": "补充一条新的测试断言"},
+                    }
+                )
+                + "\n"
+            )
+        p3 = subprocess.run(
+            [sys.executable, str(PLUGIN_PATH)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        recs3 = [json.loads(l) for l in p3.stdout.splitlines() if l.strip()]
+        self.assertEqual(len(recs3), 1)
+        self.assertEqual(recs3[0]["id"], "claude:sess-claude-1")
+        self.assertIn("补充一条新的测试断言", recs3[0]["body"])
+
+    def test_config_project_rules_override_hint_and_sensitivity(self) -> None:
+        cfg_file = self.root / "sessions-cfg.json"
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "project_rules": [
+                        {
+                            "match": "custom-repo-xyz",
+                            "project_hint": "PRJ-9001",
+                            "sensitivity": "standard",
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        codex_dir = self.root / "codex"
+        codex_dir.mkdir(parents=True)
+        (codex_dir / "s1.jsonl").write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "session_meta",
+                            "payload": {"session_id": "s1", "cwd": "/opt/work/custom-repo-xyz"},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "event_msg",
+                            "payload": {"type": "user_message", "message": "检查部署状态"},
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        env = self._base_env()
+        env["LOCAL_SESSIONS_CONFIG"] = str(cfg_file)
+        proc = subprocess.run(
+            [sys.executable, str(PLUGIN_PATH)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        recs = [json.loads(l) for l in proc.stdout.splitlines() if l.strip()]
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["project_hint"], "PRJ-9001")
+        self.assertEqual(recs[0]["sensitivity"], "standard")
+
+
+if __name__ == "__main__":
+    unittest.main()

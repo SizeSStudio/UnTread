@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -39,6 +40,54 @@ pub struct SourcesConfig {
     pub mail: MailSourcesConfig,
     pub git: GitSourcesConfig,
     pub plugins: Vec<ExternalPluginConfig>,
+    pub event_sink: Option<EventSinkConfig>,
+}
+
+/// Optional "Single Capture, Dual Consumers" sink configured under `event_sink:` in `sources.yaml`.
+/// Missing (`None`) keeps the exact legacy behavior.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EventSinkConfig {
+    /// Append one structured JSON line per newly added or substantively updated source record.
+    pub ndjson_path: Option<PathBuf>,
+    /// Optional local 0-token router command receiving the emitted NDJSON batch on stdin.
+    pub hook_cmd: Option<String>,
+    /// Arguments passed to `hook_cmd` (executed directly without a shell).
+    pub hook_args: Vec<String>,
+    /// Timeout for each `hook_cmd` invocation in seconds (default 15, clamped 1..=300).
+    pub hook_timeout_secs: u64,
+}
+
+impl Default for EventSinkConfig {
+    fn default() -> Self {
+        Self {
+            ndjson_path: None,
+            hook_cmd: None,
+            hook_args: Vec::new(),
+            hook_timeout_secs: default_hook_timeout(),
+        }
+    }
+}
+
+impl EventSinkConfig {
+    pub fn normalized_hook_cmd(&self) -> Option<&str> {
+        non_empty(self.hook_cmd.as_deref())
+    }
+
+    pub fn hook_timeout(&self) -> Duration {
+        Duration::from_secs(self.hook_timeout_secs.clamp(1, 300))
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.ndjson_path
+            .as_deref()
+            .is_some_and(|p| !p.as_os_str().is_empty())
+            || self.normalized_hook_cmd().is_some()
+    }
+}
+
+fn default_hook_timeout() -> u64 {
+    15
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -304,6 +353,18 @@ impl SourcesConfig {
                 out.push(format!("plugin `{}`: command is empty", p.id));
             }
         }
+        if let Some(sink) = &self.event_sink {
+            if sink
+                .ndjson_path
+                .as_deref()
+                .is_some_and(|p| p.as_os_str().is_empty())
+            {
+                out.push("event_sink.ndjson_path is empty".into());
+            }
+            if !sink.hook_args.is_empty() && sink.normalized_hook_cmd().is_none() {
+                out.push("event_sink.hook_args requires event_sink.hook_cmd".into());
+            }
+        }
         out
     }
 
@@ -405,5 +466,34 @@ mod tests {
         assert_eq!(problems.len(), 3, "{problems:?}");
         assert_eq!(cfg.active_plugins().len(), 1);
         assert!(SourcesConfig::parse("mail:\n  enable: true\n").is_err());
+    }
+
+    #[test]
+    fn event_sink_is_optional_and_parses_defaults() {
+        let legacy = SourcesConfig::parse("git:\n  enabled: true\n")
+            .unwrap()
+            .unwrap();
+        assert!(legacy.event_sink.is_none());
+
+        let with_sink = SourcesConfig::parse(
+            "event_sink:\n  ndjson_path: /tmp/ut-events.ndjson\n  hook_cmd: /usr/local/bin/router\n  hook_args: [--mode, fast]\n",
+        )
+        .unwrap()
+        .unwrap();
+        let sink = with_sink.event_sink.as_ref().unwrap();
+        assert_eq!(
+            sink.ndjson_path.as_deref(),
+            Some(Path::new("/tmp/ut-events.ndjson"))
+        );
+        assert_eq!(sink.normalized_hook_cmd(), Some("/usr/local/bin/router"));
+        assert_eq!(sink.hook_args, vec!["--mode", "fast"]);
+        assert_eq!(sink.hook_timeout_secs, 15);
+        assert!(sink.is_active());
+        assert!(with_sink.problems().is_empty());
+
+        let bad_sink = SourcesConfig::parse("event_sink:\n  hook_args: [--orphan]\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(bad_sink.problems().len(), 1);
     }
 }

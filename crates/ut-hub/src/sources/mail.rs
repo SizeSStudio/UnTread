@@ -202,6 +202,9 @@ pub fn message_item(account: &MailAccountConfig, m: &Value) -> Option<SourceItem
         project_hint: None,
         category: None,
         emit_project_event: true,
+        sender_name: (!from.is_empty()).then_some(from),
+        message_id: Some(id),
+        ..Default::default()
     })
 }
 

@@ -9,6 +9,7 @@
 
 pub mod config;
 pub mod digest;
+pub mod event_sink;
 pub(crate) mod exec;
 pub mod git;
 pub mod hubdb;
@@ -29,11 +30,14 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 pub use config::{
-    ExternalPluginConfig, GitSourcesConfig, GitlabRepoConfig, MailAccountConfig, MailAccountKind,
-    MailSourcesConfig, SourceDomain, SourcesConfig, SourcesConfigError,
+    EventSinkConfig, ExternalPluginConfig, GitSourcesConfig, GitlabRepoConfig, MailAccountConfig,
+    MailAccountKind, MailSourcesConfig, SourceDomain, SourcesConfig, SourcesConfigError,
 };
 pub use hubdb::HubDb;
-pub use kb_writer::{SourceItem, WriteReport, upsert_source_record, upsert_source_records};
+pub use kb_writer::{
+    SourceItem, WriteReport, upsert_source_record, upsert_source_record_with_sink,
+    upsert_source_records, upsert_source_records_with_sink,
+};
 
 use crate::feishu::redact::Redactor;
 use crate::store::{Store, StoreError, now_ms};
@@ -66,6 +70,8 @@ pub struct SourcesContext {
     /// no status is kept.
     pub hub: Option<HubDb>,
     pub lark_cli_home: PathBuf,
+    /// Optional "Single Capture, Dual Consumers" sink applied after KB upserts commit.
+    pub event_sink: Option<EventSinkConfig>,
 }
 
 impl SourcesContext {
@@ -83,6 +89,7 @@ impl SourcesContext {
             kb_db: Self::kb_path(home),
             hub: Some(HubDb::Store(store)),
             lark_cli_home,
+            event_sink: None,
         }
     }
 
@@ -92,15 +99,24 @@ impl SourcesContext {
             kb_db: Self::kb_path(home),
             hub: HubDb::existing(home),
             lark_cli_home,
+            event_sink: None,
         }
+    }
+
+    pub fn with_event_sink(mut self, event_sink: Option<EventSinkConfig>) -> Self {
+        self.event_sink = event_sink;
+        self
     }
 
     async fn apply(&self, items: Vec<SourceItem>) -> Result<WriteReport, SourceError> {
         let kb = self.kb_db.clone();
         let hub = self.hub.clone();
-        tokio::task::spawn_blocking(move || upsert_source_records(&kb, hub.as_ref(), &items))
-            .await
-            .map_err(|e| SourceError::Other(format!("writer task: {e}")))?
+        let event_sink = self.event_sink.clone();
+        tokio::task::spawn_blocking(move || {
+            upsert_source_records_with_sink(&kb, hub.as_ref(), &items, event_sink.as_ref())
+        })
+        .await
+        .map_err(|e| SourceError::Other(format!("writer task: {e}")))?
     }
 
     async fn kv_get(&self, key: &str) -> Option<String> {
@@ -269,19 +285,24 @@ pub async fn sync_once(
     cfg: &SourcesConfig,
     only: Option<Only>,
 ) -> Vec<SyncLine> {
+    let ctx = if ctx.event_sink.is_some() {
+        ctx.clone()
+    } else {
+        ctx.clone().with_event_sink(cfg.event_sink.clone())
+    };
     let mut out = Vec::new();
     let want = |o: Only| only.is_none_or(|x| x == o);
     if want(Only::Mail) {
         for a in cfg.mail_accounts() {
-            out.push(mail::run_account(ctx, a).await);
+            out.push(mail::run_account(&ctx, a).await);
         }
     }
     if want(Only::Git) && cfg.git.enabled {
-        out.push(git::run(ctx, &cfg.git).await);
+        out.push(git::run(&ctx, &cfg.git).await);
     }
     if want(Only::Plugins) {
         for p in cfg.active_plugins() {
-            out.push(plugin::run(ctx, p).await);
+            out.push(plugin::run(&ctx, p).await);
         }
     }
     out
@@ -340,15 +361,15 @@ pub fn spawn_loop_with_reload(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut last_rev = rt_rx.borrow().sources_revision;
-        let load_units = |home: &Path| -> Option<Vec<Unit>> {
+        let load_cfg = |home: &Path| -> Option<(Vec<Unit>, Option<EventSinkConfig>)> {
             match SourcesConfig::load(home) {
                 Ok(Some(cfg)) => {
                     for p in cfg.problems() {
                         tracing::warn!("sources.yaml: {p}");
                     }
-                    Some(units(&cfg))
+                    Some((units(&cfg), cfg.event_sink.clone()))
                 }
-                Ok(None) => Some(Vec::new()),
+                Ok(None) => Some((Vec::new(), None)),
                 Err(e) => {
                     tracing::warn!(error = %e, "sources.yaml reload failed; keeping previous schedule");
                     None
@@ -356,8 +377,9 @@ pub fn spawn_loop_with_reload(
             }
         };
         let initial_start = Instant::now() + INITIAL_DELAY;
-        let mut due: Vec<(Unit, Instant, u32)> = load_units(&ctx.home)
-            .unwrap_or_default()
+        let (initial_units, initial_sink) = load_cfg(&ctx.home).unwrap_or_default();
+        let mut active_ctx = ctx.clone().with_event_sink(initial_sink);
+        let mut due: Vec<(Unit, Instant, u32)> = initial_units
             .into_iter()
             .enumerate()
             .map(|(i, u)| (u, initial_start + Duration::from_secs(5 * i as u64), 0))
@@ -391,7 +413,8 @@ pub fn spawn_loop_with_reload(
             let cur_rev = rt_rx.borrow_and_update().sources_revision;
             if cur_rev != last_rev {
                 last_rev = cur_rev;
-                if let Some(fresh) = load_units(&ctx.home) {
+                if let Some((fresh, sink)) = load_cfg(&ctx.home) {
+                    active_ctx = ctx.clone().with_event_sink(sink);
                     due = rebuild_due(due, fresh);
                     tracing::info!(
                         units = due.len(),
@@ -428,7 +451,7 @@ pub fn spawn_loop_with_reload(
             }
             let unit = due[idx].0.clone();
             let line = tokio::select! {
-                l = unit.run(&ctx) => l,
+                l = unit.run(&active_ctx) => l,
                 _ = shutdown.changed() => return,
             };
             if let Some(err) = &line.status.error {
@@ -494,6 +517,11 @@ fn spawn_loop_with(
     mut shutdown: watch::Receiver<bool>,
     initial_delay: Duration,
 ) -> tokio::task::JoinHandle<()> {
+    let ctx = if ctx.event_sink.is_some() {
+        ctx
+    } else {
+        ctx.with_event_sink(cfg.event_sink.clone())
+    };
     tokio::spawn(async move {
         let start = Instant::now() + initial_delay;
         // Staggered so the first passes do not all start together.
