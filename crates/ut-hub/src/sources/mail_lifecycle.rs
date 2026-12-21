@@ -2080,6 +2080,7 @@ mod tests {
             project_hint: None,
             category: None,
             emit_project_event: false,
+            ..Default::default()
         };
         crate::sources::kb_writer::upsert_source_record(&kb_path, None, &item).unwrap();
         let loaded = load_recent_kb_work_mails(&kb_path).unwrap();

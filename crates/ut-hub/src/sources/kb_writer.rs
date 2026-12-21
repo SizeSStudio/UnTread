@@ -22,8 +22,9 @@ use ut_kb::store::{
 use ut_protocol::api::views::EntityKind;
 
 use super::SourceError;
-use super::config::SourceDomain;
+use super::config::{EventSinkConfig, SourceDomain};
 use super::digest::{self, ArchiveDocument};
+use super::event_sink::{self, MAX_EVENT_TEXT_BYTES, SinkEvent, SinkOp, truncate_utf8_bytes};
 use super::hubdb::HubDb;
 use crate::config::project::{
     ProjectSourceBindings, mentions_alias, project_aliases, project_source_bindings,
@@ -66,6 +67,19 @@ pub struct SourceItem {
     pub category: Option<String>,
     /// Also put it on the matched project's timeline (`ut.db` `project_events`).
     pub emit_project_event: bool,
+    /// Optional explicit sensitivity (`private_self` | `standard` | `public_work`).
+    /// `SourceDomain::Personal` and `chat_type == "p2p"` always enforce `PrivateSelf`.
+    pub sensitivity: Option<Sensitivity>,
+    /// Optional conversation/chat identifier (e.g. Feishu `oc_...`).
+    pub chat_id: Option<String>,
+    /// Optional conversation kind (`p2p`, `group`, or empty).
+    pub chat_type: Option<String>,
+    /// Optional sender identifier (e.g. Feishu `ou_...`).
+    pub sender_id: Option<String>,
+    /// Optional human-readable sender name.
+    pub sender_name: Option<String>,
+    /// Optional upstream message identifier (e.g. Feishu `om_...` or mail id).
+    pub message_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -423,13 +437,24 @@ fn personal_domain(kind: &str) -> &'static str {
 
 fn place(item: &SourceItem, projects: &ProjectIndex) -> Placement {
     match item.domain {
-        // Never attributed, never `work:*`, whatever the hint says.
+        // Never attributed, never `work:*`, whatever the hint or sensitivity says.
         SourceDomain::Personal => Placement {
             domain: personal_domain(&item.kind).to_owned(),
             sensitivity: Sensitivity::PrivateSelf,
             project: None,
         },
         SourceDomain::Work => {
+            // Hard isolation invariant: 1:1 P2P messages always remain `private_self` so
+            // `AccessScope::WorkOnly` can never read them.
+            let is_p2p = item
+                .chat_type
+                .as_deref()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("p2p"));
+            let sensitivity = if is_p2p {
+                Sensitivity::PrivateSelf
+            } else {
+                item.sensitivity.unwrap_or(Sensitivity::Standard)
+            };
             let body_for_routing = if item.summary.trim().is_empty() {
                 item.body.as_str()
             } else {
@@ -444,7 +469,7 @@ fn place(item: &SourceItem, projects: &ProjectIndex) -> Placement {
             );
             Placement {
                 domain,
-                sensitivity: Sensitivity::Standard,
+                sensitivity,
                 project,
             }
         }
@@ -521,6 +546,18 @@ pub fn upsert_source_records(
     hub: Option<&HubDb>,
     items: &[SourceItem],
 ) -> Result<WriteReport, SourceError> {
+    upsert_source_records_with_sink(kb_db, hub, items, None)
+}
+
+/// Same as [`upsert_source_records`], plus optional "Single Capture, Dual Consumers" `event_sink`.
+/// Only genuinely `added` or substantively `updated` items emit sink events (never `unchanged` or
+/// skipped items), and sink failures log `tracing::warn!` without rolling back or failing ingestion.
+pub fn upsert_source_records_with_sink(
+    kb_db: &Path,
+    hub: Option<&HubDb>,
+    items: &[SourceItem],
+    event_sink: Option<&EventSinkConfig>,
+) -> Result<WriteReport, SourceError> {
     if items.is_empty() {
         return Ok(WriteReport::default());
     }
@@ -531,7 +568,12 @@ pub fn upsert_source_records(
         _ => ProjectIndex::default(),
     };
     let kb = open_or_create_kb(kb_db)?;
-    let (mut report, timeline, removed) = upsert_into_kb(kb_db, &kb, &projects, items)?;
+    let KbUpsertOutcome {
+        mut report,
+        timeline,
+        removed,
+        emitted,
+    } = upsert_into_kb(kb_db, &kb, &projects, items)?;
     if let Some(h) = hub
         && (!timeline.is_empty() || !removed.is_empty())
     {
@@ -540,6 +582,11 @@ pub fn upsert_source_records(
             let deleted = delete_project_events(c, now, &removed)?;
             Ok(added + deleted)
         })?;
+    }
+    if let Some(sink) = event_sink.filter(|s| s.is_active())
+        && !emitted.is_empty()
+    {
+        event_sink::emit_events(sink, &emitted);
     }
     Ok(report)
 }
@@ -551,6 +598,16 @@ pub fn upsert_source_record(
     item: &SourceItem,
 ) -> Result<WriteReport, SourceError> {
     upsert_source_records(kb_db, hub, std::slice::from_ref(item))
+}
+
+/// Single-item form of [`upsert_source_records_with_sink`].
+pub fn upsert_source_record_with_sink(
+    kb_db: &Path,
+    hub: Option<&HubDb>,
+    item: &SourceItem,
+    event_sink: Option<&EventSinkConfig>,
+) -> Result<WriteReport, SourceError> {
+    upsert_source_records_with_sink(kb_db, hub, std::slice::from_ref(item), event_sink)
 }
 
 pub(crate) fn open_or_create_kb(kb_db: &Path) -> Result<KbStore, SourceError> {
@@ -579,15 +636,23 @@ struct TimelineRow {
     preserve_existing_occurred_at: bool,
 }
 
+struct KbUpsertOutcome {
+    report: WriteReport,
+    timeline: Vec<TimelineRow>,
+    removed: BTreeSet<String>,
+    emitted: Vec<SinkEvent>,
+}
+
 fn upsert_into_kb(
     kb_db: &Path,
     kb: &KbStore,
     projects: &ProjectIndex,
     items: &[SourceItem],
-) -> Result<(WriteReport, Vec<TimelineRow>, BTreeSet<String>), SourceError> {
+) -> Result<KbUpsertOutcome, SourceError> {
     let now_ms = crate::store::now_ms();
     let mut timeline = Vec::new();
     let mut removed = BTreeSet::new();
+    let mut emitted = Vec::new();
     let report = kb.transaction(|tx| {
         let mut report = WriteReport::default();
         let mut mounts = BTreeSet::new();
@@ -745,11 +810,14 @@ fn upsert_into_kb(
                     report.unchanged += 1;
                 }
                 RowState::Added | RowState::Updated => {
-                    if state == RowState::Added {
+                    let op = if state == RowState::Added {
                         report.added += 1;
+                        SinkOp::Added
                     } else {
                         report.updated += 1;
-                    }
+                        SinkOp::Updated
+                    };
+                    let ts_iso = iso(ts);
                     tx.execute(
                         "INSERT INTO events(event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity,source_version)
                          VALUES(?,?,?,?,?,?,?,?,?,?)
@@ -762,14 +830,35 @@ fn upsert_into_kb(
                             event_kind,
                             p.domain,
                             entity,
-                            iso(ts),
+                            ts_iso,
                             format!("{mount}#{hash}"),
                             event_summary,
                             artifact_id,
-                            p.sensitivity.as_str(),artifact_id.as_ref().map(|_| &hash)
+                            p.sensitivity.as_str(),
+                            artifact_id.as_ref().map(|_| &hash)
                         ],
                     )?;
-
+                    let sink_text_src = if raw_body.is_empty() {
+                        summary.as_str()
+                    } else {
+                        raw_body
+                    };
+                    emitted.push(SinkEvent {
+                        source_kind: item.kind.clone(),
+                        chat_id: item.chat_id.as_deref().unwrap_or("").trim().to_owned(),
+                        chat_type: item.chat_type.as_deref().unwrap_or("").trim().to_owned(),
+                        sender_id: item.sender_id.as_deref().unwrap_or("").trim().to_owned(),
+                        sender_name: item.sender_name.as_deref().unwrap_or("").trim().to_owned(),
+                        message_id: item.message_id.as_deref().unwrap_or("").trim().to_owned(),
+                        title: title.clone(),
+                        text: truncate_utf8_bytes(sink_text_src, MAX_EVENT_TEXT_BYTES),
+                        ts: ts_iso,
+                        sensitivity: p.sensitivity.as_str().to_owned(),
+                        domain: p.domain.clone(),
+                        entity_id: entity.clone(),
+                        artifact_id: artifact_id.clone(),
+                        op,
+                    });
                 }
             }
             // Re-checked here although `place` never attributes personal items: the timeline is work-only.
@@ -811,7 +900,12 @@ fn upsert_into_kb(
         }
         Ok(report)
     })?;
-    Ok((report, timeline, removed))
+    Ok(KbUpsertOutcome {
+        report,
+        timeline,
+        removed,
+        emitted,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1358,6 +1452,7 @@ mod tests {
             project_hint: None,
             category: Some("progress".into()),
             emit_project_event: false,
+            ..Default::default()
         };
         let r1 = upsert_source_record(&kb_db, None, &item).unwrap();
         assert_eq!((r1.added, r1.updated, r1.unchanged), (1, 0, 0));
@@ -1623,5 +1718,268 @@ mod tests {
         );
         //    - Genuine same-tier tie falls back to None (`work:main`).
         assert!(idx.resolve_parts(None, "PoF 与 PNC 联合复盘", "").is_none());
+    }
+
+    #[tokio::test]
+    async fn event_sink_emits_only_added_and_updated_never_unchanged_or_skipped() {
+        let (dir, hub) = hub_with_projects().await;
+        let kb_db = dir.path().join("ut-kb.sqlite");
+        let sink_path = dir.path().join("sink").join("events.ndjson");
+        let sink = EventSinkConfig {
+            ndjson_path: Some(sink_path.clone()),
+            ..Default::default()
+        };
+
+        let mut group_msg = SourceItem {
+            id: "plugin:feishu-user-im:oc_grp_1:om_m1".into(),
+            kind: "feishu_chat".into(),
+            title: "[PRJ-9001 交付群] 张三".into(),
+            summary: "码头联调窗口已确认".into(),
+            body: "PRJ-9001 码头联调窗口已确认，周五上午开始。".into(),
+            ts_ms: Some(1_797_800_000_000),
+            domain: SourceDomain::Work,
+            project_hint: Some("PRJ-9001".into()),
+            chat_id: Some("oc_grp_1".into()),
+            chat_type: Some("group".into()),
+            sender_id: Some("ou_user_1".into()),
+            sender_name: Some("张三".into()),
+            message_id: Some("om_m1".into()),
+            ..Default::default()
+        };
+        let skipped_empty = SourceItem {
+            id: String::new(),
+            title: "should be skipped".into(),
+            ..Default::default()
+        };
+
+        // 1) Initial batch: 1 added + 1 skipped -> exactly 1 event emitted with op=added.
+        let r1 = tokio::task::spawn_blocking({
+            let kb = kb_db.clone();
+            let h = hub.clone();
+            let s = sink.clone();
+            let batch = vec![group_msg.clone(), skipped_empty.clone()];
+            move || upsert_source_records_with_sink(&kb, Some(&h), &batch, Some(&s))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!((r1.added, r1.updated, r1.unchanged), (1, 0, 0));
+
+        let read_events = || -> Vec<serde_json::Value> {
+            std::fs::read_to_string(&sink_path)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        };
+        let evs = read_events();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0]["op"], "added");
+        assert_eq!(evs[0]["source_kind"], "feishu_chat");
+        assert_eq!(evs[0]["chat_id"], "oc_grp_1");
+        assert_eq!(evs[0]["chat_type"], "group");
+        assert_eq!(evs[0]["sender_id"], "ou_user_1");
+        assert_eq!(evs[0]["sender_name"], "张三");
+        assert_eq!(evs[0]["message_id"], "om_m1");
+        assert_eq!(evs[0]["sensitivity"], "standard");
+        assert_eq!(evs[0]["domain"], "work:project:harbor-roster");
+        assert_eq!(evs[0]["entity_id"], "ent:proj:harbor-roster");
+        assert_eq!(
+            evs[0]["artifact_id"],
+            "plugin:feishu-user-im:oc_grp_1:om_m1"
+        );
+        assert!(evs[0]["text"].as_str().unwrap().contains("码头联调窗口"));
+        assert!(!evs[0]["ts"].as_str().unwrap().is_empty());
+
+        // 2) Re-ingesting the same content (even with newer ts_ms) -> unchanged -> ZERO new events.
+        group_msg.ts_ms = Some(1_797_800_600_000);
+        let r2 = tokio::task::spawn_blocking({
+            let kb = kb_db.clone();
+            let h = hub.clone();
+            let s = sink.clone();
+            let batch = vec![group_msg.clone(), skipped_empty];
+            move || upsert_source_records_with_sink(&kb, Some(&h), &batch, Some(&s))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!((r2.added, r2.updated, r2.unchanged), (0, 0, 1));
+        assert_eq!(read_events().len(), 1);
+
+        // 3) Substantive update -> 1 new event with op=updated (total 2 lines).
+        group_msg.body = "PRJ-9001 码头联调窗口已改期至下周一。".into();
+        let r3 = tokio::task::spawn_blocking({
+            let kb = kb_db.clone();
+            let h = hub.clone();
+            let s = sink.clone();
+            let item = group_msg.clone();
+            move || upsert_source_record_with_sink(&kb, Some(&h), &item, Some(&s))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!((r3.added, r3.updated, r3.unchanged), (0, 1, 0));
+        let evs = read_events();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[1]["op"], "updated");
+        assert!(evs[1]["text"].as_str().unwrap().contains("下周一"));
+    }
+
+    #[tokio::test]
+    async fn p2p_private_self_is_completely_invisible_under_work_only_scope() {
+        let (dir, hub) = hub_with_projects().await;
+        let kb_db = dir.path().join("ut-kb.sqlite");
+        let p2p_item = SourceItem {
+            id: "plugin:feishu-user-im:oc_p2p_1:om_dm_1".into(),
+            kind: "feishu_dm".into(),
+            title: "[私聊] 老板 · PRJ-9001 薪酬与谈判底线".into(),
+            summary: "仅个人可见的私聊敏感记录".into(),
+            body: "PRJ-9001 private-negotiation-secret-token 仅老板个人可见".into(),
+            ts_ms: Some(1_797_800_000_000),
+            domain: SourceDomain::Work,
+            project_hint: Some("PRJ-9001".into()),
+            emit_project_event: true,
+            sensitivity: Some(Sensitivity::PrivateSelf),
+            chat_id: Some("oc_p2p_1".into()),
+            chat_type: Some("p2p".into()),
+            sender_id: Some("ou_peer_1".into()),
+            sender_name: Some("Peer".into()),
+            message_id: Some("om_dm_1".into()),
+            ..Default::default()
+        };
+        // Even if a buggy caller forgets sensitivity=private_self on a p2p chat, chat_type=p2p enforces it.
+        let p2p_belt_and_suspenders = SourceItem {
+            id: "plugin:feishu-user-im:oc_p2p_2:om_dm_2".into(),
+            kind: "feishu_dm".into(),
+            title: "[私聊] PRJ-9001 另一条私聊".into(),
+            summary: "second-p2p-secret-token".into(),
+            body: "PRJ-9001 second-p2p-secret-token".into(),
+            ts_ms: Some(1_797_800_100_000),
+            domain: SourceDomain::Work,
+            project_hint: Some("PRJ-9001".into()),
+            emit_project_event: true,
+            sensitivity: Some(Sensitivity::Standard),
+            chat_id: Some("oc_p2p_2".into()),
+            chat_type: Some("p2p".into()),
+            ..Default::default()
+        };
+
+        let r = tokio::task::spawn_blocking({
+            let kb = kb_db.clone();
+            let h = hub.clone();
+            let batch = vec![p2p_item, p2p_belt_and_suspenders];
+            move || upsert_source_records(&kb, Some(&h), &batch)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!((r.added, r.project_events), (2, 0));
+
+        let pool = ut_kb::store::ReadPool::open(&kb_db).unwrap();
+        // WorkOnly: zero search hits, zero artifacts/events in overview.
+        assert!(
+            search::search(
+                &pool,
+                AccessScope::WorkOnly,
+                "private-negotiation-secret-token",
+                None,
+                10,
+                0
+            )
+            .unwrap()
+            .hits
+            .is_empty()
+        );
+        assert!(
+            search::search(
+                &pool,
+                AccessScope::WorkOnly,
+                "second-p2p-secret-token",
+                None,
+                10,
+                0
+            )
+            .unwrap()
+            .hits
+            .is_empty()
+        );
+        let work_overview = search::overview(&pool, AccessScope::WorkOnly).unwrap();
+        assert_eq!((work_overview.artifacts, work_overview.events), (0, 0));
+
+        // Owner scope: both private_self records ARE visible.
+        assert_eq!(
+            search::search(
+                &pool,
+                AccessScope::Owner,
+                "private-negotiation-secret-token",
+                None,
+                10,
+                0
+            )
+            .unwrap()
+            .hits
+            .len(),
+            1
+        );
+        assert_eq!(
+            search::search(
+                &pool,
+                AccessScope::Owner,
+                "second-p2p-secret-token",
+                None,
+                10,
+                0
+            )
+            .unwrap()
+            .hits
+            .len(),
+            1
+        );
+        // Never leaks to work-only project_events timeline.
+        let pe_count: i64 = hub
+            .read(|c| c.query_row("SELECT count(*) FROM project_events", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(pe_count, 0);
+    }
+
+    #[tokio::test]
+    async fn event_sink_failure_never_breaks_main_kb_ingestion() {
+        let (dir, hub) = hub_with_projects().await;
+        let kb_db = dir.path().join("ut-kb.sqlite");
+        // Both sink targets are broken: ndjson_path is an existing directory, hook_cmd does not exist.
+        let broken_sink = EventSinkConfig {
+            ndjson_path: Some(dir.path().to_path_buf()),
+            hook_cmd: Some("/nonexistent/ut-broken-router-hook".into()),
+            hook_args: vec!["--bad".into()],
+            hook_timeout_secs: 2,
+        };
+        let item = work("plugin:resilient:1", "PRJ-9001 quay handover resilient");
+        let r = tokio::task::spawn_blocking({
+            let kb = kb_db.clone();
+            let h = hub.clone();
+            let s = broken_sink.clone();
+            move || upsert_source_record_with_sink(&kb, Some(&h), &item, Some(&s))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!((r.added, r.attributed, r.project_events), (1, 1, 1));
+        assert_eq!(kb_count(&kb_db, "artifacts"), 1);
+        assert_eq!(kb_count(&kb_db, "events"), 1);
+        let pool = ut_kb::store::ReadPool::open(&kb_db).unwrap();
+        assert_eq!(
+            search::search(
+                &pool,
+                AccessScope::WorkOnly,
+                "harbor roster details",
+                None,
+                10,
+                0
+            )
+            .unwrap()
+            .hits
+            .len(),
+            1
+        );
     }
 }

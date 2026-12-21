@@ -182,6 +182,8 @@ fn change_item(c: Change<'_>) -> SourceItem {
         project_hint: Some(c.hint.unwrap_or(c.repo).to_owned()),
         category: None,
         emit_project_event: false,
+        sender_name: (!c.author.is_empty()).then_some(c.author),
+        ..Default::default()
     }
 }
 
@@ -326,6 +328,7 @@ pub fn local_items(
         project_hint: Some(project_id.to_owned()),
         category: None,
         emit_project_event: false,
+        ..Default::default()
     }];
     out.extend(
         commits
@@ -348,6 +351,8 @@ pub fn local_items(
                 project_hint: Some(project_id.to_owned()),
                 category: None,
                 emit_project_event: false,
+                sender_name: (!c.author.is_empty()).then(|| c.author.clone()),
+                ..Default::default()
             }),
     );
     out

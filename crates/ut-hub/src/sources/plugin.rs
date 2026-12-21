@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
+use ut_kb::model::Sensitivity;
 
 use super::exec::{CmdError, CmdSpec, run as run_cmd};
 use super::kb_writer::SourceItem;
@@ -53,6 +54,31 @@ struct Line {
     emit_project_event: Option<bool>,
     #[serde(default)]
     cursor: Option<String>,
+    #[serde(default)]
+    sensitivity: Option<String>,
+    #[serde(default)]
+    chat_id: Option<String>,
+    #[serde(default)]
+    chat_type: Option<String>,
+    #[serde(default)]
+    sender_id: Option<String>,
+    #[serde(default)]
+    sender_name: Option<String>,
+    #[serde(default)]
+    message_id: Option<String>,
+}
+
+fn parse_sensitivity(raw: Option<&str>) -> Option<Sensitivity> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "private_self" => Some(Sensitivity::PrivateSelf),
+        "standard" => Some(Sensitivity::Standard),
+        "public_work" => Some(Sensitivity::PublicWork),
+        _ => None,
+    }
+}
+
+fn non_empty_trimmed(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
 /// What a plugin's stdout said.
@@ -153,6 +179,12 @@ pub fn parse_output(plugin: &ExternalPluginConfig, stdout: &str) -> Parsed {
             project_hint: line.project_hint,
             category: line.category,
             emit_project_event: line.emit_project_event.unwrap_or(false),
+            sensitivity: parse_sensitivity(line.sensitivity.as_deref()),
+            chat_id: non_empty_trimmed(line.chat_id),
+            chat_type: non_empty_trimmed(line.chat_type),
+            sender_id: non_empty_trimmed(line.sender_id),
+            sender_name: non_empty_trimmed(line.sender_name),
+            message_id: non_empty_trimmed(line.message_id),
         });
     }
     out
@@ -275,6 +307,109 @@ mod tests {
         assert_eq!(out.skipped, 2);
         assert_eq!(out.bad_lines, vec![3, 5]);
         assert_eq!(out.cursor.as_deref(), Some("c1"));
+        assert_eq!(out.items[0].sensitivity, None);
+        assert_eq!(out.items[0].chat_id, None);
+    }
+
+    #[test]
+    fn parses_optional_im_and_sensitivity_fields() {
+        let p = cfg("feishu-user-im", "x", "");
+        let out = parse_output(
+            &p,
+            r#"{"id":"oc_1:om_1","title":"DM","kind":"feishu_dm","body":"hi","sensitivity":"private_self","chat_id":"oc_1","chat_type":"p2p","sender_id":"ou_1","sender_name":"Bob","message_id":"om_1"}"#,
+        );
+        assert_eq!(out.items.len(), 1);
+        let item = &out.items[0];
+        assert_eq!(item.sensitivity, Some(Sensitivity::PrivateSelf));
+        assert_eq!(item.chat_id.as_deref(), Some("oc_1"));
+        assert_eq!(item.chat_type.as_deref(), Some("p2p"));
+        assert_eq!(item.sender_id.as_deref(), Some("ou_1"));
+        assert_eq!(item.sender_name.as_deref(), Some("Bob"));
+        assert_eq!(item.message_id.as_deref(), Some("om_1"));
+    }
+
+    #[tokio::test]
+    async fn plugin_run_wires_event_sink_and_enforces_p2p_isolation() {
+        use crate::sources::{EventSinkConfig, sync_once};
+
+        let (dir, hub) = hub_with_projects().await;
+        let sink_path = dir.path().join("events.ndjson");
+        let bin = script(
+            dir.path(),
+            "im-plugin.sh",
+            r#"echo '{"id":"oc_dm:om_1","title":"Private DM","kind":"feishu_dm","body":"secret-dm-phrase","sensitivity":"private_self","chat_id":"oc_dm","chat_type":"p2p","sender_id":"ou_1","sender_name":"Alice","message_id":"om_1"}'
+echo '{"id":"oc_grp:om_2","title":"PRJ-9001 Group","kind":"feishu_chat","body":"public-group-phrase","sensitivity":"standard","chat_id":"oc_grp","chat_type":"group","sender_id":"ou_2","sender_name":"Bob","message_id":"om_2"}'"#,
+        );
+        let yaml = format!(
+            "event_sink:\n  ndjson_path: {}\nplugins:\n  - id: feishu-user-im\n    command: [{}]\n    domain: work\n",
+            sink_path.display(),
+            bin
+        );
+        let cfg = SourcesConfig::parse(&yaml).unwrap().unwrap();
+        let ctx = SourcesContext {
+            hub: Some(hub.clone()),
+            ..SourcesContext::for_cli(dir.path(), dir.path().join("lark"))
+        };
+        let lines = sync_once(&ctx, &cfg, None).await;
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].status.ok, "{:?}", lines[0].status);
+        assert_eq!(lines[0].status.added, 2);
+
+        // Both added items hit event_sink NDJSON with full metadata.
+        let sink_text = std::fs::read_to_string(&sink_path).unwrap();
+        let events: Vec<serde_json::Value> = sink_text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["chat_type"], "p2p");
+        assert_eq!(events[0]["sensitivity"], "private_self");
+        assert_eq!(events[1]["chat_type"], "group");
+        assert_eq!(events[1]["sensitivity"], "standard");
+
+        // Re-running sync_once emits nothing further (unchanged).
+        let lines2 = sync_once(&ctx, &cfg, None).await;
+        assert_eq!(lines2[0].status.unchanged, 2);
+        let sink_text2 = std::fs::read_to_string(&sink_path).unwrap();
+        assert_eq!(sink_text2.lines().count(), 2);
+
+        // WorkOnly sees group message, NEVER the p2p message.
+        let pool = ut_kb::store::ReadPool::open(&ctx.kb_db).unwrap();
+        assert!(
+            ut_kb::search::search(
+                &pool,
+                AccessScope::WorkOnly,
+                "secret-dm-phrase",
+                None,
+                10,
+                0
+            )
+            .unwrap()
+            .hits
+            .is_empty()
+        );
+        assert_eq!(
+            ut_kb::search::search(
+                &pool,
+                AccessScope::WorkOnly,
+                "public-group-phrase",
+                None,
+                10,
+                0
+            )
+            .unwrap()
+            .hits
+            .len(),
+            1
+        );
+        assert_eq!(
+            ut_kb::search::search(&pool, AccessScope::Owner, "secret-dm-phrase", None, 10, 0)
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
+        let _ = EventSinkConfig::default();
     }
 
     #[tokio::test]
