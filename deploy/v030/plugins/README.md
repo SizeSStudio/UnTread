@@ -1,10 +1,11 @@
-# UnTread v0.30 采集插件与事件吐出口（Wave 3A）
+# UnTread v0.30 采集插件与事件吐出口（Wave 3A / 5A）
 
-本目录提供 3 个零第三方依赖（仅 Python 3 标准库）的只读采集脚本，配合 `ut-hub` 的 `event_sink`（Single Capture, Dual Consumers）实现统一入库与事件吐出：
+本目录提供 5 个零第三方依赖（仅 Python 3 标准库）的只读采集与适配脚本，配合 `ut-hub` 的 `event_sink`（Single Capture, Dual Consumers）实现统一入库与事件吐出：
 
 | 脚本 | 运行方式 | 用途 | 默认敏感度 / 隔离保证 |
 |---|---|---|---|
 | `feishu-user-im.py` | `ut sources sync --only plugins` | 只读调用 `lark-cli --as user` 增量拉取 1:1 私聊与白名单/活跃非 Bot 工作群 | 1:1 私聊**硬编码 `private_self`**（`AccessScope::WorkOnly` 物理不可见）；工作群 `standard` |
+| `feishu-minutes-docs.py` | `ut sources sync --only plugins` | 0-token 只读增量拉取飞书妙记（摘要/待办/章节/逐字稿）与群聊/邮件引用的飞书云文档/Wiki | 妙记 `standard`；**仅在私聊/`private_self` 出现的云文档强制 `private_self` + `personal`（fail-closed）** |
 | `feishu-user-events.py` | 独立 `launchd` 长连接进程 | 订阅 4 类 `auth=user` 飞书实时事件并按统一 schema 追加到 `event_sink` NDJSON（可选双写本地收件箱） | 默认 `standard`，按 `event_id` 内存有界去重 |
 | `local-sessions.py` | `ut sources sync --only plugins` | 只读增量扫描 Orca / Antigravity / Claude Code / Codex 本地会话日志 | 默认 `private_self`；仅明确配置为工作项目时可设为 `standard` |
 | `l3-runner.py` | `ut kb ontology --l3 --l3-cmd` | 非交互本地 L3 语义本体抽取适配器（`claude -p` / `codex exec`，禁工具、剥离 Markdown JSON fence） | 仅从 stdin 读入脱敏非私密 L3 pack，输出严格校验后的单对象 JSON |
@@ -69,7 +70,24 @@ plugins:
       # 已由 Bot 采集的群填在这里避免重复
       # FEISHU_USER_IM_BOT_CHATS: "oc_bot_group_1"
 
-  # 2) 本机 AI 会话增量采集（Orca / Antigravity / Claude Code / Codex）
+  # 2) 飞书妙记 + 群/邮引用云文档/Wiki（0-token 只读增量采集，私聊文档强制 private_self）
+  - id: feishu-minutes-docs
+    enabled: true
+    command: [python3, /path/to/SStudioBot/deploy/v030/plugins/feishu-minutes-docs.py]
+    domain: work
+    interval_secs: 1800
+    timeout_secs: 180
+    env:
+      LARK_CLI_BIN: /opt/homebrew/bin/lark-cli
+      # LARK_CLI_HOME: /Users/<you>/.local/share/ut-rs/home/lark
+      FEISHU_MINUTES_ENABLED: "1"
+      FEISHU_DOCS_ENABLED: "1"
+      FEISHU_MINUTES_LOOKBACK_DAYS: "14"
+      FEISHU_DOCS_LOOKBACK_DAYS: "14"
+      FEISHU_DOCS_MAX_PER_RUN: "15"
+      FEISHU_MINUTES_TZ: "Asia/Shanghai"
+
+  # 3) 本机 AI 会话增量采集（Orca / Antigravity / Claude Code / Codex）
   - id: local-sessions
     enabled: true
     command: [python3, /path/to/SStudioBot/deploy/v030/plugins/local-sessions.py]
@@ -110,7 +128,21 @@ python3 /path/to/SStudioBot/deploy/v030/plugins/feishu-user-events.py \
 
 ---
 
-## 4. 本地单测
+## 4. `feishu-minutes-docs.py` 排障要点
+
+- **本地只读干跑（不写游标、不触碰生产库写入）**：
+  ```bash
+  UT_HOME="$HOME/.local/share/ut-rs/home" \
+    python3 deploy/v030/plugins/feishu-minutes-docs.py --dry-run
+  ```
+- **时区与零 `+8h` 校验**：飞书妙记 `meta_data.description` 返回无偏移本地时间（如 `2026.12.21 11:00:06`），默认按 `FEISHU_MINUTES_TZ=Asia/Shanghai` 转换为 UTC `Z`；若部署在其他时区可覆盖 `FEISHU_MINUTES_TZ`。
+- **临时逐字稿目录限制**：`lark-cli minutes +detail --output-dir` 内置允许目录白名单仅含当前目录、`/tmp` 与 `~/files`（macOS 默认 `/var/folders/...` 会被拒绝），插件默认在 `/tmp/ut-minutes-*` 下创建临时目录并在单条读取后立即清理，也可通过 `FEISHU_MINUTES_TMP_DIR` 指定。
+- **单条权限/限流隔离**：某条妙记或云文档无权限、已删除或单条超时时，仅向 `stderr` 打印 `WARN` 并跳过，不会中断整批采集；未达到上限前剩余云文档会在下一次同步继续补采。
+- **私聊文档隔离红线**：云文档发现阶段以 `mode=ro` + `PRAGMA query_only=ON` 只读扫描 `$UT_HOME/ut-kb.sqlite` 的 `source:feishu_chat` / `source:feishu_mail` / `source:feishu_dm`。凡**仅出现在私聊或 `private_self`** 中的云文档，插件同时输出 `sensitivity="private_self"`、`domain="personal"`、`is_private=true`，`ut-hub` `plugin.rs` 与 `kb_writer.rs` 双重 fail-closed 拦截，确保 `WorkOnly` / `NonSensitive` 不可见。
+
+---
+
+## 5. 本地单测
 
 ```bash
 python3 -m unittest discover -s deploy/v030/plugins/tests -v
