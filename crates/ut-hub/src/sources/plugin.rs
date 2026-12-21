@@ -57,6 +57,10 @@ struct Line {
     #[serde(default)]
     sensitivity: Option<String>,
     #[serde(default)]
+    is_private: Option<bool>,
+    #[serde(default)]
+    domain: Option<String>,
+    #[serde(default)]
     chat_id: Option<String>,
     #[serde(default)]
     chat_type: Option<String>,
@@ -69,12 +73,27 @@ struct Line {
 }
 
 fn parse_sensitivity(raw: Option<&str>) -> Option<Sensitivity> {
-    match raw?.trim().to_ascii_lowercase().as_str() {
+    let s = raw?.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    match s.as_str() {
         "private_self" => Some(Sensitivity::PrivateSelf),
         "standard" => Some(Sensitivity::Standard),
         "public_work" => Some(Sensitivity::PublicWork),
-        _ => None,
+        // Fail closed on unrecognized non-empty sensitivity labels.
+        _ => Some(Sensitivity::PrivateSelf),
     }
+}
+
+fn line_requests_personal_isolation(is_private: Option<bool>, domain: Option<&str>) -> bool {
+    if is_private == Some(true) {
+        return true;
+    }
+    domain.is_some_and(|d| {
+        let low = d.trim().to_ascii_lowercase();
+        low == "personal" || low.starts_with("personal:") || low == "study:personal"
+    })
 }
 
 fn non_empty_trimmed(raw: Option<String>) -> Option<String> {
@@ -158,15 +177,43 @@ pub fn parse_output(plugin: &ExternalPluginConfig, stdout: &str) -> Parsed {
             body = summary.clone();
         }
         let title = line.title.trim().to_owned();
-        let mut md = format!("# {title}\n\n");
-        if let Some(u) = line.url.as_deref().filter(|u| !u.trim().is_empty()) {
-            md.push_str(&format!("Link: {}\n\n", u.trim()));
-        }
-        md.push_str(if body.trim().is_empty() {
-            &title
+        let trimmed_body = body.trim();
+        let md = if trimmed_body.is_empty() {
+            let mut out = format!("# {title}\n\n");
+            if let Some(u) = line.url.as_deref().filter(|u| !u.trim().is_empty()) {
+                out.push_str(&format!("Link: {}\n\n", u.trim()));
+            }
+            out.push_str(&title);
+            out
+        } else if trimmed_body.starts_with(&format!("# {title}")) {
+            trimmed_body.to_owned()
         } else {
-            body.trim()
-        });
+            let mut out = format!("# {title}\n\n");
+            if let Some(u) = line.url.as_deref().filter(|u| !u.trim().is_empty()) {
+                out.push_str(&format!("Link: {}\n\n", u.trim()));
+            }
+            out.push_str(trimmed_body);
+            out
+        };
+        // A plugin line may only NARROW visibility (`Work -> Personal` / `PrivateSelf`),
+        // never escalate a `Personal` plugin into `Work`.
+        let narrowed_private =
+            line_requests_personal_isolation(line.is_private, line.domain.as_deref());
+        let effective_domain = if narrowed_private {
+            super::SourceDomain::Personal
+        } else {
+            plugin.domain
+        };
+        let effective_sensitivity = if narrowed_private {
+            Some(Sensitivity::PrivateSelf)
+        } else {
+            parse_sensitivity(line.sensitivity.as_deref())
+        };
+        let effective_project_hint = if narrowed_private {
+            None
+        } else {
+            line.project_hint
+        };
         out.items.push(SourceItem {
             id: format!("plugin:{}:{id}", plugin.id),
             kind,
@@ -175,11 +222,11 @@ pub fn parse_output(plugin: &ExternalPluginConfig, stdout: &str) -> Parsed {
             body: md,
             url: line.url.filter(|u| !u.trim().is_empty()),
             ts_ms,
-            domain: plugin.domain,
-            project_hint: line.project_hint,
+            domain: effective_domain,
+            project_hint: effective_project_hint,
             category: line.category,
-            emit_project_event: line.emit_project_event.unwrap_or(false),
-            sensitivity: parse_sensitivity(line.sensitivity.as_deref()),
+            emit_project_event: !narrowed_private && line.emit_project_event.unwrap_or(false),
+            sensitivity: effective_sensitivity,
             chat_id: non_empty_trimmed(line.chat_id),
             chat_type: non_empty_trimmed(line.chat_type),
             sender_id: non_empty_trimmed(line.sender_id),
@@ -345,12 +392,12 @@ echo '{"id":"oc_grp:om_2","title":"PRJ-9001 Group","kind":"feishu_chat","body":"
             sink_path.display(),
             bin
         );
-        let cfg = SourcesConfig::parse(&yaml).unwrap().unwrap();
+        let sources_cfg = SourcesConfig::parse(&yaml).unwrap().unwrap();
         let ctx = SourcesContext {
             hub: Some(hub.clone()),
             ..SourcesContext::for_cli(dir.path(), dir.path().join("lark"))
         };
-        let lines = sync_once(&ctx, &cfg, None).await;
+        let lines = sync_once(&ctx, &sources_cfg, None).await;
         assert_eq!(lines.len(), 1);
         assert!(lines[0].status.ok, "{:?}", lines[0].status);
         assert_eq!(lines[0].status.added, 2);
@@ -368,7 +415,7 @@ echo '{"id":"oc_grp:om_2","title":"PRJ-9001 Group","kind":"feishu_chat","body":"
         assert_eq!(events[1]["sensitivity"], "standard");
 
         // Re-running sync_once emits nothing further (unchanged).
-        let lines2 = sync_once(&ctx, &cfg, None).await;
+        let lines2 = sync_once(&ctx, &sources_cfg, None).await;
         assert_eq!(lines2[0].status.unchanged, 2);
         let sink_text2 = std::fs::read_to_string(&sink_path).unwrap();
         assert_eq!(sink_text2.lines().count(), 2);
@@ -410,6 +457,183 @@ echo '{"id":"oc_grp:om_2","title":"PRJ-9001 Group","kind":"feishu_chat","body":"
             1
         );
         let _ = EventSinkConfig::default();
+    }
+
+    #[tokio::test]
+    async fn plugin_supports_feishu_minutes_and_fail_closed_private_feishu_doc() {
+        use crate::sources::sync_once;
+
+        let (dir, hub) = hub_with_projects().await;
+        let sink_path = dir.path().join("events.ndjson");
+        let bin = script(
+            dir.path(),
+            "minutes-docs-plugin.sh",
+            r##"cat <<'EOF'
+{"id":"feishu_minutes:obcn123","kind":"feishu_minutes","title":"飞书妙记 · PRJ-9001 周会","summary":"PRJ-9001 岸桥联调节点确认","body":"# 飞书妙记 · PRJ-9001 周会\n\n## 会议摘要\nminutes-work-body-token","url":"https://example.feishu.cn/minutes/obcn123","ts":"2026-12-21T03:00:06Z","sensitivity":"standard","sender_name":"Alice"}
+{"id":"feishu_doc:wiki:wik123","kind":"feishu_doc","title":"飞书云文档 · 架构方案","summary":"PRJ-9001 架构设计","body":"# 飞书云文档 · 架构方案\n\ndoc-work-body-token","url":"https://example.feishu.cn/wiki/wik123","ts":"2026-12-21T04:00:00Z","sensitivity":"standard","project_hint":"PRJ-9001"}
+{"id":"feishu_doc:docx:priv123","kind":"feishu_doc","title":"飞书云文档 · 私聊补偿条款","summary":"仅私聊分享","body":"# 飞书云文档 · 私聊补偿条款\n\ndoc-private-dm-secret-token","url":"https://example.feishu.cn/docx/priv123","ts":"2026-12-21T04:10:00Z","sensitivity":"private_self","domain":"personal","is_private":true,"project_hint":"PRJ-9001","emit_project_event":true}
+{"id":"feishu_doc:docx:priv456","kind":"feishu_doc","title":"飞书云文档 · 仅标 sensitivity 私密","summary":"仅标 private_self","body":"doc-sensitivity-only-secret-token","ts":"2026-12-21T04:15:00Z","sensitivity":"private_self","project_hint":"PRJ-9001","emit_project_event":true}
+EOF"##,
+        );
+        let yaml = format!(
+            "event_sink:\n  ndjson_path: {}\nplugins:\n  - id: feishu-minutes-docs\n    command: [{}]\n    domain: work\n",
+            sink_path.display(),
+            bin
+        );
+        let sources_cfg = SourcesConfig::parse(&yaml).unwrap().unwrap();
+        let ctx = SourcesContext {
+            hub: Some(hub.clone()),
+            ..SourcesContext::for_cli(dir.path(), dir.path().join("lark"))
+        };
+        let lines = sync_once(&ctx, &sources_cfg, None).await;
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].status.ok, "{:?}", lines[0].status);
+        assert_eq!(lines[0].status.added, 4);
+        assert_eq!(lines[0].status.project_events, 0);
+
+        let pool = ut_kb::store::ReadPool::open(&ctx.kb_db).unwrap();
+        let conn = pool.connection().unwrap();
+
+        // Mount IDs & project attribution match `source:feishu_minutes` and `source:feishu_doc`.
+        let row = |id: &str| -> (String, String, String, Option<String>) {
+            conn.query_row(
+                "SELECT mount_id, domain, sensitivity, entity_id FROM artifacts WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            row("plugin:feishu-minutes-docs:feishu_minutes:obcn123"),
+            (
+                "source:feishu_minutes".into(),
+                "work:project:harbor-roster".into(),
+                "standard".into(),
+                Some("ent:proj:harbor-roster".into())
+            )
+        );
+        assert_eq!(
+            row("plugin:feishu-minutes-docs:feishu_doc:wiki:wik123"),
+            (
+                "source:feishu_doc".into(),
+                "work:project:harbor-roster".into(),
+                "standard".into(),
+                Some("ent:proj:harbor-roster".into())
+            )
+        );
+        assert_eq!(
+            row("plugin:feishu-minutes-docs:feishu_doc:docx:priv123"),
+            (
+                "source:feishu_doc".into(),
+                "personal:source".into(),
+                "private_self".into(),
+                None
+            )
+        );
+        assert_eq!(
+            row("plugin:feishu-minutes-docs:feishu_doc:docx:priv456"),
+            (
+                "source:feishu_doc".into(),
+                "personal:source".into(),
+                "private_self".into(),
+                None
+            )
+        );
+
+        // WorkOnly sees work minutes and work doc, NEVER either private doc.
+        assert_eq!(
+            ut_kb::search::search(
+                &pool,
+                AccessScope::WorkOnly,
+                "minutes-work-body-token",
+                None,
+                10,
+                0
+            )
+            .unwrap()
+            .hits
+            .len(),
+            1
+        );
+        assert_eq!(
+            ut_kb::search::search(
+                &pool,
+                AccessScope::WorkOnly,
+                "doc-work-body-token",
+                None,
+                10,
+                0
+            )
+            .unwrap()
+            .hits
+            .len(),
+            1
+        );
+        for secret in [
+            "doc-private-dm-secret-token",
+            "doc-sensitivity-only-secret-token",
+        ] {
+            assert!(
+                ut_kb::search::search(&pool, AccessScope::WorkOnly, secret, None, 10, 0)
+                    .unwrap()
+                    .hits
+                    .is_empty(),
+                "private feishu_doc leaked to WorkOnly: {secret}"
+            );
+            assert!(
+                ut_kb::search::search(&pool, AccessScope::NonSensitive, secret, None, 10, 0)
+                    .unwrap()
+                    .hits
+                    .is_empty(),
+                "private feishu_doc leaked to NonSensitive: {secret}"
+            );
+            assert_eq!(
+                ut_kb::search::search(&pool, AccessScope::Owner, secret, None, 10, 0)
+                    .unwrap()
+                    .hits
+                    .len(),
+                1
+            );
+        }
+
+        // Events table and event_sink both record the new source kinds accurately.
+        let ev_kinds: Vec<String> = conn
+            .prepare("SELECT DISTINCT kind FROM events ORDER BY kind")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(ev_kinds, vec!["feishu_doc", "feishu_minutes"]);
+        let sink_events: Vec<serde_json::Value> = std::fs::read_to_string(&sink_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(sink_events.len(), 4);
+        assert_eq!(sink_events[0]["source_kind"], "feishu_minutes");
+        assert_eq!(sink_events[1]["source_kind"], "feishu_doc");
+        assert_eq!(sink_events[2]["sensitivity"], "private_self");
+        assert_eq!(sink_events[2]["domain"], "personal:source");
+
+        // Personal plugin line cannot escalate itself to Work.
+        let personal_plugin = cfg("p-personal", "x", "    domain: personal\n");
+        let parsed = parse_output(
+            &personal_plugin,
+            r#"{"id":"1","title":"Try escalate","kind":"feishu_doc","domain":"work","sensitivity":"standard","is_private":false}"#,
+        );
+        assert_eq!(parsed.items[0].domain, SourceDomain::Personal);
+
+        // Unrecognized non-empty sensitivity fails closed to PrivateSelf.
+        let work_plugin = cfg("p-work", "x", "    domain: work\n");
+        let parsed_unknown = parse_output(
+            &work_plugin,
+            r#"{"id":"2","title":"Unknown sens","kind":"feishu_doc","sensitivity":"confidential_internal"}"#,
+        );
+        assert_eq!(
+            parsed_unknown.items[0].sensitivity,
+            Some(Sensitivity::PrivateSelf)
+        );
     }
 
     #[tokio::test]

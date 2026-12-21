@@ -596,6 +596,17 @@ fn place(item: &SourceItem, projects: &ProjectIndex) -> Placement {
             } else {
                 item.sensitivity.unwrap_or(Sensitivity::Standard)
             };
+            // Fail-closed isolation for private Feishu docs (e.g. shared only in DMs):
+            // keep them in `personal:source` with no work project entity attribution.
+            if sensitivity == Sensitivity::PrivateSelf
+                && item.kind.eq_ignore_ascii_case("feishu_doc")
+            {
+                return Placement {
+                    domain: personal_domain(&item.kind).to_owned(),
+                    sensitivity: Sensitivity::PrivateSelf,
+                    project: None,
+                };
+            }
             let body_for_routing = if item.summary.trim().is_empty() {
                 item.body.as_str()
             } else {
