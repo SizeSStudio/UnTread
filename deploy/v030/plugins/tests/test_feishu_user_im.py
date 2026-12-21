@@ -220,6 +220,109 @@ elif "+chat-messages-list" in args:
         self.assertEqual(proc.stdout.strip(), "")
         self.assertIn("not installed", proc.stderr)
 
+    def test_timezone_parsing_naive_local_offset_and_epoch(self) -> None:
+        from zoneinfo import ZoneInfo
+
+        sh = ZoneInfo("Asia/Shanghai")
+        # 2026-12-21 12:09 CST (+08:00) == 2026-12-21T04:09:00Z == 1797826140000 ms
+        expected_iso = "2026-12-21T04:09:00Z"
+        expected_ms = 1797826140000
+
+        # 1) Naive string from lark-cli interpreted in local/configured timezone
+        ts_naive_min = self.mod.parse_timestamp_ms("2026-12-21 12:09", default_tz=sh)
+        self.assertEqual(ts_naive_min, expected_ms)
+        self.assertEqual(self.mod.ms_to_iso(ts_naive_min), expected_iso)
+
+        ts_naive_sec = self.mod.parse_timestamp_ms("2026-12-21 12:09:30", default_tz=sh)
+        self.assertEqual(self.mod.ms_to_iso(ts_naive_sec), "2026-12-21T04:09:30Z")
+
+        # 2) Explicit +08:00 offset MUST NOT be shifted twice
+        ts_explicit_offset = self.mod.parse_timestamp_ms("2026-12-21T12:09:00+08:00", default_tz=sh)
+        self.assertEqual(ts_explicit_offset, expected_ms)
+        self.assertEqual(self.mod.ms_to_iso(ts_explicit_offset), expected_iso)
+
+        # 3) Explicit UTC Z preserved directly
+        ts_utc = self.mod.parse_timestamp_ms("2026-12-21T04:09:00Z", default_tz=sh)
+        self.assertEqual(ts_utc, expected_ms)
+
+        # 4) Epoch ms & seconds converted accurately
+        self.assertEqual(self.mod.parse_timestamp_ms("1797826140000", default_tz=sh), expected_ms)
+        self.assertEqual(self.mod.parse_timestamp_ms(1797826140, default_tz=sh), expected_ms)
+
+    def test_end_to_end_feishu_im_tz_and_future_cursor_self_healing(self) -> None:
+        fake_cli = _write_fake_lark_cli(
+            self.root,
+            r"""
+import json, sys
+args = sys.argv[1:]
+if "+chat-list" in args:
+    print(json.dumps({"data": {"chats": []}}))
+elif "+chat-messages-list" in args:
+    print(json.dumps({
+        "data": {
+            "messages": [
+                {
+                    "message_id": "om_tz_naive",
+                    "msg_type": "text",
+                    "create_time": "2026-12-21 12:09",
+                    "sender": {"id": "ou_tz_1", "name": "陈工"},
+                    "content": "北京时间 12:09 发的群消息",
+                },
+                {
+                    "message_id": "om_tz_offset",
+                    "msg_type": "text",
+                    "create_time": "2026-12-21T12:10:00+08:00",
+                    "sender": {"id": "ou_tz_1", "name": "陈工"},
+                    "content": "带 +08:00 偏移的消息",
+                },
+            ]
+        }
+    }))
+""",
+        )
+        ut_home = self.root / "ut-home"
+        state_file = ut_home / "state" / "feishu-user-im-cursor.json"
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        # Seed a poisoned future cursor (+8h ahead) with one already-seen ID to verify self-healing.
+        state_file.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "chats": {
+                        "oc_tz_grp": {
+                            "last_ts_ms": 4_102_444_800_000,  # year 2100 in the future
+                            "seen_ids": ["om_already_seen"],
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "UT_HOME": str(ut_home),
+            "LARK_CLI_BIN": str(fake_cli),
+            "FEISHU_IM_TZ": "Asia/Shanghai",
+            "FEISHU_USER_IM_INCLUDE_P2P": "0",
+            "FEISHU_USER_IM_GROUP_WHITELIST": "oc_tz_grp",
+        }
+        proc = subprocess.run(
+            [sys.executable, str(PLUGIN_PATH)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("in the future", proc.stderr)
+        lines = [json.loads(l) for l in proc.stdout.splitlines() if l.strip()]
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0]["ts"], "2026-12-21T04:09:00Z")
+        self.assertEqual(lines[1]["ts"], "2026-12-21T04:10:00Z")
+        # Cursor watermark healed to true UTC ms (2026-12-21T04:10:00Z) while preserving seen_ids.
+        saved = json.loads(state_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["chats"]["oc_tz_grp"]["last_ts_ms"], 1797826200000)
+        self.assertIn("om_already_seen", saved["chats"]["oc_tz_grp"]["seen_ids"])
+
 
 if __name__ == "__main__":
     unittest.main()

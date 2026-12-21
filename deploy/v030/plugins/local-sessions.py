@@ -18,7 +18,7 @@ Design guarantees:
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 import json
 import os
 from pathlib import Path
@@ -26,6 +26,7 @@ import re
 import sys
 import time
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 MAX_TITLE_CHARS = 140
 MAX_SUMMARY_CHARS = 240
@@ -103,7 +104,49 @@ def _parse_csv(raw: str | None) -> list[str]:
     return [part.strip() for part in raw.split(",") if part.strip()]
 
 
-def parse_ts_ms(raw: Any) -> int | None:
+NAIVE_DT_FORMATS: tuple[str, ...] = (
+    "%Y-%m-%d %H:%M",
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%d %H:%M:%S.%f",
+    "%Y/%m/%d %H:%M",
+    "%Y/%m/%d %H:%M:%S",
+    "%Y-%m-%dT%H:%M",
+    "%Y-%m-%dT%H:%M:%S",
+)
+
+
+def resolve_local_tz(tz_name: str | None = None) -> tzinfo:
+    name = (
+        tz_name
+        if tz_name is not None
+        else (os.environ.get("LOCAL_SESSIONS_TZ") or os.environ.get("FEISHU_IM_TZ") or "")
+    ).strip()
+    if name:
+        try:
+            return ZoneInfo(name)
+        except (ZoneInfoNotFoundError, ValueError, KeyError) as exc:
+            _warn(f"invalid timezone {name!r}, falling back to system local tz: {exc}")
+    return datetime.now().astimezone().tzinfo or timezone.utc
+
+
+def _parse_datetime_string(raw: str) -> datetime | None:
+    s = raw.strip()
+    if not s:
+        return None
+    iso = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+    try:
+        return datetime.fromisoformat(iso)
+    except ValueError:
+        pass
+    for fmt in NAIVE_DT_FORMATS:
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def parse_ts_ms(raw: Any, *, default_tz: tzinfo | None = None) -> int | None:
     if raw is None:
         return None
     if isinstance(raw, (int, float)):
@@ -119,14 +162,12 @@ def parse_ts_ms(raw: Any) -> int | None:
         if val <= 0:
             return None
         return val if val >= 10**12 else val * 1000
-    try:
-        iso = s[:-1] + "+00:00" if s.endswith("Z") else s
-        dt = datetime.fromisoformat(iso)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return int(dt.timestamp() * 1000)
-    except ValueError:
+    dt = _parse_datetime_string(s)
+    if dt is None:
         return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=default_tz or resolve_local_tz())
+    return int(dt.astimezone(timezone.utc).timestamp() * 1000)
 
 
 def ms_to_iso(ts_ms: int) -> str:

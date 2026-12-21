@@ -203,6 +203,46 @@ class FeishuUserEventsTests(unittest.TestCase):
         self.assertEqual(len(out_lines), 1)
         self.assertEqual(out_lines[0]["message_id"], "evt_1")
 
+    def test_naive_timestamp_uses_configured_local_timezone(self) -> None:
+        import os
+
+        stdin_text = (
+            json.dumps(
+                {
+                    "type": "minutes.minute.generated_v1",
+                    "event_id": "evt_tz_naive",
+                    "timestamp": "2026-12-21 12:09",
+                    "minute_token": "obcn_tz_1",
+                    "title": "Naive local timestamp",
+                }
+            )
+            + "\n"
+            + json.dumps(
+                {
+                    "type": "minutes.minute.generated_v1",
+                    "event_id": "evt_tz_offset",
+                    "timestamp": "2026-12-21T12:09:00+08:00",
+                    "minute_token": "obcn_tz_2",
+                    "title": "Offset timestamp",
+                }
+            )
+            + "\n"
+        )
+        env = dict(os.environ)
+        env["FEISHU_IM_TZ"] = "Asia/Shanghai"
+        proc = subprocess.run(
+            [sys.executable, str(PLUGIN_PATH), "--mock-stdin", "--dry-run"],
+            input=stdin_text,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        out_lines = [json.loads(l) for l in proc.stdout.splitlines() if l.strip()]
+        self.assertEqual(len(out_lines), 2)
+        self.assertEqual(out_lines[0]["ts"], "2026-12-21T04:09:00Z")
+        self.assertEqual(out_lines[1]["ts"], "2026-12-21T04:09:00Z")
+
 
 if __name__ == "__main__":
     unittest.main()
