@@ -26,7 +26,8 @@ use super::digest::{self, ArchiveDocument};
 use super::event_sink::{self, MAX_EVENT_TEXT_BYTES, SinkEvent, SinkOp, truncate_utf8_bytes};
 use super::hubdb::HubDb;
 use crate::config::project::{
-    ProjectSourceBindings, mentions_alias, project_aliases, project_source_bindings,
+    ProjectAliasesConfig, ProjectSourceBindings, extract_bracket_channel, load_project_aliases,
+    mentions_alias, project_aliases, project_source_bindings,
 };
 use crate::store::{ChangeOp, EntityKind, entity_str};
 
@@ -102,7 +103,7 @@ impl WriteReport {
 }
 
 /// An active project as attribution sees it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectRef {
     pub id: String,
     pub slug: String,
@@ -110,6 +111,12 @@ pub struct ProjectRef {
     pub aliases: Vec<String>,
     pub root_path: String,
     pub config_json: Option<String>,
+    /// Optional explicit KB entity ID (defaults to `ent:proj:<slug>` when `None`).
+    pub entity_id: Option<String>,
+    /// Extra `owner/repo` bindings merged from `$UT_HOME/config/project-aliases.yaml`.
+    pub extra_repos: Vec<String>,
+    /// Extra channel/chat names merged from `$UT_HOME/config/project-aliases.yaml`.
+    pub extra_channels: Vec<String>,
 }
 
 /// Short 2–3 character ASCII words that are too generic to match free text as project acronyms.
@@ -168,11 +175,36 @@ fn normalize_repo_ref(raw: &str) -> Option<String> {
 }
 
 impl ProjectRef {
+    /// Canonical KB entity ID (`ent:proj:<slug>` unless explicitly overridden in alias config).
+    pub fn kb_entity_id(&self) -> String {
+        self.entity_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("ent:proj:{}", self.slug))
+    }
+
     fn source_bindings(&self) -> ProjectSourceBindings {
-        self.config_json
+        let mut out = self
+            .config_json
             .as_deref()
             .map(project_source_bindings)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        for r in &self.extra_repos {
+            let norm = r.trim().trim_matches('/').to_ascii_lowercase();
+            if !norm.is_empty() && !out.repos.contains(&norm) {
+                out.repos.push(norm);
+            }
+        }
+        for c in &self.extra_channels {
+            let trimmed = c.trim();
+            if !trimmed.is_empty() && !out.channels.iter().any(|x| x.eq_ignore_ascii_case(trimmed))
+            {
+                out.channels.push(trimmed.to_owned());
+            }
+        }
+        out
     }
     fn id_or_slug_keys(&self) -> [&str; 2] {
         [self.id.as_str(), self.slug.as_str()]
@@ -245,10 +277,105 @@ impl ProjectIndex {
                         .unwrap_or_default(),
                     root_path: r.get(3)?,
                     config_json,
+                    entity_id: None,
+                    extra_repos: Vec::new(),
+                    extra_channels: Vec::new(),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(Self { projects })
+    }
+
+    /// Merges external project routing & alias definitions (`$UT_HOME/config/project-aliases.yaml`)
+    /// into this index. Entries matching an existing `slug` augment its aliases/channels/repos;
+    /// new slugs become standalone routable projects (works even without `ut.db`).
+    pub fn merge_aliases_config(&mut self, cfg: &ProjectAliasesConfig) {
+        for entry in &cfg.projects {
+            let slug = entry.slug.trim().to_ascii_lowercase();
+            if slug.is_empty() {
+                continue;
+            }
+            if let Some(existing) = self
+                .projects
+                .iter_mut()
+                .find(|p| p.slug.eq_ignore_ascii_case(&slug))
+            {
+                if existing.entity_id.is_none() && entry.entity_id.is_some() {
+                    existing.entity_id = entry.entity_id.clone();
+                }
+                if existing.name.trim().is_empty()
+                    && let Some(name) = &entry.name
+                {
+                    existing.name = name.clone();
+                }
+                for a in &entry.aliases {
+                    if !existing.aliases.iter().any(|x| x.eq_ignore_ascii_case(a)) {
+                        existing.aliases.push(a.clone());
+                    }
+                }
+                for c in &entry.channels {
+                    if !existing
+                        .extra_channels
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case(c))
+                    {
+                        existing.extra_channels.push(c.clone());
+                    }
+                }
+                for r in &entry.repos {
+                    if !existing
+                        .extra_repos
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case(r))
+                    {
+                        existing.extra_repos.push(r.clone());
+                    }
+                }
+            } else {
+                let name = entry.name.clone().unwrap_or_else(|| slug.clone());
+                self.projects.push(ProjectRef {
+                    id: format!("alias:{slug}"),
+                    slug,
+                    name,
+                    aliases: entry.aliases.clone(),
+                    root_path: String::new(),
+                    config_json: None,
+                    entity_id: entry.entity_id.clone(),
+                    extra_repos: entry.repos.clone(),
+                    extra_channels: entry.channels.clone(),
+                });
+            }
+        }
+    }
+
+    /// Loads active projects from `ut.db` (if present) and overlays `$UT_HOME/config/project-aliases.yaml`
+    /// plus an optional explicit alias file path.
+    pub fn load_for_home(
+        home: &Path,
+        hub: Option<&HubDb>,
+        extra_aliases: Option<&Path>,
+    ) -> Result<Self, String> {
+        let mut idx = match hub {
+            Some(h) => h
+                .read(Self::load)
+                .map_err(|e| format!("reading projects from ut.db: {e}"))?,
+            None => Self::default(),
+        };
+        let default_aliases = home.join("config").join("project-aliases.yaml");
+        if default_aliases.exists() {
+            let cfg = load_project_aliases(&default_aliases)?;
+            idx.merge_aliases_config(&cfg);
+        }
+        if let Some(extra) = extra_aliases
+            && extra != default_aliases
+        {
+            if !extra.exists() {
+                return Err(format!("project aliases file not found: {}", extra.display()));
+            }
+            let cfg = load_project_aliases(extra)?;
+            idx.merge_aliases_config(&cfg);
+        }
+        Ok(idx)
     }
 
     /// Resolves a single project using priority tiers:
@@ -281,7 +408,8 @@ impl ProjectIndex {
             .collect();
         let hint = hint.map(str::trim).filter(|h| !h.is_empty());
 
-        // Tier 1: Explicit repo / source binding from `ut-project.yaml` (`sources:`).
+        // Tier 1: Explicit repo / source binding from `ut-project.yaml` (`sources:`) or
+        // `$UT_HOME/config/project-aliases.yaml` (`channels:` / `repos:`).
         if let Some(h) = hint {
             let h_repo = normalize_repo_ref(h);
             let matched: Vec<&ProjectRef> = self
@@ -294,6 +422,20 @@ impl ProjectIndex {
                         .is_some_and(|r| b.repos.iter().any(|br| br == r))
                         || b.channels.iter().any(|c| c.eq_ignore_ascii_case(h))
                 })
+                .map(|(p, _)| p)
+                .collect();
+            match pick_unique(matched) {
+                TierMatch::One(p) => return Some(p),
+                TierMatch::Tie => return None,
+                TierMatch::None => {}
+            }
+        }
+        if let Some(channel) = extract_bracket_channel(title) {
+            let matched: Vec<&ProjectRef> = self
+                .projects
+                .iter()
+                .zip(&bindings)
+                .filter(|(_, b)| b.channels.iter().any(|c| c.eq_ignore_ascii_case(channel)))
                 .map(|(p, _)| p)
                 .collect();
             match pick_unique(matched) {
@@ -560,11 +702,28 @@ pub fn upsert_source_records_with_sink(
     if items.is_empty() {
         return Ok(WriteReport::default());
     }
-    let projects = match hub {
-        Some(h) if items.iter().any(|i| i.domain == SourceDomain::Work) => {
-            h.read(ProjectIndex::load)?
+    let projects = if items.iter().any(|i| i.domain == SourceDomain::Work) {
+        let mut idx = match hub {
+            Some(h) => h.read(ProjectIndex::load)?,
+            None => ProjectIndex::default(),
+        };
+        if let Some(home) = kb_db.parent() {
+            let aliases_path = home.join("config").join("project-aliases.yaml");
+            match load_project_aliases(&aliases_path) {
+                Ok(cfg) if !cfg.projects.is_empty() => idx.merge_aliases_config(&cfg),
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        path = %aliases_path.display(),
+                        error = %err,
+                        "loading project-aliases.yaml failed; continuing with ut.db projects only"
+                    );
+                }
+            }
         }
-        _ => ProjectIndex::default(),
+        idx
+    } else {
+        ProjectIndex::default()
     };
     let kb = open_or_create_kb(kb_db)?;
     let KbUpsertOutcome {
@@ -1027,9 +1186,13 @@ fn event_state(c: &Connection, id: &str, hash: &str) -> Result<RowState, KbStore
     })
 }
 
-/// `ent:proj:<slug>` (the KB timeline matches an entity by its id's last segment = the slug).
-fn upsert_entity(c: &Connection, p: &ProjectRef, now_ms: i64) -> Result<String, KbStoreError> {
-    let id = format!("ent:proj:{}", p.slug);
+/// `ent:proj:<slug>` (or explicit `entity_id` from `project-aliases.yaml`).
+pub(crate) fn upsert_project_entity(
+    c: &Connection,
+    p: &ProjectRef,
+    now_ms: i64,
+) -> Result<String, KbStoreError> {
+    let id = p.kb_entity_id();
     let aliases = serde_json::to_string(&p.aliases).unwrap_or_else(|_| "[]".into());
     c.execute(
         "INSERT INTO entities(id,kind,domain,name,summary,aliases_json,updated_at)
@@ -1046,6 +1209,10 @@ fn upsert_entity(c: &Connection, p: &ProjectRef, now_ms: i64) -> Result<String, 
         ],
     )?;
     Ok(id)
+}
+
+fn upsert_entity(c: &Connection, p: &ProjectRef, now_ms: i64) -> Result<String, KbStoreError> {
+    upsert_project_entity(c, p, now_ms)
 }
 
 /// Upserts `rows` into `project_events` and emits one `project` change per touched project. Returns how
@@ -1216,6 +1383,7 @@ mod tests {
                     aliases: vec!["PRJ-9001".into()],
                     root_path: String::new(),
                     config_json: None,
+                    ..Default::default()
                 },
                 ProjectRef {
                     id: "pj_b".into(),
@@ -1224,6 +1392,7 @@ mod tests {
                     aliases: vec![],
                     root_path: String::new(),
                     config_json: None,
+                    ..Default::default()
                 },
             ],
         };
@@ -1508,6 +1677,7 @@ mod tests {
                     aliases: vec!["sizesstudio".into(), "zhouyi-site".into()],
                     root_path: String::new(),
                     config_json: None,
+                    ..Default::default()
                 },
                 ProjectRef {
                     id: "proj_untread".into(),
@@ -1525,6 +1695,7 @@ mod tests {
                         })
                         .to_string(),
                     ),
+                    ..Default::default()
                 },
                 ProjectRef {
                     id: "proj_sstudiotv".into(),
@@ -1533,6 +1704,7 @@ mod tests {
                     aliases: vec!["SStudioTV".into(), "tvbox-ui".into()],
                     root_path: String::new(),
                     config_json: None,
+                    ..Default::default()
                 },
                 ProjectRef {
                     id: "proj_reewell-v2".into(),
@@ -1550,6 +1722,7 @@ mod tests {
                         })
                         .to_string(),
                     ),
+                    ..Default::default()
                 },
                 ProjectRef {
                     id: "proj_pof-uk".into(),
@@ -1558,6 +1731,7 @@ mod tests {
                     aliases: vec!["Felixstowe".into(), "PoF".into()],
                     root_path: String::new(),
                     config_json: None,
+                    ..Default::default()
                 },
                 ProjectRef {
                     id: "proj_busan-pnc".into(),
@@ -1566,6 +1740,7 @@ mod tests {
                     aliases: vec!["PNC".into(), "釜山PNC".into()],
                     root_path: String::new(),
                     config_json: None,
+                    ..Default::default()
                 },
                 ProjectRef {
                     id: "proj_psa".into(),
@@ -1574,6 +1749,7 @@ mod tests {
                     aliases: vec!["PSA".into(), "BO2600303".into()],
                     root_path: String::new(),
                     config_json: None,
+                    ..Default::default()
                 },
                 ProjectRef {
                     id: "proj_compliance-cra".into(),
@@ -1582,6 +1758,7 @@ mod tests {
                     aliases: vec!["Compliance".into(), "CRA".into(), "PSA".into(), "合规".into()],
                     root_path: String::new(),
                     config_json: None,
+                    ..Default::default()
                 },
                 ProjectRef {
                     id: "proj_tld-cooperation".into(),
@@ -1590,6 +1767,7 @@ mod tests {
                     aliases: vec!["TLD".into()],
                     root_path: String::new(),
                     config_json: None,
+                    ..Default::default()
                 },
                 ProjectRef {
                     id: "proj_aa-aet-cargo".into(),
@@ -1598,6 +1776,7 @@ mod tests {
                     aliases: vec!["PRJ25077".into(), "AA".into(), "AET-Cargo".into()],
                     root_path: String::new(),
                     config_json: None,
+                    ..Default::default()
                 },
                 ProjectRef {
                     id: "pj_jinan".into(),
@@ -1606,6 +1785,7 @@ mod tests {
                     aliases: vec!["济南机场".into()],
                     root_path: String::new(),
                     config_json: None,
+                    ..Default::default()
                 },
             ],
             };
@@ -1979,6 +2159,72 @@ mod tests {
             .hits
             .len(),
             1
+        );
+    }
+
+    #[test]
+    fn project_aliases_yaml_overlay_and_bracket_channel_routing_without_ut_db() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg_dir = dir.path().join("config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            cfg_dir.join("project-aliases.yaml"),
+            r#"
+version: 1
+projects:
+  - slug: port-pof
+    name: Port POF Fleet
+    aliases:
+      - POF
+      - FEL2WD
+  - slug: harbor-ops
+    name: Harbor Ops Channel
+    channels:
+      - Alpha, Beta, Gamma
+"#,
+        )
+        .unwrap();
+
+        let kb_db = dir.path().join("ut-kb.sqlite");
+        let items = vec![
+            SourceItem {
+                kind: "feishu_mail".into(),
+                ..work("feishu:mail:pof1", "Re: Analytics_POF daily digest")
+            },
+            SourceItem {
+                kind: "feishu_chat".into(),
+                ..work(
+                    "feishu:chat:grp1",
+                    "[Alpha, Beta, Gamma] Alice: meeting moved to Friday",
+                )
+            },
+        ];
+        // Note: hub is None (standalone KB without ut.db), yet project-aliases.yaml still routes!
+        let r = upsert_source_records(&kb_db, None, &items).unwrap();
+        assert_eq!((r.added, r.attributed), (2, 2));
+
+        let conn = ut_kb::store::ReadPool::open(&kb_db)
+            .unwrap()
+            .connection()
+            .unwrap();
+        let ent = |id: &str| -> (String, String) {
+            conn.query_row(
+                "SELECT entity_id, domain FROM artifacts WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            ent("feishu:mail:pof1"),
+            ("ent:proj:port-pof".into(), "work:project:port-pof".into())
+        );
+        assert_eq!(
+            ent("feishu:chat:grp1"),
+            (
+                "ent:proj:harbor-ops".into(),
+                "work:project:harbor-ops".into()
+            )
         );
     }
 }

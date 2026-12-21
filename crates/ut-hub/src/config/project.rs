@@ -1,9 +1,122 @@
 //! Stored project configuration (`projects.config_json` / `ut-project.yaml`) helpers for KB
 //! directory ingest, external source routing, and timeline alias matching.
 
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
 use super::{looks_like_internal_id, sha256_hex};
+
+const MAX_PROJECT_ALIASES_YAML_BYTES: u64 = 512 * 1024;
+
+/// External project routing & alias overlay loaded from `$UT_HOME/config/project-aliases.yaml`.
+///
+/// Entries with a `slug` already present in `ut.db` augment that project's `aliases`, `channels`,
+/// and `repos`; entries with a new `slug` register standalone routable project entities without
+/// requiring a `ut.db` row or hardcoding instance-specific names in the repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectAliasesConfig {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub projects: Vec<ProjectAliasEntry>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectAliasEntry {
+    pub slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repos: Vec<String>,
+}
+
+/// Loads `$UT_HOME/config/project-aliases.yaml` if present; returns an empty config if missing.
+pub fn load_project_aliases(path: &Path) -> Result<ProjectAliasesConfig, String> {
+    if !path.exists() {
+        return Ok(ProjectAliasesConfig::default());
+    }
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("reading metadata for {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "project aliases config is not a regular file: {}",
+            path.display()
+        ));
+    }
+    if meta.len() > MAX_PROJECT_ALIASES_YAML_BYTES {
+        return Err(format!(
+            "project aliases config {} exceeds {} bytes",
+            path.display(),
+            MAX_PROJECT_ALIASES_YAML_BYTES
+        ));
+    }
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let mut cfg: ProjectAliasesConfig = serde_yaml_ng::from_str(&raw)
+        .map_err(|e| format!("parsing {}: {e}", path.display()))?;
+    for entry in &mut cfg.projects {
+        entry.slug = entry.slug.trim().to_ascii_lowercase();
+        entry.entity_id = entry
+            .entity_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        entry.name = entry
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        entry.aliases = dedup_clean_strings(&entry.aliases, true);
+        entry.channels = dedup_clean_strings(&entry.channels, true);
+        entry.repos = entry
+            .repos
+            .iter()
+            .map(|r| r.trim().trim_matches('/').to_ascii_lowercase())
+            .filter(|r| !r.is_empty() && r.contains('/'))
+            .fold(Vec::new(), |mut acc, r| {
+                if !acc.contains(&r) {
+                    acc.push(r);
+                }
+                acc
+            });
+    }
+    cfg.projects.retain(|e| !e.slug.is_empty());
+    Ok(cfg)
+}
+
+fn dedup_clean_strings(items: &[String], drop_internal_ids: bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in items {
+        let s = raw.trim();
+        if s.is_empty()
+            || (drop_internal_ids && looks_like_internal_id(s))
+            || out.iter().any(|x| x.eq_ignore_ascii_case(s))
+        {
+            continue;
+        }
+        out.push(s.to_owned());
+    }
+    out
+}
+
+/// Extracts a leading `[Channel Name]` prefix from a chat artifact title (e.g.
+/// `[Harbor Ops Group] Alice: hello` -> `Harbor Ops Group`).
+pub(crate) fn extract_bracket_channel(title: &str) -> Option<&str> {
+    let trimmed = title.trim();
+    let rest = trimmed.strip_prefix('[')?;
+    let close = rest.find(']')?;
+    let channel = rest[..close].trim();
+    (channel.chars().count() >= 2).then_some(channel)
+}
 
 /// Lenient projection of `ut-project.yaml` / `projects.config_json` carrying only the fields
 /// needed by KB ingest and external source collectors. Unknown fields from legacy configs are
@@ -130,7 +243,8 @@ pub(crate) fn project_aliases(config_json: &str) -> Vec<String> {
 
 /// Whether `text` mentions `alias`, case-insensitively. An alias that starts (ends) with an ASCII letter
 /// or digit must not sit right after (before) another one, so `port` does not hit `report` and `PRJ-9001`
-/// does not hit `PRJ-90011`; CJK has no word gaps, so a CJK edge matches anywhere.
+/// does not hit `PRJ-90011`, while underscore-delimited tokens like `Report_POF` still match `POF`;
+/// CJK has no word gaps, so a CJK edge matches anywhere.
 pub(crate) fn mentions_alias(text: &str, alias: &str) -> bool {
     alias_matches(text, alias, false)
 }
@@ -147,7 +261,7 @@ fn alias_matches(text: &str, alias: &str, exclude_at_names: bool) -> bool {
         return false;
     }
     let text = text.to_lowercase();
-    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let word = |c: char| c.is_ascii_alphanumeric();
     let head_word = alias.chars().next().is_some_and(word);
     let tail_word = alias.chars().next_back().is_some_and(word);
     text.match_indices(alias.as_str()).any(|(i, m)| {
@@ -211,6 +325,9 @@ mod tests {
         assert!(mentions_alias("port 3 is closed", "port"));
         assert!(mentions_alias("关于码头甲二期的排班", "码头甲"));
         assert!(mentions_alias("Dock-Alpha码头", "dock-alpha"));
+        assert!(mentions_alias("Analytics_POF daily report", "POF"));
+        assert!(mentions_alias("AT_CHECKPOINT_AQCT_20261219", "AQCT"));
+        assert!(!mentions_alias("Analytics_POF2 daily report", "POF"));
         assert!(!mentions_alias("anything", "  "));
         assert!(!mentions_alias_outside_at_name("@林晨星，今天确认", "晨星"));
         assert!(!mentions_alias_outside_at_name("＠林晨星（已读）", "晨星"));
@@ -258,5 +375,43 @@ mod tests {
         let bindings = project_source_bindings(&legacy_json);
         assert_eq!(bindings.repos, vec!["example/alpha"]);
         assert_eq!(bindings.channels, vec!["Alpha 交付群"]);
+    }
+
+    #[test]
+    fn extract_bracket_channel_and_project_aliases_yaml_loader() {
+        assert_eq!(
+            extract_bracket_channel("[Alpha Ops Group] Alice: status update"),
+            Some("Alpha Ops Group")
+        );
+        assert_eq!(
+            extract_bracket_channel("[【内部】Harbor 交付群] Bob: done"),
+            Some("【内部】Harbor 交付群")
+        );
+        assert_eq!(extract_bracket_channel("Plain subject line"), None);
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("project-aliases.yaml");
+        assert!(load_project_aliases(&path).unwrap().projects.is_empty());
+
+        std::fs::write(
+            &path,
+            r#"
+version: 1
+projects:
+  - slug: Harbor-South
+    name: Harbor South Operations
+    aliases: ["Harbor South", "HS-OPS", "harbor south", "oc_0123456789abcdef"]
+    channels: ["Harbor South Sync"]
+    repos: ["Acme/Harbor-South", "acme/harbor-south"]
+"#,
+        )
+        .unwrap();
+        let loaded = load_project_aliases(&path).unwrap();
+        assert_eq!(loaded.projects.len(), 1);
+        let p = &loaded.projects[0];
+        assert_eq!(p.slug, "harbor-south");
+        assert_eq!(p.aliases, vec!["Harbor South", "HS-OPS"]);
+        assert_eq!(p.channels, vec!["Harbor South Sync"]);
+        assert_eq!(p.repos, vec!["acme/harbor-south"]);
     }
 }

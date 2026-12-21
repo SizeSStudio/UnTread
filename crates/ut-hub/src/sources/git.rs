@@ -397,17 +397,18 @@ pub async fn run(ctx: &SourcesContext, cfg: &GitSourcesConfig) -> SyncLine {
     let mut errors: Vec<String> = Vec::new();
     let mut items: Vec<SourceItem> = Vec::new();
     let timeout = Duration::from_secs(cfg.timeout_secs.clamp(1, 300));
-    let projects = match ctx.hub.clone() {
-        Some(h) => tokio::task::spawn_blocking(move || h.read(ProjectIndex::load))
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|r| r.map_err(|e| e.to_string()))
-            .unwrap_or_else(|e| {
-                errors.push(format!("reading projects: {e}"));
-                ProjectIndex::default()
-            }),
-        None => ProjectIndex::default(),
-    };
+    let home = ctx.home.clone();
+    let hub = ctx.hub.clone();
+    let projects = tokio::task::spawn_blocking(move || {
+        ProjectIndex::load_for_home(&home, hub.as_ref(), None)
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r)
+    .unwrap_or_else(|e| {
+        errors.push(format!("reading projects: {e}"));
+        ProjectIndex::default()
+    });
     let (gh, gl) = targets(&projects, cfg);
 
     let mut gh_missing = false;

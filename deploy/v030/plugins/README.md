@@ -7,6 +7,7 @@
 | `feishu-user-im.py` | `ut sources sync --only plugins` | 只读调用 `lark-cli --as user` 增量拉取 1:1 私聊与白名单/活跃非 Bot 工作群 | 1:1 私聊**硬编码 `private_self`**（`AccessScope::WorkOnly` 物理不可见）；工作群 `standard` |
 | `feishu-user-events.py` | 独立 `launchd` 长连接进程 | 订阅 4 类 `auth=user` 飞书实时事件并按统一 schema 追加到 `event_sink` NDJSON（可选双写本地收件箱） | 默认 `standard`，按 `event_id` 内存有界去重 |
 | `local-sessions.py` | `ut sources sync --only plugins` | 只读增量扫描 Orca / Antigravity / Claude Code / Codex 本地会话日志 | 默认 `private_self`；仅明确配置为工作项目时可设为 `standard` |
+| `l3-runner.py` | `ut kb ontology --l3 --l3-cmd` | 非交互本地 L3 语义本体抽取适配器（`claude -p` / `codex exec`，禁工具、剥离 Markdown JSON fence） | 仅从 stdin 读入脱敏非私密 L3 pack，输出严格校验后的单对象 JSON |
 
 ---
 

@@ -1,0 +1,31 @@
+# Example external project routing & alias overlay.
+# Place instance-specific rules at: $UT_HOME/config/project-aliases.yaml (never commit real customer/internal names).
+#
+# - If `slug` matches an active project in `ut.db`, its `aliases`, `channels`, and `repos` are merged in.
+# - If `slug` is not in `ut.db`, a standalone routable project entity (`ent:proj:<slug>` or explicit `entity_id`)
+#   is registered for both real-time `ut sources sync` and historical `ut kb ontology --relink`.
+version: 1
+projects:
+  # Augment an existing project with extra report title aliases and chat channel names.
+  - slug: harbor-south
+    name: Harbor South Operations
+    aliases:
+      - Harbor South
+      - 南港项目
+      - HS-OPS
+    channels:
+      - Harbor South Daily Sync
+      - "[Internal] Harbor South"
+
+  # Register a standalone project entity (no ut.db row required) with custom entity_id.
+  - slug: dock-alpha
+    entity_id: ent:proj:dock-alpha
+    name: Dock Alpha Automated Fleet
+    aliases:
+      - Dock Alpha
+      - ALPHA-2WD
+      - ALPH
+    channels:
+      - Dock Alpha Proposal Discussion
+    repos:
+      - example-org/dock-alpha
