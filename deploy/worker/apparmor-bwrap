@@ -1,9 +1,0 @@
-# SStudioBot (DESIGN §底3.6): Claude Code sandbox needs a nested userns inside bwrap (apply-seccomp).
-# Replaces Ubuntu bwrap-userns-restrict (disabled via /etc/apparmor.d/disable/). Source: code.claude.com/docs/en/sandboxing
-abi <abi/4.0>,
-include <tunables/global>
-
-profile bwrap /usr/bin/bwrap flags=(unconfined) {
-  userns,
-  include if exists <local/bwrap>
-}

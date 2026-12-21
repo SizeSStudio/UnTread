@@ -12,55 +12,20 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-tags: true
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
       - name: leak guard
         run: bash scripts/leak-guard.sh
-      # server side of the rewrite (docs/tech/01 CI: server + protocol). Cheap, so it runs on every PR in this one
-      # required job instead of path-filtered jobs.
-      - name: server deps (no install scripts)
-        run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: server syntax (erasable TypeScript only)
-        run: |
-          set -e
-          files=$(git ls-files 'protocol/*.ts' 'executors/*.ts' 'hub/*.ts' 'node/*.ts' 'relay/*.ts' 'kb/*.ts' 'scripts/*.ts')
-          if [ -z "$files" ]; then echo "::error::server syntax: git ls-files matched 0 files"; exit 1; fi
-          for f in $files; do
-            node --check "$f" || { echo "::error file=$f::syntax"; exit 1; }
-          done
-      - name: typecheck
-        run: npx tsc -p tsconfig.json
-      - name: import direction
-        run: node scripts/import-check.ts
-      - name: protocol only grows
-        run: node scripts/protocol-check.ts
-      - name: migrations frozen
-        run: bash scripts/check-migrations-frozen.sh
-      - name: server tests
-        run: npm test
-      - name: syntax (TypeScript is run by type stripping, so only erasable syntax is allowed)
-        run: |
-          set -e
-          files=$(git ls-files 'core/src/*.ts' 'core/protocol/*.ts' 'core/test/*.ts' 'core/console/*.js' 'core/console/**/*.js')
-          if [ -z "$files" ]; then echo "::error::core syntax: git ls-files matched 0 files"; exit 1; fi
-          for f in $files; do
-            node --check "$f" || { echo "::error file=$f::syntax"; exit 1; }
-          done
       - name: shell scripts
         run: |
           set -e
           sh_files=$(git ls-files '*.sh')
           if [ -z "$sh_files" ]; then echo "::error::shell scripts: git ls-files matched 0 files"; exit 1; fi
-          for f in $sh_files deploy/worker/worker-exec deploy/worker/task-mkdir; do bash -n "$f"; done
-      - name: sbot-deploy (tree-hash check, rollback; stubbed systemd, temp dirs only)
-        run: |
-          sudo groupadd -f sbot
-          sudo bash deploy/core/test/sbot-deploy.test.sh
+          for f in $sh_files; do bash -n "$f"; done
       - name: install-local-v030 (per-binary hash skip-restart & rollback; stubbed launchctl/codesign)
         run: bash scripts/test/install-local-v030.test.sh
       - name: local-main-updater (incremental main tracking, waiting_idle, notify_only/off modes)
         run: bash scripts/test/local-main-updater.test.sh
+      - name: v030-pr-autopilot (sensitivity gate, CI verdict classification, sweep dedupe)
+        run: bash scripts/test/v030-pr-autopilot.test.sh
 
   rust:
     # v0.30 full-stack Rust workspace gate (docs/tech/12-rust-migration.md).

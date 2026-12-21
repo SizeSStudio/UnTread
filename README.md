@@ -4,23 +4,24 @@ UnTread is a self-hosted personal agent for one user. It combines practical work
 
 UnTread 是一个面向单个使用者的自托管个人 agent：把办事、联邦知识库、回看和可选的镜头放在一起，帮助整理信息、完成工作、互相参照不同视角，再由使用者决定是否行动。主 Agent 支持直接选择本机 Antigravity (`agy acp`) 订阅引擎或内置 Pi API 引擎（原开发代号 `SStudioBot` 已统一废弃并更名为 `UnTread`）。
 
-> **Status — 2026-11-30:** W0–W6 are merged. W7 cutover has not happened. The previous live VPS instance was intentionally cleared and is awaiting a new setup; this repository makes no claim that an instance is running.
+> **Status — v0.30 Rust Mainline:** The full-stack pure-Rust workspace (`crates/ut-*` + `deploy/v030/`) is active on `main`. Legacy TypeScript directories and CI jobs were retired and removed in Wave 2B (archived at tag `archive/ts-final-20261221` and branch `docs/ts-freeze`).
 
 ## Current architecture
 
-The post-rebuild system is split into five new top-level areas:
+The repository is a Rust workspace (`Cargo.toml`, `edition = "2024"`) organized into seven product crates plus the server deployment package:
 
 | Area | Role |
 |---|---|
-| [`protocol/`](protocol/) | Shared erasable TypeScript: schemas, versions, frames, Noise-related protocol pieces, and envelopes. It has no runtime state. |
-| [`hub/`](hub/) | The single hub process: storage, runs, model proxy, tools and gates, approvals, channels, outbox, tasks, configuration, and the API inside the encrypted connection. |
-| [`node/`](node/) | A node daemon that connects to the hub and runs existing agents such as Claude Code, Codex, pi, or ACP through adapters. It also handles task sessions, permissions, worktrees, CI, and local execution where enabled. |
-| [`relay/`](relay/) | An optional ciphertext-only WebSocket relay. It forwards encrypted traffic and records metadata only; it is not the trust boundary. |
-| [`clients/`](clients/) | Two UIs over one shared layer: the Electron desktop client runs `clients/web` (React + Vite); the Android app in `clients/app` is a three-screen Expo companion (main chat, waiting for you, task progress). Both use `clients/shared` (connection, store, writes, rendering logic, device-key interface) and paired device keys. |
+| [`crates/ut-protocol/`](crates/ut-protocol/) | Shared wire protocol: Noise NK framing, `/api/v1` and `/node/v1` types, and schema widening snapshots (`snapshot.json`). Zero workspace dependencies. |
+| [`crates/ut-hub/`](crates/ut-hub/) | Single-user Hub control plane (`ut-hub` and `ut` CLI): SQLite (`ut.db`) storage, runs, triage, approvals, channels, outbox, MCP, and API over encrypted links. |
+| [`crates/ut-kb/`](crates/ut-kb/) | Local-first federated knowledge base engine, SQLite FTS5 indexing/ingest, and standalone read-only `ut kb mcp` stdio server. |
+| [`crates/ut-node/`](crates/ut-node/) | Execution node daemon (`ut-node`) that connects to the hub and runs official external agents (`agy acp`, Claude Code, Codex) with worktrees, permissions, and MCP bridge. |
+| [`crates/ut-relay/`](crates/ut-relay/) | Optional ciphertext-only WebSocket relay (`ut-relay`). Forwards Noise-encrypted traffic and logs metadata only; it is not a trust boundary. |
+| [`crates/ut-client/`](crates/ut-client/) | Shared client runtime: encrypted hub connection, state store, device keys, local updater, and terminal helpers. |
+| [`crates/ut-app/`](crates/ut-app/) | Native pure-Rust desktop & Android client built on `longbridge/nsh`. |
+| [`deploy/v030/`](deploy/v030/) | Signed release installer (`install.sh`), `ut-deploy` atomic binary updater with rollback, systemd units, nginx relay example, and macOS node LaunchAgent template. |
 
-`core/` is frozen legacy code during migration. It is retained for the W7 transition and historical reference, is not the setup path, and is planned for removal only after the cutover and its stability period. The canonical dependency direction is that `hub/`, `node/`, `relay/`, and `clients/` depend on `protocol/`, not on one another; see [`docs/tech/README.md`](docs/tech/README.md).
-
-The hub is the single-user control plane. Nodes are execution endpoints, not additional users. The relay is optional, and the client connects through the paired, end-to-end encrypted protocol rather than through the old console or a required Tailscale setup.
+The hub is the single-user control plane. Nodes are execution endpoints, not additional users. The relay is optional, and clients connect through the paired, end-to-end Noise-encrypted protocol. For architectural details, see [`docs/tech/12-rust-migration.md`](docs/tech/12-rust-migration.md).
 
 ## Safety defaults
 
@@ -53,46 +54,28 @@ This flow is preparation for W7, not a description of a completed deployment. De
 
 Requirements:
 
-- Node.js **>= 24**; the clients CI uses Node 24 (the clients workspace currently declares `>=24 <25`).
-- Node's type stripping: TypeScript is written in erasable syntax only; there is no server build step.
-- SQLite through Node's built-in `node:sqlite`.
+- Rust toolchain (`rust-toolchain.toml`, `edition = "2024"`, MSRV `1.97`).
+- On Linux desktop builds: `libgtk-4-dev`, `libdbus-1-dev`, `pkg-config`.
 
-Install and check the server-side workspaces from the repository root:
+Check and test the full workspace from the repository root:
 
 ```sh
-npm ci --ignore-scripts
-npm run typecheck
-npm test
-npm run import-check
-npm run protocol-check
+cargo check --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 bash scripts/leak-guard.sh
 ```
 
-The CI syntax check also runs `node --check` over tracked TypeScript and JavaScript files, and `bash -n` over shell scripts. For client changes, run the commands defined by [`clients/package.json`](clients/package.json):
+Local macOS development and installation scripts live under `scripts/`:
 
-```sh
-cd clients
-npm ci --ignore-scripts
-npm run lock-check
-npm run typecheck
-npm test
-npm run web
-npm run bundle-report app/dist
-bash ../scripts/leak-guard.sh --dir app/dist
-npm run desktop:web
-npm run selftest
-```
+- `scripts/run-ut-app-local.sh` — build and launch the native Rust desktop client with a stable signing identity.
+- `scripts/install-local-v030.sh` — install locally built v0.30 binaries with per-binary hash skip-restart and rollback.
+- `scripts/local-main-updater.sh` — incremental `main` tracker and background updater.
+- `scripts/build-android-v030.sh` — build the v0.30 Android APK via `longbridge/nsh`.
 
-The desktop self-test needs a graphical test environment; CI runs it under `xvfb-run`. Build client artifacts only on a development machine or in CI, not on the server.
+### Releases & Deployment
 
-### 下载客户端 / Releases
-
-Test-client builds are published on the repository's [GitHub Releases](https://github.com/SizeSStudio/UnTread/releases) page when the `release clients` workflow runs. A release can be made from a `client-v<version>` tag, or manually with a version such as `0.1.0`; the workflow uses that same convention for the release tag and filenames.
-
-- **macOS:** download the `unsigned.dmg` file. It is not signed or notarized, so Gatekeeper may warn that it cannot verify the developer; only open it if you trust the checkout and build.
-- **Android:** download the `debug.apk` file and sideload it after allowing installation from the source you used. This is a debug/test APK, not a store package.
-
-These are direct-download test clients, not production releases. Production signing/notarization and FCM configuration are not yet configured; the Android release build deliberately omits instance `google-services.json` and has FCM disabled.
+Server release binaries (`ut`, `ut-hub`, `ut-relay`, `ut-node`, `ut-deploy`) for Linux `x86_64` and `aarch64` are built and Ed25519-signed via [`.github/workflows/release-v030.yml`](.github/workflows/release-v030.yml) on `ut-v*` tags. See [`deploy/v030/README.md`](deploy/v030/README.md) and [`deploy/v030/RELEASE.md`](deploy/v030/RELEASE.md) for installation, verification, and rollback procedures.
 
 All changes go through a branch and pull request. Use fictional data in tests and documentation; keep instance configuration and secrets outside the repository.
 

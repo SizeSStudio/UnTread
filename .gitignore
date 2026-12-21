@@ -1,5 +1,3 @@
-node_modules/
-deploy/lens/out/
 .DS_Store
 *.env
 .secrets*

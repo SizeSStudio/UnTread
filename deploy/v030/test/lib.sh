@@ -146,10 +146,12 @@ make_checkout() {
 }
 
 # The TS install as it is on the server today (hub, deployer, node) and its files, under $P ($U: its unit dir).
+# Fixtures live under deploy/v030/test/fixtures/ts/ so --replace-ts / --rollback-to-ts stay tested after TS cleanup.
 ts_install() {
+  local fix="$repo/deploy/v030/test/fixtures/ts"
   mkdir -p "$U" "$P/etc/ut" "$P/usr/local/bin"
-  cp "$repo"/deploy/hub/{ut-hub.service,ut-deploy.service,ut-deploy.timer} "$repo/deploy/node/ut-node.service" "$U/"
-  cp "$repo/deploy/hub/deploy-hub.env.in" "$P/etc/ut/deploy.env"
+  cp "$fix"/{ut-hub.service,ut-deploy.service,ut-deploy.timer,ut-node.service} "$U/"
+  cp "$fix/deploy-hub.env.in" "$P/etc/ut/deploy.env"
   rm -f "$P/usr/local/bin/ut" "$P/usr/local/bin/sbot"
   echo ts-cli > "$P/usr/local/bin/ut"; ln -s ut "$P/usr/local/bin/sbot"
 }

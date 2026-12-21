@@ -78,11 +78,11 @@ sudo bash <checkout>/deploy/v030/install.sh --from ~/ut-dl
    - 从停 TS 起任何一步失败（钩子失败、数据不齐、新主起不来、`enable` 失败），`trap` 自动按备份把 TS 放回去并拉起原先 enabled 的 unit；修好原因后再跑一遍 `--replace-ts` 即可；
    - TS 的 `/srv/data/ut-hub*` 一个字节不动（旧库只读存档，§9.3.3）。
 6. 回滚（§9.3.7）：`sudo bash deploy/v030/install.sh --rollback-to-ts /etc/ut/ts-backup-<…>`——停用并删除新 unit，把备份的 TS unit、`deploy.env`、`ut`/`sbot` 放回去，按备份里记的 enabled 状态 `enable --now`。某一步失败也接着做后面的，最后汇总报错、退出码非 0。空备份拒绝。`/srv/ut` 和 `/srv/data/ut-app` 留着查。
-7. 切换成功、观察一段时间后，TS 的 `/usr/local/lib/ut/ut-deploy`、`/srv/data/ut-hub-app` 等由 owner 决定何时清理；`deploy/hub/` 等 TS 目录在 W7 删。
+7. 切换成功、观察一段时间后，TS 的 `/usr/local/lib/ut/ut-deploy`、`/srv/data/ut-hub-app` 等由 owner 决定何时清理；仓库内旧 TS 部署目录已于 Wave 2B 清理（历史存档见 `archive/ts-final-20261221` tag 与 `docs/ts-freeze` 分支）。
 
 ## 待真机
 - 真 systemd 下的 `InvocationID` / `journalctl _SYSTEMD_INVOCATION_ID=` 判活、`Type=exec` 起不来时的立即回滚，测试里是假 systemd。
 - Ubuntu 22.04 自带 OpenSSL 3.0.2 下 `openssl pkeyutl -rawin` 验 Ed25519（`install.sh` 和 `publish` 都用；本机 OpenSSL 4.1 过）。
 - 第一次真发版（`RELEASE.md`）和第一次 `install.sh --replace-ts`，都要 owner 在场。
 - `/srv/data` 本身须 root 所有、他人不可写（`ut-deploy` 只查 `/srv/data/ut-app` 及以下；上一级能被别人改名替换就白查了）。装机时确认一次。
-- `ut-node` 由本目录随 v0.30 Rust release 安装和托管。首次安装或切换时，先写 root-only `/etc/ut/node.env`，至少提供 `UT_NODE_RELAY`、`UT_NODE_HUB_KEY`、`UT_NODE_DEVICE_ID`、`UT_NODE_IDENTITY`，再执行安装器。`--replace-ts` 会停用并备份 TS 的 `ut-node.service`，成功后启用 Rust unit。回滚会按备份恢复 TS unit。Mac 节点使用 `deploy/macos/com.untread.rs.node.plist.in`，填入同一配对信息后由 launchd 管理。
+- `ut-node` 由本目录随 v0.30 Rust release 安装和托管。首次安装或切换时，先写 root-only `/etc/ut/node.env`，至少提供 `UT_NODE_RELAY`、`UT_NODE_HUB_KEY`、`UT_NODE_DEVICE_ID`、`UT_NODE_IDENTITY`，再执行安装器。`--replace-ts` 会停用并备份 TS 的 `ut-node.service`，成功后启用 Rust unit。回滚会按备份恢复 TS unit。Mac 节点使用 `deploy/v030/macos/com.untread.rs.node.plist.in`，填入同一配对信息后由 launchd 管理。

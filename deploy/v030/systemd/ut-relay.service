@@ -1,6 +1,6 @@
 # managed-by: deploy/v030/install.sh (v0.30; the TS units of the same name lack this line)
 # UnTread relay, v0.30 Rust: forwards Noise ciphertext only, logs metadata. Optional on a host (ut-deploy only
-# try-restarts it). Binds loopback; TLS in front is nginx (deploy/relay/nginx-relay.conf.example still applies).
+# try-restarts it). Binds loopback; TLS in front is nginx (deploy/v030/nginx-relay.conf.example still applies).
 # /etc/ut/relay.yaml holds hub ids and token hashes, no secret; its format is not the TS relay's
 # /etc/ut-relay/relay.yaml (README.md). Same unit name as the TS relay's.
 [Unit]
