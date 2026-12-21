@@ -624,12 +624,12 @@ fn upgrade_native_kb(path: &Path) -> Result<(), ut_kb::StoreError> {
         |r| r.get(0),
     )?;
     match version.as_str() {
-        "1" | "2" | "3" => {
+        "1" | "2" | "3" | "4" => {
             drop(conn);
             ut_kb::Store::open(path)?;
             Ok(())
         }
-        "4" => Ok(()),
+        "5" => Ok(()),
         _ => Err(ut_kb::StoreError::Invalid("unsupported KB schema".into())),
     }
 }
@@ -769,7 +769,7 @@ mod kb_sync_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, "4");
+        assert_eq!(version, "5");
         let legacy = dir.path().join("legacy");
         rusqlite::Connection::open(&legacy).unwrap().execute_batch(
             "CREATE TABLE meta(key TEXT,value TEXT); INSERT INTO meta VALUES('schema_version','1');

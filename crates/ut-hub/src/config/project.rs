@@ -416,6 +416,55 @@ fn check_display(issues: &mut Vec<String>, what: &str, name: &str) {
     }
 }
 
+/// Explicit repository and source bindings declared in `ut-project.yaml` (`sources:`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ProjectSourceBindings {
+    /// Normalized lowercase `owner/repo` or `group/project` identifiers from `github`/`gitlab` sources.
+    pub repos: Vec<String>,
+    /// Trimmed chat names or email labels from `feishu_chat`/`email_label` sources.
+    pub channels: Vec<String>,
+}
+
+/// Extracts explicit repo/channel source bindings from a stored `projects.config_json`.
+pub(crate) fn project_source_bindings(config_json: &str) -> ProjectSourceBindings {
+    let Ok(file) = serde_json::from_str::<ProjectFile>(config_json) else {
+        return ProjectSourceBindings::default();
+    };
+    let mut out = ProjectSourceBindings::default();
+    for s in file.sources {
+        match s {
+            SourceSpec::Github { repo, .. } => {
+                let norm = repo.trim().trim_matches('/').to_ascii_lowercase();
+                if !norm.is_empty() && !out.repos.contains(&norm) {
+                    out.repos.push(norm);
+                }
+            }
+            SourceSpec::Gitlab { project, .. } => {
+                let norm = project.trim().trim_matches('/').to_ascii_lowercase();
+                if !norm.is_empty() && !out.repos.contains(&norm) {
+                    out.repos.push(norm);
+                }
+            }
+            SourceSpec::FeishuChat { chat, .. } => {
+                let c = chat.trim();
+                if !c.is_empty()
+                    && !looks_like_internal_id(c)
+                    && !out.channels.iter().any(|x| x.eq_ignore_ascii_case(c))
+                {
+                    out.channels.push(c.to_owned());
+                }
+            }
+            SourceSpec::EmailLabel { label, .. } => {
+                let l = label.trim();
+                if !l.is_empty() && !out.channels.iter().any(|x| x.eq_ignore_ascii_case(l)) {
+                    out.channels.push(l.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
 /// `aliases` of a stored project file (`projects.config_json`), trimmed, internal-id-shaped ones dropped
 /// (validation rejects them; rows written before that rule still must not leak one into a prompt).
 pub(crate) fn project_aliases(config_json: &str) -> Vec<String> {

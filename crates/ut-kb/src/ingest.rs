@@ -3,7 +3,7 @@
 use crate::curation::apply_overrides;
 use crate::model::{Lifecycle, Sensitivity};
 use crate::search::estimate_tokens;
-use crate::store::{Store, StoreError, rebuild_fts};
+use crate::store::{Store, StoreError, index_chunk_fts, unindex_chunk_fts};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -35,6 +35,7 @@ pub struct IngestMount {
     pub source_id: String,
     pub root: PathBuf,
     pub domain: String,
+    pub entity_id: Option<String>,
     pub sensitivity: Sensitivity,
 }
 
@@ -44,11 +45,17 @@ impl IngestMount {
             source_id: source_id.into(),
             root: root.into(),
             domain: "work:local".into(),
+            entity_id: None,
             sensitivity: Sensitivity::Standard,
         }
     }
     pub fn with_domain(mut self, domain: impl Into<String>) -> Self {
         self.domain = domain.into();
+        self
+    }
+    pub fn with_entity_id(mut self, entity_id: impl Into<String>) -> Self {
+        let id = entity_id.into();
+        self.entity_id = (!id.trim().is_empty()).then_some(id);
         self
     }
     pub fn with_sensitivity(mut self, sensitivity: Sensitivity) -> Self {
@@ -64,6 +71,7 @@ pub struct IngestRecord {
     pub title: String,
     pub body: String,
     pub domain: String,
+    pub entity_id: Option<String>,
     pub sensitivity: Sensitivity,
     pub kind: String,
     pub observed_at: Option<String>,
@@ -83,6 +91,7 @@ impl IngestRecord {
             title: title.into(),
             body: body.into(),
             domain: "work:local".into(),
+            entity_id: None,
             sensitivity: Sensitivity::Standard,
             kind: "structured_record".into(),
             observed_at: None,
@@ -91,6 +100,11 @@ impl IngestRecord {
     }
     pub fn with_domain(mut self, domain: impl Into<String>) -> Self {
         self.domain = domain.into();
+        self
+    }
+    pub fn with_entity_id(mut self, entity_id: impl Into<String>) -> Self {
+        let id = entity_id.into();
+        self.entity_id = (!id.trim().is_empty()).then_some(id);
         self
     }
     pub fn with_sensitivity(mut self, sensitivity: Sensitivity) -> Self {
@@ -195,8 +209,8 @@ fn ingest_mount_with_epoch(
         for file in files {
             let id = artifact_id(&mount.source_id, &file.relative);
             let existing: Option<bool> = tx.query_row(
-                "SELECT mtime=? AND source_size=? AND content_sha256=? AND domain=? AND sensitivity=? AND uri=? FROM artifacts WHERE id=?",
-                params![file.mtime,file.size as i64,file.sha256,mount.domain,mount.sensitivity.as_str(),file.uri,id],|r| r.get(0)).optional()?;
+                "SELECT mtime=? AND source_size=? AND content_sha256=? AND domain=? AND entity_id IS ? AND sensitivity=? AND uri=? FROM artifacts WHERE id=?",
+                params![file.mtime,file.size as i64,file.sha256,mount.domain,mount.entity_id,mount.sensitivity.as_str(),file.uri,id],|r| r.get(0)).optional()?;
             let title = title_for(&file.relative, &file.text);
             let (family, version_label, version_rank) = family_metadata(&mount.source_id, &file.relative, &file.text);
             if existing == Some(true) {
@@ -208,10 +222,10 @@ fn ingest_mount_with_epoch(
             }
             let was_present = existing.is_some();
             tx.execute(
-                "INSERT INTO artifacts(id,kind,category,domain,mount_id,uri,title,summary,mtime,source_size,content_sha256,sensitivity,doc_class,doc_family_id,version_rank,version_label,lifecycle,lifecycle_source) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET domain=excluded.domain,mount_id=excluded.mount_id,uri=excluded.uri,title=excluded.title,summary=excluded.summary,mtime=excluded.mtime,source_size=excluded.source_size,content_sha256=excluded.content_sha256,sensitivity=excluded.sensitivity,doc_family_id=excluded.doc_family_id,version_rank=excluded.version_rank,version_label=excluded.version_label,lifecycle='canonical',lifecycle_source='ingest',superseded_by=NULL",
-                params![id, kind_for(&file.relative), "repo_doc", mount.domain, mount.source_id, file.uri, title, summary_for(&file.text), file.mtime, file.size as i64, file.sha256, mount.sensitivity.as_str(), "research_ref", family, version_rank, version_label, Lifecycle::Canonical.as_str(), "ingest"],
+                "INSERT INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,source_size,content_sha256,sensitivity,doc_class,doc_family_id,version_rank,version_label,lifecycle,lifecycle_source) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET domain=excluded.domain,entity_id=excluded.entity_id,mount_id=excluded.mount_id,uri=excluded.uri,title=excluded.title,summary=excluded.summary,mtime=excluded.mtime,source_size=excluded.source_size,content_sha256=excluded.content_sha256,sensitivity=excluded.sensitivity,doc_family_id=excluded.doc_family_id,version_rank=excluded.version_rank,version_label=excluded.version_label,lifecycle='canonical',lifecycle_source='ingest',superseded_by=NULL",
+                params![id, kind_for(&file.relative), "repo_doc", mount.domain, mount.entity_id, mount.source_id, file.uri, title, summary_for(&file.text), file.mtime, file.size as i64, file.sha256, mount.sensitivity.as_str(), "research_ref", family, version_rank, version_label, Lifecycle::Canonical.as_str(), "ingest"],
             )?;
-            write_chunks(tx, &id, &mount.domain, &file.text, &mut report)?;
+            write_chunks(tx, &id, &mount.domain, mount.entity_id.as_deref(), &file.text, &mut report)?;
             if was_present {
                 report.updated += 1;
             } else {
@@ -236,7 +250,6 @@ fn ingest_mount_with_epoch(
             }
             apply_overrides(tx, Some(&mount.source_id))?;
         }
-        rebuild_fts(tx)?;
         tx.execute(
             "INSERT INTO freshness(id,last_source_seen_at,last_ingested_at,last_successful_sync_at,last_indexed_at,stale_reason,migration_epoch) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET last_source_seen_at=excluded.last_source_seen_at,last_ingested_at=excluded.last_ingested_at,last_successful_sync_at=excluded.last_successful_sync_at,last_indexed_at=excluded.last_indexed_at,stale_reason=NULL,migration_epoch=excluded.migration_epoch",
             params![mount.source_id, now, now, now, now, Option::<String>::None, epoch],
@@ -271,27 +284,27 @@ fn ingest_record_with_epoch(
     let hash = sha256(&record.body);
     store.transaction(|tx| {
         let old: Option<bool> = tx
-            .query_row("SELECT content_sha256=? AND title=? AND kind=? AND sensitivity=? AND domain=? FROM artifacts WHERE id=?", params![hash,record.title,record.kind,record.sensitivity.as_str(),record.domain,id], |row| row.get(0))
+            .query_row("SELECT content_sha256=? AND title=? AND kind=? AND sensitivity=? AND domain=? AND entity_id IS ? FROM artifacts WHERE id=?", params![hash,record.title,record.kind,record.sensitivity.as_str(),record.domain,record.entity_id,id], |row| row.get(0))
             .optional()?;
         if old == Some(true) {
             report.unchanged = 1;
         } else {
             let changed = old.is_some();
             tx.execute(
-                "INSERT INTO artifacts(id,kind,category,domain,mount_id,uri,title,summary,mtime,source_size,content_sha256,sensitivity,doc_class,doc_family_id,version_rank,version_label,lifecycle,lifecycle_source) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,domain=excluded.domain,uri=excluded.uri,title=excluded.title,summary=excluded.summary,mtime=excluded.mtime,source_size=excluded.source_size,content_sha256=excluded.content_sha256,sensitivity=excluded.sensitivity,doc_family_id=excluded.doc_family_id,version_rank=excluded.version_rank,version_label=excluded.version_label,lifecycle='canonical',lifecycle_source='ingest',superseded_by=NULL",
-                params![id, record.kind, "structured", record.domain, record.source_id, format!("record://{}/{}", record.source_id, record.record_id), record.title, summary_for(&record.body), unixepoch(), record.body.len() as i64, hash, record.sensitivity.as_str(), "structured", family_id(&record.source_id, &record.record_id), "{}", version_label(&record.body), Lifecycle::Canonical.as_str(), "ingest"],
+                "INSERT INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,source_size,content_sha256,sensitivity,doc_class,doc_family_id,version_rank,version_label,lifecycle,lifecycle_source) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,domain=excluded.domain,entity_id=excluded.entity_id,uri=excluded.uri,title=excluded.title,summary=excluded.summary,mtime=excluded.mtime,source_size=excluded.source_size,content_sha256=excluded.content_sha256,sensitivity=excluded.sensitivity,doc_family_id=excluded.doc_family_id,version_rank=excluded.version_rank,version_label=excluded.version_label,lifecycle='canonical',lifecycle_source='ingest',superseded_by=NULL",
+                params![id, record.kind, "structured", record.domain, record.entity_id, record.source_id, format!("record://{}/{}", record.source_id, record.record_id), record.title, summary_for(&record.body), unixepoch(), record.body.len() as i64, hash, record.sensitivity.as_str(), "structured", family_id(&record.source_id, &record.record_id), "{}", version_label(&record.body), Lifecycle::Canonical.as_str(), "ingest"],
             )?;
-            write_chunks(tx, &id, &record.domain, &record.body, &mut report)?;
+            write_chunks(tx, &id, &record.domain, record.entity_id.as_deref(), &record.body, &mut report)?;
             if changed { report.updated = 1; } else { report.added = 1; }
         }
         crate::curation::apply_record_override(tx, &id)?;
         let event_key = format!("{}:{}", record.source_id, record.record_id);
         if let Some(event_kind) = &record.event_kind {
             tx.execute(
-                "INSERT INTO events(event_key,kind,domain,ts,summary,artifact_id,sensitivity,source_version) VALUES(?,?,?,?,?,?,?,?)
-                 ON CONFLICT(event_key) DO UPDATE SET kind=excluded.kind,domain=excluded.domain,ts=excluded.ts,summary=excluded.summary,
+                "INSERT INTO events(event_key,kind,domain,entity_id,ts,summary,artifact_id,sensitivity,source_version) VALUES(?,?,?,?,?,?,?,?,?)
+                 ON CONFLICT(event_key) DO UPDATE SET kind=excluded.kind,domain=excluded.domain,entity_id=excluded.entity_id,ts=excluded.ts,summary=excluded.summary,
                  artifact_id=excluded.artifact_id,sensitivity=excluded.sensitivity,source_version=excluded.source_version",
-                params![event_key, event_kind,record.domain,record.observed_at.as_deref().unwrap_or(""),record.title,id,record.sensitivity.as_str(),hash],
+                params![event_key, event_kind,record.domain,record.entity_id,record.observed_at.as_deref().unwrap_or(""),record.title,id,record.sensitivity.as_str(),hash],
             )?;
         } else {
             tx.execute("DELETE FROM events WHERE event_key=? AND artifact_id=?",params![event_key,id])?;
@@ -305,7 +318,6 @@ fn ingest_record_with_epoch(
             "INSERT INTO source_cursors(source_ref,cursor,observed_at) VALUES(?,?,?) ON CONFLICT(source_ref) DO UPDATE SET cursor=excluded.cursor,observed_at=excluded.observed_at",
             params![record.source_id, now, now],
         )?;
-        rebuild_fts(tx)?;
         Ok(())
     })?;
     Ok(report)
@@ -389,15 +401,35 @@ fn write_chunks(
     tx: &rusqlite::Transaction<'_>,
     artifact_id: &str,
     domain: &str,
+    entity_id: Option<&str>,
     text: &str,
     report: &mut IngestReport,
-) -> Result<(), rusqlite::Error> {
+) -> Result<(), StoreError> {
+    let old_chunks: Vec<(i64, String, String)> = {
+        let mut stmt =
+            tx.prepare("SELECT id, heading, raw_text FROM chunks WHERE artifact_id=?")?;
+        stmt.query_map([artifact_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (id, heading, raw_text) in &old_chunks {
+        unindex_chunk_fts(tx, *id, heading, raw_text)?;
+    }
     tx.execute("DELETE FROM chunks WHERE artifact_id=?", [artifact_id])?;
     for (ordinal, (heading, body)) in split_document(text).into_iter().enumerate() {
         tx.execute(
-            "INSERT INTO chunks(artifact_id,domain,ordinal,heading,raw_text,est_tokens) VALUES(?,?,?,?,?,?)",
-            params![artifact_id, domain, ordinal as i64, heading, body, estimate_tokens(&body)],
+            "INSERT INTO chunks(artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens) VALUES(?,?,?,?,?,?,?)",
+            params![
+                artifact_id,
+                domain,
+                entity_id,
+                ordinal as i64,
+                heading,
+                body,
+                estimate_tokens(&body)
+            ],
         )?;
+        let rowid = tx.last_insert_rowid();
+        index_chunk_fts(tx, rowid, &heading, &body)?;
         report.chunks_written += 1;
     }
     Ok(())
@@ -693,6 +725,101 @@ mod tests {
                 .unwrap()
                 .hits
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn ingest_record_updates_fts_incrementally_without_full_rebuild_and_links_entity_id() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::create(dir.path().join("kb.sqlite")).unwrap();
+
+        // Insert a sentinel entry directly into chunks_fts (no matching chunks row).
+        // A full `rebuild_fts` would wipe it via delete-all; incremental FTS leaves it intact.
+        store
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO chunks_fts(rowid, heading_tok, body_tok) VALUES(999999, '', 'sentinelftsguard')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let mut rec = IngestRecord::new(
+            "hub:project_events",
+            "pe-1",
+            "初版标题",
+            "alphaunique 初版正文",
+        )
+        .with_domain("work:project:untread")
+        .with_entity_id("ent:proj:untread")
+        .as_event("decision", "2026-12-21T03:00:00Z");
+        assert_eq!(ingest_record(&store, &rec).unwrap().added, 1);
+
+        let pool = store.read_pool().unwrap();
+        let sentinel_count = || -> i64 {
+            pool.with_connection(|c| {
+                Ok(c.query_row(
+                    "SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH '\"sentinelftsguard\"'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            sentinel_count(),
+            1,
+            "ingest_record must not trigger full rebuild_fts"
+        );
+        assert_eq!(
+            search(&pool, AccessScope::WorkOnly, "alphaunique", None, 10, 0)
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
+
+        // Verify entity_id persisted across artifacts, chunks, and events.
+        pool.with_connection(|c| {
+            let art_e: Option<String> = c.query_row(
+                "SELECT entity_id FROM artifacts WHERE mount_id='hub:project_events'",
+                [],
+                |r| r.get(0),
+            )?;
+            let ch_e: Option<String> = c.query_row(
+                "SELECT entity_id FROM chunks WHERE domain='work:project:untread'",
+                [],
+                |r| r.get(0),
+            )?;
+            let ev_e: Option<String> = c.query_row(
+                "SELECT entity_id FROM events WHERE event_key='hub:project_events:pe-1'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(art_e.as_deref(), Some("ent:proj:untread"));
+            assert_eq!(ch_e.as_deref(), Some("ent:proj:untread"));
+            assert_eq!(ev_e.as_deref(), Some("ent:proj:untread"));
+            Ok(())
+        })
+        .unwrap();
+
+        // Update record body -> old token unindexed, new token indexed, sentinel untouched.
+        rec.body = "bravounique 更新正文".into();
+        assert_eq!(ingest_record(&store, &rec).unwrap().updated, 1);
+        assert_eq!(sentinel_count(), 1);
+        assert!(
+            search(&pool, AccessScope::WorkOnly, "alphaunique", None, 10, 0)
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+        assert_eq!(
+            search(&pool, AccessScope::WorkOnly, "bravounique", None, 10, 0)
+                .unwrap()
+                .hits
+                .len(),
+            1
         );
     }
 }
