@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 import json
 import os
 from pathlib import Path
@@ -33,6 +33,7 @@ import subprocess
 import sys
 import threading
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
     import fcntl
@@ -74,7 +75,45 @@ def truncate_utf8_bytes(text: str, max_bytes: int = MAX_EVENT_TEXT_BYTES) -> str
     return clipped + "…"
 
 
-def parse_ts_iso(raw: Any, fallback_iso: str | None = None) -> str:
+NAIVE_DT_FORMATS: tuple[str, ...] = (
+    "%Y-%m-%d %H:%M",
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%d %H:%M:%S.%f",
+    "%Y/%m/%d %H:%M",
+    "%Y/%m/%d %H:%M:%S",
+    "%Y-%m-%dT%H:%M",
+    "%Y-%m-%dT%H:%M:%S",
+)
+
+
+def resolve_local_tz(tz_name: str | None = None) -> tzinfo:
+    name = (tz_name if tz_name is not None else os.environ.get("FEISHU_IM_TZ", "")).strip()
+    if name:
+        try:
+            return ZoneInfo(name)
+        except (ZoneInfoNotFoundError, ValueError, KeyError) as exc:
+            _warn(f"invalid FEISHU_IM_TZ={name!r}, falling back to system local tz: {exc}")
+    return datetime.now().astimezone().tzinfo or timezone.utc
+
+
+def _parse_datetime_string(raw: str) -> datetime | None:
+    s = raw.strip()
+    if not s:
+        return None
+    iso = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+    try:
+        return datetime.fromisoformat(iso)
+    except ValueError:
+        pass
+    for fmt in NAIVE_DT_FORMATS:
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def parse_ts_iso(raw: Any, fallback_iso: str | None = None, *, default_tz: tzinfo | None = None) -> str:
     if raw is not None:
         if isinstance(raw, (int, float)):
             val = int(raw)
@@ -96,14 +135,11 @@ def parse_ts_iso(raw: Any, fallback_iso: str | None = None) -> str:
                     .replace("+00:00", "Z")
                 )
         elif s:
-            try:
-                iso = s[:-1] + "+00:00" if s.endswith("Z") else s
-                dt = datetime.fromisoformat(iso)
+            dt = _parse_datetime_string(s)
+            if dt is not None:
                 if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
+                    dt = dt.replace(tzinfo=default_tz or resolve_local_tz())
                 return dt.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-            except ValueError:
-                pass
     return fallback_iso or (
         datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
     )

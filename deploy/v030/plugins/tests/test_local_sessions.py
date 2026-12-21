@@ -292,6 +292,44 @@ class LocalSessionsTests(unittest.TestCase):
         self.assertEqual(recs[0]["project_hint"], "PRJ-9001")
         self.assertEqual(recs[0]["sensitivity"], "standard")
 
+    def test_naive_timestamp_uses_configured_local_timezone(self) -> None:
+        codex_dir = self.root / "codex"
+        codex_dir.mkdir(parents=True)
+        (codex_dir / "tz.jsonl").write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "session_meta",
+                            "timestamp": "2026-12-21 12:09",
+                            "payload": {"session_id": "tz-1", "cwd": "/Users/dev/repos/PoF"},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "event_msg",
+                            "timestamp": "2026-12-21 12:09",
+                            "payload": {"type": "user_message", "message": "本地时间测试"},
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        env = self._base_env()
+        env["LOCAL_SESSIONS_TZ"] = "Asia/Shanghai"
+        proc = subprocess.run(
+            [sys.executable, str(PLUGIN_PATH)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        recs = [json.loads(l) for l in proc.stdout.splitlines() if l.strip()]
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["ts"], "2026-12-21T04:09:00Z")
+
 
 if __name__ == "__main__":
     unittest.main()

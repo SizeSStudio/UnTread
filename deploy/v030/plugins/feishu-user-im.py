@@ -18,19 +18,30 @@ Design guarantees:
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 MAX_SEEN_IDS_PER_CHAT = 200
 MAX_TITLE_CHARS = 160
 MAX_SUMMARY_CHARS = 240
 MAX_BODY_CHARS = 12000
 CLOCK_SKEW_OVERLAP_MS = 5000
+FUTURE_CURSOR_TOLERANCE_MS = 60_000
+NAIVE_DT_FORMATS: tuple[str, ...] = (
+    "%Y-%m-%d %H:%M",
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%d %H:%M:%S.%f",
+    "%Y/%m/%d %H:%M",
+    "%Y/%m/%d %H:%M:%S",
+    "%Y-%m-%dT%H:%M",
+    "%Y-%m-%dT%H:%M:%S",
+)
 
 
 def _parse_bool(raw: str | None, default: bool) -> bool:
@@ -66,7 +77,37 @@ def _warn(msg: str) -> None:
     sys.stderr.flush()
 
 
-def parse_timestamp_ms(raw: Any) -> int | None:
+def resolve_local_tz(tz_name: str | None = None) -> tzinfo:
+    """Resolves the timezone used for naive timestamps (no explicit offset):
+    `tz_name` / `FEISHU_IM_TZ` (e.g. `Asia/Shanghai`) if provided, otherwise host local timezone.
+    """
+    name = (tz_name if tz_name is not None else os.environ.get("FEISHU_IM_TZ", "")).strip()
+    if name:
+        try:
+            return ZoneInfo(name)
+        except (ZoneInfoNotFoundError, ValueError, KeyError) as exc:
+            _warn(f"invalid FEISHU_IM_TZ={name!r}, falling back to system local tz: {exc}")
+    return datetime.now().astimezone().tzinfo or timezone.utc
+
+
+def _parse_datetime_string(raw: str) -> datetime | None:
+    s = raw.strip()
+    if not s:
+        return None
+    iso = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+    try:
+        return datetime.fromisoformat(iso)
+    except ValueError:
+        pass
+    for fmt in NAIVE_DT_FORMATS:
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def parse_timestamp_ms(raw: Any, *, default_tz: tzinfo | None = None) -> int | None:
     if raw is None:
         return None
     if isinstance(raw, (int, float)):
@@ -82,14 +123,14 @@ def parse_timestamp_ms(raw: Any) -> int | None:
         if val <= 0:
             return None
         return val if val >= 10**12 else val * 1000
-    try:
-        iso = s[:-1] + "+00:00" if s.endswith("Z") else s
-        dt = datetime.fromisoformat(iso)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return int(dt.timestamp() * 1000)
-    except ValueError:
+    dt = _parse_datetime_string(s)
+    if dt is None:
         return None
+    if dt.tzinfo is None:
+        # Naive strings returned by `lark-cli` (e.g. "2026-12-21 12:09") are in local time,
+        # never UTC; attach local tz (or FEISHU_IM_TZ) before converting to UTC epoch ms.
+        dt = dt.replace(tzinfo=default_tz or resolve_local_tz())
+    return int(dt.astimezone(timezone.utc).timestamp() * 1000)
 
 
 def ms_to_iso(ts_ms: int) -> str:
@@ -152,6 +193,7 @@ def load_config(script_path: Path, env: dict[str, str]) -> dict[str, Any]:
         "timeout_secs": _parse_int(
             env.get("FEISHU_USER_IM_TIMEOUT_SECS"), int(cfg.get("timeout_secs", 20)), 2, 120
         ),
+        "tz_name": env.get("FEISHU_IM_TZ", "").strip() or str(cfg.get("tz") or "").strip(),
     }
 
 
@@ -475,6 +517,7 @@ def collect(
     dry_run: bool = False,
 ) -> list[dict[str, Any]]:
     now = now_ms if now_ms is not None else int(datetime.now(timezone.utc).timestamp() * 1000)
+    local_tz = resolve_local_tz(cfg.get("tz_name") or None)
     state = load_state(cfg["state_file"])
     chat_cursors: dict[str, Any] = state.setdefault("chats", {})
     targets = discover_chats(cfg)
@@ -491,6 +534,17 @@ def collect(
         last_ts_ms = int(entry.get("last_ts_ms") or 0)
         seen_ids_list = [str(x) for x in (entry.get("seen_ids") or []) if str(x)]
         seen_ids = set(seen_ids_list)
+
+        # Heal cursors poisoned by future timestamps (e.g. from earlier naive-as-UTC runs)
+        # while keeping `seen_ids` intact so already-ingested messages are not re-emitted.
+        cursor_healed = False
+        if last_ts_ms > now + FUTURE_CURSOR_TOLERANCE_MS:
+            _warn(
+                f"chat {cid} cursor last_ts_ms ({ms_to_iso(last_ts_ms)}) is in the future; "
+                "resetting watermark to lookback window (seen_ids preserved)"
+            )
+            last_ts_ms = 0
+            cursor_healed = True
 
         if last_ts_ms > 0:
             start_ms = max(0, last_ts_ms - CLOCK_SKEW_OVERLAP_MS)
@@ -531,7 +585,11 @@ def collect(
             mid = str(msg.get("message_id") or "").strip()
             if not mid or mid in seen_ids:
                 continue
-            ts_ms = parse_timestamp_ms(msg.get("create_time")) or now
+            ts_ms = (
+                parse_timestamp_ms(msg.get("create_time"), default_tz=local_tz)
+                or parse_timestamp_ms(msg.get("update_time"), default_tz=local_tz)
+                or now
+            )
             if last_ts_ms > 0 and ts_ms < last_ts_ms:
                 continue
             max_seen_ts = max(max_seen_ts, ts_ms)
@@ -543,7 +601,7 @@ def collect(
             if rec is not None:
                 emitted.append(rec)
 
-        if new_last_ts != last_ts_ms or len(new_seen) != len(seen_ids_list):
+        if cursor_healed or new_last_ts != last_ts_ms or len(new_seen) != len(seen_ids_list):
             chat_cursors[cid] = {
                 "last_ts_ms": new_last_ts,
                 "seen_ids": new_seen[-MAX_SEEN_IDS_PER_CHAT:],
