@@ -667,3 +667,466 @@ pub fn evidence_bundle(
         serde_json::json!({"entity":{"id":id,"kind":kind,"domain":domain,"name":name},"docs":docs,"claims":claims,"events":events}),
     )
 }
+
+fn mtime_ms_sql(alias: &str) -> String {
+    format!("CASE WHEN {alias}.mtime > 0 AND {alias}.mtime < 100000000000 THEN {alias}.mtime * 1000 ELSE {alias}.mtime END")
+}
+
+fn lifecycle_in_clause(
+    include_legacy: bool,
+    include_superseded: bool,
+    include_drafts: bool,
+) -> String {
+    let mut allowed = vec!["'canonical'"];
+    if include_legacy {
+        allowed.push("'legacy'");
+    }
+    if include_superseded {
+        allowed.push("'superseded'");
+    }
+    if include_drafts {
+        allowed.push("'draft'");
+    }
+    format!("IN ({})", allowed.join(","))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RecentQuery<'a> {
+    pub days: u64,
+    pub category: Option<&'a str>,
+    pub domain: Option<&'a str>,
+    pub entity_id: Option<&'a str>,
+    pub include_legacy: bool,
+    pub include_superseded: bool,
+    pub include_drafts: bool,
+    pub limit: u32,
+    pub now_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RecentItem {
+    pub id: String,
+    pub kind: String,
+    pub category: String,
+    pub domain: String,
+    pub entity_id: Option<String>,
+    pub entity_name: Option<String>,
+    pub title: String,
+    pub summary: String,
+    pub uri: String,
+    pub mtime_ms: i64,
+    pub lifecycle: String,
+    pub superseded_by: Option<String>,
+    pub version: String,
+}
+
+pub fn recent(
+    pool: &ReadPool,
+    scope: AccessScope,
+    query: &RecentQuery<'_>,
+) -> Result<Vec<RecentItem>, SearchError> {
+    let conn = pool.connection()?;
+    let days = if query.days == 0 {
+        7
+    } else {
+        query.days.clamp(1, 365)
+    };
+    let limit = if query.limit == 0 {
+        20
+    } else {
+        query.limit.clamp(1, 100)
+    } as i64;
+    let now_ms = query.now_ms.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    });
+    let cutoff_ms = now_ms.saturating_sub((days as i64).saturating_mul(86_400_000));
+    let mtime_expr = mtime_ms_sql("a");
+    let life_expr = lifecycle_sql("a", false);
+    let life_in = lifecycle_in_clause(
+        query.include_legacy,
+        query.include_superseded,
+        query.include_drafts,
+    );
+    let mut sql = format!(
+        "SELECT a.id,a.kind,a.category,a.domain,a.entity_id,e.name,a.title,a.summary,a.uri,{mtime_expr} AS mtime_ms,{life_expr} AS effective,{},{}
+         FROM artifacts a
+         LEFT JOIN entities e ON e.id=a.entity_id AND {}
+         WHERE {mtime_expr} >= ? AND {} AND effective {life_in}",
+        successor_sql(scope),
+        version_sql("a"),
+        entity_scope_sql(scope, "e"),
+        visible_sql(scope, "a"),
+    );
+    if !query.include_legacy {
+        sql.push_str(" AND a.category != 'archive'");
+    }
+    let mut owned_args: Vec<String> = Vec::new();
+    if let Some(cat) = query.category.filter(|s| !s.trim().is_empty()) {
+        sql.push_str(" AND a.category = ?");
+        owned_args.push(cat.trim().to_owned());
+    }
+    if let Some(dom) = query.domain.filter(|s| !s.trim().is_empty()) {
+        sql.push_str(" AND a.domain = ?");
+        owned_args.push(dom.trim().to_owned());
+    }
+    if let Some(ent) = query.entity_id.filter(|s| !s.trim().is_empty()) {
+        sql.push_str(" AND a.entity_id = ?");
+        owned_args.push(ent.trim().to_owned());
+    }
+    sql.push_str(" ORDER BY mtime_ms DESC, a.id ASC LIMIT ?");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(owned_args.len() + 2);
+    params.push(&cutoff_ms);
+    for arg in &owned_args {
+        params.push(arg);
+    }
+    params.push(&limit);
+    let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        out.push(RecentItem {
+            id: r.get(0)?,
+            kind: r.get(1)?,
+            category: r.get(2)?,
+            domain: r.get(3)?,
+            entity_id: r.get(4)?,
+            entity_name: r.get(5)?,
+            title: r.get(6)?,
+            summary: r.get(7)?,
+            uri: r.get(8)?,
+            mtime_ms: r.get(9)?,
+            lifecycle: r.get(10)?,
+            superseded_by: r.get(11)?,
+            version: r.get(12)?,
+        });
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TimelineQuery<'a> {
+    pub kind: Option<&'a str>,
+    pub agent: Option<&'a str>,
+    pub domain: Option<&'a str>,
+    pub entity_id: Option<&'a str>,
+    pub decisions_only: bool,
+    pub query: Option<&'a str>,
+    pub include_legacy: bool,
+    pub include_superseded: bool,
+    pub include_drafts: bool,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TimelineItem {
+    pub id: i64,
+    pub event_key: Option<String>,
+    pub kind: String,
+    pub domain: String,
+    pub entity_id: Option<String>,
+    pub entity_name: Option<String>,
+    pub ts: String,
+    pub agent: String,
+    pub summary: String,
+    pub artifact_id: Option<String>,
+    pub artifact_title: Option<String>,
+    pub sensitivity: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TimelineResult {
+    pub total: u64,
+    pub items: Vec<TimelineItem>,
+}
+
+pub fn timeline(
+    pool: &ReadPool,
+    scope: AccessScope,
+    query: &TimelineQuery<'_>,
+) -> Result<TimelineResult, SearchError> {
+    let conn = pool.connection()?;
+    let limit = if query.limit == 0 {
+        40
+    } else {
+        query.limit.clamp(1, 500)
+    } as i64;
+    let life_in = lifecycle_in_clause(
+        query.include_legacy,
+        query.include_superseded,
+        query.include_drafts,
+    );
+    let art_life = format!(
+        "({} {life_in})",
+        lifecycle_sql("a", false)
+    );
+    let mut where_clauses = vec![
+        scope_sql(scope, "ev"),
+        "NOT EXISTS(SELECT 1 FROM human_overrides h WHERE h.verdict='noise' AND h.target_key IN ('event:'||ev.id,'event:'||ev.event_key))".to_owned(),
+        format!(
+            "(ev.artifact_id IS NULL OR EXISTS(SELECT 1 FROM artifacts a WHERE a.id=ev.artifact_id AND {} AND {art_life}))",
+            visible_sql(scope, "a")
+        ),
+    ];
+    let mut owned_args: Vec<String> = Vec::new();
+    if let Some(kind) = query.kind.filter(|s| !s.trim().is_empty()) {
+        where_clauses.push("ev.kind = ?".to_owned());
+        owned_args.push(kind.trim().to_owned());
+    }
+    if let Some(agent) = query.agent.filter(|s| !s.trim().is_empty()) {
+        where_clauses.push("ev.agent = ?".to_owned());
+        owned_args.push(agent.trim().to_owned());
+    }
+    if let Some(domain) = query.domain.filter(|s| !s.trim().is_empty()) {
+        where_clauses.push("ev.domain = ?".to_owned());
+        owned_args.push(domain.trim().to_owned());
+    }
+    if let Some(entity_id) = query.entity_id.filter(|s| !s.trim().is_empty()) {
+        where_clauses.push("ev.entity_id = ?".to_owned());
+        owned_args.push(entity_id.trim().to_owned());
+    }
+    if query.decisions_only {
+        where_clauses.push("ev.kind = 'decision'".to_owned());
+    }
+    if let Some(q) = query.query.map(str::trim).filter(|s| !s.is_empty()) {
+        let like = format!("%{q}%");
+        where_clauses.push(
+            "(ev.summary LIKE ? OR ev.agent LIKE ? OR IFNULL(e.name,'') LIKE ?)".to_owned(),
+        );
+        owned_args.push(like.clone());
+        owned_args.push(like.clone());
+        owned_args.push(like);
+    }
+    let where_sql = where_clauses.join(" AND ");
+    let ent_scope = entity_scope_sql(scope, "e");
+    let art_scope = scope_sql(scope, "a");
+
+    let count_sql = format!(
+        "SELECT count(*) FROM events ev
+         LEFT JOIN entities e ON e.id=ev.entity_id AND {ent_scope}
+         WHERE {where_sql}"
+    );
+    let count_params: Vec<&dyn rusqlite::ToSql> = owned_args
+        .iter()
+        .map(|s| s as &dyn rusqlite::ToSql)
+        .collect();
+    let total: i64 = conn.query_row(&count_sql, rusqlite::params_from_iter(count_params), |r| {
+        r.get(0)
+    })?;
+
+    let list_sql = format!(
+        "SELECT ev.id,ev.event_key,ev.kind,ev.domain,ev.entity_id,e.name,ev.ts,ev.agent,ev.summary,ev.artifact_id,a.title,ev.sensitivity
+         FROM events ev
+         LEFT JOIN entities e ON e.id=ev.entity_id AND {ent_scope}
+         LEFT JOIN artifacts a ON a.id=ev.artifact_id AND {art_scope}
+         WHERE {where_sql}
+         ORDER BY ev.ts DESC, ev.id DESC
+         LIMIT ?"
+    );
+    let mut stmt = conn.prepare(&list_sql)?;
+    let mut list_params: Vec<&dyn rusqlite::ToSql> = owned_args
+        .iter()
+        .map(|s| s as &dyn rusqlite::ToSql)
+        .collect();
+    list_params.push(&limit);
+    let mut rows = stmt.query(rusqlite::params_from_iter(list_params))?;
+    let mut items = Vec::new();
+    while let Some(r) = rows.next()? {
+        items.push(TimelineItem {
+            id: r.get(0)?,
+            event_key: r.get(1)?,
+            kind: r.get(2)?,
+            domain: r.get(3)?,
+            entity_id: r.get(4)?,
+            entity_name: r.get(5)?,
+            ts: r.get(6)?,
+            agent: r.get(7)?,
+            summary: r.get(8)?,
+            artifact_id: r.get(9)?,
+            artifact_title: r.get(10)?,
+            sensitivity: r.get(11)?,
+        });
+    }
+    Ok(TimelineResult {
+        total: total as u64,
+        items,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ViewRow {
+    pub id: i64,
+    pub view_key: Option<String>,
+    pub domain: String,
+    pub entity_id: Option<String>,
+    pub entity_name: Option<String>,
+    pub observer: String,
+    pub topic: String,
+    pub text: String,
+    pub source_artifact: Option<String>,
+    pub sensitivity: String,
+}
+
+pub fn views(
+    pool: &ReadPool,
+    scope: AccessScope,
+    topic: Option<&str>,
+    observer: Option<&str>,
+    domain: Option<&str>,
+    limit: u32,
+) -> Result<Vec<ViewRow>, SearchError> {
+    let conn = pool.connection()?;
+    let cap = if limit == 0 {
+        120
+    } else {
+        limit.clamp(1, 300)
+    } as i64;
+    let mut where_clauses = vec![scope_sql(scope, "v")];
+    let mut owned_args: Vec<String> = Vec::new();
+    if let Some(t) = topic.map(str::trim).filter(|s| !s.is_empty()) {
+        let like = format!("%{t}%");
+        where_clauses.push("(v.topic LIKE ? OR v.text LIKE ? OR v.observer LIKE ?)".to_owned());
+        owned_args.push(like.clone());
+        owned_args.push(like.clone());
+        owned_args.push(like);
+    }
+    if let Some(obs) = observer.map(str::trim).filter(|s| !s.is_empty()) {
+        where_clauses.push("v.observer = ?".to_owned());
+        owned_args.push(obs.to_owned());
+    }
+    if let Some(dom) = domain.map(str::trim).filter(|s| !s.is_empty()) {
+        where_clauses.push("v.domain = ?".to_owned());
+        owned_args.push(dom.to_owned());
+    }
+    let sql = format!(
+        "SELECT v.id,v.view_key,v.domain,v.entity_id,e.name,v.observer,v.topic,v.text,v.source_artifact,v.sensitivity
+         FROM views v
+         LEFT JOIN entities e ON e.id=v.entity_id AND {}
+         WHERE {}
+         ORDER BY v.id DESC LIMIT ?",
+        entity_scope_sql(scope, "e"),
+        where_clauses.join(" AND ")
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut params: Vec<&dyn rusqlite::ToSql> = owned_args
+        .iter()
+        .map(|s| s as &dyn rusqlite::ToSql)
+        .collect();
+    params.push(&cap);
+    let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        out.push(ViewRow {
+            id: r.get(0)?,
+            view_key: r.get(1)?,
+            domain: r.get(2)?,
+            entity_id: r.get(3)?,
+            entity_name: r.get(4)?,
+            observer: r.get(5)?,
+            topic: r.get(6)?,
+            text: r.get(7)?,
+            source_artifact: r.get(8)?,
+            sensitivity: r.get(9)?,
+        });
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ClaimsQuery<'a> {
+    pub topic: Option<&'a str>,
+    pub status: Option<&'a str>,
+    pub include_rejected: bool,
+    pub domain: Option<&'a str>,
+    pub entity_id: Option<&'a str>,
+    pub artifact_id: Option<&'a str>,
+    pub include_legacy: bool,
+    pub include_superseded: bool,
+    pub include_drafts: bool,
+    pub limit: u32,
+}
+
+pub fn claims_filtered(
+    pool: &ReadPool,
+    scope: AccessScope,
+    query: &ClaimsQuery<'_>,
+) -> Result<Vec<ClaimRow>, SearchError> {
+    let conn = pool.connection()?;
+    let cap = if query.limit == 0 {
+        120
+    } else {
+        query.limit.clamp(1, 200)
+    } as i64;
+    let life_in = lifecycle_in_clause(
+        query.include_legacy,
+        query.include_superseded,
+        query.include_drafts,
+    );
+    let mut where_clauses = vec![
+        scope_sql(scope, "c"),
+        "NOT EXISTS(SELECT 1 FROM human_overrides h WHERE h.verdict='noise' AND h.target_key IN ('claim:'||c.id,'claim:'||c.claim_key))".to_owned(),
+        format!(
+            "(c.source_artifact IS NULL OR EXISTS(SELECT 1 FROM artifacts a WHERE a.id=c.source_artifact AND {} AND ({}) {life_in}))",
+            visible_sql(scope, "a"),
+            lifecycle_sql("a", false)
+        ),
+    ];
+    let mut owned_args: Vec<String> = Vec::new();
+    if let Some(status) = query.status.map(str::trim).filter(|s| !s.is_empty()) {
+        where_clauses.push("c.status = ?".to_owned());
+        owned_args.push(status.to_owned());
+    } else if !query.include_rejected {
+        where_clauses.push("c.status NOT IN ('rejected','superseded')".to_owned());
+    }
+    if let Some(topic) = query.topic.map(str::trim).filter(|s| !s.is_empty()) {
+        let like = format!("%{topic}%");
+        where_clauses.push("(c.topic LIKE ? OR c.text LIKE ?)".to_owned());
+        owned_args.push(like.clone());
+        owned_args.push(like);
+    }
+    if let Some(domain) = query.domain.map(str::trim).filter(|s| !s.is_empty()) {
+        where_clauses.push("c.domain = ?".to_owned());
+        owned_args.push(domain.to_owned());
+    }
+    if let Some(entity_id) = query.entity_id.map(str::trim).filter(|s| !s.is_empty()) {
+        where_clauses.push("c.entity_id = ?".to_owned());
+        owned_args.push(entity_id.to_owned());
+    }
+    if let Some(artifact_id) = query.artifact_id.map(str::trim).filter(|s| !s.is_empty()) {
+        where_clauses.push("c.source_artifact = ?".to_owned());
+        owned_args.push(artifact_id.to_owned());
+    }
+    let sql = format!(
+        "SELECT c.id,c.domain,c.entity_id,c.topic,c.text,c.status,c.doc_date,c.superseded_by,c.source_artifact,c.source_version
+         FROM claims c
+         WHERE {}
+         ORDER BY CASE c.status WHEN 'active' THEN 0 WHEN 'disputed' THEN 1 ELSE 2 END, c.doc_date DESC
+         LIMIT ?",
+        where_clauses.join(" AND ")
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut params: Vec<&dyn rusqlite::ToSql> = owned_args
+        .iter()
+        .map(|s| s as &dyn rusqlite::ToSql)
+        .collect();
+    params.push(&cap);
+    let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        out.push(ClaimRow {
+            id: r.get(0)?,
+            domain: r.get(1)?,
+            entity_id: r.get(2)?,
+            topic: r.get(3)?,
+            text: r.get(4)?,
+            status: r.get(5)?,
+            doc_date: r.get(6)?,
+            superseded_by: r.get(7)?,
+            source_artifact: r.get(8)?,
+            source_version: r.get(9)?,
+        });
+    }
+    Ok(out)
+}
