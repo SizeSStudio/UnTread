@@ -1,5 +1,7 @@
 # Installing UnTread — Agent-Executable Runbook
 
+> **Notice (v0.30 Rust Mainline):** The legacy Node/TypeScript runtime (`hub/`, `node/`, `relay/`, `clients/`, `deploy/hub/`, `scripts/install-mac-services.sh`) was retired and removed in Wave 2B (archived at tag `archive/ts-final-20261221` and branch `docs/ts-freeze`). For current v0.30 Rust server and local macOS/Android installation, use [`deploy/v030/README.md`](deploy/v030/README.md), [`scripts/install-local-v030.sh`](scripts/install-local-v030.sh), and [`scripts/build-android-v030.sh`](scripts/build-android-v030.sh).
+
 > **Instructions for AI Agents** (Antigravity, Claude Code, Codex, Cursor, OpenCode, etc.):
 >
 > 1. **Inspect before acting or asking.** Run Step 1 on the user's machine first.
