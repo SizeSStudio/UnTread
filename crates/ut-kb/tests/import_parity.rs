@@ -333,6 +333,48 @@ fn legacy_import_preserves_native_rows_on_numeric_id_collision() {
     assert_eq!(summary, "Rust L3 丰富摘要");
     assert_eq!(aliases, "[\"alias-rs\"]");
 
+    // Re-importing with colliding IDs (including NULL-key rows) must remain idempotent and
+    // never duplicate legacy rows or overwrite native rows.
+    Connection::open(&source)
+        .unwrap()
+        .execute(
+            "INSERT INTO events VALUES(3,NULL,'note','work:demo','e-work','2026-12-14','agent','无 key 旧事件','a-work','public_work')",
+            [],
+        )
+        .unwrap();
+    destination
+        .transaction(|tx| {
+            tx.execute(
+                "INSERT INTO events(id,event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity,source_version)
+                 VALUES(3,NULL,'note','work:demo','e-work','2026-12-21T03:00:00Z','source:git','原生无 key 事件不可被覆盖','src:feishu_mail:1','public_work','sha-mail')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    Importer::default()
+        .import_legacy(&source, &destination)
+        .unwrap();
+    Importer::default()
+        .import_legacy(&source, &destination)
+        .unwrap();
+
+    let total_events_after_reimport: i64 = conn
+        .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+        .unwrap();
+    // 1 native keyed + 1 native null-key + 1 legacy keyed + 1 legacy null-key
+    assert_eq!(total_events_after_reimport, 4);
+
+    let native_null_preserved: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM events WHERE summary='原生无 key 事件不可被覆盖'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(native_null_preserved, 1);
+
     assert_eq!(
         search(&pool, AccessScope::WorkOnly, "原生飞书邮件", None, 10, 1000)
             .unwrap()

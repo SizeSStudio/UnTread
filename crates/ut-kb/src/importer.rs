@@ -2,7 +2,7 @@
 
 use crate::store::{Store, StoreError, rebuild_fts};
 use crate::vault::verify_blob_bytes;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -329,7 +329,7 @@ impl Importer {
                 }
             }
             let mut s = src.prepare(
-                "SELECT cid,artifact_id,domain,entity_id,ord,heading,raw_text,est_tokens FROM chunks",
+                "SELECT cid,artifact_id,domain,entity_id,ord,heading,raw_text,est_tokens FROM chunks ORDER BY cid",
             )?;
             let mut check_id = tx.prepare("SELECT 1 FROM chunks WHERE id = ?")?;
             let mut ins_with_id = tx.prepare(
@@ -363,10 +363,13 @@ impl Importer {
         // 6 events, 7 claims, 8 views — avoid overwriting native rows on numeric id collision
         if table_exists(src, "events")? {
             let mut s = src.prepare(
-                "SELECT id,event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity FROM events",
+                "SELECT id,event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity FROM events ORDER BY id",
             )?;
             let mut check_ev = tx.prepare("SELECT event_key FROM events WHERE id = ?")?;
             let mut check_ev_key = tx.prepare("SELECT id FROM events WHERE event_key = ?")?;
+            let mut check_ev_null = tx.prepare(
+                "SELECT id FROM events WHERE event_key IS NULL AND kind=? AND domain=? AND ts=? AND agent=? AND summary=? AND artifact_id IS ? LIMIT 1",
+            )?;
             for row in s.query_map([], |x| {
                 Ok((
                     x.get::<_, i64>(0)?,
@@ -382,19 +385,23 @@ impl Importer {
                 ))
             })? {
                 let v = row?;
-                let existing_by_key: Option<i64> = match v.1.as_deref() {
-                    Some(k) => check_ev_key.query_row([k], |r| r.get(0)).ok(),
-                    None => None,
+                let existing_id: Option<i64> = match v.1.as_deref() {
+                    Some(k) => check_ev_key.query_row([k], |r| r.get(0)).optional()?,
+                    None => check_ev_null
+                        .query_row(params![v.2, v.3, v.5, v.6, v.7, v.8], |r| r.get(0))
+                        .optional()?,
                 };
-                if let Some(target_id) = existing_by_key {
+                if let Some(target_id) = existing_id {
                     tx.execute(
                         "UPDATE events SET kind=?,domain=?,entity_id=?,ts=?,agent=?,summary=?,artifact_id=?,sensitivity=?,source_version='' WHERE id=?",
                         params![v.2, v.3, v.4, v.5, v.6, v.7, v.8, v.9, target_id],
                     )?;
                 } else {
                     let occupied: Option<Option<String>> =
-                        check_ev.query_row([v.0], |r| r.get(0)).ok();
-                    if occupied.is_some() && occupied.as_ref() != Some(&v.1) {
+                        check_ev.query_row([v.0], |r| r.get(0)).optional()?;
+                    let collides = occupied.is_some()
+                        && (v.1.is_none() || occupied.as_ref() != Some(&v.1));
+                    if collides {
                         tx.execute(
                             "INSERT INTO events(event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity) VALUES(?,?,?,?,?,?,?,?,?)",
                             params![v.1, v.2, v.3, v.4, v.5, v.6, v.7, v.8, v.9],
@@ -411,10 +418,13 @@ impl Importer {
         }
         if table_exists(src, "claims")? {
             let mut s = src.prepare(
-                "SELECT id,claim_key,domain,entity_id,topic,text,status,superseded_by,source_artifact,doc_date,confidence,sensitivity FROM claims",
+                "SELECT id,claim_key,domain,entity_id,topic,text,status,superseded_by,source_artifact,doc_date,confidence,sensitivity FROM claims ORDER BY id",
             )?;
             let mut check_cl = tx.prepare("SELECT claim_key FROM claims WHERE id = ?")?;
             let mut check_cl_key = tx.prepare("SELECT id FROM claims WHERE claim_key = ?")?;
+            let mut check_cl_null = tx.prepare(
+                "SELECT id FROM claims WHERE claim_key IS NULL AND domain=? AND topic=? AND text=? AND source_artifact IS ? AND doc_date=? LIMIT 1",
+            )?;
             for row in s.query_map([], |x| {
                 Ok((
                     x.get::<_, i64>(0)?,
@@ -432,19 +442,23 @@ impl Importer {
                 ))
             })? {
                 let v = row?;
-                let existing_by_key: Option<i64> = match v.1.as_deref() {
-                    Some(k) => check_cl_key.query_row([k], |r| r.get(0)).ok(),
-                    None => None,
+                let existing_id: Option<i64> = match v.1.as_deref() {
+                    Some(k) => check_cl_key.query_row([k], |r| r.get(0)).optional()?,
+                    None => check_cl_null
+                        .query_row(params![v.2, v.4, v.5, v.8, v.9], |r| r.get(0))
+                        .optional()?,
                 };
-                if let Some(target_id) = existing_by_key {
+                if let Some(target_id) = existing_id {
                     tx.execute(
                         "UPDATE claims SET domain=?,entity_id=?,topic=?,text=?,status=?,superseded_by=?,source_artifact=?,doc_date=?,confidence=?,sensitivity=?,source_version='' WHERE id=?",
                         params![v.2, v.3, v.4, v.5, v.6, v.7, v.8, v.9, v.10, v.11, target_id],
                     )?;
                 } else {
                     let occupied: Option<Option<String>> =
-                        check_cl.query_row([v.0], |r| r.get(0)).ok();
-                    if occupied.is_some() && occupied.as_ref() != Some(&v.1) {
+                        check_cl.query_row([v.0], |r| r.get(0)).optional()?;
+                    let collides = occupied.is_some()
+                        && (v.1.is_none() || occupied.as_ref() != Some(&v.1));
+                    if collides {
                         tx.execute(
                             "INSERT INTO claims(claim_key,domain,entity_id,topic,text,status,superseded_by,source_artifact,doc_date,confidence,sensitivity) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                             params![v.1, v.2, v.3, v.4, v.5, v.6, v.7, v.8, v.9, v.10, v.11],
@@ -461,10 +475,13 @@ impl Importer {
         }
         if table_exists(src, "views")? {
             let mut s = src.prepare(
-                "SELECT id,view_key,domain,entity_id,observer,topic,text,source_artifact,sensitivity FROM views",
+                "SELECT id,view_key,domain,entity_id,observer,topic,text,source_artifact,sensitivity FROM views ORDER BY id",
             )?;
             let mut check_vw = tx.prepare("SELECT view_key FROM views WHERE id = ?")?;
             let mut check_vw_key = tx.prepare("SELECT id FROM views WHERE view_key = ?")?;
+            let mut check_vw_null = tx.prepare(
+                "SELECT id FROM views WHERE view_key IS NULL AND domain=? AND observer=? AND topic=? AND text=? AND source_artifact IS ? LIMIT 1",
+            )?;
             for row in s.query_map([], |x| {
                 Ok((
                     x.get::<_, i64>(0)?,
@@ -479,19 +496,23 @@ impl Importer {
                 ))
             })? {
                 let v = row?;
-                let existing_by_key: Option<i64> = match v.1.as_deref() {
-                    Some(k) => check_vw_key.query_row([k], |r| r.get(0)).ok(),
-                    None => None,
+                let existing_id: Option<i64> = match v.1.as_deref() {
+                    Some(k) => check_vw_key.query_row([k], |r| r.get(0)).optional()?,
+                    None => check_vw_null
+                        .query_row(params![v.2, v.4, v.5, v.6, v.7], |r| r.get(0))
+                        .optional()?,
                 };
-                if let Some(target_id) = existing_by_key {
+                if let Some(target_id) = existing_id {
                     tx.execute(
                         "UPDATE views SET domain=?,entity_id=?,observer=?,topic=?,text=?,source_artifact=?,sensitivity=? WHERE id=?",
                         params![v.2, v.3, v.4, v.5, v.6, v.7, v.8, target_id],
                     )?;
                 } else {
                     let occupied: Option<Option<String>> =
-                        check_vw.query_row([v.0], |r| r.get(0)).ok();
-                    if occupied.is_some() && occupied.as_ref() != Some(&v.1) {
+                        check_vw.query_row([v.0], |r| r.get(0)).optional()?;
+                    let collides = occupied.is_some()
+                        && (v.1.is_none() || occupied.as_ref() != Some(&v.1));
+                    if collides {
                         tx.execute(
                             "INSERT INTO views(view_key,domain,entity_id,observer,topic,text,source_artifact,sensitivity) VALUES(?,?,?,?,?,?,?,?)",
                             params![v.1, v.2, v.3, v.4, v.5, v.6, v.7, v.8],

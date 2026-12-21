@@ -339,7 +339,17 @@ impl ServerHandler for KbMcpServer {
             .arguments
             .map(Value::Object)
             .unwrap_or_else(|| json!({}));
-        let scope = match narrow_scope(self.ceiling, args.get("scope").and_then(Value::as_str)) {
+        let requested_scope = match args.get("scope") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "invalid KB scope: expected string (owner, non_sensitive, or work_only)",
+                )])
+                .into());
+            }
+        };
+        let scope = match narrow_scope(self.ceiling, requested_scope) {
             Ok(scope) => scope,
             Err(err) => {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(err)]).into());
@@ -524,6 +534,15 @@ mod tests {
         let br_json: Value =
             serde_json::from_str(br_res.content[0].as_text().unwrap().text.as_str()).unwrap();
         assert_eq!(br_json["data"].as_array().unwrap().len(), 2);
+
+        // Non-string scope fails closed instead of silently falling back to ceiling
+        let bad_scope = client
+            .call_tool(CallToolRequestParams::new("kb_recent").with_arguments(
+                json!({"days": 7, "scope": 123}).as_object().unwrap().clone(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(bad_scope.is_error, Some(true));
 
         let _ = client.cancel().await;
         server_task.abort();

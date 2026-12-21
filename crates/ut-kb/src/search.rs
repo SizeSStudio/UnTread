@@ -848,6 +848,7 @@ pub fn timeline(
     query: &TimelineQuery<'_>,
 ) -> Result<TimelineResult, SearchError> {
     let conn = pool.connection()?;
+    let conn = conn.unchecked_transaction()?;
     let limit = if query.limit == 0 {
         40
     } else {
@@ -983,7 +984,10 @@ pub fn views(
     } else {
         limit.clamp(1, 300)
     } as i64;
-    let mut where_clauses = vec![scope_sql(scope, "v")];
+    let mut where_clauses = vec![
+        scope_sql(scope, "v"),
+        "NOT EXISTS(SELECT 1 FROM human_overrides h WHERE h.verdict='noise' AND h.target_key IN ('view:'||v.id,'view:'||v.view_key))".to_owned(),
+    ];
     let mut owned_args: Vec<String> = Vec::new();
     if let Some(t) = topic.map(str::trim).filter(|s| !s.is_empty()) {
         let like = format!("%{t}%");
