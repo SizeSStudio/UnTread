@@ -125,7 +125,311 @@ fn kb_mcp(args: &[String]) -> ExitCode {
     }
 }
 
+const KB_ONTOLOGY_USAGE: &str = "usage: ut kb ontology [--home <dir> | --kb-db <path>] \
+[--build] [--l3 [--max-packs <N>] [--dry-run] [--project <filter>] [--force] \
+[--max-chars <N>] [--timeout-secs <N>] [--l3-cmd <cmd> | --l3-api-base <url> --l3-model <model>]] \
+[--stats] [--export-packs <dir>] [--apply-l3 <file|dir>] [--clean-aliases] \
+[--backfill-legacy <path>] [--entity <id|name> [--to <id|name>]] [--people [--query <name>]] [--json]";
+
+#[derive(Debug)]
+struct OntologyL3Args {
+    home: Option<PathBuf>,
+    kb_db: Option<PathBuf>,
+    build_skeleton: bool,
+    max_packs: usize,
+    dry_run: bool,
+    json: bool,
+    project: Option<String>,
+    force: bool,
+    max_chars: Option<usize>,
+    timeout_secs: u64,
+    l3_cmd: Option<String>,
+    api_base: Option<String>,
+    model: Option<String>,
+    help: bool,
+}
+
+impl Default for OntologyL3Args {
+    fn default() -> Self {
+        Self {
+            home: None,
+            kb_db: None,
+            build_skeleton: false,
+            max_packs: ut_hub::kb::ontology_l3::DEFAULT_L3_MAX_PACKS,
+            dry_run: false,
+            json: false,
+            project: None,
+            force: false,
+            max_chars: None,
+            timeout_secs: ut_hub::kb::ontology_l3::DEFAULT_L3_TIMEOUT_SECS,
+            l3_cmd: None,
+            api_base: None,
+            model: None,
+            help: false,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct OntologyL3CliOutput {
+    #[serde(flatten)]
+    report: ut_hub::kb::ontology_l3::L3RunReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skeleton: Option<ut_kb::OntologyReport>,
+}
+
+fn parse_ontology_l3_args(args: &[String]) -> Result<OntologyL3Args, String> {
+    let mut parsed = OntologyL3Args::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let next_val = |flag: &str, idx: &mut usize| -> Result<String, String> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| format!("ut kb ontology --l3: {flag} requires a value"))
+        };
+        match arg {
+            "--l3" => {}
+            "--build" => parsed.build_skeleton = true,
+            "--home" => parsed.home = Some(PathBuf::from(next_val("--home", &mut i)?)),
+            "--kb-db" => parsed.kb_db = Some(PathBuf::from(next_val("--kb-db", &mut i)?)),
+            "--max-packs" => {
+                let raw = next_val("--max-packs", &mut i)?;
+                parsed.max_packs = raw.parse::<usize>().map_err(|_| {
+                    format!("ut kb ontology --l3: --max-packs must be a non-negative integer (got `{raw}`)")
+                })?;
+            }
+            "--dry-run" => parsed.dry_run = true,
+            "--json" => parsed.json = true,
+            "--project" => parsed.project = Some(next_val("--project", &mut i)?),
+            "--force" => parsed.force = true,
+            "--max-chars" => {
+                let raw = next_val("--max-chars", &mut i)?;
+                parsed.max_chars = Some(raw.parse::<usize>().map_err(|_| {
+                    format!(
+                        "ut kb ontology --l3: --max-chars must be a positive integer (got `{raw}`)"
+                    )
+                })?);
+            }
+            "--timeout-secs" => {
+                let raw = next_val("--timeout-secs", &mut i)?;
+                let secs = raw.parse::<u64>().map_err(|_| {
+                    format!("ut kb ontology --l3: --timeout-secs must be a positive integer (got `{raw}`)")
+                })?;
+                if secs == 0 {
+                    return Err("ut kb ontology --l3: --timeout-secs must be >= 1".into());
+                }
+                parsed.timeout_secs = secs;
+            }
+            "--l3-cmd" => parsed.l3_cmd = Some(next_val("--l3-cmd", &mut i)?),
+            "--l3-api-base" => parsed.api_base = Some(next_val("--l3-api-base", &mut i)?),
+            "--l3-model" => parsed.model = Some(next_val("--l3-model", &mut i)?),
+            "-h" | "--help" => {
+                parsed.help = true;
+                return Ok(parsed);
+            }
+            other => return Err(format!("ut kb ontology --l3: unknown option `{other}`")),
+        }
+        i += 1;
+    }
+    if parsed.dry_run && parsed.build_skeleton {
+        return Err(
+            "ut kb ontology --l3: --dry-run is strictly read-only and cannot be combined with --build"
+                .into(),
+        );
+    }
+    Ok(parsed)
+}
+
+fn kb_ontology_l3(args: &[String]) -> ExitCode {
+    let opts = match parse_ontology_l3_args(args) {
+        Ok(o) if o.help => {
+            println!("{KB_ONTOLOGY_USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("{e}\n{KB_ONTOLOGY_USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let home = opts.home.clone().map(UtHome::new).or_else(UtHome::from_env);
+    let kb_db = if let Some(path) = opts.kb_db.clone() {
+        path
+    } else if opts.home.is_none()
+        && let Some(env_db) = std::env::var_os("UT_KB_DB").filter(|v| !v.is_empty())
+    {
+        PathBuf::from(env_db)
+    } else if let Some(h) = &home {
+        h.root().join("ut-kb.sqlite")
+    } else {
+        return fail_code("ut kb ontology --l3: pass --kb-db or --home (or set UT_HOME)".into());
+    };
+
+    if !kb_db.is_file() {
+        return fail_code(format!(
+            "ut kb ontology --l3: KB database not found: {}",
+            kb_db.display()
+        ));
+    }
+
+    let runner = if opts.dry_run {
+        None
+    } else {
+        let overrides = ut_hub::kb::ontology_l3::L3BackendOverrides {
+            l3_cmd: opts.l3_cmd.clone(),
+            api_base: opts.api_base.clone(),
+            model: opts.model.clone(),
+        };
+        let secrets_path = home.as_ref().map(UtHome::secrets_env);
+        match ut_hub::kb::ontology_l3::resolve_standalone_runner(
+            &overrides,
+            secrets_path.as_deref(),
+        ) {
+            Ok(r) => Some(r),
+            Err(e) => return fail_code(format!("ut kb ontology --l3: {e}")),
+        }
+    };
+
+    // Optional L2 skeleton refresh before L3; Store is dropped immediately so no write lock
+    // survives into the lock-free model invocation phase.
+    let skeleton = if opts.build_skeleton {
+        let store = match ut_kb::Store::open(&kb_db) {
+            Ok(s) => s,
+            Err(e) => {
+                return fail_code(format!(
+                    "ut kb ontology --l3: opening {} for --build: {e}",
+                    kb_db.display()
+                ));
+            }
+        };
+        match ut_kb::materialize_skeleton(&store) {
+            Ok(rep) => Some(rep),
+            Err(e) => return fail_code(format!("ut kb ontology --l3: --build failed: {e}")),
+        }
+    } else {
+        None
+    };
+
+    let mut pack_opts = ut_kb::PackBuildOptions {
+        project_filter: opts.project.clone(),
+        force: opts.force,
+        ..Default::default()
+    };
+    if let Some(max_c) = opts.max_chars {
+        pack_opts.max_chars_per_pack = max_c;
+    }
+    let run_opts = ut_hub::kb::ontology_l3::L3RunOptions {
+        pack_opts,
+        max_packs: opts.max_packs,
+        timeout: std::time::Duration::from_secs(opts.timeout_secs),
+        dry_run: opts.dry_run,
+    };
+
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            return fail_code(format!(
+                "ut kb ontology --l3: tokio runtime init failed: {e}"
+            ));
+        }
+    };
+
+    let report = match rt.block_on(ut_hub::kb::ontology_l3::run_l3_standalone(
+        &kb_db,
+        runner.as_deref(),
+        &run_opts,
+    )) {
+        Ok(rep) => rep,
+        Err(e) => return fail_code(format!("ut kb ontology --l3: {e}")),
+    };
+
+    let has_errors = !report.errors.is_empty();
+    let output = OntologyL3CliOutput { report, skeleton };
+    if opts.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&output).unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        print_ontology_l3_text(&output);
+    }
+
+    if has_errors {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn print_ontology_l3_text(output: &OntologyL3CliOutput) {
+    let r = &output.report;
+    println!("kb_db              {}", r.kb_db);
+    println!(
+        "mode               {} (backend={}{})",
+        if r.dry_run { "dry-run" } else { "extract" },
+        r.backend,
+        r.model
+            .as_deref()
+            .map(|m| format!(", model={m}"))
+            .unwrap_or_default()
+    );
+    if let Some(sk) = &output.skeleton {
+        println!(
+            "skeleton           scanned_artifacts={} entities_created={}",
+            sk.scanned_artifacts, sk.entities_created
+        );
+    }
+    println!(
+        "packs              available={} planned={} attempted={} succeeded={}",
+        r.packs_available, r.packs_planned, r.packs_attempted, r.packs_succeeded
+    );
+    println!(
+        "planned_scope      artifacts={} prompt_chars={} est_tokens={}",
+        r.artifacts_planned, r.prompt_chars_planned, r.est_tokens_planned
+    );
+    if !r.dry_run {
+        println!(
+            "applied            entities_added={} entities_updated={} relations_added={} merges={} rejected_ungrounded={} rejected_invalid={} skipped_noise={}",
+            r.entities_added,
+            r.entities_updated,
+            r.relations_added,
+            r.merges,
+            r.rejected_ungrounded,
+            r.rejected_invalid,
+            r.skipped_noise
+        );
+    }
+    if !r.packs.is_empty() {
+        println!("planned_packs ({}):", r.packs.len());
+        for p in &r.packs {
+            println!(
+                "  {} [{}] artifacts={} prompt_chars={} est_tokens={} fp={}",
+                p.pack_key, p.label, p.artifacts, p.prompt_chars, p.est_tokens, p.content_fp
+            );
+        }
+    }
+    if !r.errors.is_empty() {
+        println!("errors ({}):", r.errors.len());
+        for err in &r.errors {
+            println!("  {} [{}]: {}", err.pack_key, err.stage, err.error);
+        }
+    }
+}
+
 fn kb_ontology(args: &[String]) -> ExitCode {
+    if has_flag(args, "--l3") {
+        return kb_ontology_l3(args);
+    }
+    if has_flag(args, "-h") || has_flag(args, "--help") {
+        println!("{KB_ONTOLOGY_USAGE}");
+        return ExitCode::SUCCESS;
+    }
     let kb_db = if let Some(path) = flag_value(args, "--kb-db") {
         path
     } else if let Ok(home) = kb_home(args) {
@@ -402,7 +706,7 @@ fn kb_ontology(args: &[String]) -> ExitCode {
         serde_json::to_string_pretty(&json!({
             "kb_db": kb_db.display().to_string(),
             "alias_warnings": warnings,
-            "usage": "ut kb ontology [--kb-db <path>] --build | --entity <id|name> [--to <id|name>] | --people [--query <name>]"
+            "usage": KB_ONTOLOGY_USAGE
         }))
         .unwrap_or_else(|_| "{}".into())
     );
