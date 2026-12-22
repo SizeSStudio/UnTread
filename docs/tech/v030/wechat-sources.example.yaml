@@ -1,0 +1,61 @@
+# $UT_HOME/config/wechat-sources.yaml — macOS 本地微信 0-token 采集白名单三层配置（脱敏示例）
+#
+# 安全与隐私原则（fail-closed）：
+# - 请勿将真实客户群名、私人/家庭群名或联系人姓名提交进代码仓库；
+#   本机实际配置放在 $UT_HOME/config/wechat-sources.yaml（建议权限 0600）。
+# - 仅命中白名单的群聊与允许范围的私聊才会被采集；未命中的群聊一律丢弃。
+# - 匹配优先级（严格由严到宽 / fail-closed）：
+#   exclude_groups > life_groups / personal_groups > intel_groups > work_groups
+# - life_groups / personal_groups、默认 intel_groups 与所有 1:1 私聊均标记为
+#   domain=personal:* + sensitivity=private_self + is_private=true，
+#   ut-hub Rust 侧双保险隔离（entity_id=NULL），AccessScope::WorkOnly 物理不可见。
+
+version: 1
+
+# 可选：首次运行回看天数与单次上限（均可通过 WECHAT_LOCAL_* 环境变量覆盖）
+# lookback_days: 7
+# max_sessions: 200
+# max_messages_per_chat: 400
+# max_messages_per_day: 300
+# tz: "Asia/Shanghai"
+
+# 1) 工作与项目群（domain=work，kind=wechat_group，可进入 ProjectIndex 项目路由与看板）
+work_groups:
+  - match: "示例工作群关键词"
+    project_hint: "ent:proj:harbor-roster"   # 可选，显式提示归属项目（支持 ent:proj:<slug>、slug 或别名）
+  - match: "示例客户交付群"
+
+# 2) 行业/AI/兴趣干货群（高流量讨论群，独立 mount=source:wechat_intel，
+#    默认 domain=personal:wechat_intel + sensitivity=private_self，方便后续每日去水提纯精华而不混进工作 P0 项目；
+#    如需对 work_only 可见，可单群显式设置 domain: "work:intel:wechat"）
+intel_groups:
+  - match: "示例AI行业干货群"
+  - match: "示例行业联盟讨论群"
+    # domain: "personal:wechat_intel"        # 默认值；或 "work:intel:wechat"
+
+# 3) 家庭/生活/修学/兴趣精选群（支持 life_groups 与 personal_groups，二者自动合并；
+#    强制 domain=personal:wechat + sensitivity=private_self + is_private=true，严禁暴露给 work_only）
+life_groups:
+  - match: "示例家人群"
+  - match: "示例手作生活群"
+personal_groups:
+  - match: "示例个人修学群"
+
+# 4) 明确屏蔽的噪音群（业主群/福利内购群等，优先级最高）
+exclude_groups:
+  - "业主群"
+  - "内购福利"
+
+# 5) 1:1 私聊开关（默认关闭；一旦开启，每条私聊强制 domain=personal:wechat + sensitivity=private_self + is_private=true）
+include_dms: false
+dm_whitelist: []        # 可选：include_dms=true 时仅采指定重要联系人私聊（留空则采近期活跃私聊，同样强制 private_self 隔离）
+
+# 6) 公众号文章采集（通过 wx articles list/fetch 增量抓取 mp.weixin.qq.com 正文，自动跳过支付/服务通知链接）
+articles:
+  enabled: true
+  lookback_days: 7
+  max_per_run: 15
+  domain: "work"        # "work"（默认归 work:intel:wechat，可匹配项目）或 "personal:wechat"（强制 private_self）
+  # include_accounts: []
+  # exclude_accounts:
+  #   - "示例营销号"

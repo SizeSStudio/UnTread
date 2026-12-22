@@ -71,7 +71,7 @@ pub fn allows_artifact(scope: AccessScope, artifact: &Artifact) -> bool {
 }
 
 pub fn is_evidence_kind(kind: &str) -> bool {
-    !matches!(kind, "feishu_mail" | "feishu_chat" | "feishu_dm")
+    !matches!(kind, "feishu_mail" | "feishu_chat" | "feishu_dm" | "wechat_dm")
 }
 
 pub fn allows_evidence(

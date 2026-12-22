@@ -267,6 +267,7 @@ pub fn set_override(store: &Store, input: &OverrideInput) -> Result<HumanOverrid
                         || dl.starts_with("personal:")
                         || dl.starts_with("study:")
                         || art_kind.eq_ignore_ascii_case("feishu_dm")
+                        || art_kind.eq_ignore_ascii_case("wechat_dm")
                     {
                         return Err(StoreError::Invalid(format!(
                             "cannot attribute private/DM artifact `{art_id}` (domain={domain}, kind={art_kind}) to a work entity"
@@ -276,7 +277,12 @@ pub fn set_override(store: &Store, input: &OverrideInput) -> Result<HumanOverrid
                         && !slug.is_empty()
                         && matches!(
                             dl.as_str(),
-                            "work" | "work:main" | "work:inbox" | "work:session_turn" | "work:local"
+                            "work"
+                                | "work:main"
+                                | "work:inbox"
+                                | "work:session_turn"
+                                | "work:local"
+                                | "work:intel:wechat"
                         )
                     {
                         format!("work:project:{slug}")

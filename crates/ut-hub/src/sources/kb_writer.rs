@@ -463,7 +463,7 @@ impl ProjectIndex {
             }
         }
 
-        // Tier 2: Exact id/slug, exact name/alias, or repo segment of `owner/repo` in `hint`.
+        // Tier 2: Exact id/slug/kb_entity_id, exact name/alias, or repo segment of `owner/repo` in `hint`.
         if let Some(h) = hint {
             match pick_unique(
                 self.projects
@@ -472,6 +472,7 @@ impl ProjectIndex {
                         p.id_or_slug_keys()
                             .into_iter()
                             .any(|k| !k.trim().is_empty() && k.trim().eq_ignore_ascii_case(h))
+                            || p.kb_entity_id().eq_ignore_ascii_case(h)
                     })
                     .collect(),
             ) {
@@ -569,8 +570,13 @@ struct Placement {
 }
 
 fn personal_domain(kind: &str) -> &'static str {
-    if kind.contains("mail") {
+    let low = kind.trim().to_ascii_lowercase();
+    if low.contains("mail") {
         "personal:mail"
+    } else if low == "wechat_intel" {
+        "personal:wechat_intel"
+    } else if low.starts_with("wechat") {
+        "personal:wechat"
     } else {
         "personal:source"
     }
@@ -585,21 +591,27 @@ fn place(item: &SourceItem, projects: &ProjectIndex) -> Placement {
             project: None,
         },
         SourceDomain::Work => {
-            // Hard isolation invariant: 1:1 P2P messages always remain `private_self` so
-            // `AccessScope::WorkOnly` can never read them.
-            let is_p2p = item
-                .chat_type
-                .as_deref()
-                .is_some_and(|t| t.trim().eq_ignore_ascii_case("p2p"));
-            let sensitivity = if is_p2p {
+            // Hard isolation invariant: 1:1 P2P messages and all WeChat DMs always remain
+            // `private_self` so `AccessScope::WorkOnly` can never read them.
+            let kind_low = item.kind.trim().to_ascii_lowercase();
+            let is_wechat_dm = kind_low == "wechat_dm";
+            let is_wechat = kind_low.starts_with("wechat");
+            let is_p2p = item.chat_type.as_deref().is_some_and(|t| {
+                matches!(
+                    t.trim().to_ascii_lowercase().as_str(),
+                    "p2p" | "dm" | "private"
+                )
+            });
+            let sensitivity = if is_p2p || is_wechat_dm {
                 Sensitivity::PrivateSelf
             } else {
                 item.sensitivity.unwrap_or(Sensitivity::Standard)
             };
-            // Fail-closed isolation for private Feishu docs (e.g. shared only in DMs):
-            // keep them in `personal:source` with no work project entity attribution.
-            if sensitivity == Sensitivity::PrivateSelf
-                && item.kind.eq_ignore_ascii_case("feishu_doc")
+            // Fail-closed isolation for private Feishu docs, all WeChat DMs, and any private
+            // WeChat group/intel/article items: keep them in `personal:*` with `entity_id = NULL`.
+            if is_wechat_dm
+                || (sensitivity == Sensitivity::PrivateSelf
+                    && (kind_low == "feishu_doc" || is_wechat))
             {
                 return Placement {
                     domain: personal_domain(&item.kind).to_owned(),
@@ -612,11 +624,23 @@ fn place(item: &SourceItem, projects: &ProjectIndex) -> Placement {
             } else {
                 item.summary.as_str()
             };
-            let project = projects
-                .resolve_parts(item.project_hint.as_deref(), &item.title, body_for_routing)
-                .cloned();
+            // High-volume `wechat_intel` groups configured as work stay in `work:intel:wechat`
+            // without auto-polluting P0 project boards unless an explicit `project_hint` is set.
+            let project = if kind_low == "wechat_intel" && item.project_hint.is_none() {
+                None
+            } else {
+                projects
+                    .resolve_parts(item.project_hint.as_deref(), &item.title, body_for_routing)
+                    .cloned()
+            };
             let domain = project.as_ref().map_or_else(
-                || "work:main".to_owned(),
+                || {
+                    if kind_low == "wechat_article" || kind_low == "wechat_intel" {
+                        "work:intel:wechat".to_owned()
+                    } else {
+                        "work:main".to_owned()
+                    }
+                },
                 |p| format!("work:project:{}", p.slug),
             );
             Placement {
@@ -2236,6 +2260,146 @@ projects:
                 "ent:proj:harbor-ops".into(),
                 "work:project:harbor-ops".into()
             )
+        );
+    }
+
+    #[tokio::test]
+    async fn wechat_sources_fail_closed_privacy_and_entity_id_hint_routing() {
+        let (dir, hub) = hub_with_projects().await;
+        let kb_db = dir.path().join("ut-kb.sqlite");
+        let items = vec![
+            // Direct kb_writer call with a buggy `SourceDomain::Work` + `Sensitivity::Standard` on `wechat_dm`
+            // MUST still be forced to `personal:wechat` + `private_self` + `entity_id = NULL`.
+            SourceItem {
+                id: "plugin:wechat-local:wechat_dm:abc123:2026-12-22".into(),
+                kind: "wechat_dm".into(),
+                title: "[私聊] PRJ-9001 个人对话".into(),
+                summary: "wechat-kb-dm-secret".into(),
+                body: "PRJ-9001 wechat-kb-dm-secret".into(),
+                ts_ms: Some(1_797_900_000_000),
+                domain: SourceDomain::Work,
+                project_hint: Some("ent:proj:harbor-roster".into()),
+                emit_project_event: true,
+                sensitivity: Some(Sensitivity::Standard),
+                chat_type: Some("private".into()),
+                ..Default::default()
+            },
+            // Personal WeChat group flagged `private_self` under `SourceDomain::Work` MUST also land in `personal:wechat` with `entity_id = NULL`.
+            SourceItem {
+                id: "plugin:wechat-local:wechat_group:privgrp:2026-12-22".into(),
+                kind: "wechat_group".into(),
+                title: "[修学群] PRJ-9001 个人群".into(),
+                summary: "wechat-kb-privgrp-secret".into(),
+                body: "PRJ-9001 wechat-kb-privgrp-secret".into(),
+                ts_ms: Some(1_797_900_060_000),
+                domain: SourceDomain::Work,
+                project_hint: Some("ent:proj:harbor-roster".into()),
+                emit_project_event: true,
+                sensitivity: Some(Sensitivity::PrivateSelf),
+                chat_type: Some("group".into()),
+                ..Default::default()
+            },
+            // Work WeChat group with `ent:proj:harbor-roster` hint routes to Harbor Roster.
+            SourceItem {
+                id: "plugin:wechat-local:wechat_group:workgrp:2026-12-22".into(),
+                kind: "wechat_group".into(),
+                title: "[客户群] 微信群实录".into(),
+                summary: "wechat-kb-workgrp-visible".into(),
+                body: "wechat-kb-workgrp-visible".into(),
+                ts_ms: Some(1_797_900_120_000),
+                domain: SourceDomain::Work,
+                project_hint: Some("ent:proj:harbor-roster".into()),
+                sensitivity: Some(Sensitivity::Standard),
+                chat_type: Some("group".into()),
+                ..Default::default()
+            },
+            // Work-mode `wechat_intel` without explicit `project_hint` stays in `work:intel:wechat` (does NOT pollute P0 projects).
+            SourceItem {
+                id: "plugin:wechat-local:wechat_intel:intelgrp:2026-12-22".into(),
+                kind: "wechat_intel".into(),
+                title: "[AI 群] PRJ-9001 行业讨论".into(),
+                summary: "PRJ-9001 wechat-kb-work-intel".into(),
+                body: "PRJ-9001 wechat-kb-work-intel".into(),
+                ts_ms: Some(1_797_900_180_000),
+                domain: SourceDomain::Work,
+                project_hint: None,
+                sensitivity: Some(Sensitivity::Standard),
+                chat_type: Some("group".into()),
+                ..Default::default()
+            },
+        ];
+
+        let r = tokio::task::spawn_blocking({
+            let kb = kb_db.clone();
+            let h = hub.clone();
+            move || upsert_source_records(&kb, Some(&h), &items)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!((r.added, r.attributed, r.project_events), (4, 1, 0));
+
+        let pool = ut_kb::store::ReadPool::open(&kb_db).unwrap();
+        let conn = pool.connection().unwrap();
+        let row = |id: &str| -> (String, String, Option<String>) {
+            conn.query_row(
+                "SELECT domain, sensitivity, entity_id FROM artifacts WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            row("plugin:wechat-local:wechat_dm:abc123:2026-12-22"),
+            ("personal:wechat".into(), "private_self".into(), None)
+        );
+        assert_eq!(
+            row("plugin:wechat-local:wechat_group:privgrp:2026-12-22"),
+            ("personal:wechat".into(), "private_self".into(), None)
+        );
+        assert_eq!(
+            row("plugin:wechat-local:wechat_group:workgrp:2026-12-22"),
+            (
+                "work:project:harbor-roster".into(),
+                "standard".into(),
+                Some("ent:proj:harbor-roster".into())
+            )
+        );
+        assert_eq!(
+            row("plugin:wechat-local:wechat_intel:intelgrp:2026-12-22"),
+            ("work:intel:wechat".into(), "standard".into(), None)
+        );
+
+        // WorkOnly sees ZERO DM / personal group records.
+        for secret in ["wechat-kb-dm-secret", "wechat-kb-privgrp-secret"] {
+            assert!(
+                search::search(&pool, AccessScope::WorkOnly, secret, None, 10, 0)
+                    .unwrap()
+                    .hits
+                    .is_empty(),
+                "{secret} leaked to WorkOnly"
+            );
+            assert_eq!(
+                search::search(&pool, AccessScope::Owner, secret, None, 10, 0)
+                    .unwrap()
+                    .hits
+                    .len(),
+                1
+            );
+        }
+        assert_eq!(
+            search::search(
+                &pool,
+                AccessScope::WorkOnly,
+                "wechat-kb-workgrp-visible",
+                None,
+                10,
+                0
+            )
+            .unwrap()
+            .hits
+            .len(),
+            1
         );
     }
 }
