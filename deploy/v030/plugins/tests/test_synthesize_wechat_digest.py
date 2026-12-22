@@ -423,6 +423,235 @@ else:
             rem_sources = [r["source"] for r in res["lifeNotes"]["reminders"]]
             self.assertFalse(any("蛋糕" in s or "瑞幸" in s or "客服" in s for s in rem_sources))
 
+    def test_accuracy_kenny_watch_dedupe_ad_articles_and_life_denoise(self) -> None:
+        mod = load_module()
+        now_secs = 1797920000
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            db_path = home / "ut-kb.sqlite"
+            conn = sqlite3.connect(db_path)
+            conn.executescript(
+                """
+                CREATE TABLE artifacts(
+                    id TEXT PRIMARY KEY,
+                    kind TEXT,
+                    domain TEXT,
+                    sensitivity TEXT,
+                    title TEXT,
+                    summary TEXT,
+                    uri TEXT,
+                    mtime INTEGER,
+                    lifecycle TEXT
+                );
+                CREATE TABLE chunks(
+                    id INTEGER PRIMARY KEY,
+                    artifact_id TEXT,
+                    ordinal INTEGER,
+                    heading TEXT,
+                    raw_text TEXT
+                );
+                """
+            )
+            rows = [
+                # 1. kennyWatch: duplicate share/message pairs + [图片] local_id placeholders
+                (
+                    "plugin:wechat-local:wechat_group:watch_dedupe:2026-12-21",
+                    "wechat_group",
+                    "work:wechat",
+                    "standard",
+                    "[集体好奇心] 微信群聊实录 (2026-12-21, 8条)",
+                    "集体好奇心讨论",
+                    "source://watch_dedupe",
+                    now_secs - 3600,
+                    "canonical",
+                    """# [集体好奇心] 微信群聊实录 (2026-12-21)
+- 会话：集体好奇心
+- 分层：watch
+- 日期：2026-12-21
+- 消息数：8
+
+## 当日分享与附件
+- `10:00` · **Leader**: [视频号] GitHubStore: 开源版 Tesla Reality View 来了：环视相机一键变可飞行世界 ()
+- `10:15` · **Leader**: [链接] 深夜炸场！Skydive泄密风波撞上π1发布 (https://example.org/skydive)
+
+## 对话实录
+- `10:00` · **Leader**: [视频号] GitHubStore: 开源版 Tesla Reality View 来了：环视相机一键变可飞行世界
+- `10:01` · **Member**: [图片] local_id=279
+- `10:02` · **Member**: [图片] local_id=281
+- `10:03` · **Member**: [语音] 12s
+- `10:15` · **Leader**: [链接] 深夜炸场！Skydive泄密风波撞上π1发布 (https://example.org/skydive)
+- `10:20` · **Member**: 用aa的数据试了一下，效果不错。
+""",
+                ),
+                # 2. Articles: 5 mall/dining/flower/coffee/scan-placeholder ads + 1 real engineering article
+                (
+                    "plugin:wechat-local:wechat_article:ad1",
+                    "wechat_article",
+                    "personal:wechat",
+                    "private_self",
+                    "[公众号·花加鲜花订阅] 「圣诞」48h截单 年宵花早鸟¥39起",
+                    "年宵花早鸟",
+                    "https://mp.example.org/ad1",
+                    now_secs - 1000,
+                    "canonical",
+                    "- 公众号：花加鲜花订阅\n- 发布时间：2026-12-21\n---\n鲜花订阅满减优惠。",
+                ),
+                (
+                    "plugin:wechat-local:wechat_article:ad2",
+                    "wechat_article",
+                    "personal:wechat",
+                    "private_self",
+                    "[公众号·上海国华广场] 百分百万象季｜多重年终感恩回馈惊喜开启",
+                    "年终感恩回馈",
+                    "https://mp.example.org/ad2",
+                    now_secs - 1100,
+                    "canonical",
+                    "- 公众号：上海国华广场\n- 发布时间：2026-12-21\n---\n购物中心年末大促。",
+                ),
+                (
+                    "plugin:wechat-local:wechat_article:ad3",
+                    "wechat_article",
+                    "personal:wechat",
+                    "private_self",
+                    "[公众号·很久以前羊肉串] 分享图片",
+                    "分享图片",
+                    "https://mp.example.org/ad3",
+                    now_secs - 1200,
+                    "canonical",
+                    "- 公众号：很久以前羊肉串\n- 发布时间：2026-12-21\n---\n微信扫一扫可打开此内容",
+                ),
+                (
+                    "plugin:wechat-local:wechat_article:ad4",
+                    "wechat_article",
+                    "personal:wechat",
+                    "private_self",
+                    "[公众号·瑞幸咖啡] 10000杯免费喝！冬至五养系列",
+                    "免费喝",
+                    "https://mp.example.org/ad4",
+                    now_secs - 1300,
+                    "canonical",
+                    "- 公众号：瑞幸咖啡\n- 发布时间：2026-12-21\n---\n限时优惠。",
+                ),
+                (
+                    "plugin:wechat-local:wechat_article:ad5",
+                    "wechat_article",
+                    "personal:wechat",
+                    "private_self",
+                    "[公众号·某绘图工具] 年终汇报图表",
+                    "年终汇报图表",
+                    "https://mp.example.org/ad5",
+                    now_secs - 1400,
+                    "canonical",
+                    "- 公众号：某绘图工具\n- 发布时间：2026-12-21\n---\n微信扫一扫可打开此内容",
+                ),
+                (
+                    "plugin:wechat-local:wechat_article:real1",
+                    "wechat_article",
+                    "personal:wechat",
+                    "private_self",
+                    "[公众号·深度工程] 港口自动驾驶多车协同架构拆解",
+                    "拆解港口无人牵引车调度与安全合规架构设计。",
+                    "https://mp.example.org/real1",
+                    now_secs - 1500,
+                    "canonical",
+                    "- 公众号：深度工程\n- 发布时间：2026-12-21\n---\n详细介绍港口多车调度算法、低时延通讯与欧盟合规要求。",
+                ),
+                # 3. Life groups & DMs: broker spam, #接龙, points mall promo, image-only DM, <8-char chatter, and real appointment
+                (
+                    "plugin:wechat-local:wechat_group:broker:2026-12-21",
+                    "wechat_group",
+                    "personal:wechat",
+                    "private_self",
+                    "[小红书咨询666] 微信群聊实录 (2026-12-21, 3条)",
+                    "笋盘推荐",
+                    "source://broker",
+                    now_secs - 2000,
+                    "canonical",
+                    "- 会话：小红书咨询666\n- 分层：life\n- 日期：2026-12-21\n## 对话实录\n- `11:00` · **中介**: 明天看房，满五唯一笋盘人车分流",
+                ),
+                (
+                    "plugin:wechat-local:wechat_group:jielong:2026-12-21",
+                    "wechat_group",
+                    "personal:wechat",
+                    "private_self",
+                    "[日常打卡群] 微信群聊实录 (2026-12-21, 4条)",
+                    "打卡",
+                    "source://jielong",
+                    now_secs - 2100,
+                    "canonical",
+                    "- 会话：日常打卡群\n- 分层：life\n- 日期：2026-12-21\n## 对话实录\n- `08:00` · **群友A**: [链接] #接龙 12月22日打卡\n- `08:05` · **群友B**: 在喝了，还行\n- `08:06` · **群友C**: 谢谢乔工\n- `08:07` · **群友D**: [图片] local_id=99",
+                ),
+                (
+                    "plugin:wechat-local:wechat_dm:promo_dm:2026-12-21",
+                    "wechat_dm",
+                    "personal:wechat",
+                    "private_self",
+                    "[小海马-阿真] 微信私聊实录 (2026-12-21, 2条)",
+                    "积分商城",
+                    "source://promo_dm",
+                    now_secs - 2200,
+                    "canonical",
+                    "- 会话：小海马-阿真\n- 日期：2026-12-21\n## 对话实录\n- `10:00` · **小海马-阿真**: 快！积分商城上新啦！立即兑换",
+                ),
+                (
+                    "plugin:wechat-local:wechat_dm:img_only:2026-12-21",
+                    "wechat_dm",
+                    "personal:wechat",
+                    "private_self",
+                    "[纯图好友] 微信私聊实录 (2026-12-21, 1条)",
+                    "图片",
+                    "source://img_only",
+                    now_secs - 2300,
+                    "canonical",
+                    "- 会话：纯图好友\n- 日期：2026-12-21\n## 对话实录\n- `10:00` · **纯图好友**: [图片] local_id=501",
+                ),
+                (
+                    "plugin:wechat-local:wechat_dm:real_visit:2026-12-21",
+                    "wechat_dm",
+                    "personal:wechat",
+                    "private_self",
+                    "[Friend Visit] 微信私聊实录 (2026-12-21, 2条)",
+                    "明天来访",
+                    "source://real_visit",
+                    now_secs - 1800,
+                    "canonical",
+                    "- 会话：Friend Visit\n- 日期：2026-12-21\n## 对话实录\n- `15:00` · **Friend Visit**: ok的，那我明天下午17点一共过来3位，谢谢[呲牙]",
+                ),
+            ]
+            for aid, kind, dom, sens, title, summary, uri, mtime, life, body in rows:
+                conn.execute(
+                    "INSERT INTO artifacts VALUES(?,?,?,?,?,?,?,?,?)",
+                    (aid, kind, dom, sens, title, summary, uri, mtime, life),
+                )
+                conn.execute(
+                    "INSERT INTO chunks(artifact_id, ordinal, heading, raw_text) VALUES(?, 0, ?, ?)",
+                    (aid, title, body),
+                )
+            conn.commit()
+            conn.close()
+
+            res = mod.synthesize_digest(home, db_path, lookback_days=7, now_epoch=now_secs)
+
+            # 1. kennyWatch: 3 deduplicated signals, zero [图片] local_id= placeholders
+            sigs = res["kennyWatch"]["signals"]
+            self.assertEqual(len(sigs), 3)
+            self.assertFalse(any("local_id" in s["takeaway"] or "[图片]" in s["takeaway"] for s in sigs))
+            self.assertEqual(sum(1 for s in sigs if "Tesla Reality View" in s["takeaway"]), 1)
+            self.assertEqual(sum(1 for s in sigs if "Skydive" in s["takeaway"]), 1)
+
+            # 2. articles: all 5 ads/placeholders stripped & counted in filteredAdArticles
+            self.assertEqual(len(res["articles"]), 1)
+            self.assertEqual(res["filteredAdArticles"], 5)
+            self.assertEqual(res["articles"][0]["account"], "深度工程")
+
+            # 3. lifeNotes: broker, #接龙, promo DM, image-only DM, and <8-char chatter all removed
+            rems = res["lifeNotes"]["reminders"]
+            self.assertEqual(len(rems), 1)
+            self.assertEqual(rems[0]["source"], "Friend Visit")
+            self.assertIn("明天下午17点", rems[0]["summary"])
+            dm_contacts = [d["contact"] for d in res["lifeNotes"]["recentDms"]]
+            self.assertEqual(dm_contacts, ["Friend Visit"])
+
 
 if __name__ == "__main__":
     unittest.main()

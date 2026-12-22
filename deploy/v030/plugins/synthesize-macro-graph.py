@@ -326,7 +326,6 @@ EXECUTIVE_CJK_HINTS: tuple[str, ...] = (
     "一号位",
     "合伙人",
     "高管",
-    "决策层",
 )
 
 EXECUTIVE_EXCLUDE_HINTS: tuple[str, ...] = (
@@ -352,20 +351,26 @@ EXTERNAL_HINTS: tuple[str, ...] = (
     "kgaa",
     "port authority",
     "hutchison",
-    "ey",
     "tüv",
     "tuv",
     "安永",
     "和记",
     "和黄",
-    "客户",
+    "客户侧",
+    "客户方",
+    "客户对接",
     "甲方",
     "外部",
     "供应商",
     "伙伴",
     "港务",
     "机场集团",
+    "机管局",
+    "hkaa",
+    "airport authority",
 )
+
+EXTERNAL_ASCII_RE = re.compile(r"\b(?:ey|tuv|tüv|eurogate|dpw|psa|gplc|tld|dnata|kaleris|neom|hit)\b", re.IGNORECASE)
 
 STRATEGY_LAYER_HINTS: tuple[str, ...] = (
     "vision",
@@ -456,6 +461,99 @@ DELIVERY_LAYER_HINTS: tuple[str, ...] = (
     "七柜",
     "评估",
 )
+
+ACTION_ROLE_HINTS: tuple[str, ...] = (
+    "被指派",
+    "被协调",
+    "需补充",
+    "需要",
+    "参与202",
+    "参加202",
+    "负责跟进",
+    "已同步",
+    "正在",
+    "拟定",
+    "拟邀",
+    "出席",
+    "收口负责人之一",
+    "待确认",
+    "待补充",
+    "已确认",
+    "已提交",
+    "已回复",
+    "确认 ",
+    "并补充",
+    "attending ",
+    "focused on ",
+    "attendee",
+    "day 1",
+    "day 2",
+)
+
+LOW_SIGNAL_EXACT_ROLES: frozenset[str] = frozenset(
+    {
+        "host",
+        "guest",
+        "attendee",
+        "participant",
+        "member",
+        "speaker",
+        "recipient",
+        "sender",
+        "organizer",
+        "reviewer",
+    }
+)
+
+DIRTY_PROJECT_NAMES: frozenset[str] = frozenset(
+    {
+        "404",
+        "500",
+        "403",
+        "400",
+        "200",
+        "test",
+        "demo",
+        "tmp",
+        "temp",
+        "unknown",
+        "none",
+        "null",
+        "undefined",
+        "misc",
+        "default",
+    }
+)
+
+EXTERNAL_SUMMARY_CUES: tuple[str, ...] = (
+    "tüv",
+    "tuv",
+    "安永",
+    "客户侧",
+    "客户方",
+    "外部顾问",
+    "客户对接",
+    "外部联系人",
+    "客户项目",
+    "港务局",
+    "港务集团",
+    "gmbh",
+    "kgaa",
+    "hutchison",
+    "和记",
+    "和黄",
+    "eurogate",
+    "chi cargo",
+    "kaleris",
+)
+
+PROJECT_LINK_REL_PRIORITY: dict[str, int] = {
+    "owns_project": 4,
+    "brief_key_person": 3,
+    "role_in": 2,
+    "participates_in": 1,
+    "collaborates_on": 1,
+}
 
 PROJECT_REL_PRIORITY: dict[str, int] = {
     "blocks": 7,
@@ -822,24 +920,42 @@ def verify_quote_grounding(quote: str, artifact_text: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def person_lookup_keys(raw: str) -> list[str]:
+def person_lookup_keys(raw: str, *, for_merge: bool = False) -> list[str]:
     trimmed = (raw or "").strip()
     if not trimmed:
         return []
     keys: list[str] = []
 
+    def is_safe_merge_key(k: str) -> bool:
+        if not for_merge:
+            return len(k) >= 2
+        if "@" in k:
+            return True
+        cjk_cnt = sum(1 for ch in k if _is_cjk(ch))
+        if cjk_cnt >= 2:
+            return True
+        # Require multi-token ASCII name (e.g. "joseph collins", "alexander mueller") so shared
+        # single Western first names ("joseph", "alex", "dan") never merge distinct people.
+        ascii_words = [w for w in re.split(r"[\s,，._-]+", k) if w]
+        return len(ascii_words) >= 2 and sum(len(w) for w in ascii_words) >= 5
+
     def push(k: str) -> None:
-        if len(k) >= 2 and k not in keys:
+        if len(k) >= 2 and is_safe_merge_key(k) and k not in keys:
             keys.append(k)
 
     low = trimmed.lower()
     push(low)
-    compact = "".join(ch for ch in low if ch.isalnum() or _is_cjk(ch))
-    push(compact)
+    if not for_merge:
+        compact = "".join(ch for ch in low if ch.isalnum() or _is_cjk(ch))
+        push(compact)
+    elif sum(1 for ch in low if _is_cjk(ch)) >= 2:
+        cjk_only = "".join(ch for ch in low if _is_cjk(ch))
+        push(cjk_only)
     tokens = [t for t in re.split(r"[\s,，.]+", low) if t]
     if len(tokens) == 2:
         push(f"{tokens[1]} {tokens[0]}")
-        push(f"{tokens[1]}{tokens[0]}")
+        if not for_merge:
+            push(f"{tokens[1]}{tokens[0]}")
     m = re.search(r"[(（]([^)）]+)[)）]", trimmed)
     if m:
         base = trimmed[: m.start()].strip().lower()
@@ -882,7 +998,9 @@ def is_merchant_or_service_contact(name: str, sample_text: str = "") -> bool:
         return True
     if sample_text:
         st_low = sample_text.lower()
-        # Promotional mini-program / mass-broadcast only DMs without real human conversation
+        # Promotional mini-program / points-mall / mass-broadcast DMs without real human conversation
+        if any(k in st_low for k in ("积分商城", "好运市集", "立即兑换", "满五唯一", "笋盘")):
+            return True
         if "[小程序]" in st_low and any(k in st_low for k in ("联名", "上新", "下单", "领券", "优惠", "商城", "周边", "限时")):
             return True
     return False
@@ -900,6 +1018,59 @@ def is_low_signal_summary(summary: str | None) -> bool:
     if s.startswith(("参与202", "参加202")):
         return True
     return False
+
+
+def is_action_sentence_role(text: str | None) -> bool:
+    """Rejects meeting action-item sentences (e.g. '被指派...', '需补充...', long prose) as job titles."""
+    s = (text or "").strip()
+    if not s:
+        return True
+    low = s.lower()
+    if low in LOW_SIGNAL_EXACT_ROLES:
+        return True
+    if any(cue in low for cue in ACTION_ROLE_HINTS):
+        return True
+    if len(s) > 22 and any(p in s for p in ("，", ",", "。", "；", ";", "、")):
+        return True
+    if len(s) > 34:
+        return True
+    return False
+
+
+def extract_clean_role_from_summary(summary: str | None) -> str:
+    """Extracts a concise identity/title from the lead clause of a profile summary while rejecting action sentences."""
+    s = (summary or "").strip()
+    if not s or is_low_signal_summary(s):
+        return ""
+    # Reject summaries that begin with action/event/decision verbs outright.
+    if any(s.lower().startswith(p) for p in ("被指派", "需补充", "需要", "参与202", "参加202", "负责跟进", "确认", "已同步", "正在", "拟定", "面向")):
+        return ""
+    # Split off trailing prose clauses (Chinese comma/period/semicolon or English ' attending ' / ' focused on ').
+    lead = re.split(r"[，。；;]|(?:\s+(?:attending|focused on|responsible for)\b)", s, maxsplit=1, flags=re.IGNORECASE)[0].strip()
+    lead = re.sub(r"^(?:西井目前的|公司目前的|目前的)\s*", "", lead).strip()
+    if not lead or is_action_sentence_role(lead):
+        return ""
+    return lead[:32]
+
+
+def is_dirty_project_name(name: str | None) -> bool:
+    """Filters HTTP status codes, bare digits, and meaningless short placeholder project names."""
+    s = (name or "").strip()
+    if not s:
+        return True
+    low = s.lower()
+    if low in DIRTY_PROJECT_NAMES:
+        return True
+    if re.fullmatch(r"\d{1,4}", s):
+        return True
+    if len(s) <= 2 and not any(_is_cjk(c) for c in s):
+        return True
+    return False
+
+
+def normalize_project_key(name: str) -> str:
+    """Whitespace-stripped case-folded key to dedupe project names differing only by spaces."""
+    return re.sub(r"[\s·\-_/()（）]+", "", (name or "").strip().lower())
 
 
 def extract_email_domains(texts: list[str]) -> set[str]:
@@ -1669,7 +1840,7 @@ def build_people_graph(
 
     # Build in-memory bilingual dedupe map across person entities so Chinese/English doubles merge cleanly.
     person_entities = {
-        eid: ent
+        eid: {**ent, "aliases": list(ent["aliases"])}
         for eid, ent in entities.items()
         if ent["kind"] == "person" and (eid in curated_profiles or not is_non_person_name(ent["name"]))
     }
@@ -1700,8 +1871,10 @@ def build_people_graph(
         key=lambda pid: (
             0 if pid == "ent:person:owner" else 1,
             0 if pid in curated_profiles else 1,
-            0 if not is_generic_summary(person_entities[pid]["summary"]) else 1,
+            0 if not is_low_signal_summary(person_entities[pid]["summary"]) else 1,
+            0 if extract_email_domains([person_entities[pid]["name"], *person_entities[pid]["aliases"]]) else 1,
             -person_raw_degree[pid],
+            -len(person_entities[pid]["name"]),
             pid,
         ),
     )
@@ -1711,7 +1884,7 @@ def build_people_graph(
         ent = person_entities[pid]
         all_keys: list[str] = []
         for nm in [ent["name"], *ent["aliases"]]:
-            all_keys.extend(person_lookup_keys(nm))
+            all_keys.extend(person_lookup_keys(nm, for_merge=True))
         matched_canon = None
         for k in all_keys:
             if k in key_to_canon:
@@ -1722,6 +1895,17 @@ def build_people_graph(
                     break
         canon = matched_canon or pid
         dedupe_map[pid] = canon
+        if canon != pid:
+            # Fold aliases and non-generic summary from merged duplicate into canonical person.
+            canon_ent = person_entities[canon]
+            existing_aliases = set(canon_ent["aliases"]) | {canon_ent["name"]}
+            for a in [ent["name"], *ent["aliases"]]:
+                if a and a not in existing_aliases:
+                    canon_ent["aliases"].append(a)
+                    existing_aliases.add(a)
+            if is_low_signal_summary(canon_ent["summary"]) and not is_low_signal_summary(ent["summary"]):
+                canon_ent["summary"] = ent["summary"]
+            person_raw_degree[canon] += person_raw_degree[pid]
         for k in all_keys:
             key_to_canon.setdefault(k, canon)
 
@@ -1729,9 +1913,12 @@ def build_people_graph(
         eid = follow_merge(merges, raw_id)
         return dedupe_map.get(eid, eid)
 
-    # Aggregate orgs, projects, roles, evidence artifacts, and recent activity per canonical person.
+    # Aggregate orgs, scored projects (ranked by tier/rel/weight/recency, NEVER alphabetical!),
+    # roles, evidence artifacts, and recent activity per canonical person.
     person_orgs: dict[str, list[tuple[float, str]]] = defaultdict(list)
-    person_projects: dict[str, set[str]] = defaultdict(set)
+    person_weak_internal_orgs: set[str] = set()
+    # pid -> norm_proj_key -> dict(name, tier_prio, is_strategy, rel_prio, weight, art_count, last_seen)
+    person_project_links: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
     person_roles: dict[str, list[tuple[int, str]]] = defaultdict(list)
     person_evidence: dict[str, str] = {}
     person_recent: Counter[str] = Counter()
@@ -1739,6 +1926,73 @@ def build_people_graph(
     person_curated_endpoints: set[str] = set()
     person_has_life_edge: set[str] = set()
     person_has_external_edge: set[str] = set()
+
+    def record_person_project(
+        pid: str,
+        proj_name: str,
+        *,
+        proj_eid: str | None = None,
+        entity_kind: str = "project",
+        rel: str = "participates_in",
+        weight: float = 0.7,
+        last_seen: str = "",
+    ) -> None:
+        clean_name = (proj_name or "").strip()
+        if is_dirty_project_name(clean_name):
+            return
+        norm_key = normalize_project_key(clean_name)
+        if not norm_key:
+            return
+        pnode = project_nodes_map.get(proj_eid) if proj_eid else None
+        if pnode is not None:
+            clean_name = pnode["name"]
+            norm_key = normalize_project_key(clean_name)
+            tier_prio = 3 if pnode["tier"] == "P0" else 2
+            is_strategy = 1 if pnode["layer"] == "strategy" else 0
+            art_cnt = int(pnode["artifactCount"])
+        else:
+            tier_prio = 1 if entity_kind in {"project", "program"} else 0
+            is_strategy = 0
+            art_cnt = int(snap["artifact_count_by_entity"].get(proj_eid or "", 0))
+        rel_prio = PROJECT_LINK_REL_PRIORITY.get(rel, 1)
+        cand = {
+            "name": clean_name,
+            "tier_prio": tier_prio,
+            "is_strategy": is_strategy,
+            "rel_prio": rel_prio,
+            "weight": float(weight),
+            "art_count": art_cnt,
+            "last_seen": last_seen or "",
+        }
+        prev = person_project_links[pid].get(norm_key)
+        if prev is None:
+            person_project_links[pid][norm_key] = cand
+        else:
+            # Keep highest-priority tier/rel/weight/recency; prefer P0/P1 canonical display name.
+            if cand["tier_prio"] > prev["tier_prio"]:
+                prev["name"] = cand["name"]
+            prev["tier_prio"] = max(prev["tier_prio"], cand["tier_prio"])
+            prev["is_strategy"] = max(prev["is_strategy"], cand["is_strategy"])
+            prev["rel_prio"] = max(prev["rel_prio"], cand["rel_prio"])
+            prev["weight"] = max(prev["weight"], cand["weight"])
+            prev["art_count"] = max(prev["art_count"], cand["art_count"])
+            if cand["last_seen"] > prev["last_seen"]:
+                prev["last_seen"] = cand["last_seen"]
+
+    def ranked_person_projects(pid: str, *, is_executive: bool = False, limit: int = 6) -> list[str]:
+        items = list(person_project_links[pid].values())
+        items.sort(
+            key=lambda it: (
+                it["tier_prio"],
+                it["is_strategy"] if is_executive else 0,
+                it["rel_prio"],
+                it["weight"],
+                it["last_seen"],
+                it["art_count"],
+            ),
+            reverse=True,
+        )
+        return [it["name"] for it in items[:limit]]
 
     # Collect keyPeople mentions from project briefs as strong salience & role signals.
     name_to_pid: dict[str, str] = {}
@@ -1767,10 +2021,17 @@ def build_people_graph(
                 continue
             pid = next((name_to_pid[k] for k in person_lookup_keys(raw_name) if k in name_to_pid), None)
             if pid:
-                person_projects[pid].add(proj_name)
+                record_person_project(
+                    pid,
+                    proj_name,
+                    proj_eid=proj_eid,
+                    rel="brief_key_person",
+                    weight=1.0,
+                    last_seen="9999-12-31",
+                )
                 person_recent[pid] += 2
                 person_brief_hits[pid] += 1
-                if kp_role:
+                if kp_role and not is_action_sentence_role(kp_role):
                     person_roles[pid].append((2, kp_role))
 
     # Collect relations involving people.
@@ -1823,17 +2084,46 @@ def build_people_graph(
             target = entities.get(dst)
             if not target:
                 continue
-            if rel == "belongs_to" and target["kind"] == "org":
-                person_orgs[src].append((r["weight"], target["name"]))
-            elif rel in {"role_in", "participates_in", "collaborates_on"}:
+            if target["kind"] == "org":
+                if rel in {"belongs_to", "role_in"}:
+                    person_orgs[src].append((r["weight"], target["name"]))
+                elif rel == "participates_in":
+                    # Weak org participation (e.g. external consultant participating in owner company).
+                    person_weak_internal_orgs.add(src)
+                elif rel == "interacts_with" and (
+                    any(h in target["name"].lower() for h in EXTERNAL_HINTS)
+                    or bool(EXTERNAL_ASCII_RE.search(target["name"]))
+                ):
+                    person_orgs[src].append((r["weight"] * 0.5, target["name"]))
+            elif rel in {"owns_project", "role_in", "participates_in", "collaborates_on"}:
                 if dst in proj_ids:
-                    person_projects[src].add(project_nodes_map[dst]["name"])
+                    record_person_project(
+                        src,
+                        project_nodes_map[dst]["name"],
+                        proj_eid=dst,
+                        entity_kind=target["kind"],
+                        rel=rel,
+                        weight=r["weight"],
+                        last_seen=r.get("last_seen") or "",
+                    )
                     person_recent[src] += 2
                 elif target["kind"] in {"project", "program", "workstream"}:
-                    person_projects[src].add(target["name"])
+                    record_person_project(
+                        src,
+                        target["name"],
+                        proj_eid=dst,
+                        entity_kind=target["kind"],
+                        rel=rel,
+                        weight=r["weight"],
+                        last_seen=r.get("last_seen") or "",
+                    )
                     person_recent[src] += 1
                 role_txt = str(r["meta"].get("role") or "").strip()
-                if role_txt and role_txt not in {"sender", "recipient", "cc", "chat_speaker", "doc_owner", "doc_editor"}:
+                if (
+                    role_txt
+                    and role_txt not in {"sender", "recipient", "cc", "chat_speaker", "doc_owner", "doc_editor"}
+                    and not is_action_sentence_role(role_txt)
+                ):
                     prio = 3 if rel == "role_in" else 1
                     person_roles[src].append((prio, role_txt))
                 if rel == "role_in":
@@ -1904,7 +2194,7 @@ def build_people_graph(
             return False
         if "." in ol and not ol.startswith(".") and ol not in PUBLIC_EMAIL_DOMAINS:
             return True
-        return any(h in ol for h in EXTERNAL_HINTS)
+        return any(h in ol for h in EXTERNAL_HINTS) or bool(EXTERNAL_ASCII_RE.search(ol))
 
     def classify_person_identity(pid: str) -> tuple[bool, bool, str, str]:
         """Returns `(is_private, is_verified_external, primary_org, primary_email_domain)`."""
@@ -1925,8 +2215,9 @@ def build_people_graph(
         ext_domains = email_domains - owner_corp_domains
         has_internal_org = any(org_is_internal(o) for o in ([curated_org] if curated_org else []) + all_orgs)
         has_external_org = any(org_is_external(o) for o in ([curated_org] if curated_org else []) + all_orgs)
-        ext_summary = any(h in (ent["summary"] or "").lower() for h in EXTERNAL_HINTS) and not any(
-            st in (ent["summary"] or "").lower() for st in owner_org_stems if len(st) >= 2
+        summary_low = (ent["summary"] or "").lower()
+        ext_summary = any(h in summary_low for h in EXTERNAL_SUMMARY_CUES) or bool(
+            re.search(r"\bey\b", summary_low)
         )
 
         # Pick best display org.
@@ -1937,6 +2228,11 @@ def build_people_graph(
             primary_org = readable_orgs[0] if readable_orgs else (all_orgs[0] if all_orgs else "")
         if not primary_org and ext_domains:
             primary_org = sorted(ext_domains)[0]
+        if not primary_org and ext_summary:
+            if "tüv" in summary_low or "tuv" in summary_low:
+                primary_org = "TÜV"
+            elif "安永" in summary_low or re.search(r"\bey\b", summary_low):
+                primary_org = "EY (安永)"
         if not primary_org and is_priv:
             primary_org = "个人生活圈"
 
@@ -1945,10 +2241,14 @@ def build_people_graph(
             is_ext = True
         elif explicit_circle in {"executive", "internal", "life"} or is_priv or pid == "ent:person:owner":
             is_ext = False
-        elif has_internal_email or has_internal_org:
+        elif has_internal_email or (has_internal_org and not ext_domains):
+            is_ext = False
+        elif ext_domains or has_external_org or ext_summary:
+            is_ext = True
+        elif pid in person_weak_internal_orgs:
             is_ext = False
         else:
-            is_ext = bool(ext_domains or has_external_org or ext_summary or pid in person_has_external_edge)
+            is_ext = bool(pid in person_has_external_edge)
         return is_priv, is_ext, primary_org, primary_dom
 
     # Add top active human personal WeChat DM contacts as life-circle candidates (strictly excluding shops/bots/colleagues).
@@ -2016,21 +2316,6 @@ def build_people_graph(
         is_priv, is_ext, org, ext_dom = classify_person_identity(pid)
         curated_role = str(prof.get("role") or "").strip()
         summary = str(prof.get("summary") or ent["summary"] or "").strip()
-        if curated_role:
-            role = curated_role
-        elif not is_low_signal_summary(summary):
-            role = summary[:80]
-        elif person_roles[pid]:
-            person_roles[pid].sort(key=lambda x: -x[0])
-            role = person_roles[pid][0][1][:80]
-        elif is_priv:
-            role = "生活圈联系人"
-        elif is_ext:
-            role = f"{org} 外部对接人" if org else "外部客户/顾问"
-        elif person_projects[pid]:
-            role = f"核心协作者（{next(iter(sorted(person_projects[pid])))}）"
-        else:
-            role = "核心协作者"
 
         explicit_circle = str(prof.get("circle") or "").strip().lower()
         if explicit_circle in {"executive", "internal", "external", "life"}:
@@ -2043,10 +2328,10 @@ def build_people_graph(
             pid == "ent:person:owner"
             or (
                 (
-                    bool(EXECUTIVE_ASCII_RE.search(f"{role} {summary}"))
-                    or any(h in f"{role} {summary}" for h in EXECUTIVE_CJK_HINTS)
+                    bool(EXECUTIVE_ASCII_RE.search(f"{curated_role} {summary}"))
+                    or any(h in f"{curated_role} {summary}" for h in EXECUTIVE_CJK_HINTS)
                 )
-                and not any(ex in f"{role} {summary}".lower() for ex in EXECUTIVE_EXCLUDE_HINTS)
+                and not any(ex in f"{curated_role} {summary}".lower() for ex in EXECUTIVE_EXCLUDE_HINTS)
             )
         ):
             circle = "executive"
@@ -2055,8 +2340,33 @@ def build_people_graph(
         if circle == "life":
             is_priv = True
 
+        top_projects = ranked_person_projects(pid, is_executive=(circle == "executive"), limit=6)
+        clean_roles = sorted(
+            ((prio, rtxt) for prio, rtxt in person_roles[pid] if not is_action_sentence_role(rtxt)),
+            key=lambda x: -x[0],
+        )
+        # Format gate on role: reject action-item sentences ('被指派...', '需补充...', >22 chars with punctuation)
+        # while cleanly extracting concise titles from lead clauses (e.g. 'EUROGATE 核心项目对接人（Alex）').
+        summary_role = extract_clean_role_from_summary(summary)
+        if curated_role:
+            role = curated_role
+        elif summary_role:
+            role = summary_role
+        elif clean_roles:
+            role = clean_roles[0][1][:32]
+        elif is_priv:
+            role = "生活圈联系人"
+        elif is_ext:
+            role = f"{org} 外部对接人" if org else "外部客户/顾问"
+        elif top_projects:
+            short_proj = top_projects[0].split("（")[0].split("(")[0].strip()[:16]
+            role = f"核心协作者（{short_proj}）"
+        else:
+            role = "核心协作者"
+
         is_curated = pid in curated_profiles or pid in person_curated_endpoints
-        has_real_role = bool(curated_role) or not is_low_signal_summary(summary) or bool(person_roles[pid])
+        has_real_role = bool(curated_role) or bool(summary_role) or bool(clean_roles)
+        p0_proj_cnt = sum(1 for it in person_project_links[pid].values() if it["tier_prio"] >= 3)
         # Salience prioritizes curated, semantic edges, brief keyPeople, non-daily-report interactions,
         # and P0/P1 project participation (deprioritizing raw daily-report spam).
         salience = (
@@ -2066,7 +2376,8 @@ def build_people_graph(
             + person_brief_hits[pid] * 35
             + person_non_daily_interacts[pid] * 25
             + person_role_in_hits[pid] * 18
-            + len(person_projects[pid]) * 12
+            + p0_proj_cnt * 18
+            + len(top_projects) * 10
             + (20 if has_real_role else 0)
             + min(person_recent[pid], 20) * 2
         )
@@ -2080,6 +2391,7 @@ def build_people_graph(
             "role": role,
             "org": org,
             "ext_dom": ext_dom,
+            "projects": top_projects,
             "stance": str(prof.get("stance") or "").strip(),
             "salience": salience,
             "name": str(prof.get("name") or ent["name"]),
@@ -2118,8 +2430,10 @@ def build_people_graph(
             break
         add_pick(pid)
 
-    # 3. Verified external clients/consultants: reserve 4-6 slots with org diversity (max 2 per org first).
-    ext_target = min(6, max(4, target_cap // 4))
+    # 3. Verified external clients/consultants: reserve 5-6 slots with org diversity (max 2 per org first).
+    # Prioritize external contacts tied to P0/P1 projects or carrying verified non-generic roles
+    # (e.g., EUROGATE / EY / TÜV leads) over generic CC-only email threads.
+    ext_target = min(6, max(5, target_cap // 3))
     ext_cands = sorted(
         (
             p
@@ -2131,11 +2445,19 @@ def build_people_graph(
                 person_non_daily_interacts[p] > 0
                 or person_role_in_hits[p] > 0
                 or person_brief_hits[p] > 0
-                or len(person_projects[p]) > 0
+                or len(m["projects"]) > 0
                 or person_raw_degree[p] >= 2
+                or m["org"] in {"TÜV", "EY (安永)"}
             )
         ),
-        key=lambda p: (-person_meta[p]["salience"], -person_raw_degree[p], person_meta[p]["name"]),
+        key=lambda p: (
+            -(1 if any(it["tier_prio"] >= 3 for it in person_project_links[p].values()) else 0),
+            -(1 if len(person_meta[p]["projects"]) > 0 else 0),
+            -(1 if person_meta[p]["has_real_role"] else 0),
+            -person_meta[p]["salience"],
+            -person_raw_degree[p],
+            person_meta[p]["name"],
+        ),
     )
     ext_org_counts: Counter[str] = Counter()
     for pid in ext_cands:
@@ -2168,10 +2490,10 @@ def build_people_graph(
                 person_brief_hits[p] > 0
                 or person_semantic_deg[p] > 0
                 or person_non_daily_interacts[p] > 0
-                or (m["has_real_role"] and len(person_projects[p]) > 0)
+                or (m["has_real_role"] and len(m["projects"]) > 0)
             )
         ),
-        key=lambda p: (-person_meta[p]["salience"], -len(person_projects[p]), person_meta[p]["name"]),
+        key=lambda p: (-person_meta[p]["salience"], -len(person_meta[p]["projects"]), person_meta[p]["name"]),
     )
     internal_cap = max(1, target_cap - life_dm_quota)
     for pid in internal_cands:
@@ -2197,7 +2519,7 @@ def build_people_graph(
                 "org": m["org"],
                 "circle": m["circle"],
                 "stance": m["stance"],
-                "projects": sorted(person_projects[pid])[:8],
+                "projects": m["projects"],
                 "recentCount": int(person_recent[pid]),
                 "private": bool(m["is_priv"]),
                 "evidenceArtifactId": ev_art,

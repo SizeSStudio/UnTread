@@ -41,6 +41,15 @@ SHARE_LINE_RE = re.compile(r"^-\s*`(\d{2}:\d{2})`\s*·\s*([^:：]+)[:：]\s*(.+)
 TITLE_GROUP_RE = re.compile(r"^\[([^\]]+)\]\s*(.*)$")
 ARTICLE_TITLE_RE = re.compile(r"^\[公众号·([^\]]+)\]\s*(.+)$")
 MSG_COUNT_RE = re.compile(r"\((\d{4}-\d{2}-\d{2}),\s*(\d+)条\)")
+MEDIA_PLACEHOLDER_RE = re.compile(
+    r"^\[(图片|表情|动画表情|语音|视频|富媒体消息|系统|撤回了一条消息)\](?:\s*local_id=\S+|\s*\d+\s*(?:s|秒)|\s*\d+@chatroom.*|\s*<sysmsg.*)?$",
+    re.IGNORECASE,
+)
+EMOJI_BRACKET_RE = re.compile(r"\[[^\]]{1,10}\]")
+SHARE_TAG_PREFIX_RE = re.compile(
+    r"^(?:\[?(?:链接|文件|视频号|小程序|文章)\]\s*)+"
+)
+TIME_CUE_RE = re.compile(r"(?:\d{1,2}\s*[点時时]|\d{1,2}:\d{2}|\d{1,2}月\d{1,2}[日号])")
 
 NOISE_TEXT_EXACT: frozenset[str] = frozenset(
     {
@@ -108,6 +117,7 @@ ACTION_CUES: tuple[str, ...] = (
 
 REMINDER_CUES: tuple[str, ...] = (
     "明天",
+    "明儿",
     "后天",
     "周末",
     "周六",
@@ -127,10 +137,11 @@ REMINDER_CUES: tuple[str, ...] = (
     "车票",
     "体检",
     "医院",
+    "开诊",
+    "门诊",
     "聚餐",
     "晚饭",
     "午饭",
-    "蛋糕",
     "生日",
     "缴费",
     "账单",
@@ -139,6 +150,9 @@ REMINDER_CUES: tuple[str, ...] = (
     "门票",
     "预定",
     "预订",
+    "过来",
+    "来访",
+    "协商",
 )
 
 PROMO_SPAM_CUES: tuple[str, ...] = (
@@ -152,12 +166,106 @@ PROMO_SPAM_CUES: tuple[str, ...] = (
     "限时特惠",
     "满赠",
     "买一送一",
+    "买一赠一",
     "鲜花订阅",
     "折起",
+    "6折",
     "优惠券",
     "福利来袭",
     "抽奖",
     "免费领",
+    "促销",
+    "年终感恩",
+    "感恩回馈",
+    "好礼",
+    "推荐菜单",
+    "联名上新",
+    "联名周边",
+    "会员半年卡",
+    "盛大开业",
+    "发货vlog",
+    "跨年限定",
+    "抢拍",
+    "狂欢季",
+    "双旦狂欢",
+    "翻唱专场",
+    "烟火气",
+    "早餐上新",
+    "免费喝",
+    "抢先看",
+)
+
+AD_ACCOUNT_OR_TITLE_CUES: tuple[str, ...] = (
+    "广场",
+    "万象",
+    "万品仓",
+    "品仓",
+    "美罗城",
+    "舜元天地",
+    "长宁国际",
+    "购物中心",
+    "鲜花",
+    "花加",
+    "羊肉串",
+    "寿喜烧",
+    "火锅",
+    "烧烤",
+    "美食",
+    "面包",
+    "奶茶",
+    "咖啡",
+    "星巴克",
+    "瑞幸",
+    "专星送",
+    "熊爪包",
+    "无线充",
+    "生活馆",
+    "体验店",
+    "丰巢",
+    "etcp停车",
+    "瑞慈体检",
+    "美的官方",
+    "赫芮斯",
+    "星聚会",
+    "ktv",
+    "汤泉",
+    "信用卡",
+    "森贝儿",
+    "官方",
+    "今日冬至",
+    "冬至大如年",
+    "人间小团圆",
+    "冬至怀暖",
+    "患者招募",
+    "门诊安排",
+    "开设海派",
+    "【市中医|服务】",
+    "【市中医|通知】",
+    "本周预告",
+    "分享图片",
+)
+
+HIGH_VALUE_TECH_CUES: tuple[str, ...] = (
+    "agent",
+    "llm",
+    "ai",
+    "claude",
+    "gpt",
+    "gemini",
+    "港口",
+    "码头",
+    "自动驾驶",
+    "无人驾驶",
+    "机器人",
+    "具身",
+    "架构",
+    "开源",
+    "算法",
+    "供应链",
+    "合规",
+    "cra",
+    "图表能力",
+    "年终汇报",
 )
 
 MERCHANT_OR_SERVICE_HINTS: tuple[str, ...] = (
@@ -169,6 +277,7 @@ MERCHANT_OR_SERVICE_HINTS: tuple[str, ...] = (
     "客服",
     "助手",
     "咨询",
+    "小红书咨询",
     "快递",
     "物业",
     "面包",
@@ -181,6 +290,7 @@ MERCHANT_OR_SERVICE_HINTS: tuple[str, ...] = (
     "机器人",
     "bot",
     "瑞幸",
+    "lucky",
     "福利官",
     "幸运官",
     "首席",
@@ -211,6 +321,7 @@ MERCHANT_OR_SERVICE_HINTS: tuple[str, ...] = (
     "团购",
     "中介",
     "房产",
+    "笋盘",
     "装修",
     "洗车",
     "4s",
@@ -218,6 +329,21 @@ MERCHANT_OR_SERVICE_HINTS: tuple[str, ...] = (
     "芭菲",
     "联名",
     "成品号",
+)
+
+BROKER_OR_GROUP_SPAM_CUES: tuple[str, ...] = (
+    "笋盘",
+    "梯2户",
+    "满五唯一",
+    "人车分流",
+    "小红书咨询",
+    "房产中介",
+    "积分商城",
+    "好运市集",
+    "立即兑换",
+    "#接龙",
+    "<sysmsg",
+    "@chatroom:",
 )
 
 ARTICLE_TAG_RULES: list[tuple[str, tuple[str, ...]]] = [
@@ -279,24 +405,76 @@ def clip(text: str, max_chars: int) -> str:
     return compact[: max(0, max_chars - 1)].rstrip() + "…"
 
 
+def strip_share_prefix(text: str) -> str:
+    """Strips `[视频号]`, `[链接]`, `视频号]`, `链接]`, trailing empty `()` etc."""
+    s = (text or "").strip()
+    s = SHARE_TAG_PREFIX_RE.sub("", s).strip()
+    s = re.sub(r"\(\s*\)\s*$", "", s).strip()
+    return s
+
+
+def visible_text_length(text: str) -> int:
+    """Measures meaningful text length after stripping emoji tags like `[呲牙]` and punctuation."""
+    s = EMOJI_BRACKET_RE.sub("", text or "")
+    s = re.sub(r"[\s，,。.!！?？~～·\-_/\\:：()（）\"'“”]+", "", s)
+    return len(s)
+
+
 def is_noise_message(text: str) -> bool:
     s = (text or "").strip()
     if not s:
         return True
+    if MEDIA_PLACEHOLDER_RE.match(s):
+        return True
+    if "<sysmsg" in s.lower() or s.startswith("[系统]"):
+        return True
+    if re.fullmatch(r"(?:\[[^\]]{1,10}\]\s*)+", s):
+        return True
     low = s.lower().strip("。.!！?？~～ ")
     if low in NOISE_TEXT_EXACT:
-        return True
-    if re.fullmatch(r"\[[^\]]{1,12}\]", s):
         return True
     if len(low) <= 2 and not URL_RE.search(s):
         return True
     return False
 
 
+def is_broker_or_spam_message(text: str) -> bool:
+    s = (text or "").strip()
+    low = s.lower()
+    if any(cue in low for cue in BROKER_OR_GROUP_SPAM_CUES):
+        return True
+    if "[小程序]" in s and any(
+        k in low for k in ("联名", "上新", "下单", "领券", "优惠", "商城", "周边", "限时", "蛋糕", "抢购")
+    ):
+        return True
+    return False
+
+
+def is_ad_or_placeholder_article(title: str, account: str, one_liner: str, body_preview: str = "") -> bool:
+    """Identifies mall/dining/flower/retail promo ads and '微信扫一扫可打开此内容' placeholders."""
+    combined = f"{title} {account} {one_liner} {body_preview[:300]}".lower()
+    if "微信扫一扫可打开此内容" in combined or title.strip() in {"分享图片", "图片"}:
+        return True
+    # Protect genuine deep tech / industry / productivity articles from over-filtering.
+    if any(k in f"{title} {one_liner}".lower() for k in HIGH_VALUE_TECH_CUES):
+        return False
+    promo_hits = sum(1 for cue in PROMO_SPAM_CUES if cue in combined)
+    if promo_hits >= 1:
+        return True
+    acct_title = f"{account} {title}".lower()
+    if any(cue in acct_title for cue in AD_ACCOUNT_OR_TITLE_CUES):
+        return True
+    return False
+
+
 def is_promo_article(title: str, account: str, summary: str) -> bool:
-    hay = f"{title} {account} {summary}".lower()
-    hits = sum(1 for cue in PROMO_SPAM_CUES if cue in hay)
-    return hits >= 2 or any(k in title for k in ("领券", "券包", "大促", "团购", "满赠", "截单"))
+    return is_ad_or_placeholder_article(title, account, summary)
+
+
+def _normalize_signal_dedupe_key(text: str) -> str:
+    cleaned = strip_share_prefix(re.sub(URL_RE, "", text or ""))
+    norm = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", cleaned.lower())
+    return norm[:20]
 
 
 def is_merchant_or_service_contact(contact: str, messages: list[dict[str, Any]] | None = None) -> bool:
@@ -313,6 +491,8 @@ def is_merchant_or_service_contact(contact: str, messages: list[dict[str, Any]] 
         return True
     if messages:
         joined = " ".join(str(m.get("text") or "") for m in messages).lower()
+        if any(k in joined for k in ("积分商城", "好运市集", "立即兑换", "满五唯一", "笋盘")):
+            return True
         if "[小程序]" in joined and any(
             k in joined for k in ("联名", "上新", "下单", "领券", "优惠", "商城", "周边", "限时")
         ):
@@ -471,9 +651,12 @@ def parse_article_markdown(title: str, uri: str, summary: str, raw_text: str, mt
             one_liner = clip(clean_title, 180)
 
     tag_hay = f"{clean_title} {account} {one_liner} {' '.join(body_lines[:6])}".lower()
-    tags = [tag for tag, cues in ARTICLE_TAG_RULES if any(c in tag_hay for c in cues)]
-    if not tags:
-        tags = ["行业资讯"]
+    if any(m in f"{account} {clean_title}" for m in ("医院", "门诊", "中医", "科普】")):
+        tags = ["医疗/健康"]
+    else:
+        tags = [tag for tag, cues in ARTICLE_TAG_RULES if any(c in tag_hay for c in cues)]
+        if not tags:
+            tags = ["行业资讯"]
 
     return {
         "title": clean_title,
@@ -488,9 +671,8 @@ def parse_article_markdown(title: str, uri: str, summary: str, raw_text: str, mt
 
 def derive_topic_title(text: str, share_title: str = "") -> str:
     if share_title and not share_title.startswith("http"):
-        return clip(share_title, 48)
-    cleaned = re.sub(URL_RE, "", text or "")
-    cleaned = re.sub(r"^\[(链接|文件|视频号|小程序|文章)\]\s*", "", cleaned)
+        return clip(strip_share_prefix(share_title), 48)
+    cleaned = strip_share_prefix(re.sub(URL_RE, "", text or ""))
     cleaned = cleaned.split(" / ")[0].strip(" :：-·")
     for sep in ("。", "！", "？", "\n", "；"):
         if sep in cleaned and cleaned.index(sep) >= 6:
@@ -519,19 +701,59 @@ def build_kenny_watch(
     records.sort(key=lambda r: r["mtime"], reverse=True)
     latest_at = epoch_to_iso(records[0]["mtime"])
     signals: list[dict[str, Any]] = []
-    seen_sigs: set[str] = set()
+    # Map (date, normalized_key) -> index in `signals` so duplicates merge instead of doubling.
+    sig_index_by_key: dict[tuple[str, str], int] = {}
+    seen_urls: set[str] = set()
+
+    def add_or_merge_signal(
+        date_str: str,
+        sender: str,
+        topic: str,
+        takeaway: str,
+        url: str,
+        aid: str,
+    ) -> None:
+        clean_topic = clip(strip_share_prefix(topic), 56)
+        clean_takeaway = clip(strip_share_prefix(takeaway), 200)
+        if not clean_takeaway or is_noise_message(clean_takeaway):
+            return
+        if url and url in seen_urls:
+            return
+        norm_key = _normalize_signal_dedupe_key(clean_topic or clean_takeaway)
+        dedupe_pair = (date_str, norm_key)
+        if norm_key and dedupe_pair in sig_index_by_key:
+            existing = signals[sig_index_by_key[dedupe_pair]]
+            if url and not existing["url"]:
+                existing["url"] = url
+                seen_urls.add(url)
+            if len(clean_takeaway) > len(existing["takeaway"]):
+                existing["takeaway"] = clean_takeaway
+            return
+        if url:
+            seen_urls.add(url)
+        idx = len(signals)
+        if norm_key:
+            sig_index_by_key[dedupe_pair] = idx
+        signals.append(
+            {
+                "date": date_str,
+                "sender": sender,
+                "topic": clean_topic or clip(clean_takeaway, 48),
+                "takeaway": clean_takeaway,
+                "url": url,
+                "artifactId": aid,
+            }
+        )
 
     for rec in records:
         parsed = rec["parsed"]
         date_str = parsed["date"]
         aid = rec["id"]
-        # First prefer substantive messages with links or length >= 10.
         for msg in parsed["messages"]:
             text = msg["text"]
             if is_noise_message(text):
                 continue
             url = msg["urls"][0] if msg["urls"] else ""
-            # Match share title if URL matches one of day's shares.
             share_title = ""
             if url:
                 for sh in parsed["shares"]:
@@ -539,40 +761,21 @@ def build_kenny_watch(
                         share_title = sh["title"]
                         break
             topic = derive_topic_title(text, share_title)
-            takeaway = clip(re.sub(URL_RE, "", text).strip() or share_title or text, 200)
-            sig_key = f"{date_str}|{msg['sender']}|{url or takeaway[:40]}"
-            if sig_key in seen_sigs:
-                continue
-            seen_sigs.add(sig_key)
-            signals.append(
-                {
-                    "date": date_str,
-                    "sender": msg["sender"],
-                    "topic": topic,
-                    "takeaway": takeaway,
-                    "url": url,
-                    "artifactId": aid,
-                }
-            )
-        # Include any standalone shares not already covered by messages.
+            takeaway = strip_share_prefix(re.sub(URL_RE, "", text).strip() or share_title or text)
+            add_or_merge_signal(date_str, msg["sender"], topic, takeaway, url, aid)
+
         for sh in parsed["shares"]:
             if not sh["url"] and not sh["title"]:
                 continue
-            if any(s["url"] and s["url"] == sh["url"] for s in signals):
+            if is_noise_message(sh["raw"]):
                 continue
-            sig_key = f"{date_str}|{sh['sender']}|{sh['url'] or sh['title']}"
-            if sig_key in seen_sigs:
-                continue
-            seen_sigs.add(sig_key)
-            signals.append(
-                {
-                    "date": date_str,
-                    "sender": sh["sender"],
-                    "topic": clip(sh["title"], 48),
-                    "takeaway": clip(sh["raw"], 200),
-                    "url": sh["url"],
-                    "artifactId": aid,
-                }
+            add_or_merge_signal(
+                date_str,
+                sh["sender"],
+                sh["title"],
+                sh["raw"],
+                sh["url"],
+                aid,
             )
 
     signals = signals[:20]
@@ -743,9 +946,11 @@ def build_intel_digest(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def build_articles(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def build_articles(records: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    """Filters mall/dining/retail promo ads & scan placeholders; returns `(kept_articles, filtered_ad_count)`."""
     seen_keys: set[str] = set()
-    kept: list[tuple[bool, int, dict[str, Any]]] = []
+    kept: list[tuple[int, int, dict[str, Any]]] = []
+    filtered_ads = 0
 
     for rec in records:
         parsed = rec["article"]
@@ -753,7 +958,11 @@ def build_articles(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if dedupe_key in seen_keys:
             continue
         seen_keys.add(dedupe_key)
-        promo = is_promo_article(parsed["title"], parsed["account"], parsed["oneLiner"])
+        if is_ad_or_placeholder_article(
+            parsed["title"], parsed["account"], parsed["oneLiner"], parsed.get("bodyPreview") or ""
+        ):
+            filtered_ads += 1
+            continue
         item = {
             "title": parsed["title"],
             "account": parsed["account"],
@@ -763,12 +972,12 @@ def build_articles(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "url": parsed["url"],
             "artifactId": rec["id"],
         }
-        kept.append((promo, rec["mtime"], item))
+        # Rank work/tech/industry/productivity articles ahead of generic lifestyle/medical pieces.
+        tech_boost = 1 if any(t != "行业资讯" for t in parsed["tags"]) else 0
+        kept.append((tech_boost, rec["mtime"], item))
 
-    non_promo = [entry for entry in kept if not entry[0]]
-    chosen = non_promo if non_promo else kept
-    chosen.sort(key=lambda x: -x[1])
-    return [item for _, _, item in chosen[:35]]
+    kept.sort(key=lambda x: (-x[0], -x[1]))
+    return [item for _, _, item in kept[:35]], filtered_ads
 
 
 def build_life_notes(
@@ -778,13 +987,23 @@ def build_life_notes(
     reminders: list[dict[str, Any]] = []
     seen_rem: set[str] = set()
 
-    # 1. Extract time-bound/actionable reminders from life groups & human DMs (exclude merchant/service DMs).
+    # Exclude merchant/shop/broker/service-bot DMs and broker/service groups.
     human_dm_records = [
         rec
         for rec in dm_records
         if not is_merchant_or_service_contact(rec["parsed"]["groupName"], rec["parsed"]["messages"])
     ]
-    for rec in sorted(life_group_records + human_dm_records, key=lambda r: r["mtime"], reverse=True):
+    clean_life_groups = [
+        rec
+        for rec in life_group_records
+        if not any(
+            k in rec["parsed"]["groupName"].lower()
+            for k in ("小红书咨询", "房产", "中介", "笋盘", "客服", "官方")
+        )
+    ]
+
+    # 1. Extract explicit time-bound / appointment / negotiation / action reminders (>= 8 visible chars).
+    for rec in sorted(clean_life_groups + human_dm_records, key=lambda r: r["mtime"], reverse=True):
         parsed = rec["parsed"]
         source = parsed["groupName"]
         date_str = parsed["date"]
@@ -792,9 +1011,11 @@ def build_life_notes(
         matched_in_rec = False
         for msg in reversed(parsed["messages"]):
             txt = msg["text"]
-            if is_noise_message(txt) or len(txt) < 6:
+            if is_noise_message(txt) or is_broker_or_spam_message(txt):
                 continue
-            if any(cue in txt for cue in REMINDER_CUES):
+            if visible_text_length(txt) < 8:
+                continue
+            if any(cue in txt for cue in REMINDER_CUES) or TIME_CUE_RE.search(txt):
                 summary = clip(f"{msg['sender']}：{txt}", 160)
                 key = f"{source}|{date_str}|{summary[:36]}"
                 if key not in seen_rem:
@@ -809,9 +1030,16 @@ def build_life_notes(
                     )
                     matched_in_rec = True
                     break
-        # Also keep concise daily rollup for active life groups even if no explicit reminder keyword matched.
-        if not matched_in_rec and rec["kind"] == "wechat_group" and len(reminders) < 20:
-            substantive = [m for m in parsed["messages"] if not is_noise_message(m["text"])]
+        # Fallback for active life groups ONLY when there is a real substantive message (>= 12 visible chars).
+        if not matched_in_rec and rec["kind"] == "wechat_group" and len(reminders) < 16:
+            substantive = [
+                m
+                for m in parsed["messages"]
+                if not is_noise_message(m["text"])
+                and not is_broker_or_spam_message(m["text"])
+                and visible_text_length(m["text"]) >= 12
+                and not m["text"].lstrip().startswith("[链接] #接龙")
+            ]
             if substantive:
                 latest_msg = substantive[-1]
                 summary = clip(
@@ -829,7 +1057,7 @@ def build_life_notes(
                             "artifactId": aid,
                         }
                     )
-        if len(reminders) >= 24:
+        if len(reminders) >= 20:
             break
 
     # 2. Recent DMs grouped by contact (newest substantive exchange per human contact; drop merchants/service bots).
@@ -842,11 +1070,16 @@ def build_life_notes(
         items.sort(key=lambda r: r["mtime"], reverse=True)
         latest = items[0]
         parsed = latest["parsed"]
-        substantive = [m for m in parsed["messages"] if not is_noise_message(m["text"])]
+        substantive = [
+            m
+            for m in parsed["messages"]
+            if not is_noise_message(m["text"]) and not is_broker_or_spam_message(m["text"])
+        ]
         if substantive:
             preview = " / ".join(clip(f"{m['sender']}: {m['text']}", 70) for m in substantive[-2:])
         else:
-            preview = latest["summary"] or f"{parsed['messageCount']} 条消息"
+            # Skip DMs whose entire day consisted purely of `[图片] local_id=` / stickers.
+            continue
         recent_dms.append(
             {
                 "contact": contact,
@@ -863,7 +1096,7 @@ def build_life_notes(
 
     return {
         "private": True,
-        "reminders": reminders[:24],
+        "reminders": reminders[:20],
         "recentDms": recent_dms[:25],
     }
 
@@ -1120,7 +1353,7 @@ def synthesize_digest(
     kenny_watch = build_kenny_watch(watch_group, watch_records)
     work_groups = build_work_groups(work_records)
     intel_digest = build_intel_digest(intel_records)
-    articles = build_articles(article_records)
+    articles, filtered_ad_articles = build_articles(article_records)
     life_notes = build_life_notes(life_group_records, dm_records)
 
     if use_llm:
@@ -1138,6 +1371,7 @@ def synthesize_digest(
         "version": 1,
         "generatedAt": utc_now_iso(now_secs),
         "lookbackDays": days,
+        "filteredAdArticles": int(filtered_ad_articles),
         "kennyWatch": kenny_watch,
         "workGroups": work_groups,
         "intelDigest": intel_digest,
