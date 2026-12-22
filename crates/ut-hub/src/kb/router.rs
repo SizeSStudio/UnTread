@@ -86,7 +86,9 @@ impl NativeKbBridge {
     fn source_state(&self, conn: &Connection, scope: KbScope) -> Result<Provenance, String> {
         let visible = match scope {
             KbScope::Owner => "1",
-            KbScope::NonSensitive => "a.sensitivity!='private_self' AND a.domain!='study:personal'",
+            KbScope::NonSensitive => {
+                "a.sensitivity!='private_self' AND a.domain NOT IN ('study:personal','self') AND a.domain NOT LIKE 'personal:%' AND a.domain NOT LIKE 'study:%'"
+            }
             KbScope::WorkOnly => "a.sensitivity!='private_self' AND a.domain LIKE 'work:%'",
         };
         let sql=format!("SELECT MAX(CAST(last_indexed_at AS INTEGER)),MAX(CASE WHEN NULLIF(stale_reason,'') IS NOT NULL THEN 'source_unhealthy' WHEN last_indexed_at IS NULL OR last_successful_sync_at IS NULL THEN 'sync_unknown' END),COUNT(*)
@@ -314,7 +316,7 @@ impl NativeKbBridge {
                         let art_scope = match scope {
                             KbScope::Owner => "1=1",
                             KbScope::NonSensitive => {
-                                "sensitivity != 'private_self' AND domain != 'study:personal'"
+                                "sensitivity != 'private_self' AND domain NOT IN ('study:personal','self') AND domain NOT LIKE 'personal:%' AND domain NOT LIKE 'study:%'"
                             }
                             KbScope::WorkOnly => {
                                 "domain LIKE 'work:%' AND sensitivity != 'private_self'"
@@ -334,7 +336,9 @@ impl NativeKbBridge {
                         } else {
                             let ent_scope = match scope {
                                 KbScope::Owner => "1=1",
-                                KbScope::NonSensitive => "domain != 'study:personal'",
+                                KbScope::NonSensitive => {
+                                    "domain NOT IN ('study:personal','self') AND domain NOT LIKE 'personal:%' AND domain NOT LIKE 'study:%'"
+                                }
                                 KbScope::WorkOnly => "domain LIKE 'work:%'",
                             };
                             let matched_entity: Option<String> = conn

@@ -11,7 +11,7 @@
 //!   verifiable `evidence_quote` grounded in that artifact's text. Ungrounded proposals are
 //!   rejected and counted rather than silently polluting the graph.
 
-use crate::model::RelationConfidence;
+use crate::model::{RelationConfidence, RelationKind};
 use crate::ontology::{
     RelationInput, is_private_domain, merge_entity_tx, person_lookup_keys, slugify,
     upsert_relation_tx,
@@ -50,6 +50,18 @@ const ALLOWED_RELATIONS: &[&str] = &[
     "conflicts_with",
     "mitigates",
     "affects",
+    "reports_to",
+    "manages",
+    "collaborates_with",
+    "aligned_with",
+    "escalates_to",
+    "advises",
+    "client_contact_of",
+    "evolves_from",
+    "shares_resource_with",
+    "constrains",
+    "feeds_into",
+    "mirrors",
 ];
 
 const GENERIC_BLOCKED_ALIASES: &[&str] = &[
@@ -487,7 +499,9 @@ fn apply_l3_extraction_tx(
     // 2. Validate and apply proposed relations.
     for rel in &payload.relations {
         let rel_type = rel.rel.trim().to_ascii_lowercase();
-        if !ALLOWED_RELATIONS.contains(&rel_type.as_str()) {
+        if !ALLOWED_RELATIONS.contains(&rel_type.as_str())
+            || !RelationKind::parse(&rel_type).is_some_and(RelationKind::is_l3_work_allowed)
+        {
             report.rejected_invalid += 1;
             continue;
         }
@@ -1319,7 +1333,9 @@ fn resolve_or_upsert_l3_entity(
                     changed = true;
                 }
             }
-            let new_summary = if cur_summary.trim().is_empty() && !prop.summary.trim().is_empty() {
+            let is_generic_summary = cur_summary.trim().is_empty()
+                || cur_summary.trim().starts_with("协作者（");
+            let new_summary = if is_generic_summary && !prop.summary.trim().is_empty() {
                 changed = true;
                 prop.summary.trim().chars().take(280).collect()
             } else {

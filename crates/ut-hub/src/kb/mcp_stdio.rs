@@ -558,4 +558,89 @@ mod tests {
         assert!(narrow_scope(KbScope::WorkOnly, Some("owner")).is_err());
         assert!(narrow_scope(KbScope::Owner, Some("bogus")).is_err());
     }
+
+    #[tokio::test]
+    async fn work_only_mcp_leaks_zero_family_or_private_self_macro_relations() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("ut-kb.sqlite");
+        let store = Store::create(&db_path).unwrap();
+        store
+            .transaction(|tx| {
+                tx.execute_batch(
+                    "INSERT INTO entities(id,kind,domain,name,summary,aliases_json,updated_at) VALUES
+                       ('ent:person:owner','person','work:main','Owner','Owner','[]','2026-12-21'),
+                       ('ent:person:colleague','person','work:main','Sam Lin','Principal Architect','[]','2026-12-21'),
+                       ('ent:person:advisor','person','work:main','Quiet Advisor','External coach','[]','2026-12-21'),
+                       ('ent:person:kin','person','personal:life','Jordan Lee','Family contact','[]','2026-12-21');
+                     INSERT INTO relations(src,dst,rel,weight,confidence,evidence_quote,meta_json,first_seen,last_seen) VALUES
+                       ('ent:person:owner','ent:person:colleague','collaborates_with',1.0,'curated','Work sync','{\"curated\":true,\"visibility\":\"standard\"}','2026-12-21','2026-12-21'),
+                       ('ent:person:owner','ent:person:advisor','advises',1.0,'curated','Private coaching','{\"curated\":true,\"visibility\":\"private_self\"}','2026-12-21','2026-12-21'),
+                       ('ent:person:owner','ent:person:kin','family_of',1.0,'curated','Family','{\"curated\":true,\"visibility\":\"private_self\"}','2026-12-21','2026-12-21');",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+
+        let bridge = NativeKbBridge::new(&db_path);
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let server = KbMcpServer::new(bridge.clone(), KbScope::WorkOnly);
+        let server_task = tokio::spawn(async move {
+            let running = rmcp::serve_server(server, server_stream).await.unwrap();
+            let _ = running.waiting().await;
+        });
+
+        let client = ().serve(client_stream).await.unwrap();
+
+        let ent_res = client
+            .call_tool(CallToolRequestParams::new("kb_entity").with_arguments(
+                json!({"entity_id": "ent:person:owner"}).as_object().unwrap().clone(),
+            ))
+            .await
+            .unwrap();
+        let ent_json: Value =
+            serde_json::from_str(ent_res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        let outgoing = ent_json["data"]["outgoing"].as_array().unwrap();
+        assert_eq!(outgoing.len(), 1);
+        assert_eq!(outgoing[0]["rel"], "collaborates_with");
+        assert_eq!(outgoing[0]["peer_id"], "ent:person:colleague");
+
+        let graph_res = client
+            .call_tool(CallToolRequestParams::new("kb_graph").with_arguments(
+                json!({"entity_id": "ent:person:owner", "depth": 2})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ))
+            .await
+            .unwrap();
+        let graph_text = graph_res.content[0].as_text().unwrap().text.as_str();
+        assert!(!graph_text.contains("family_of"));
+        assert!(!graph_text.contains("ent:person:kin"));
+        assert!(!graph_text.contains("ent:person:advisor"));
+
+        let people_res = client
+            .call_tool(CallToolRequestParams::new("kb_people").with_arguments(
+                json!({"limit": 50}).as_object().unwrap().clone(),
+            ))
+            .await
+            .unwrap();
+        let people_text = people_res.content[0].as_text().unwrap().text.as_str();
+        assert!(!people_text.contains("ent:person:kin"));
+        assert!(!people_text.contains("Jordan Lee"));
+
+        // Direct lookup of personal:* entity returns null under work_only.
+        let kin_res = client
+            .call_tool(CallToolRequestParams::new("kb_entity").with_arguments(
+                json!({"entity_id": "ent:person:kin"}).as_object().unwrap().clone(),
+            ))
+            .await
+            .unwrap();
+        let kin_json: Value =
+            serde_json::from_str(kin_res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert!(kin_json["data"].is_null());
+
+        let _ = client.cancel().await;
+        server_task.abort();
+    }
 }

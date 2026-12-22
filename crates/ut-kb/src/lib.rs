@@ -23,14 +23,17 @@ pub use ingest::{
 };
 pub use model::{
     AccessScope, Artifact, ArtifactVersion, Chunk, Claim, DocFamily, Entity, Event, Freshness,
-    Lifecycle, Provenance, Relation, RelationConfidence, Sensitivity, View,
+    Lifecycle, Provenance, Relation, RelationConfidence, RelationKind, Sensitivity, View,
 };
 pub use ontology::{
     AliasWarning, EdgeView, EntityCard, EntityMergeReport, GraphEdge, GraphNode, GraphPath,
-    GraphQuery, GraphView, LegacyBackfillReport, OntologyReport, PersonSummary, RelationInput,
-    backfill_legacy_graph_edges, clean_generic_aliases, detect_generic_aliases, entity_card,
-    graph_view, materialize_skeleton, merge_entity, merge_entity_detailed, people_directory,
-    preview_merge_entity, upsert_relation,
+    GraphQuery, GraphView, LegacyBackfillReport, MacroApplyReport, MacroEntityMerge,
+    MacroPersonProfile, MacroRelationEntry, MacroRelationsConfig, OntologyReport, PersonSummary,
+    RelationInput, RelationKindFilter, RelationListFilter, RelationListItem, RelationSetInput,
+    apply_macro_relations, backfill_legacy_graph_edges, clean_generic_aliases, delete_relation,
+    detect_generic_aliases, entity_card, graph_view, list_relations, materialize_skeleton,
+    merge_entity, merge_entity_detailed, people_directory, preview_merge_entity, set_relation,
+    upsert_relation,
 };
 pub use ontology_l3::{
     CanonicalEntityHint, L3_PROMPT_VERSION, L3ApplyReport, L3EntityProposal, L3ExtractionPayload,

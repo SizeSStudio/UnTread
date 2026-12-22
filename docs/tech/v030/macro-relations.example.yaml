@@ -1,0 +1,124 @@
+# Example external macro relationship & curated profile overlay.
+# Place instance-specific rules at: $UT_HOME/config/macro-relations.yaml
+# (NEVER commit real personal contacts, private groups, or sensitive colleague evaluations to git).
+#
+# Apply idempotently via:
+#   ut kb ontology --macro [--home <dir> | --kb-db <path>]
+#
+# Protection guarantees:
+# - `entity_merges` reuses safe entity merge (rewrites artifacts/chunks/events/claims/views/relations/overrides).
+# - `people_profiles` marks person summaries curated so L2 `ut kb ontology --build` never overwrites them.
+# - `relations` writes `confidence = 'curated'` edges that L2 `--build` never deletes or downgrades.
+# - `family_of` edges and any `visibility: private_self` / `personal:*` entries are strictly hidden under
+#   `ut kb mcp --scope work_only` (0 leakage, fail-closed).
+
+version: 1
+
+# 1. Idempotent entity deduplication (bilingual aliases or legacy project slugs).
+entity_merges:
+  - alias_id: ent:person:alex-chen-en
+    canonical_id: ent:person:alex-chen
+    reason: "Merge English alias into canonical person entity"
+
+# 2. Curated person profiles (optional structured hints are also read by synthesize-macro-graph.py).
+people_profiles:
+  - id: ent:person:alex-chen
+    name: Alex Chen
+    summary: "VP of Delivery · Leads port & airport fleet rollouts"
+    role: "VP of Delivery"
+    org: "Example Robotics"
+    circle: executive       # executive | internal | external | life
+    stance: "Decision sponsor"
+    domain: "work:main"
+    visibility: standard
+    aliases:
+      - "Alex"
+      - "陈亚历"
+
+  - id: ent:person:sam-lin
+    name: Sam Lin
+    summary: "Principal Systems Architect · Platform Core"
+    role: "Principal Architect"
+    org: "Example Robotics"
+    circle: internal
+    stance: "Technical partner"
+    domain: "work:main"
+    visibility: standard
+    aliases:
+      - "Sam"
+
+  - id: ent:person:morgan-patel
+    name: Morgan Patel
+    summary: "Program Director · Harbor Alpha Terminal"
+    role: "Client Program Director"
+    org: "Harbor Alpha Port Authority"
+    circle: external
+    stance: "Key customer counterpart"
+    domain: "work:project:harbor-alpha"
+    visibility: standard
+    aliases:
+      - "Morgan"
+
+  - id: ent:person:jordan-lee
+    name: Jordan Lee
+    summary: "Family contact"
+    role: "Family"
+    org: "Personal"
+    circle: life
+    domain: "personal:life"
+    visibility: private_self
+    private: true
+    aliases:
+      - "Jordan"
+
+# 3. Curated macro semantic relations (`confidence = 'curated'`).
+# Allowed person<->person rels:
+#   reports_to, manages, collaborates_with, aligned_with, escalates_to,
+#   advises, client_contact_of, family_of, conflicts_with, interacts_with, partner_of
+# Allowed project<->project rels:
+#   evolves_from, shares_resource_with, constrains, feeds_into, mirrors,
+#   belongs_to, depends_on, blocks, affects, conflicts_with, competes_with, mitigates, interacts_with
+relations:
+  - src: ent:person:sam-lin
+    rel: reports_to
+    dst: ent:person:alex-chen
+    weight: 1.0
+    visibility: standard
+    note: "Platform architecture reports to VP of Delivery"
+    evidence_quote: "Org chart Q4 2026"
+
+  - src: ent:person:owner
+    rel: collaborates_with
+    dst: ent:person:sam-lin
+    weight: 0.95
+    visibility: standard
+    note: "Co-owns cross-site architecture alignment"
+
+  - src: ent:person:owner
+    rel: client_contact_of
+    dst: ent:person:morgan-patel
+    weight: 0.9
+    visibility: standard
+    note: "Primary delivery counterpart for Harbor Alpha milestone reviews"
+
+  - src: ent:proj:harbor-alpha
+    rel: feeds_into
+    dst: ent:proj:platform-core
+    weight: 0.95
+    visibility: standard
+    note: "Field fleet dispatching requirements feed into Platform Core v2"
+
+  - src: ent:proj:compliance-cra
+    rel: constrains
+    dst: ent:proj:harbor-alpha
+    weight: 0.9
+    visibility: standard
+    note: "EU cybersecurity compliance gates commercial acceptance"
+
+  - src: ent:person:owner
+    rel: family_of
+    dst: ent:person:jordan-lee
+    weight: 1.0
+    visibility: private_self
+    private: true
+    note: "Owner-only family edge; strictly filtered in work_only scope"
