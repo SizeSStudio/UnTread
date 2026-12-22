@@ -10,7 +10,8 @@
 //!   enter work ontology relations or leak across `AccessScope`.
 
 use crate::curation::{current_utc_rfc3339, entity_noise_sql, entity_summary_sql, noise_sql};
-use crate::model::{AccessScope, Entity, RelationConfidence};
+use crate::model::{AccessScope, Entity, RelationConfidence, RelationKind};
+use crate::policy::{allows_relation, is_private_domain as policy_is_private_domain};
 use crate::search::{artifact_filter, claims, event_filter, version_sql};
 use crate::store::{ReadPool, Store, StoreError};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -258,8 +259,162 @@ pub struct EntityMergeReport {
     pub overrides_updated: u64,
 }
 
-/// Inserts or updates a single ontology edge while preserving earliest `first_seen` and
-/// promoting `weight` / `confidence` monotonically unless downgraded explicitly.
+/// Controlled relation write input (`ut kb relation set`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RelationSetInput {
+    pub src: String,
+    pub rel: String,
+    pub dst: String,
+    pub weight: f64,
+    pub confidence: RelationConfidence,
+    pub evidence_artifact: Option<String>,
+    pub evidence_quote: String,
+    pub visibility: Option<String>,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum RelationKindFilter {
+    #[default]
+    All,
+    PersonPerson,
+    ProjectProject,
+}
+
+impl RelationKindFilter {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" | "" => Some(Self::All),
+            "person-person" | "person_person" | "people" => Some(Self::PersonPerson),
+            "project-project" | "project_project" | "projects" => Some(Self::ProjectProject),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RelationListFilter {
+    pub src: Option<String>,
+    pub dst: Option<String>,
+    pub rel: Option<String>,
+    pub kind: RelationKindFilter,
+    pub confidence: Option<RelationConfidence>,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RelationListItem {
+    pub src: String,
+    pub src_name: String,
+    pub src_kind: String,
+    pub src_domain: String,
+    pub dst: String,
+    pub dst_name: String,
+    pub dst_kind: String,
+    pub dst_domain: String,
+    pub rel: String,
+    pub weight: f64,
+    pub confidence: String,
+    pub visibility: String,
+    pub note: String,
+    pub evidence_artifact: Option<String>,
+    pub evidence_quote: String,
+    pub meta_json: String,
+    pub first_seen: String,
+    pub last_seen: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MacroEntityMerge {
+    pub alias_id: String,
+    pub canonical_id: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub evidence_artifact: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MacroPersonProfile {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub org: String,
+    #[serde(default)]
+    pub circle: String,
+    #[serde(default)]
+    pub stance: String,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub visibility: Option<String>,
+    #[serde(default)]
+    pub private: bool,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MacroRelationEntry {
+    pub src: String,
+    pub rel: String,
+    pub dst: String,
+    #[serde(default = "default_macro_weight")]
+    pub weight: f64,
+    #[serde(default)]
+    pub visibility: Option<String>,
+    #[serde(default)]
+    pub private: bool,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub evidence_artifact: Option<String>,
+    #[serde(default)]
+    pub evidence_quote: String,
+}
+
+fn default_macro_weight() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MacroRelationsConfig {
+    #[serde(default = "default_macro_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub entity_merges: Vec<MacroEntityMerge>,
+    #[serde(default)]
+    pub people_profiles: Vec<MacroPersonProfile>,
+    #[serde(default)]
+    pub relations: Vec<MacroRelationEntry>,
+}
+
+fn default_macro_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MacroApplyReport {
+    pub config_path: String,
+    pub config_found: bool,
+    pub merges_applied: u64,
+    pub merges_skipped: u64,
+    pub profiles_created: u64,
+    pub profiles_updated: u64,
+    pub relations_upserted: u64,
+    pub relations_skipped: u64,
+    pub warnings: Vec<String>,
+}
+
+/// Inserts or updates a single ontology edge while preserving earliest `first_seen`,
+/// protecting existing `curated` edges from L2/L3 downgrades or metadata clobbering,
+/// and promoting `weight` / `confidence` monotonically.
 pub fn upsert_relation(store: &Store, input: &RelationInput) -> Result<(), StoreError> {
     store.transaction(|tx| upsert_relation_tx(tx, input))
 }
@@ -278,29 +433,52 @@ pub(crate) fn upsert_relation_tx(
         input.meta_json.trim()
     };
     let version = match input.evidence_artifact.as_deref() {
-        Some(aid) => tx
+        Some(aid) if !aid.trim().is_empty() => tx
             .query_row(
                 &format!("SELECT {} FROM artifacts a WHERE a.id=?", version_sql("a")),
                 [aid],
                 |r| r.get::<_, String>(0),
             )
             .optional()?,
-        None => None,
+        _ => None,
     };
     tx.execute(
         "INSERT INTO relations(src,dst,rel,weight,confidence,evidence_artifact,evidence_version,evidence_quote,meta_json,first_seen,last_seen)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)
          ON CONFLICT(src,dst,rel) DO UPDATE SET
-           weight = MAX(relations.weight, excluded.weight),
+           weight = CASE
+             WHEN excluded.confidence='curated' THEN excluded.weight
+             WHEN relations.confidence='curated' THEN relations.weight
+             ELSE MAX(relations.weight, excluded.weight)
+           END,
            confidence = CASE
+             WHEN relations.confidence='curated' OR excluded.confidence='curated' THEN 'curated'
              WHEN relations.confidence='confirmed' OR excluded.confidence='confirmed' THEN 'confirmed'
              WHEN relations.confidence='observed' OR excluded.confidence='observed' THEN 'observed'
              ELSE 'inferred'
            END,
-           evidence_artifact = COALESCE(NULLIF(excluded.evidence_artifact,''), relations.evidence_artifact),
-           evidence_version = COALESCE(NULLIF(excluded.evidence_version,''), relations.evidence_version),
-           evidence_quote = CASE WHEN excluded.evidence_quote<>'' THEN excluded.evidence_quote ELSE relations.evidence_quote END,
-           meta_json = CASE WHEN excluded.meta_json<>'{}' THEN excluded.meta_json ELSE relations.meta_json END,
+           evidence_artifact = CASE
+             WHEN excluded.confidence='curated' AND COALESCE(excluded.evidence_artifact,'')<>'' THEN excluded.evidence_artifact
+             WHEN relations.confidence='curated' AND COALESCE(relations.evidence_artifact,'')<>'' THEN relations.evidence_artifact
+             ELSE COALESCE(NULLIF(excluded.evidence_artifact,''), relations.evidence_artifact)
+           END,
+           evidence_version = CASE
+             WHEN excluded.confidence='curated' AND COALESCE(excluded.evidence_version,'')<>'' THEN excluded.evidence_version
+             WHEN relations.confidence='curated' AND COALESCE(relations.evidence_version,'')<>'' THEN relations.evidence_version
+             ELSE COALESCE(NULLIF(excluded.evidence_version,''), relations.evidence_version)
+           END,
+           evidence_quote = CASE
+             WHEN excluded.confidence='curated' AND excluded.evidence_quote<>'' THEN excluded.evidence_quote
+             WHEN relations.confidence='curated' AND relations.evidence_quote<>'' THEN relations.evidence_quote
+             WHEN excluded.evidence_quote<>'' THEN excluded.evidence_quote
+             ELSE relations.evidence_quote
+           END,
+           meta_json = CASE
+             WHEN excluded.confidence='curated' THEN excluded.meta_json
+             WHEN relations.confidence='curated' THEN relations.meta_json
+             WHEN excluded.meta_json<>'{}' THEN excluded.meta_json
+             ELSE relations.meta_json
+           END,
            first_seen = CASE WHEN relations.first_seen='' THEN excluded.first_seen ELSE relations.first_seen END,
            last_seen = CASE WHEN excluded.last_seen>relations.last_seen THEN excluded.last_seen ELSE relations.last_seen END",
         params![
@@ -319,11 +497,664 @@ pub(crate) fn upsert_relation_tx(
     Ok(())
 }
 
+fn normalize_visibility(
+    raw: Option<&str>,
+    rel_kind: RelationKind,
+    src_domain: &str,
+    dst_domain: &str,
+) -> Result<String, StoreError> {
+    let inherent_private = rel_kind.is_private()
+        || policy_is_private_domain(src_domain)
+        || policy_is_private_domain(dst_domain);
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(if inherent_private {
+            "private_self".into()
+        } else {
+            "standard".into()
+        }),
+        Some(v) if v.eq_ignore_ascii_case("private_self") => Ok("private_self".into()),
+        Some(v) if v.eq_ignore_ascii_case("standard") => {
+            if rel_kind.is_private() {
+                Err(StoreError::Invalid(format!(
+                    "relation `{}` is inherently private and cannot use visibility `standard`",
+                    rel_kind.as_str()
+                )))
+            } else if policy_is_private_domain(src_domain) || policy_is_private_domain(dst_domain) {
+                Err(StoreError::Invalid(
+                    "relations involving private/personal domain entities cannot use visibility `standard`"
+                        .into(),
+                ))
+            } else {
+                Ok("standard".into())
+            }
+        }
+        Some(other) => Err(StoreError::Invalid(format!(
+            "invalid visibility `{other}` (expected `standard` or `private_self`)"
+        ))),
+    }
+}
+
+fn extract_meta_visibility_and_note(rel: &str, meta_json: &str) -> (String, String) {
+    let parsed = serde_json::from_str::<serde_json::Value>(meta_json).ok();
+    let vis = parsed
+        .as_ref()
+        .and_then(|v| v.get("visibility"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| {
+            if rel.eq_ignore_ascii_case("family_of") {
+                "private_self".into()
+            } else {
+                "standard".into()
+            }
+        });
+    let note = parsed
+        .as_ref()
+        .and_then(|v| v.get("note"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    (vis, note)
+}
+
+/// Validates endpoints and `RelationKind`, then upserts a relation row with structured `meta_json`.
+pub fn set_relation(
+    store: &Store,
+    input: &RelationSetInput,
+) -> Result<RelationListItem, StoreError> {
+    let src_raw = input.src.trim();
+    let dst_raw = input.dst.trim();
+    if src_raw.is_empty() || dst_raw.is_empty() {
+        return Err(StoreError::Invalid(
+            "both --src and --dst entity IDs are required".into(),
+        ));
+    }
+    let rel_kind = RelationKind::parse(&input.rel).ok_or_else(|| {
+        StoreError::Invalid(format!(
+            "invalid relation kind `{}` (expected a known RelationKind)",
+            input.rel
+        ))
+    })?;
+    if !input.weight.is_finite() || input.weight <= 0.0 {
+        return Err(StoreError::Invalid(format!(
+            "relation weight must be a positive finite number (got {})",
+            input.weight
+        )));
+    }
+    let evidence_artifact = input
+        .evidence_artifact
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let now = current_utc_rfc3339();
+
+    store.transaction(|tx| {
+        let merges = load_entity_merges_map(tx)?;
+        let src = follow_merge_map(&merges, src_raw).to_owned();
+        let dst = follow_merge_map(&merges, dst_raw).to_owned();
+        if src == dst {
+            return Err(StoreError::Invalid(format!(
+                "self-loop relation is not allowed (`{src}` -> `{dst}`)"
+            )));
+        }
+        let (src_name, src_kind, src_domain): (String, String, String) = tx
+            .query_row(
+                "SELECT name, kind, domain FROM entities WHERE id=?1",
+                [&src],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::Invalid(format!("source entity not found: `{src}`")))?;
+        let (dst_name, dst_kind, dst_domain): (String, String, String) = tx
+            .query_row(
+                "SELECT name, kind, domain FROM entities WHERE id=?1",
+                [&dst],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::Invalid(format!("target entity not found: `{dst}`")))?;
+
+        if let Some(ref aid) = evidence_artifact {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM artifacts WHERE id=?1)",
+                [aid],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                return Err(StoreError::Invalid(format!(
+                    "evidence artifact not found: `{aid}`"
+                )));
+            }
+        }
+
+        let visibility = normalize_visibility(
+            input.visibility.as_deref(),
+            rel_kind,
+            &src_domain,
+            &dst_domain,
+        )?;
+        let is_curated = input.confidence == RelationConfidence::Curated;
+        let note = input.note.trim().to_owned();
+        let mut meta_obj = serde_json::Map::new();
+        meta_obj.insert("curated".into(), serde_json::Value::Bool(is_curated));
+        meta_obj.insert(
+            "visibility".into(),
+            serde_json::Value::String(visibility.clone()),
+        );
+        meta_obj.insert("note".into(), serde_json::Value::String(note.clone()));
+        if visibility == "private_self" {
+            meta_obj.insert("private".into(), serde_json::Value::Bool(true));
+        }
+        let meta_json = serde_json::Value::Object(meta_obj).to_string();
+
+        upsert_relation_tx(
+            tx,
+            &RelationInput {
+                src: src.clone(),
+                dst: dst.clone(),
+                rel: rel_kind.as_str().into(),
+                weight: input.weight,
+                confidence: input.confidence,
+                evidence_artifact: evidence_artifact.clone(),
+                evidence_quote: input.evidence_quote.clone(),
+                meta_json,
+                observed_at: now.clone(),
+            },
+        )?;
+
+        let (w, conf, ev_art, ev_quote, stored_meta, first_seen, last_seen): (
+            f64,
+            String,
+            Option<String>,
+            String,
+            String,
+            String,
+            String,
+        ) = tx.query_row(
+            "SELECT weight, confidence, evidence_artifact, evidence_quote, meta_json, first_seen, last_seen
+             FROM relations WHERE src=?1 AND dst=?2 AND rel=?3",
+            params![src, dst, rel_kind.as_str()],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )?;
+        let (stored_vis, stored_note) =
+            extract_meta_visibility_and_note(rel_kind.as_str(), &stored_meta);
+        Ok(RelationListItem {
+            src,
+            src_name,
+            src_kind,
+            src_domain,
+            dst,
+            dst_name,
+            dst_kind,
+            dst_domain,
+            rel: rel_kind.as_str().into(),
+            weight: w,
+            confidence: conf,
+            visibility: stored_vis,
+            note: stored_note,
+            evidence_artifact: ev_art,
+            evidence_quote: ev_quote,
+            meta_json: stored_meta,
+            first_seen,
+            last_seen,
+        })
+    })
+}
+
+/// Lists entity-to-entity relations matching optional filters (`ut kb relation list`).
+pub fn list_relations(
+    pool: &ReadPool,
+    filter: &RelationListFilter,
+) -> Result<Vec<RelationListItem>, StoreError> {
+    let conn = pool.connection()?;
+    let cap = if filter.limit == 0 {
+        200
+    } else {
+        filter.limit.clamp(1, 2000)
+    } as i64;
+    let src_f = filter
+        .src
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let dst_f = filter
+        .dst
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let rel_f = filter
+        .rel
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let conf_f = filter.confidence.map(|c| c.as_str().to_owned());
+    let kind_clause = match filter.kind {
+        RelationKindFilter::All => "1=1",
+        RelationKindFilter::PersonPerson => "es.kind = 'person' AND ed.kind = 'person'",
+        RelationKindFilter::ProjectProject => {
+            "es.kind IN ('project','program','workstream') AND ed.kind IN ('project','program','workstream')"
+        }
+    };
+    let sql = format!(
+        "SELECT r.src, es.name, es.kind, es.domain,
+                r.dst, ed.name, ed.kind, ed.domain,
+                r.rel, r.weight, r.confidence, r.evidence_artifact,
+                r.evidence_quote, r.meta_json, r.first_seen, r.last_seen
+         FROM relations r
+         JOIN entities es ON es.id = r.src
+         JOIN entities ed ON ed.id = r.dst
+         WHERE {kind_clause}
+           AND (?1 IS NULL OR r.src = ?1)
+           AND (?2 IS NULL OR r.dst = ?2)
+           AND (?3 IS NULL OR lower(r.rel) = ?3)
+           AND (?4 IS NULL OR lower(r.confidence) = ?4)
+         ORDER BY CASE lower(r.confidence)
+                    WHEN 'curated' THEN 0
+                    WHEN 'confirmed' THEN 1
+                    WHEN 'observed' THEN 2
+                    ELSE 3
+                  END, r.weight DESC, r.last_seen DESC, r.src ASC, r.dst ASC
+         LIMIT ?5"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params![src_f, dst_f, rel_f, conf_f, cap], |r| {
+            let rel: String = r.get(8)?;
+            let meta_json: String = r.get(13)?;
+            let (visibility, note) = extract_meta_visibility_and_note(&rel, &meta_json);
+            Ok(RelationListItem {
+                src: r.get(0)?,
+                src_name: r.get(1)?,
+                src_kind: r.get(2)?,
+                src_domain: r.get(3)?,
+                dst: r.get(4)?,
+                dst_name: r.get(5)?,
+                dst_kind: r.get(6)?,
+                dst_domain: r.get(7)?,
+                rel,
+                weight: r.get(9)?,
+                confidence: r.get(10)?,
+                visibility,
+                note,
+                evidence_artifact: r.get(11)?,
+                evidence_quote: r.get(12)?,
+                meta_json,
+                first_seen: r.get(14)?,
+                last_seen: r.get(15)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Deletes a single relation identified by `(src, rel, dst)` (`ut kb relation delete`).
+pub fn delete_relation(
+    store: &Store,
+    src: &str,
+    rel: &str,
+    dst: &str,
+) -> Result<bool, StoreError> {
+    let src = src.trim();
+    let dst = dst.trim();
+    let rel = rel.trim().to_ascii_lowercase();
+    if src.is_empty() || dst.is_empty() || rel.is_empty() {
+        return Err(StoreError::Invalid(
+            "--src, --rel, and --dst are all required".into(),
+        ));
+    }
+    store.transaction(|tx| {
+        let deleted = tx.execute(
+            "DELETE FROM relations WHERE src=?1 AND lower(rel)=?2 AND dst=?3",
+            params![src, rel, dst],
+        )?;
+        Ok(deleted > 0)
+    })
+}
+
+/// Applies an external `macro-relations.yaml` overlay idempotently:
+/// 1. `entity_merges` (reusing safe entity merge logic)
+/// 2. `people_profiles` (updates `name` / `summary` / `aliases_json` and marks curated so L2 `--build` cannot overwrite)
+/// 3. `relations` (upserts `confidence = 'curated'` macro relations with visibility/note/evidence)
+pub fn apply_macro_relations(
+    store: &Store,
+    cfg: &MacroRelationsConfig,
+    config_path: &str,
+) -> Result<MacroApplyReport, StoreError> {
+    let now = current_utc_rfc3339();
+    store.transaction(|tx| {
+        let mut report = MacroApplyReport {
+            config_path: config_path.to_owned(),
+            config_found: true,
+            ..Default::default()
+        };
+
+        // 1. Idempotent entity merges.
+        for merge in &cfg.entity_merges {
+            let alias_id = merge.alias_id.trim();
+            let canonical_id = merge.canonical_id.trim();
+            if alias_id.is_empty() || canonical_id.is_empty() || alias_id == canonical_id {
+                report.merges_skipped += 1;
+                continue;
+            }
+            let reason = if merge.reason.trim().is_empty() {
+                "macro-relations.yaml merge"
+            } else {
+                merge.reason.trim()
+            };
+            let res = merge_entity_tx_detailed(
+                tx,
+                alias_id,
+                canonical_id,
+                reason,
+                RelationConfidence::Curated,
+                merge.evidence_artifact.as_deref(),
+                &now,
+            )?;
+            if res.merged {
+                report.merges_applied += 1;
+            } else {
+                report.merges_skipped += 1;
+            }
+        }
+
+        // 2. Curated people profiles.
+        let merges = load_entity_merges_map(tx)?;
+        for profile in &cfg.people_profiles {
+            let raw_id = profile.id.trim();
+            if raw_id.is_empty() {
+                report
+                    .warnings
+                    .push("skipped people_profiles entry with empty id".into());
+                continue;
+            }
+            let id = follow_merge_map(&merges, raw_id).to_owned();
+            let is_private_profile = profile.private
+                || profile
+                    .visibility
+                    .as_deref()
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("private_self"))
+                || profile.circle.trim().eq_ignore_ascii_case("life")
+                || profile
+                    .domain
+                    .as_deref()
+                    .is_some_and(policy_is_private_domain);
+
+            let existing: Option<(String, String, String, String)> = tx
+                .query_row(
+                    "SELECT domain, name, summary, aliases_json FROM entities WHERE id=?1",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+
+            let summary_text = if !profile.summary.trim().is_empty() {
+                profile.summary.trim().to_owned()
+            } else if !profile.role.trim().is_empty() && !profile.org.trim().is_empty() {
+                format!("{} · {}", profile.role.trim(), profile.org.trim())
+            } else if !profile.role.trim().is_empty() {
+                profile.role.trim().to_owned()
+            } else {
+                String::new()
+            };
+
+            if let Some((cur_dom, cur_name, cur_sum, cur_aliases_json)) = existing {
+                let new_dom = if is_private_profile {
+                    if policy_is_private_domain(&cur_dom) {
+                        cur_dom
+                    } else {
+                        profile
+                            .domain
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("personal:life")
+                            .to_owned()
+                    }
+                } else if policy_is_private_domain(&cur_dom) {
+                    // Never silently downgrade an existing private entity to work:*.
+                    cur_dom
+                } else {
+                    profile
+                        .domain
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or(cur_dom)
+                };
+                let new_name = if profile.name.trim().is_empty() {
+                    cur_name
+                } else {
+                    profile.name.trim().to_owned()
+                };
+                let new_summary = if summary_text.is_empty() {
+                    cur_sum
+                } else {
+                    summary_text.clone()
+                };
+                let mut aliases: Vec<String> =
+                    serde_json::from_str(&cur_aliases_json).unwrap_or_default();
+                let mut seen: HashSet<String> = aliases
+                    .iter()
+                    .map(|a| a.trim().to_ascii_lowercase())
+                    .collect();
+                for a in &profile.aliases {
+                    let trimmed = a.trim();
+                    let norm = trimmed.to_ascii_lowercase();
+                    if !trimmed.is_empty()
+                        && !GENERIC_ALIAS_TERMS.contains(&norm.as_str())
+                        && seen.insert(norm)
+                    {
+                        aliases.push(trimmed.to_owned());
+                    }
+                }
+                let aliases_json = serde_json::to_string(&aliases).unwrap_or_else(|_| "[]".into());
+                tx.execute(
+                    "UPDATE entities SET domain=?1, name=?2, summary=?3, aliases_json=?4, updated_at=?5 WHERE id=?6",
+                    params![new_dom, new_name, new_summary, aliases_json, now, id],
+                )?;
+                report.profiles_updated += 1;
+            } else {
+                let dom = if is_private_profile {
+                    profile
+                        .domain
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("personal:life")
+                        .to_owned()
+                } else {
+                    profile
+                        .domain
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("work:main")
+                        .to_owned()
+                };
+                let name = if profile.name.trim().is_empty() {
+                    entity_tail_slug(&id).unwrap_or(&id).to_owned()
+                } else {
+                    profile.name.trim().to_owned()
+                };
+                let mut aliases = Vec::new();
+                let mut seen = HashSet::new();
+                for a in &profile.aliases {
+                    let trimmed = a.trim();
+                    let norm = trimmed.to_ascii_lowercase();
+                    if !trimmed.is_empty()
+                        && !GENERIC_ALIAS_TERMS.contains(&norm.as_str())
+                        && seen.insert(norm)
+                    {
+                        aliases.push(trimmed.to_owned());
+                    }
+                }
+                let aliases_json = serde_json::to_string(&aliases).unwrap_or_else(|_| "[]".into());
+                tx.execute(
+                    "INSERT INTO entities(id, kind, domain, name, summary, aliases_json, updated_at)
+                     VALUES(?1, 'person', ?2, ?3, ?4, ?5, ?6)",
+                    params![id, dom, name, summary_text, aliases_json, now],
+                )?;
+                report.profiles_created += 1;
+            }
+
+            // Record curated marker in human_overrides (verdict='confirm') unless user already
+            // set a stricter manual override ('override' or 'noise').
+            if !summary_text.is_empty() {
+                let target_key = format!("entity:{id}");
+                let existing_verdict: Option<String> = tx
+                    .query_row(
+                        "SELECT verdict FROM human_overrides WHERE target_key=?1",
+                        [&target_key],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if existing_verdict.is_none()
+                    || existing_verdict.as_deref() == Some("confirm")
+                {
+                    tx.execute(
+                        "INSERT INTO human_overrides(target_key, target_kind, verdict, override_lifecycle, pin_canonical, note, updated_at)
+                         VALUES(?1, 'entity', 'confirm', NULL, 0, ?2, ?3)
+                         ON CONFLICT(target_key) DO UPDATE SET
+                           note = excluded.note,
+                           updated_at = excluded.updated_at",
+                        params![target_key, summary_text, now],
+                    )?;
+                }
+            }
+        }
+
+        // 3. Curated macro relations.
+        for entry in &cfg.relations {
+            let rel_kind = RelationKind::parse(&entry.rel).ok_or_else(|| {
+                StoreError::Invalid(format!(
+                    "macro-relations.yaml: invalid relation kind `{}` ({} -> {})",
+                    entry.rel, entry.src, entry.dst
+                ))
+            })?;
+            let src = follow_merge_map(&merges, entry.src.trim()).to_owned();
+            let dst = follow_merge_map(&merges, entry.dst.trim()).to_owned();
+            if src.is_empty() || dst.is_empty() || src == dst {
+                report.relations_skipped += 1;
+                continue;
+            }
+            let src_domain: Option<String> = tx
+                .query_row("SELECT domain FROM entities WHERE id=?1", [&src], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let dst_domain: Option<String> = tx
+                .query_row("SELECT domain FROM entities WHERE id=?1", [&dst], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let (Some(src_dom), Some(dst_dom)) = (src_domain, dst_domain) else {
+                report.relations_skipped += 1;
+                report.warnings.push(format!(
+                    "skipped relation {} --[{}]--> {}: missing endpoint entity in KB",
+                    src,
+                    rel_kind.as_str(),
+                    dst
+                ));
+                continue;
+            };
+            let explicit_vis = if entry.private {
+                Some("private_self")
+            } else {
+                entry.visibility.as_deref()
+            };
+            let visibility = normalize_visibility(explicit_vis, rel_kind, &src_dom, &dst_dom)?;
+            let ev_art = match entry
+                .evidence_artifact
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(aid) => {
+                    let exists: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM artifacts WHERE id=?1)",
+                        [aid],
+                        |r| r.get(0),
+                    )?;
+                    if exists {
+                        Some(aid.to_owned())
+                    } else {
+                        report.warnings.push(format!(
+                            "relation {} --[{}]--> {}: evidence_artifact `{aid}` not found in DB, stored without artifact binding",
+                            src,
+                            rel_kind.as_str(),
+                            dst
+                        ));
+                        None
+                    }
+                }
+                None => None,
+            };
+
+            let weight = if entry.weight.is_finite() && entry.weight > 0.0 {
+                entry.weight
+            } else {
+                1.0
+            };
+            let mut meta_obj = serde_json::Map::new();
+            meta_obj.insert("curated".into(), serde_json::Value::Bool(true));
+            meta_obj.insert(
+                "visibility".into(),
+                serde_json::Value::String(visibility.clone()),
+            );
+            meta_obj.insert(
+                "note".into(),
+                serde_json::Value::String(entry.note.trim().to_owned()),
+            );
+            meta_obj.insert(
+                "source".into(),
+                serde_json::Value::String("macro_relations".into()),
+            );
+            if visibility == "private_self" {
+                meta_obj.insert("private".into(), serde_json::Value::Bool(true));
+            }
+
+            upsert_relation_tx(
+                tx,
+                &RelationInput {
+                    src,
+                    dst,
+                    rel: rel_kind.as_str().into(),
+                    weight,
+                    confidence: RelationConfidence::Curated,
+                    evidence_artifact: ev_art,
+                    evidence_quote: entry.evidence_quote.trim().to_owned(),
+                    meta_json: serde_json::Value::Object(meta_obj).to_string(),
+                    observed_at: now.clone(),
+                },
+            )?;
+            report.relations_upserted += 1;
+        }
+
+        Ok(report)
+    })
+}
+
 /// Deterministically materializes person/org/project/workstream skeleton edges from canonical
 /// non-private artifacts, headers, and existing authored/collaborates links.
 pub fn materialize_skeleton(store: &Store) -> Result<OntologyReport, StoreError> {
     store.transaction(|tx| {
         let mut report = OntologyReport::default();
+        let merges = load_entity_merges_map(tx)?;
         let mut people_index = load_person_lookup(tx)?;
         let mut org_index = load_org_lookup(tx)?;
         let known_entities = load_entity_kinds(tx)?;
@@ -379,6 +1210,7 @@ pub fn materialize_skeleton(store: &Store) -> Result<OntologyReport, StoreError>
                 for (raw_name, email, role_weight, role_name) in mail.all_entries() {
                     let Some(pid) = resolve_or_create_person(
                         tx,
+                        &merges,
                         &mut people_index,
                         &raw_name,
                         &domain,
@@ -460,6 +1292,7 @@ pub fn materialize_skeleton(store: &Store) -> Result<OntologyReport, StoreError>
                 for name in speakers.into_iter().take(MAX_PARTICIPANTS_PER_ITEM) {
                     let Some(pid) = resolve_or_create_person(
                         tx,
+                        &merges,
                         &mut people_index,
                         &name,
                         &domain,
@@ -514,6 +1347,7 @@ pub fn materialize_skeleton(store: &Store) -> Result<OntologyReport, StoreError>
                 {
                     let Some(pid) = resolve_or_create_person(
                         tx,
+                        &merges,
                         &mut people_index,
                         &raw_name,
                         &domain,
@@ -1443,8 +2277,7 @@ fn compatible_merge_kinds(a: &str, b: &str) -> bool {
 }
 
 pub(crate) fn is_private_domain(domain: &str) -> bool {
-    let d = domain.trim().to_ascii_lowercase();
-    d == "study:personal" || d == "self" || d.starts_with("personal:") || d.starts_with("study:")
+    policy_is_private_domain(domain)
 }
 
 fn load_entity_merges_map(conn: &Connection) -> Result<HashMap<String, String>, StoreError> {
@@ -1943,7 +2776,7 @@ fn find_shortest_paths(
                 let conf = next_edges
                     .iter()
                     .map(|h| RelationConfidence::parse(&h.confidence))
-                    .fold(RelationConfidence::Confirmed, RelationConfidence::weakest);
+                    .fold(RelationConfidence::Curated, RelationConfidence::weakest);
                 results.push(GraphPath {
                     hops: next_edges.len(),
                     confidence: conf.as_str().into(),
@@ -1965,7 +2798,7 @@ fn entity_scope_sql(scope: AccessScope, alias: &str) -> String {
     match scope {
         AccessScope::Owner => "1=1".into(),
         AccessScope::NonSensitive => format!(
-            "{alias}.domain NOT IN ('study:personal','self') AND {alias}.domain NOT LIKE 'personal:%'"
+            "{alias}.domain NOT IN ('study:personal','self') AND {alias}.domain NOT LIKE 'personal:%' AND {alias}.domain NOT LIKE 'study:%'"
         ),
         AccessScope::WorkOnly => format!("{alias}.domain LIKE 'work:%'"),
     }
@@ -2072,32 +2905,49 @@ fn load_scoped_edges(
         [],
         |r| r.get(0),
     )?;
-    let (conf_expr, ev_art_expr, ev_quote_expr, last_seen_expr, ev_filter_sql) = if has_v3_cols {
-        (
-            "r.confidence",
-            "r.evidence_artifact",
-            "r.evidence_quote",
-            "r.last_seen",
-            format!(
-                "AND (
-                   r.evidence_artifact IS NULL OR r.evidence_artifact = ''
-                   OR EXISTS(SELECT 1 FROM artifacts a WHERE a.id=r.evidence_artifact AND {art_scope} AND NOT {art_noise})
-                 )"
-            ),
-        )
-    } else {
-        ("'observed'", "NULL", "''", "''", String::new())
+    let (conf_expr, ev_art_expr, ev_quote_expr, last_seen_expr, meta_expr, ev_filter_sql) =
+        if has_v3_cols {
+            (
+                "r.confidence",
+                "r.evidence_artifact",
+                "r.evidence_quote",
+                "r.last_seen",
+                "r.meta_json",
+                format!(
+                    "AND (
+                       r.evidence_artifact IS NULL OR r.evidence_artifact = ''
+                       OR EXISTS(SELECT 1 FROM artifacts a WHERE a.id=r.evidence_artifact AND {art_scope} AND NOT {art_noise})
+                     )"
+                ),
+            )
+        } else {
+            ("'observed'", "NULL", "''", "''", "'{}'", String::new())
+        };
+    let private_rel_filter = match scope {
+        AccessScope::Owner => String::new(),
+        AccessScope::NonSensitive | AccessScope::WorkOnly => format!(
+            "AND lower(r.rel) != 'family_of'
+             AND NOT (
+               (json_valid({meta_expr}) AND (
+                 lower(COALESCE(json_extract({meta_expr}, '$.visibility'), '')) = 'private_self'
+                 OR COALESCE(json_extract({meta_expr}, '$.private'), 0) = 1
+               ))
+               OR (NOT json_valid({meta_expr}) AND lower({meta_expr}) LIKE '%private_self%')
+             )"
+        ),
     };
     let mut sql = format!(
         "SELECT r.src, r.dst, r.rel, r.weight,
                 CASE
+                  WHEN {conf_expr} = 'curated' THEN 'curated'
                   WHEN EXISTS(SELECT 1 FROM human_overrides h WHERE h.target_key='rel:'||r.src||'|'||r.rel||'|'||r.dst AND h.verdict='confirm')
                   THEN 'confirmed'
                   ELSE {conf_expr}
                 END AS eff_conf,
                 {ev_art_expr}, {ev_quote_expr}, {last_seen_expr},
                 es.name, es.kind, es.domain,
-                ed.name, ed.kind, ed.domain
+                ed.name, ed.kind, ed.domain,
+                {meta_expr}
          FROM relations r
          JOIN entities es ON es.id = r.src AND {s_scope}
          JOIN entities ed ON ed.id = r.dst AND {d_scope}
@@ -2105,44 +2955,53 @@ fn load_scoped_edges(
            SELECT 1 FROM human_overrides h
            WHERE h.target_key='rel:'||r.src||'|'||r.rel||'|'||r.dst AND h.verdict='noise'
          )
+         {private_rel_filter}
          {ev_filter_sql}"
     );
     if !include_inferred {
-        sql.push_str(" AND eff_conf IN ('observed','confirmed')");
+        sql.push_str(" AND eff_conf IN ('observed','confirmed','curated')");
     }
     if center_id.is_some() {
         sql.push_str(" AND (r.src = ?1 OR r.dst = ?1)");
     }
-    sql.push_str(" ORDER BY CASE eff_conf WHEN 'confirmed' THEN 0 WHEN 'observed' THEN 1 ELSE 2 END, r.weight DESC, 8 DESC");
+    sql.push_str(" ORDER BY CASE eff_conf WHEN 'curated' THEN 0 WHEN 'confirmed' THEN 1 WHEN 'observed' THEN 2 ELSE 3 END, r.weight DESC, 8 DESC");
 
     let mut stmt = conn.prepare(&sql)?;
-    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<EdgeView> {
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(EdgeView, String, String, String)> {
         let src: String = r.get(0)?;
         let dst: String = r.get(1)?;
+        let src_dom: String = r.get(10)?;
+        let dst_dom: String = r.get(13)?;
+        let meta_json: String = r.get(14)?;
         let is_out = center_id.is_none_or(|c| c == src);
         let (peer_id, peer_name, peer_kind, peer_domain, direction) = if is_out {
-            (dst.clone(), r.get(11)?, r.get(12)?, r.get(13)?, "out")
+            (dst.clone(), r.get(11)?, r.get(12)?, dst_dom.clone(), "out")
         } else {
-            (src.clone(), r.get(8)?, r.get(9)?, r.get(10)?, "in")
+            (src.clone(), r.get(8)?, r.get(9)?, src_dom.clone(), "in")
         };
-        Ok(EdgeView {
-            direction: direction.into(),
-            src,
-            dst,
-            peer_id,
-            peer_name,
-            peer_kind,
-            peer_domain,
-            rel: r.get(2)?,
-            weight: r.get(3)?,
-            confidence: r.get(4)?,
-            evidence_artifact: r.get(5)?,
-            evidence_quote: r.get(6)?,
-            last_seen: r.get(7)?,
-        })
+        Ok((
+            EdgeView {
+                direction: direction.into(),
+                src,
+                dst,
+                peer_id,
+                peer_name,
+                peer_kind,
+                peer_domain,
+                rel: r.get(2)?,
+                weight: r.get(3)?,
+                confidence: r.get(4)?,
+                evidence_artifact: r.get(5)?,
+                evidence_quote: r.get(6)?,
+                last_seen: r.get(7)?,
+            },
+            meta_json,
+            src_dom,
+            dst_dom,
+        ))
     };
 
-    let rows: Vec<EdgeView> = if let Some(cid) = center_id {
+    let rows: Vec<(EdgeView, String, String, String)> = if let Some(cid) = center_id {
         stmt.query_map([cid], map_row)?
             .collect::<Result<Vec<_>, _>>()?
     } else {
@@ -2152,7 +3011,10 @@ fn load_scoped_edges(
 
     let filtered = rows
         .into_iter()
-        .filter(|e| {
+        .filter(|(e, meta_json, src_dom, dst_dom)| {
+            if !allows_relation(scope, &e.rel, meta_json, src_dom, dst_dom) {
+                return false;
+            }
             if let Some(allowed) = rel_filter {
                 allowed.iter().any(|r| r == &e.rel)
             } else if include_doc_housekeeping {
@@ -2161,6 +3023,7 @@ fn load_scoped_edges(
                 !DEFAULT_HIDDEN_DOC_RELS.contains(&e.rel.as_str())
             }
         })
+        .map(|(e, ..)| e)
         .collect();
     Ok(filtered)
 }
@@ -2432,6 +3295,7 @@ pub(crate) fn person_lookup_keys(raw: &str) -> Vec<String> {
 
 fn resolve_or_create_person(
     tx: &rusqlite::Transaction<'_>,
+    merges: &HashMap<String, String>,
     index: &mut HashMap<String, String>,
     raw_name: &str,
     domain: &str,
@@ -2451,7 +3315,8 @@ fn resolve_or_create_person(
     if slug.is_empty() {
         return Ok(None);
     }
-    let id = format!("ent:person:{slug}");
+    let candidate_id = format!("ent:person:{slug}");
+    let id = follow_merge_map(merges, &candidate_id).to_owned();
     let inserted = tx.execute(
         "INSERT OR IGNORE INTO entities(id,kind,domain,name,summary,aliases_json,updated_at)
          VALUES(?1,'person',?2,?3,'协作者（本体骨架抽取）',?4,?5)",
@@ -2703,7 +3568,7 @@ fn format_mtime_date(mtime: i64) -> String {
 
 #[cfg(test)]
 mod utf8_tests {
-    use super::person_lookup_keys;
+    use super::*;
 
     #[test]
     fn person_lookup_keys_handles_fullwidth_cjk_parentheses_without_panicking() {
@@ -2714,5 +3579,231 @@ mod utf8_tests {
         let mixed = person_lookup_keys("Alex（产品）");
         assert!(mixed.contains(&"alex".to_owned()), "mixed={mixed:?}");
         assert!(mixed.contains(&"产品".to_owned()), "mixed={mixed:?}");
+    }
+
+    #[test]
+    fn relation_crud_validates_and_filters_by_kind_and_confidence() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::create(dir.path().join("kb.sqlite")).unwrap();
+        store
+            .transaction(|tx| {
+                tx.execute_batch(
+                    "INSERT INTO entities(id,kind,domain,name,summary,aliases_json,updated_at) VALUES
+                       ('ent:person:owner','person','work:main','Owner','Owner','[]','2026-12-01'),
+                       ('ent:person:alex','person','work:main','Alex','Lead','[]','2026-12-01'),
+                       ('ent:person:kin','person','personal:life','Kin','Family','[]','2026-12-01'),
+                       ('ent:proj:alpha','project','work:project:alpha','Alpha','Alpha','[]','2026-12-01'),
+                       ('ent:proj:core','project','work:project:core','Core','Core','[]','2026-12-01');
+                     INSERT INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,lifecycle) VALUES
+                       ('art:doc:1','markdown','repo_doc','work:project:alpha','ent:proj:alpha','repo:demo','file:///a.md','Doc 1','s',1765000000,'standard','canonical');",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Reject invalid rel, missing entity, missing artifact, and standard visibility on family_of.
+        assert!(
+            set_relation(
+                &store,
+                &RelationSetInput {
+                    src: "ent:person:owner".into(),
+                    rel: "made_up_rel".into(),
+                    dst: "ent:person:alex".into(),
+                    weight: 1.0,
+                    confidence: RelationConfidence::Curated,
+                    evidence_artifact: None,
+                    evidence_quote: String::new(),
+                    visibility: None,
+                    note: String::new(),
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            set_relation(
+                &store,
+                &RelationSetInput {
+                    src: "ent:person:missing".into(),
+                    rel: "manages".into(),
+                    dst: "ent:person:alex".into(),
+                    weight: 1.0,
+                    confidence: RelationConfidence::Curated,
+                    evidence_artifact: None,
+                    evidence_quote: String::new(),
+                    visibility: None,
+                    note: String::new(),
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            set_relation(
+                &store,
+                &RelationSetInput {
+                    src: "ent:person:owner".into(),
+                    rel: "family_of".into(),
+                    dst: "ent:person:kin".into(),
+                    weight: 1.0,
+                    confidence: RelationConfidence::Curated,
+                    evidence_artifact: None,
+                    evidence_quote: String::new(),
+                    visibility: Some("standard".into()),
+                    note: String::new(),
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            set_relation(
+                &store,
+                &RelationSetInput {
+                    src: "ent:proj:alpha".into(),
+                    rel: "feeds_into".into(),
+                    dst: "ent:proj:core".into(),
+                    weight: 0.9,
+                    confidence: RelationConfidence::Inferred,
+                    evidence_artifact: Some("art:nonexistent".into()),
+                    evidence_quote: "quote".into(),
+                    visibility: None,
+                    note: String::new(),
+                }
+            )
+            .is_err()
+        );
+
+        // Valid person-person (curated), private family_of (auto private_self), and project-project.
+        let p_rel = set_relation(
+            &store,
+            &RelationSetInput {
+                src: "ent:person:owner".into(),
+                rel: "collaborates_with".into(),
+                dst: "ent:person:alex".into(),
+                weight: 0.95,
+                confidence: RelationConfidence::Curated,
+                evidence_artifact: Some("art:doc:1".into()),
+                evidence_quote: "Co-leads delivery".into(),
+                visibility: Some("standard".into()),
+                note: "Weekly architecture sync".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(p_rel.confidence, "curated");
+        assert_eq!(p_rel.visibility, "standard");
+        assert_eq!(p_rel.note, "Weekly architecture sync");
+        let meta: serde_json::Value = serde_json::from_str(&p_rel.meta_json).unwrap();
+        assert_eq!(meta["curated"], serde_json::json!(true));
+
+        let fam = set_relation(
+            &store,
+            &RelationSetInput {
+                src: "ent:person:owner".into(),
+                rel: "family_of".into(),
+                dst: "ent:person:kin".into(),
+                weight: 1.0,
+                confidence: RelationConfidence::Curated,
+                evidence_artifact: None,
+                evidence_quote: String::new(),
+                visibility: None,
+                note: "Private family".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(fam.visibility, "private_self");
+
+        let proj_rel = set_relation(
+            &store,
+            &RelationSetInput {
+                src: "ent:proj:alpha".into(),
+                rel: "feeds_into".into(),
+                dst: "ent:proj:core".into(),
+                weight: 0.88,
+                confidence: RelationConfidence::Inferred,
+                evidence_artifact: Some("art:doc:1".into()),
+                evidence_quote: "Alpha feeds into Core".into(),
+                visibility: None,
+                note: "Shared roadmap".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(proj_rel.confidence, "inferred");
+
+        let pool = store.read_pool().unwrap();
+        let pp = list_relations(
+            &pool,
+            &RelationListFilter {
+                kind: RelationKindFilter::PersonPerson,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pp.len(), 2);
+
+        let pj = list_relations(
+            &pool,
+            &RelationListFilter {
+                kind: RelationKindFilter::ProjectProject,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pj.len(), 1);
+        assert_eq!(pj[0].rel, "feeds_into");
+
+        let curated_only = list_relations(
+            &pool,
+            &RelationListFilter {
+                confidence: Some(RelationConfidence::Curated),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(curated_only.len(), 2);
+
+        assert!(delete_relation(&store, "ent:proj:alpha", "feeds_into", "ent:proj:core").unwrap());
+        assert!(!delete_relation(&store, "ent:proj:alpha", "feeds_into", "ent:proj:core").unwrap());
+    }
+
+    #[test]
+    fn work_only_hides_family_of_private_self_and_personal_domain_edges() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::create(dir.path().join("kb.sqlite")).unwrap();
+        store
+            .transaction(|tx| {
+                tx.execute_batch(
+                    "INSERT INTO entities(id,kind,domain,name,summary,aliases_json,updated_at) VALUES
+                       ('ent:person:owner','person','work:main','Owner','Owner','[]','2026-12-01'),
+                       ('ent:person:workcol','person','work:main','Work Colleague','Architect','[]','2026-12-01'),
+                       ('ent:person:mentor','person','work:main','Private Mentor','Mentor','[]','2026-12-01'),
+                       ('ent:person:family','person','personal:life','Family Member','Family','[]','2026-12-01');
+                     INSERT INTO relations(src,dst,rel,weight,confidence,evidence_quote,meta_json,first_seen,last_seen) VALUES
+                       ('ent:person:owner','ent:person:workcol','collaborates_with',1.0,'curated','work','{\"curated\":true,\"visibility\":\"standard\"}','2026-12-01','2026-12-01'),
+                       ('ent:person:owner','ent:person:mentor','advises',1.0,'curated','priv','{\"curated\":true,\"visibility\":\"private_self\"}','2026-12-01','2026-12-01'),
+                       ('ent:person:owner','ent:person:workcol','family_of',1.0,'curated','fam','{\"curated\":true,\"visibility\":\"standard\"}','2026-12-01','2026-12-01'),
+                       ('ent:person:owner','ent:person:family','collaborates_with',1.0,'curated','pers','{\"curated\":true,\"visibility\":\"standard\"}','2026-12-01','2026-12-01');",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let pool = store.read_pool().unwrap();
+        let work_card = entity_card(&pool, AccessScope::WorkOnly, "ent:person:owner", 50, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(work_card.outgoing.len(), 1);
+        assert_eq!(work_card.outgoing[0].rel, "collaborates_with");
+        assert_eq!(work_card.outgoing[0].peer_id, "ent:person:workcol");
+        assert_eq!(work_card.outgoing[0].confidence, "curated");
+
+        let work_graph =
+            graph_view(&pool, AccessScope::WorkOnly, &GraphQuery::new("ent:person:owner")).unwrap();
+        assert_eq!(work_graph.edges.len(), 1);
+        assert!(work_graph.edges.iter().all(|e| e.rel != "family_of"));
+        assert!(work_graph.nodes.iter().all(|n| n.id != "ent:person:family"));
+        assert!(work_graph.nodes.iter().all(|n| n.id != "ent:person:mentor"));
+
+        let owner_card = entity_card(&pool, AccessScope::Owner, "ent:person:owner", 50, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(owner_card.outgoing.len(), 4);
     }
 }

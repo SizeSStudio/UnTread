@@ -666,6 +666,7 @@ fn load_semantic_edges(
     for row in rows.flatten() {
         let (src, dst, rel, confidence, ev_art, quote, meta_json) = row;
         if DOC_NOISE_RELS.contains(&rel.as_str())
+            || ut_kb::policy::is_private_relation(&rel, &meta_json)
             || !entities.contains_key(&src)
             || !entities.contains_key(&dst)
         {

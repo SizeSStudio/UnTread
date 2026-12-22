@@ -54,14 +54,78 @@ pub fn can_narrow(ceiling: AccessScope, requested: AccessScope) -> bool {
     )
 }
 
+pub fn is_private_domain(domain: &str) -> bool {
+    let d = domain.trim().to_ascii_lowercase();
+    d == "study:personal" || d == "self" || d.starts_with("personal:") || d.starts_with("study:")
+}
+
+/// Returns true if a relation is inherently private (`family_of`) or marked private in `meta_json`
+/// (`visibility == "private_self"` or `private == true`). Fail-closed on malformed JSON mentioning
+/// `private_self`.
+pub fn is_private_relation(rel: &str, meta_json: &str) -> bool {
+    if rel.trim().eq_ignore_ascii_case("family_of") {
+        return true;
+    }
+    let trimmed = meta_json.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return false;
+    }
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(val) => {
+            if val
+                .get("visibility")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("private_self"))
+            {
+                return true;
+            }
+            if val
+                .get("private")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            {
+                return true;
+            }
+            false
+        }
+        Err(_) => trimmed.to_ascii_lowercase().contains("private_self"),
+    }
+}
+
 pub fn allows(scope: AccessScope, domain: &str, sensitivity: Sensitivity) -> bool {
     match scope {
         AccessScope::Owner => true,
         AccessScope::NonSensitive => {
-            sensitivity != Sensitivity::PrivateSelf && domain != "study:personal"
+            sensitivity != Sensitivity::PrivateSelf && !is_private_domain(domain)
         }
         AccessScope::WorkOnly => {
-            domain.starts_with("work:") && sensitivity != Sensitivity::PrivateSelf
+            domain.starts_with("work:")
+                && !is_private_domain(domain)
+                && sensitivity != Sensitivity::PrivateSelf
+        }
+    }
+}
+
+pub fn allows_relation(
+    scope: AccessScope,
+    rel: &str,
+    meta_json: &str,
+    src_domain: &str,
+    dst_domain: &str,
+) -> bool {
+    match scope {
+        AccessScope::Owner => true,
+        AccessScope::NonSensitive => {
+            !is_private_relation(rel, meta_json)
+                && !is_private_domain(src_domain)
+                && !is_private_domain(dst_domain)
+        }
+        AccessScope::WorkOnly => {
+            !is_private_relation(rel, meta_json)
+                && src_domain.starts_with("work:")
+                && dst_domain.starts_with("work:")
+                && !is_private_domain(src_domain)
+                && !is_private_domain(dst_domain)
         }
     }
 }
@@ -71,7 +135,10 @@ pub fn allows_artifact(scope: AccessScope, artifact: &Artifact) -> bool {
 }
 
 pub fn is_evidence_kind(kind: &str) -> bool {
-    !matches!(kind, "feishu_mail" | "feishu_chat" | "feishu_dm" | "wechat_dm")
+    !matches!(
+        kind,
+        "feishu_mail" | "feishu_chat" | "feishu_dm" | "wechat_dm"
+    )
 }
 
 pub fn allows_evidence(
@@ -97,11 +164,56 @@ mod tests {
             "study:personal",
             Sensitivity::PrivateSelf
         ));
+        assert!(!allows(
+            AccessScope::WorkOnly,
+            "personal:wechat",
+            Sensitivity::Standard
+        ));
+        assert!(!allows(
+            AccessScope::NonSensitive,
+            "personal:life",
+            Sensitivity::Standard
+        ));
         assert!(!allows_evidence(
             AccessScope::Owner,
             "work:x",
             Sensitivity::PublicWork,
             "feishu_dm"
+        ));
+        assert!(!allows_relation(
+            AccessScope::WorkOnly,
+            "family_of",
+            "{}",
+            "work:main",
+            "work:main"
+        ));
+        assert!(!allows_relation(
+            AccessScope::WorkOnly,
+            "advises",
+            r#"{"curated":true,"visibility":"private_self"}"#,
+            "work:main",
+            "work:main"
+        ));
+        assert!(!allows_relation(
+            AccessScope::WorkOnly,
+            "collaborates_with",
+            "{}",
+            "work:main",
+            "personal:life"
+        ));
+        assert!(allows_relation(
+            AccessScope::Owner,
+            "family_of",
+            r#"{"visibility":"private_self"}"#,
+            "work:main",
+            "personal:life"
+        ));
+        assert!(allows_relation(
+            AccessScope::WorkOnly,
+            "collaborates_with",
+            r#"{"curated":true,"visibility":"standard"}"#,
+            "work:main",
+            "work:project:demo"
         ));
     }
 }

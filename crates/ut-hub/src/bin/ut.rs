@@ -19,8 +19,8 @@ use ut_hub::store::rusqlite::{Connection, OpenFlags};
 use ut_kb::importer::{ImportReport, Importer};
 use ut_kb::ingest::IngestReport;
 
-const UT_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|override|mcp ... | ut sources status|sync [--only mail|git|plugins] | ut status | ut --version";
-const KB_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|override|mcp ...";
+const UT_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|override|relation|mcp ... | ut sources status|sync [--only mail|git|plugins] | ut status | ut --version";
+const KB_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|override|relation|mcp ...";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -74,6 +74,7 @@ fn kb_command(args: &[String]) -> ExitCode {
         "parity" => kb_parity(&args[1..]),
         "ontology" => kb_ontology(&args[1..]),
         "override" => kb_override(&args[1..]),
+        "relation" => kb_relation(&args[1..]),
         "mcp" => kb_mcp(&args[1..]),
         other => {
             eprintln!("ut kb: unknown subcommand {other}\n{KB_USAGE}");
@@ -131,12 +132,20 @@ fn kb_mcp(args: &[String]) -> ExitCode {
 }
 
 const KB_ONTOLOGY_USAGE: &str = "usage: ut kb ontology [--home <dir> | --kb-db <path>] \
-[--build] [--relink [--aliases <path>] [--mount <id>] [--dry-run] [--force]] \
+[--build] [--macro [--macro-file <path>]] [--relink [--aliases <path>] [--mount <id>] [--dry-run] [--force]] \
 [--merge <src> --to <dst> [--reason <text>] [--dry-run]] \
 [--l3 [--max-packs <N>] [--dry-run] [--project <filter>] [--force] \
 [--max-chars <N>] [--timeout-secs <N>] [--l3-cmd <cmd> | --l3-api-base <url> --l3-model <model>]] \
 [--stats] [--export-packs <dir>] [--apply-l3 <file|dir>] [--clean-aliases] \
 [--backfill-legacy <path>] [--entity <id|name> [--to <id|name>]] [--people [--query <name>]] [--json]";
+
+const KB_RELATION_USAGE: &str = "usage: ut kb relation set --src <entity_id> --rel <rel_kind> --dst <entity_id> \
+[--weight <f>] [--confidence <curated|confirmed|observed|inferred>] \
+[--evidence-artifact <id>] [--evidence-quote <text>] [--visibility <standard|private_self>] [--note <text>] \
+[--home <dir> | --kb-db <path>] [--json] | \
+ut kb relation list [--src <id>] [--dst <id>] [--rel <rel>] [--kind <person-person|project-project|all>] \
+[--confidence <curated|confirmed|observed|inferred>] [--limit <N>] [--home <dir> | --kb-db <path>] [--json] | \
+ut kb relation delete --src <id> --rel <rel> --dst <id> [--home <dir> | --kb-db <path>] [--json]";
 
 const KB_OVERRIDE_USAGE: &str = "usage: ut kb override set --key <target_key> --kind <artifact|doc|entity|relation|event|claim|view> \
 --verdict <keep|confirm|noise|override> [--lifecycle <canonical|draft|legacy|superseded>] [--pin] \
@@ -777,6 +786,257 @@ fn kb_override(args: &[String]) -> ExitCode {
     }
 }
 
+fn kb_relation(args: &[String]) -> ExitCode {
+    let Some(sub) = args.first().map(String::as_str) else {
+        eprintln!("{KB_RELATION_USAGE}");
+        return ExitCode::from(2);
+    };
+    if matches!(sub, "-h" | "--help") || has_flag(args, "-h") || has_flag(args, "--help") {
+        println!("{KB_RELATION_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let rest = &args[1..];
+    let kb_db = if let Some(path) = flag_value(rest, "--kb-db") {
+        path
+    } else if flag_value(rest, "--home").is_none()
+        && let Some(env_db) = std::env::var_os("UT_KB_DB").filter(|v| !v.is_empty())
+    {
+        PathBuf::from(env_db)
+    } else if let Ok(home) = kb_home(rest) {
+        home.root().join("ut-kb.sqlite")
+    } else {
+        return fail_code("ut kb relation: pass --kb-db or --home (or set UT_HOME)".into());
+    };
+    let as_json = has_flag(rest, "--json");
+
+    match sub {
+        "set" => {
+            let Some(src) = flag_value(rest, "--src").map(|p| p.to_string_lossy().into_owned())
+            else {
+                eprintln!("ut kb relation set: --src is required\n{KB_RELATION_USAGE}");
+                return ExitCode::from(2);
+            };
+            let Some(rel) = flag_value(rest, "--rel").map(|p| p.to_string_lossy().into_owned())
+            else {
+                eprintln!("ut kb relation set: --rel is required\n{KB_RELATION_USAGE}");
+                return ExitCode::from(2);
+            };
+            let Some(dst) = flag_value(rest, "--dst").map(|p| p.to_string_lossy().into_owned())
+            else {
+                eprintln!("ut kb relation set: --dst is required\n{KB_RELATION_USAGE}");
+                return ExitCode::from(2);
+            };
+            let weight = match flag_value(rest, "--weight") {
+                Some(raw) => match raw.to_string_lossy().parse::<f64>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return fail_code(format!(
+                            "ut kb relation set: invalid --weight `{}`",
+                            raw.to_string_lossy()
+                        ));
+                    }
+                },
+                None => 1.0,
+            };
+            let confidence = match flag_value(rest, "--confidence") {
+                Some(raw) => {
+                    let s = raw.to_string_lossy();
+                    match ut_kb::RelationConfidence::parse_strict(&s) {
+                        Some(c) => c,
+                        None => {
+                            return fail_code(format!(
+                                "ut kb relation set: invalid --confidence `{s}` (expected curated|confirmed|observed|inferred)"
+                            ));
+                        }
+                    }
+                }
+                None => ut_kb::RelationConfidence::Curated,
+            };
+            let input = ut_kb::RelationSetInput {
+                src,
+                rel,
+                dst,
+                weight,
+                confidence,
+                evidence_artifact: flag_value(rest, "--evidence-artifact")
+                    .map(|p| p.to_string_lossy().into_owned()),
+                evidence_quote: flag_value(rest, "--evidence-quote")
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                visibility: flag_value(rest, "--visibility")
+                    .map(|p| p.to_string_lossy().into_owned()),
+                note: flag_value(rest, "--note")
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            };
+            let store = match ut_kb::Store::open(&kb_db) {
+                Ok(s) => s,
+                Err(e) => {
+                    return fail_code(format!(
+                        "ut kb relation set: opening {}: {e}",
+                        kb_db.display()
+                    ));
+                }
+            };
+            let saved = match ut_kb::set_relation(&store, &input) {
+                Ok(v) => v,
+                Err(e) => return fail_code(format!("ut kb relation set: {e}")),
+            };
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&saved).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!(
+                    "saved relation {} --[{}]--> {} (weight={:.2}, confidence={}, visibility={}, note={:?})",
+                    saved.src,
+                    saved.rel,
+                    saved.dst,
+                    saved.weight,
+                    saved.confidence,
+                    saved.visibility,
+                    saved.note
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        "list" => {
+            let kind = match flag_value(rest, "--kind") {
+                Some(raw) => {
+                    let s = raw.to_string_lossy();
+                    match ut_kb::RelationKindFilter::parse(&s) {
+                        Some(k) => k,
+                        None => {
+                            return fail_code(format!(
+                                "ut kb relation list: invalid --kind `{s}` (expected person-person|project-project|all)"
+                            ));
+                        }
+                    }
+                }
+                None => ut_kb::RelationKindFilter::All,
+            };
+            let confidence = match flag_value(rest, "--confidence") {
+                Some(raw) => {
+                    let s = raw.to_string_lossy();
+                    match ut_kb::RelationConfidence::parse_strict(&s) {
+                        Some(c) => Some(c),
+                        None => {
+                            return fail_code(format!(
+                                "ut kb relation list: invalid --confidence `{s}` (expected curated|confirmed|observed|inferred)"
+                            ));
+                        }
+                    }
+                }
+                None => None,
+            };
+            let limit = flag_value(rest, "--limit")
+                .and_then(|p| p.to_string_lossy().parse::<u32>().ok())
+                .unwrap_or(200);
+            let filter = ut_kb::RelationListFilter {
+                src: flag_value(rest, "--src").map(|p| p.to_string_lossy().into_owned()),
+                dst: flag_value(rest, "--dst").map(|p| p.to_string_lossy().into_owned()),
+                rel: flag_value(rest, "--rel").map(|p| p.to_string_lossy().into_owned()),
+                kind,
+                confidence,
+                limit,
+            };
+            let pool = match ut_kb::ReadPool::open(&kb_db) {
+                Ok(p) => p,
+                Err(e) => {
+                    return fail_code(format!(
+                        "ut kb relation list: opening {}: {e}",
+                        kb_db.display()
+                    ));
+                }
+            };
+            let rows = match ut_kb::list_relations(&pool, &filter) {
+                Ok(r) => r,
+                Err(e) => return fail_code(format!("ut kb relation list: {e}")),
+            };
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".into())
+                );
+            } else if rows.is_empty() {
+                println!("(no matching relations)");
+            } else {
+                for r in rows {
+                    println!(
+                        "{} ({}) --[{} | {} | w={:.2} | vis={}]--> {} ({})  {}",
+                        r.src,
+                        r.src_name,
+                        r.rel,
+                        r.confidence,
+                        r.weight,
+                        r.visibility,
+                        r.dst,
+                        r.dst_name,
+                        r.note
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        "delete" => {
+            let Some(src) = flag_value(rest, "--src").map(|p| p.to_string_lossy().into_owned())
+            else {
+                eprintln!("ut kb relation delete: --src is required\n{KB_RELATION_USAGE}");
+                return ExitCode::from(2);
+            };
+            let Some(rel) = flag_value(rest, "--rel").map(|p| p.to_string_lossy().into_owned())
+            else {
+                eprintln!("ut kb relation delete: --rel is required\n{KB_RELATION_USAGE}");
+                return ExitCode::from(2);
+            };
+            let Some(dst) = flag_value(rest, "--dst").map(|p| p.to_string_lossy().into_owned())
+            else {
+                eprintln!("ut kb relation delete: --dst is required\n{KB_RELATION_USAGE}");
+                return ExitCode::from(2);
+            };
+            let store = match ut_kb::Store::open(&kb_db) {
+                Ok(s) => s,
+                Err(e) => {
+                    return fail_code(format!(
+                        "ut kb relation delete: opening {}: {e}",
+                        kb_db.display()
+                    ));
+                }
+            };
+            let deleted = match ut_kb::delete_relation(&store, &src, &rel, &dst) {
+                Ok(d) => d,
+                Err(e) => return fail_code(format!("ut kb relation delete: {e}")),
+            };
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "src": src,
+                        "rel": rel,
+                        "dst": dst,
+                        "deleted": deleted
+                    }))
+                    .unwrap_or_else(|_| "{}".into())
+                );
+            } else if deleted {
+                println!("deleted relation {src} --[{rel}]--> {dst}");
+            } else {
+                println!("relation not found: {src} --[{rel}]--> {dst}");
+            }
+            if deleted {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        other => {
+            eprintln!("ut kb relation: unknown subcommand {other}\n{KB_RELATION_USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn kb_ontology(args: &[String]) -> ExitCode {
     if has_flag(args, "--l3") {
         return kb_ontology_l3(args);
@@ -963,44 +1223,102 @@ fn kb_ontology(args: &[String]) -> ExitCode {
         );
         return ExitCode::SUCCESS;
     }
-    if has_flag(args, "--build") {
-        let store = match ut_kb::Store::open(&kb_db) {
-            Ok(s) => s,
-            Err(e) => {
-                return fail_code(format!("ut kb ontology: opening {}: {e}", kb_db.display()));
-            }
-        };
-        let report = match ut_kb::materialize_skeleton(&store) {
-            Ok(r) => r,
-            Err(e) => return fail_code(format!("ut kb ontology: build failed: {e}")),
-        };
+    let run_build = has_flag(args, "--build");
+    let run_macro = has_flag(args, "--macro");
+    if run_build || run_macro {
+        let mut build_report: Option<ut_kb::OntologyReport> = None;
+        let mut macro_report: Option<ut_kb::MacroApplyReport> = None;
+
+        if run_build {
+            let store = match ut_kb::Store::open(&kb_db) {
+                Ok(s) => s,
+                Err(e) => {
+                    return fail_code(format!("ut kb ontology: opening {}: {e}", kb_db.display()));
+                }
+            };
+            let report = match ut_kb::materialize_skeleton(&store) {
+                Ok(r) => r,
+                Err(e) => return fail_code(format!("ut kb ontology: build failed: {e}")),
+            };
+            build_report = Some(report);
+        }
+
+        if run_macro {
+            let home_root = flag_value(args, "--home")
+                .or_else(|| UtHome::from_env().map(|h| h.root().to_path_buf()))
+                .or_else(|| kb_db.parent().map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("."));
+            let explicit_file = flag_value(args, "--macro-file");
+            let cfg_path = ut_hub::kb::macro_relations::resolve_macro_relations_path(
+                &home_root,
+                explicit_file.as_deref(),
+            );
+            let report = match ut_hub::kb::macro_relations::apply_macro_relations_file(
+                &kb_db,
+                &cfg_path,
+            ) {
+                Ok(r) => r,
+                Err(e) => return fail_code(format!("ut kb ontology --macro: {e}")),
+            };
+            macro_report = Some(report);
+        }
+
         if as_json {
+            let payload = match (&build_report, &macro_report) {
+                (Some(b), Some(m)) => json!({"skeleton": b, "macro": m}),
+                (Some(b), None) => serde_json::to_value(b).unwrap_or_else(|_| json!({})),
+                (None, Some(m)) => serde_json::to_value(m).unwrap_or_else(|_| json!({})),
+                (None, None) => json!({}),
+            };
             println!(
                 "{}",
-                serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
             );
         } else {
             println!("kb_db              {}", kb_db.display());
-            println!(
-                "scanned_artifacts  {} | entities_created {}",
-                report.scanned_artifacts, report.entities_created
-            );
-            println!(
-                "skeleton_edges     belongs_to={} participates_in={} interacts_with={} workstream={}",
-                report.belongs_to_edges,
-                report.participates_in_edges,
-                report.interacts_with_edges,
-                report.workstream_edges
-            );
-            println!("entities           {:?}", report.entity_counts);
-            println!("relations          {:?}", report.relation_counts);
-            if !report.alias_warnings.is_empty() {
-                println!("alias_warnings ({}):", report.alias_warnings.len());
-                for w in &report.alias_warnings {
-                    println!(
-                        "  {} ({}, {}) -> generic alias {:?}",
-                        w.entity_id, w.entity_name, w.entity_kind, w.generic_alias
-                    );
+            if let Some(report) = &build_report {
+                println!(
+                    "scanned_artifacts  {} | entities_created {}",
+                    report.scanned_artifacts, report.entities_created
+                );
+                println!(
+                    "skeleton_edges     belongs_to={} participates_in={} interacts_with={} workstream={}",
+                    report.belongs_to_edges,
+                    report.participates_in_edges,
+                    report.interacts_with_edges,
+                    report.workstream_edges
+                );
+                println!("entities           {:?}", report.entity_counts);
+                println!("relations          {:?}", report.relation_counts);
+                if !report.alias_warnings.is_empty() {
+                    println!("alias_warnings ({}):", report.alias_warnings.len());
+                    for w in &report.alias_warnings {
+                        println!(
+                            "  {} ({}, {}) -> generic alias {:?}",
+                            w.entity_id, w.entity_name, w.entity_kind, w.generic_alias
+                        );
+                    }
+                }
+            }
+            if let Some(m) = &macro_report {
+                println!(
+                    "macro_config       {} (found={})",
+                    m.config_path, m.config_found
+                );
+                println!(
+                    "macro_applied      merges={} (skipped={}) profiles_created={} profiles_updated={} relations={} (skipped={})",
+                    m.merges_applied,
+                    m.merges_skipped,
+                    m.profiles_created,
+                    m.profiles_updated,
+                    m.relations_upserted,
+                    m.relations_skipped
+                );
+                if !m.warnings.is_empty() {
+                    println!("macro_warnings ({}):", m.warnings.len());
+                    for w in &m.warnings {
+                        println!("  {w}");
+                    }
                 }
             }
         }

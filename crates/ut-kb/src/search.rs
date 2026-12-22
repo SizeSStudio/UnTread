@@ -270,7 +270,9 @@ pub fn overview(pool: &ReadPool, scope: AccessScope) -> Result<Overview, SearchE
 fn entity_scope_sql(scope: AccessScope, alias: &str) -> String {
     match scope {
         AccessScope::Owner => "1=1".into(),
-        AccessScope::NonSensitive => format!("{alias}.domain != 'study:personal'"),
+        AccessScope::NonSensitive => format!(
+            "{alias}.domain NOT IN ('study:personal','self') AND {alias}.domain NOT LIKE 'personal:%' AND {alias}.domain NOT LIKE 'study:%'"
+        ),
         AccessScope::WorkOnly => format!("{alias}.domain LIKE 'work:%'"),
     }
 }
@@ -278,9 +280,9 @@ fn entity_scope_sql(scope: AccessScope, alias: &str) -> String {
 fn scope_sql(scope: AccessScope, alias: &str) -> String {
     match scope {
         AccessScope::Owner => "1=1".into(),
-        AccessScope::NonSensitive => {
-            format!("{alias}.sensitivity != 'private_self' AND {alias}.domain != 'study:personal'")
-        }
+        AccessScope::NonSensitive => format!(
+            "{alias}.sensitivity != 'private_self' AND {alias}.domain NOT IN ('study:personal','self') AND {alias}.domain NOT LIKE 'personal:%' AND {alias}.domain NOT LIKE 'study:%'"
+        ),
         AccessScope::WorkOnly => {
             format!("{alias}.domain LIKE 'work:%' AND {alias}.sensitivity != 'private_self'")
         }
@@ -317,7 +319,7 @@ fn evidence_filter(
     let mut artifact = artifact_filter(scope, "a");
     if bundle {
         filter.push_str(&format!(" AND {alias}.sensitivity!='private_self'"));
-        artifact.push_str(" AND a.sensitivity!='private_self' AND a.kind NOT IN ('feishu_mail','feishu_chat','feishu_dm')");
+        artifact.push_str(" AND a.sensitivity!='private_self' AND a.kind NOT IN ('feishu_mail','feishu_chat','feishu_dm','wechat_dm')");
     }
     format!("{filter} AND NOT EXISTS(SELECT 1 FROM human_overrides h WHERE h.verdict='noise' AND h.target_key IN ('{kind}:'||{alias}.id,'{kind}:'||{alias}.{kind}_key))
       AND ({alias}.{source} IS NULL OR EXISTS(SELECT 1 FROM artifacts a WHERE a.id={alias}.{source} AND {artifact} AND {alias}.source_version={}))",version_sql("a"))
