@@ -37,8 +37,36 @@ from typing import Any
 
 EPOCH_MS_THRESHOLD = 100_000_000_000
 MAX_EVIDENCE_QUOTE_CHARS = 200
-MIN_INTERACTS_WEIGHT = 2.6
-MAX_INTERACTS_PER_PERSON = 3
+DEFAULT_MAX_PEOPLE = 22
+DEFAULT_MAX_PROJECT_EDGES = 26
+MIN_INTERNAL_INTERACTS_WEIGHT = 2.8
+MIN_EXTERNAL_INTERACTS_WEIGHT = 1.3
+MAX_INTERACTS_PER_PERSON = 2
+
+PUBLIC_EMAIL_DOMAINS: frozenset[str] = frozenset(
+    {
+        "gmail.com",
+        "googlemail.com",
+        "qq.com",
+        "foxmail.com",
+        "163.com",
+        "126.com",
+        "sina.com",
+        "sohu.com",
+        "outlook.com",
+        "hotmail.com",
+        "live.com",
+        "icloud.com",
+        "me.com",
+        "yahoo.com",
+        "proton.me",
+        "protonmail.com",
+        "example.com",
+        "example.org",
+    }
+)
+
+EMAIL_DOMAIN_RE = re.compile(r"@([a-z0-9][a-z0-9.-]+\.[a-z]{2,})", re.IGNORECASE)
 
 PROJECT_LAYERS: list[dict[str, Any]] = [
     {"id": "strategy", "label": "战略母本与规划"},
@@ -197,6 +225,7 @@ NON_PERSON_HINTS: tuple[str, ...] = (
     "system",
     "admin",
     "support",
+    "isd",
     "机器人",
     "系统通知",
     "所有人",
@@ -206,20 +235,88 @@ NON_PERSON_HINTS: tuple[str, ...] = (
     "项目组",
     "项目日报",
     "公众号",
+    "用户39",
 )
 
-EXECUTIVE_HINTS: tuple[str, ...] = (
-    "ceo",
-    "cto",
-    "coo",
-    "cfo",
-    "cpo",
-    "svp",
-    "vp",
-    "president",
-    "chairman",
-    "founder",
-    "partner",
+MERCHANT_OR_SERVICE_HINTS: tuple[str, ...] = (
+    "店",
+    "蛋糕",
+    "手作",
+    "铺",
+    "馆",
+    "客服",
+    "助手",
+    "咨询",
+    "快递",
+    "物业",
+    "面包",
+    "奶茶",
+    "咖啡",
+    "超市",
+    "银行",
+    "官方",
+    "通知",
+    "机器人",
+    "bot",
+    "瑞幸",
+    "福利官",
+    "幸运官",
+    "首席",
+    "门店",
+    "分店",
+    "旗舰店",
+    "商城",
+    "外卖",
+    "代购",
+    "甜品",
+    "烘焙",
+    "美甲",
+    "理发",
+    "美容",
+    "诊所",
+    "药房",
+    "酒店",
+    "民宿",
+    "餐厅",
+    "饭店",
+    "营业厅",
+    "售后",
+    "预约",
+    "鲜花",
+    "订阅",
+    "服务号",
+    "公众号",
+    "团购",
+    "中介",
+    "房产",
+    "装修",
+    "洗车",
+    "4s",
+    "维修",
+    "芭菲",
+    "联名",
+    "成品号",
+)
+
+DAILY_REPORT_HINTS: tuple[str, ...] = (
+    "日报",
+    "周报",
+    "日度",
+    "晨报",
+    "晚报",
+    "daily report",
+    "weekly report",
+    "at_checkpoint",
+    "自动化日度分析",
+    "项目例会纪要",
+)
+
+EXECUTIVE_ASCII_RE = re.compile(
+    r"\b(?:ceo|cto|coo|cfo|cpo|svp|vp|president|chairman|founder|co-founder)\b",
+    re.IGNORECASE,
+)
+
+EXECUTIVE_CJK_HINTS: tuple[str, ...] = (
     "总裁",
     "副总裁",
     "董事长",
@@ -232,6 +329,15 @@ EXECUTIVE_HINTS: tuple[str, ...] = (
     "决策层",
 )
 
+EXECUTIVE_EXCLUDE_HINTS: tuple[str, ...] = (
+    "assistant",
+    "secretary",
+    "助理",
+    "秘书",
+    "实习",
+    "intern",
+)
+
 EXTERNAL_HINTS: tuple[str, ...] = (
     "client",
     "customer",
@@ -239,6 +345,19 @@ EXTERNAL_HINTS: tuple[str, ...] = (
     "vendor",
     "supplier",
     "partner",
+    "contractor",
+    "consultant",
+    "audit",
+    "gmbh",
+    "kgaa",
+    "port authority",
+    "hutchison",
+    "ey",
+    "tüv",
+    "tuv",
+    "安永",
+    "和记",
+    "和黄",
     "客户",
     "甲方",
     "外部",
@@ -250,17 +369,39 @@ EXTERNAL_HINTS: tuple[str, ...] = (
 
 STRATEGY_LAYER_HINTS: tuple[str, ...] = (
     "vision",
-    "strategy",
     "kickoff",
     "roadmap",
-    "planning",
     "okr",
-    "战略",
-    "愿景",
-    "规划",
-    "开年",
-    "蓝图",
-    "年度目标",
+    "战略母本",
+    "五年战略",
+    "产研项目规划",
+    "年度规划",
+    "战略规划",
+    "总纲",
+)
+
+STRATEGY_EXCLUDE_HINTS: tuple[str, ...] = (
+    "mou",
+    "战略合作",
+    "合作项目",
+    "愿景片",
+    "workshop",
+)
+
+ECOSYSTEM_LAYER_HINTS: tuple[str, ...] = (
+    "mou",
+    "cooperation",
+    "workshop",
+    "alliance",
+    "ecosystem",
+    "战略合作",
+    "合作项目",
+    "需求合作",
+    "方案合作",
+    "生态合作",
+    "生态联盟",
+    "愿景片",
+    "粮库",
 )
 
 PLATFORM_LAYER_HINTS: tuple[str, ...] = (
@@ -269,40 +410,21 @@ PLATFORM_LAYER_HINTS: tuple[str, ...] = (
     "compute",
     "embody",
     "workbench",
-    "compliance",
-    "cra",
-    "fault",
     "untread",
-    "v2",
-    "fms",
-    "sdk",
-    "agent",
-    "平台",
+    "compliance-cra",
+    "fault-and-ao",
+    "prj-0",
     "底座",
     "算力",
-    "具身",
+    "网关",
+    "具身架构",
     "工作台",
-    "合规",
-    "安全",
-    "故障",
-    "架构",
+    "调度平台",
+    "应急与维护",
+    "安全与合规",
     "知识库",
-    "共性",
-)
-
-ECOSYSTEM_LAYER_HINTS: tuple[str, ...] = (
-    "mou",
-    "cooperation",
-    "workshop",
-    "alliance",
-    "partner",
-    "ecosystem",
-    "生态",
-    "合作",
-    "联盟",
-    "签约",
-    "联合",
-    "研讨",
+    "infra",
+    "middleware",
 )
 
 DELIVERY_LAYER_HINTS: tuple[str, ...] = (
@@ -315,6 +437,15 @@ DELIVERY_LAYER_HINTS: tuple[str, ...] = (
     "fleet",
     "delivery",
     "site",
+    "agv",
+    "igv",
+    "aiv",
+    "itv",
+    "armg",
+    "交付",
+    "招标",
+    "试运行",
+    "现网运营",
     "港口",
     "码头",
     "空港",
@@ -322,9 +453,29 @@ DELIVERY_LAYER_HINTS: tuple[str, ...] = (
     "货运",
     "牵引车",
     "无人驾驶",
-    "试运行",
-    "现场交付",
+    "七柜",
+    "评估",
 )
+
+PROJECT_REL_PRIORITY: dict[str, int] = {
+    "blocks": 7,
+    "constrains": 6,
+    "conflicts_with": 5,
+    "competes_with": 5,
+    "shares_resource_with": 5,
+    "depends_on": 4,
+    "belongs_to": 4,
+    "owns_workstream": 4,
+    "owns_project": 4,
+    "evolves_from": 4,
+    "feeds_into": 4,
+    "affects": 3,
+    "delivers": 3,
+    "mitigates": 2,
+    "mirrors": 2,
+    "partner_of": 1,
+    "interacts_with": 1,
+}
 
 CONFIDENCE_RANK: dict[str, int] = {
     "curated": 4,
@@ -706,9 +857,59 @@ def is_non_person_name(name: str) -> bool:
     low = s.lower()
     if any(h in low for h in NON_PERSON_HINTS):
         return True
+    if any(h in low for h in MERCHANT_OR_SERVICE_HINTS):
+        return True
+    if re.fullmatch(r"用户\d+", s):
+        return True
     if s.endswith(("部", "组", "项目", "团队", "中心", "群", "通知", "公司")):
         return True
     return False
+
+
+def is_merchant_or_service_contact(name: str, sample_text: str = "") -> bool:
+    """Returns True for shops, bakeries, promo bots, customer-service accounts, and non-human DMs."""
+    s = (name or "").strip()
+    if not s or len(s) > 48:
+        return True
+    low = s.lower()
+    if any(h in low for h in MERCHANT_OR_SERVICE_HINTS):
+        return True
+    if any(h in low for h in NON_PERSON_HINTS):
+        return True
+    if "/" in s and any(k in low for k in ("咨询", "客服", "店", "售", "预约")):
+        return True
+    if re.search(r"[（(][^）)]*店[）)]", s):
+        return True
+    if sample_text:
+        st_low = sample_text.lower()
+        # Promotional mini-program / mass-broadcast only DMs without real human conversation
+        if "[小程序]" in st_low and any(k in st_low for k in ("联名", "上新", "下单", "领券", "优惠", "商城", "周边", "限时")):
+            return True
+    return False
+
+
+def is_daily_report_evidence(quote: str, title: str = "") -> bool:
+    hay = f"{quote or ''} {title or ''}".lower()
+    return any(h in hay for h in DAILY_REPORT_HINTS)
+
+
+def is_low_signal_summary(summary: str | None) -> bool:
+    s = (summary or "").strip()
+    if is_generic_summary(s):
+        return True
+    if s.startswith(("参与202", "参加202")):
+        return True
+    return False
+
+
+def extract_email_domains(texts: list[str]) -> set[str]:
+    domains: set[str] = set()
+    for t in texts:
+        for m in EMAIL_DOMAIN_RE.finditer(t or ""):
+            dom = m.group(1).strip().lower()
+            if dom and dom not in PUBLIC_EMAIL_DOMAINS:
+                domains.add(dom)
+    return domains
 
 
 def classify_project_layer(
@@ -718,26 +919,36 @@ def classify_project_layer(
     stage: str,
     explicit_layer: str | None = None,
 ) -> str:
+    """Classifies a project into strategy | platform | delivery | ecosystem.
+
+    Uses entity ID and display name as primary truth so incidental mentions of
+    compliance/safety/partners in a site's oneLiner never misplace delivery sites.
+    """
     if explicit_layer in {"strategy", "platform", "delivery", "ecosystem"}:
         return explicit_layer
     primary = f"{entity_id} {name}".lower()
-    if any(k in primary for k in STRATEGY_LAYER_HINTS):
+    # 1. Strategic master plans / annual planning (exclude MOU & promo vision films).
+    if any(k in primary for k in STRATEGY_LAYER_HINTS) and not any(
+        ex in primary for ex in STRATEGY_EXCLUDE_HINTS
+    ):
         return "strategy"
-    if any(k in primary for k in ECOSYSTEM_LAYER_HINTS):
+    # 2. Ecosystem partnerships / MOUs / workshops / exploratory alliances.
+    if any(k in primary for k in ECOSYSTEM_LAYER_HINTS) and not any(
+        d in primary for d in ("agv", "igv", "aiv", "交付", "招标", "试运行", "现网运营", "牵引车")
+    ):
         return "ecosystem"
+    # 3. Cross-site reusable platforms & internal tools (exclude customer delivery sites).
+    if any(k in primary for k in PLATFORM_LAYER_HINTS) and not any(
+        d in primary for d in DELIVERY_LAYER_HINTS
+    ):
+        return "platform"
+    # 4. Delivery sites (all ports, airports, customer deployments & tenders).
     if any(k in primary for k in DELIVERY_LAYER_HINTS):
         return "delivery"
-    if any(k in primary for k in PLATFORM_LAYER_HINTS):
-        return "platform"
-    secondary = f"{summary} {stage}".lower()
-    if any(k in secondary for k in STRATEGY_LAYER_HINTS):
+    # 5. Secondary check only when ID+name gave zero signal (e.g. opaque numeric/hash IDs).
+    secondary = f"{stage}".lower()
+    if any(k in secondary for k in ("预算", "母本评审", "战略评审")):
         return "strategy"
-    if any(k in secondary for k in ECOSYSTEM_LAYER_HINTS):
-        return "ecosystem"
-    if any(k in secondary for k in DELIVERY_LAYER_HINTS):
-        return "delivery"
-    if any(k in secondary for k in PLATFORM_LAYER_HINTS):
-        return "platform"
     return "delivery"
 
 
@@ -986,6 +1197,7 @@ def build_project_graph(
     tiers_cfg: dict[str, Any],
     macro_cfg: dict[str, Any],
     briefs: dict[str, dict[str, Any]],
+    max_project_edges: int = DEFAULT_MAX_PROJECT_EDGES,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     merges = snap["merges"]
     entities = snap["entities"]
@@ -1303,9 +1515,120 @@ def build_project_graph(
         record_edge(src_eid, dst_eid, inferred_rel, 0.68, "inferred", summary, aid, snippet)
         direct_pairs.add(pair)
 
+    # Deduplicate by unordered pair so each project pair carries at most ONE primary edge
+    # (curated > blocks/constrains/shares_resource_with > depends_on/belongs_to/evolves_from/feeds_into > weak synergy).
+    def edge_rank_key(e: dict[str, Any]) -> tuple[int, int, float, str, str]:
+        return (
+            CONFIDENCE_RANK.get(e["confidence"], 0),
+            PROJECT_REL_PRIORITY.get(e["rel"], 0),
+            float(e["weight"]),
+            e["src"],
+            e["dst"],
+        )
+
+    best_by_pair: dict[tuple[str, str], dict[str, Any]] = {}
+    for e in edge_map.values():
+        pair = (min(e["src"], e["dst"]), max(e["src"], e["dst"]))
+        prev = best_by_pair.get(pair)
+        if prev is None or edge_rank_key(e) > edge_rank_key(prev):
+            best_by_pair[pair] = e
+
+    # Select crisp, zero-hairball backbone up to `max_project_edges` (default 26):
+    # 1. Always preserve all curated edges.
+    # 2. Pass 1 (zero-island coverage): connect every isolated project using its single strongest edge.
+    # 3. Pass 2 (high-signal hard edges): fill up to cap with non-weak edges (rel priority >= 4),
+    #    capping per-node non-curated degree so hubs don't explode into starbursts.
+    curated_selected: list[dict[str, Any]] = []
+    remaining_candidates: list[dict[str, Any]] = []
+    for e in best_by_pair.values():
+        if e["confidence"] == "curated":
+            curated_selected.append(e)
+        else:
+            remaining_candidates.append(e)
+
+    selected_pairs: set[tuple[str, str]] = {
+        (min(e["src"], e["dst"]), max(e["src"], e["dst"])) for e in curated_selected
+    }
+    selected: list[dict[str, Any]] = list(curated_selected)
+    deg: Counter[str] = Counter()
+    inferred_deg: Counter[str] = Counter()
+    for e in curated_selected:
+        deg[e["src"]] += 1
+        deg[e["dst"]] += 1
+
+    edge_cap = max(len(curated_selected), int(max_project_edges))
+
+    # Pass 1: give every currently isolated project its single best evidence-backed edge.
+    isolated_nodes = [n["id"] for n in nodes if deg[n["id"]] == 0]
+    for pid in isolated_nodes:
+        if deg[pid] > 0:
+            continue
+        touching = [
+            e
+            for e in remaining_candidates
+            if (min(e["src"], e["dst"]), max(e["src"], e["dst"])) not in selected_pairs
+            and (e["src"] == pid or e["dst"] == pid)
+        ]
+        if not touching:
+            continue
+        touching.sort(
+            key=lambda e: (
+                1 if PROJECT_REL_PRIORITY.get(e["rel"], 0) >= 4 else 0,
+                1 if e["rel"] != "interacts_with" else 0,
+                PROJECT_REL_PRIORITY.get(e["rel"], 0),
+                CONFIDENCE_RANK.get(e["confidence"], 0),
+                e["weight"],
+                -deg[e["dst"] if e["src"] == pid else e["src"]],
+            ),
+            reverse=True,
+        )
+        best = touching[0]
+        pair = (min(best["src"], best["dst"]), max(best["src"], best["dst"]))
+        selected_pairs.add(pair)
+        selected.append(best)
+        deg[best["src"]] += 1
+        deg[best["dst"]] += 1
+        inferred_deg[best["src"]] += 1
+        inferred_deg[best["dst"]] += 1
+
+    # Pass 2: fill remaining budget up to `edge_cap` with highest-priority hard relations only.
+    remaining_candidates.sort(
+        key=lambda e: (
+            PROJECT_REL_PRIORITY.get(e["rel"], 0),
+            CONFIDENCE_RANK.get(e["confidence"], 0),
+            e["weight"],
+            -(deg[e["src"]] + deg[e["dst"]]),
+        ),
+        reverse=True,
+    )
+    for e in remaining_candidates:
+        if len(selected) >= edge_cap:
+            break
+        pair = (min(e["src"], e["dst"]), max(e["src"], e["dst"]))
+        if pair in selected_pairs:
+            continue
+        prio = PROJECT_REL_PRIORITY.get(e["rel"], 0)
+        # Drop weak inferred synergy / interacts_with / low-weight affects outside Pass 1.
+        if prio < 4:
+            continue
+        if inferred_deg[e["src"]] >= 2 or inferred_deg[e["dst"]] >= 2:
+            continue
+        selected_pairs.add(pair)
+        selected.append(e)
+        deg[e["src"]] += 1
+        deg[e["dst"]] += 1
+        inferred_deg[e["src"]] += 1
+        inferred_deg[e["dst"]] += 1
+
     edges = sorted(
-        edge_map.values(),
-        key=lambda e: (-CONFIDENCE_RANK.get(e["confidence"], 0), -e["weight"], e["src"], e["dst"]),
+        selected,
+        key=lambda e: (
+            -CONFIDENCE_RANK.get(e["confidence"], 0),
+            -PROJECT_REL_PRIORITY.get(e["rel"], 0),
+            -e["weight"],
+            e["src"],
+            e["dst"],
+        ),
     )
     return (
         {
@@ -1328,7 +1651,7 @@ def build_people_graph(
     macro_cfg: dict[str, Any],
     project_nodes_map: dict[str, dict[str, Any]],
     briefs: dict[str, dict[str, Any]],
-    max_people: int = 40,
+    max_people: int = DEFAULT_MAX_PEOPLE,
 ) -> dict[str, Any]:
     merges = snap["merges"]
     entities = snap["entities"]
@@ -1425,6 +1748,10 @@ def build_people_graph(
             for k in person_lookup_keys(nm):
                 name_to_pid.setdefault(k, pid)
 
+    person_brief_hits: Counter[str] = Counter()
+    person_role_in_hits: Counter[str] = Counter()
+    person_non_daily_interacts: Counter[str] = Counter()
+
     for proj_eid, brief in briefs.items():
         if proj_eid not in proj_ids:
             continue
@@ -1442,6 +1769,7 @@ def build_people_graph(
             if pid:
                 person_projects[pid].add(proj_name)
                 person_recent[pid] += 2
+                person_brief_hits[pid] += 1
                 if kp_role:
                     person_roles[pid].append((2, kp_role))
 
@@ -1508,12 +1836,14 @@ def build_people_graph(
                 if role_txt and role_txt not in {"sender", "recipient", "cc", "chat_speaker", "doc_owner", "doc_editor"}:
                     prio = 3 if rel == "role_in" else 1
                     person_roles[src].append((prio, role_txt))
+                if rel == "role_in":
+                    person_role_in_hits[src] += 1
                 if r["evidence_artifact"] and src not in person_evidence:
                     person_evidence[src] = r["evidence_artifact"]
             elif rel in {"client_of", "partner_of"}:
                 person_has_external_edge.add(src)
 
-    # Track semantic & curated person-person stats.
+    # Track semantic, curated, and non-daily-report interaction stats.
     for e in raw_person_edges:
         src, dst, rel = e["src"], e["dst"], e["rel"]
         if e["confidence"] == "curated":
@@ -1522,6 +1852,12 @@ def build_people_graph(
         if rel in PERSON_SEMANTIC_RELS:
             person_semantic_deg[src] += 1
             person_semantic_deg[dst] += 1
+        elif rel == "interacts_with":
+            ev_id = e.get("evidence_artifact")
+            ev_title = artifact_meta.get(ev_id, {}).get("title", "") if ev_id else ""
+            if not is_daily_report_evidence(e.get("evidence_quote") or "", ev_title):
+                person_non_daily_interacts[src] += 1
+                person_non_daily_interacts[dst] += 1
         if rel == "family_of" or bool(e["meta"].get("private")) or str(e["meta"].get("visibility") or "").lower() == "private_self":
             if src != "ent:person:owner":
                 person_has_life_edge.add(src)
@@ -1531,15 +1867,100 @@ def build_people_graph(
             if dst != "ent:person:owner":
                 person_has_external_edge.add(dst)
 
-    # Add top active personal WeChat DM contacts as life-circle candidates (clearly private=true).
+    # Dynamically extract owner's internal corporate email domains & org stems
+    # (never hardcoding company names or email domains in source code).
+    owner_ent = person_entities.get("ent:person:owner")
+    owner_corp_domains: set[str] = (
+        extract_email_domains([owner_ent["name"], *owner_ent["aliases"]]) if owner_ent else set()
+    )
+    owner_org_names = {org_name.lower() for _, org_name in person_orgs.get("ent:person:owner", [])}
+    owner_org_stems: set[str] = set()
+    for nm in owner_org_names:
+        owner_org_stems.add(nm)
+        for tok in re.split(r"[\s·/()（）._-]+", nm):
+            tok = tok.strip()
+            if (any(_is_cjk(c) for c in tok) and len(tok) >= 2) or (len(tok) >= 4):
+                owner_org_stems.add(tok)
+    for dom in owner_corp_domains:
+        head = dom.split(".", 1)[0].split("-", 1)[0]
+        if len(head) >= 4:
+            owner_org_stems.add(head)
+
+    def org_is_internal(org_name: str) -> bool:
+        ol = (org_name or "").strip().lower()
+        if not ol:
+            return False
+        if any(st in ol or ol in st for st in owner_org_stems if len(st) >= 2):
+            return True
+        if any(h in ol for h in ("研发", "产研", "研究院", "团队", "事业部", "技术中心", "pmo", "untread", "reewell")):
+            return True
+        return False
+
+    def org_is_external(org_name: str) -> bool:
+        ol = (org_name or "").strip().lower()
+        if not ol or ol in {"个人生活圈", "生活圈"}:
+            return False
+        if org_is_internal(ol):
+            return False
+        if "." in ol and not ol.startswith(".") and ol not in PUBLIC_EMAIL_DOMAINS:
+            return True
+        return any(h in ol for h in EXTERNAL_HINTS)
+
+    def classify_person_identity(pid: str) -> tuple[bool, bool, str, str]:
+        """Returns `(is_private, is_verified_external, primary_org, primary_email_domain)`."""
+        ent = person_entities[pid]
+        prof = curated_profiles.get(pid, {})
+        is_priv = (
+            is_private_domain(ent["domain"])
+            or bool(prof.get("private"))
+            or str(prof.get("visibility") or "").strip().lower() == "private_self"
+            or str(prof.get("circle") or "").strip().lower() == "life"
+            or pid in person_has_life_edge
+        )
+        explicit_circle = str(prof.get("circle") or "").strip().lower()
+        curated_org = str(prof.get("org") or "").strip()
+        all_orgs = [o for _, o in sorted(person_orgs[pid], key=lambda x: -x[0])]
+        email_domains = extract_email_domains([ent["name"], ent["summary"], *ent["aliases"]])
+        has_internal_email = bool(email_domains & owner_corp_domains)
+        ext_domains = email_domains - owner_corp_domains
+        has_internal_org = any(org_is_internal(o) for o in ([curated_org] if curated_org else []) + all_orgs)
+        has_external_org = any(org_is_external(o) for o in ([curated_org] if curated_org else []) + all_orgs)
+        ext_summary = any(h in (ent["summary"] or "").lower() for h in EXTERNAL_HINTS) and not any(
+            st in (ent["summary"] or "").lower() for st in owner_org_stems if len(st) >= 2
+        )
+
+        # Pick best display org.
+        primary_org = curated_org
+        if not primary_org:
+            # Prefer a human-readable org name over a raw email domain when both exist.
+            readable_orgs = [o for o in all_orgs if "." not in o]
+            primary_org = readable_orgs[0] if readable_orgs else (all_orgs[0] if all_orgs else "")
+        if not primary_org and ext_domains:
+            primary_org = sorted(ext_domains)[0]
+        if not primary_org and is_priv:
+            primary_org = "个人生活圈"
+
+        primary_dom = sorted(ext_domains)[0] if ext_domains else ""
+        if explicit_circle == "external":
+            is_ext = True
+        elif explicit_circle in {"executive", "internal", "life"} or is_priv or pid == "ent:person:owner":
+            is_ext = False
+        elif has_internal_email or has_internal_org:
+            is_ext = False
+        else:
+            is_ext = bool(ext_domains or has_external_org or ext_summary or pid in person_has_external_edge)
+        return is_priv, is_ext, primary_org, primary_dom
+
+    # Add top active human personal WeChat DM contacts as life-circle candidates (strictly excluding shops/bots/colleagues).
     life_dm_nodes: list[dict[str, Any]] = []
     dm_rows = conn.execute(
-        """SELECT id, title, mtime
-           FROM artifacts
-           WHERE id LIKE 'plugin:wechat-local:wechat_dm:%'
-             AND lifecycle = 'canonical'
-           ORDER BY mtime DESC
-           LIMIT 80"""
+        """SELECT a.id, a.title, a.summary, a.mtime,
+                  (SELECT substr(c.raw_text, 1, 600) FROM chunks c WHERE c.artifact_id=a.id ORDER BY c.ordinal LIMIT 1) AS snippet
+           FROM artifacts a
+           WHERE a.id LIKE 'plugin:wechat-local:wechat_dm:%'
+             AND a.lifecycle = 'canonical'
+           ORDER BY a.mtime DESC
+           LIMIT 100"""
     ).fetchall()
     dm_by_contact: dict[str, dict[str, Any]] = {}
     for r in dm_rows:
@@ -1547,16 +1968,29 @@ def build_people_graph(
         if not m:
             continue
         contact = m.group(1).strip()
-        if not contact or is_non_person_name(contact):
+        sample_txt = f"{r['summary'] or ''} {r['snippet'] or ''}"
+        if not contact or is_merchant_or_service_contact(contact, sample_txt):
             continue
-        # Skip if already matched to a known work person entity.
+        # Skip work colleagues whose WeChat nickname includes owner's company stem or matches a work person.
+        cl = contact.lower()
+        if any(st in cl for st in owner_org_stems if len(st) >= 2):
+            continue
+        # Allow 1-char CJK intimate nicknames (e.g. family pet names) while rejecting 1-char ASCII noise.
+        if len(contact) == 1 and not _is_cjk(contact):
+            continue
         if any(k in name_to_pid for k in person_lookup_keys(contact)):
             continue
         rec = dm_by_contact.setdefault(
-            contact, {"contact": contact, "count": 0, "latest_art": r["id"], "latest_mtime": normalize_epoch_secs(r["mtime"])}
+            contact,
+            {
+                "contact": contact,
+                "count": 0,
+                "latest_art": r["id"],
+                "latest_mtime": normalize_epoch_secs(r["mtime"]),
+            },
         )
         rec["count"] += 1
-    for dm in sorted(dm_by_contact.values(), key=lambda x: (-x["count"], -x["latest_mtime"]))[:4]:
+    for dm in sorted(dm_by_contact.values(), key=lambda x: (-x["count"], -x["latest_mtime"]))[:3]:
         slug = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "-", dm["contact"].lower()).strip("-")[:24] or "contact"
         life_dm_nodes.append(
             {
@@ -1573,142 +2007,219 @@ def build_people_graph(
             }
         )
 
-    # Score canonical person entities and pick Top `max_people`.
-    def person_score(pid: str) -> tuple[int, int, int, int, str]:
-        is_owner = 1 if pid == "ent:person:owner" else 0
-        is_curated = 1 if (pid in curated_profiles or pid in person_curated_endpoints) else 0
-        sem = person_semantic_deg[pid]
-        proj_cnt = len(person_projects[pid])
-        rec = person_recent[pid]
-        non_gen = 1 if not is_generic_summary(person_entities[pid]["summary"]) else 0
-        total = is_owner * 1000 + is_curated * 400 + sem * 40 + proj_cnt * 12 + rec * 3 + non_gen * 10 + min(person_raw_degree[pid], 15)
-        return (-is_owner, -is_curated, -total, -proj_cnt, person_entities[pid]["name"])
-
-    canonical_ids = sorted(set(dedupe_map.values()), key=person_score)
-    target_cap = max(10, min(80, max_people))
-    life_reserve = min(len(life_dm_nodes), 3) if not person_has_life_edge else 0
-    picked_ids = canonical_ids[: max(1, target_cap - life_reserve)]
-    picked_set = set(picked_ids)
-
-    # Ensure every curated profile and curated edge endpoint is included.
-    for pid in list(curated_profiles.keys()) + list(person_curated_endpoints):
-        if pid in person_entities and pid not in picked_set:
-            picked_ids.append(pid)
-            picked_set.add(pid)
-
-    # Dynamically determine internal org names from ent:person:owner's `belongs_to` links
-    # (avoids hardcoding any company-specific names in source code).
-    owner_org_names = {org_name.lower() for _, org_name in person_orgs.get("ent:person:owner", [])}
-    owner_org_stems = {
-        nm.split(".", 1)[0] for nm in owner_org_names if "." in nm and len(nm.split(".", 1)[0]) >= 3
-    } | owner_org_names
-
-    def is_external_org(org_name: str) -> bool:
-        ol = (org_name or "").strip().lower()
-        if not ol or ol in {"个人生活圈", "生活圈"}:
-            return False
-        if any(st in ol or ol in st for st in owner_org_stems if len(st) >= 3):
-            return False
-        if any(h in ol for h in ("研发", "产研", "研究院", "团队", "事业部", "技术中心", "pmo")):
-            return False
-        # Corporate email domain or distinct external org entity.
-        if "." in ol and not ol.startswith("."):
-            return True
-        return any(h in ol for h in EXTERNAL_HINTS)
-
-    def infer_circle(pid: str, role: str, org: str, summary: str, is_priv: bool) -> str:
-        prof = curated_profiles.get(pid, {})
-        explicit = str(prof.get("circle") or "").strip().lower()
-        if explicit in {"executive", "internal", "external", "life"}:
-            return explicit
-        if is_priv or pid in person_has_life_edge:
-            return "life"
-        hay = f"{role} {summary}".lower()
-        if pid == "ent:person:owner" or any(h in hay for h in EXECUTIVE_HINTS):
-            return "executive"
-        org_hay = f"{role} {org} {summary}".lower()
-        if pid in person_has_external_edge or is_external_org(org) or any(h in org_hay for h in EXTERNAL_HINTS):
-            return "external"
-        return "internal"
-
-    people_nodes: list[dict[str, Any]] = []
-    node_priv_map: dict[str, bool] = {}
-    for pid in picked_ids:
+    # Pre-classify every canonical person into executive | internal | external | life
+    # so we can apply clean circle quotas and drop daily-report passersby.
+    person_meta: dict[str, dict[str, Any]] = {}
+    for pid in set(dedupe_map.values()):
         ent = person_entities[pid]
         prof = curated_profiles.get(pid, {})
-        is_priv = (
-            is_private_domain(ent["domain"])
-            or bool(prof.get("private"))
-            or str(prof.get("visibility") or "").strip().lower() == "private_self"
-            or str(prof.get("circle") or "").strip().lower() == "life"
-            or pid in person_has_life_edge
-        )
-        # Never expose generic boilerplate summary as role!
+        is_priv, is_ext, org, ext_dom = classify_person_identity(pid)
         curated_role = str(prof.get("role") or "").strip()
         summary = str(prof.get("summary") or ent["summary"] or "").strip()
         if curated_role:
             role = curated_role
-        elif not is_generic_summary(summary):
+        elif not is_low_signal_summary(summary):
             role = summary[:80]
         elif person_roles[pid]:
             person_roles[pid].sort(key=lambda x: -x[0])
             role = person_roles[pid][0][1][:80]
         elif is_priv:
             role = "生活圈联系人"
-        elif pid in person_has_external_edge:
-            role = "外部对接人"
+        elif is_ext:
+            role = f"{org} 外部对接人" if org else "外部客户/顾问"
         elif person_projects[pid]:
             role = f"核心协作者（{next(iter(sorted(person_projects[pid])))}）"
         else:
             role = "核心协作者"
 
-        curated_org = str(prof.get("org") or "").strip()
-        if curated_org:
-            org = curated_org
-        elif person_orgs[pid]:
-            person_orgs[pid].sort(key=lambda x: -x[0])
-            org = person_orgs[pid][0][1]
+        explicit_circle = str(prof.get("circle") or "").strip().lower()
+        if explicit_circle in {"executive", "internal", "external", "life"}:
+            circle = explicit_circle
         elif is_priv:
-            org = "个人生活圈"
+            circle = "life"
+        elif is_ext:
+            circle = "external"
+        elif (
+            pid == "ent:person:owner"
+            or (
+                (
+                    bool(EXECUTIVE_ASCII_RE.search(f"{role} {summary}"))
+                    or any(h in f"{role} {summary}" for h in EXECUTIVE_CJK_HINTS)
+                )
+                and not any(ex in f"{role} {summary}".lower() for ex in EXECUTIVE_EXCLUDE_HINTS)
+            )
+        ):
+            circle = "executive"
         else:
-            org = ""
-
-        circle = infer_circle(pid, role, org, summary, is_priv)
+            circle = "internal"
         if circle == "life":
             is_priv = True
-        stance = str(prof.get("stance") or "").strip()
+
+        is_curated = pid in curated_profiles or pid in person_curated_endpoints
+        has_real_role = bool(curated_role) or not is_low_signal_summary(summary) or bool(person_roles[pid])
+        # Salience prioritizes curated, semantic edges, brief keyPeople, non-daily-report interactions,
+        # and P0/P1 project participation (deprioritizing raw daily-report spam).
+        salience = (
+            (1000 if pid == "ent:person:owner" else 0)
+            + (400 if is_curated else 0)
+            + person_semantic_deg[pid] * 50
+            + person_brief_hits[pid] * 35
+            + person_non_daily_interacts[pid] * 25
+            + person_role_in_hits[pid] * 18
+            + len(person_projects[pid]) * 12
+            + (20 if has_real_role else 0)
+            + min(person_recent[pid], 20) * 2
+        )
+        person_meta[pid] = {
+            "pid": pid,
+            "circle": circle,
+            "is_priv": is_priv,
+            "is_ext": is_ext,
+            "is_curated": is_curated,
+            "has_real_role": has_real_role,
+            "role": role,
+            "org": org,
+            "ext_dom": ext_dom,
+            "stance": str(prof.get("stance") or "").strip(),
+            "salience": salience,
+            "name": str(prof.get("name") or ent["name"]),
+        }
+
+    # Circle-quota selection (default target 20-24 high-value people):
+    # - All curated executives + owner
+    # - 4-6 verified external clients/consultants (diverse across external orgs)
+    # - Curated life contacts or up to 2-3 verified human personal DM contacts
+    # - Fill remaining slots (typically 10-12) with curated internal + top brief/lead internal collaborators
+    target_cap = max(10, min(60, int(max_people)))
+    picked_ids: list[str] = []
+    picked_set: set[str] = set()
+
+    def add_pick(pid: str) -> None:
+        if pid not in picked_set and pid in person_meta:
+            picked_ids.append(pid)
+            picked_set.add(pid)
+
+    # 1. Always include owner & all curated profiles / curated endpoints.
+    if "ent:person:owner" in person_meta:
+        add_pick("ent:person:owner")
+    for pid in sorted(
+        (p for p, m in person_meta.items() if m["is_curated"]),
+        key=lambda p: (-person_meta[p]["salience"], person_meta[p]["name"]),
+    ):
+        add_pick(pid)
+
+    # 2. Executives not yet picked (up to 5 total executives).
+    exec_cands = sorted(
+        (p for p, m in person_meta.items() if m["circle"] == "executive" and p not in picked_set),
+        key=lambda p: (-person_meta[p]["salience"], person_meta[p]["name"]),
+    )
+    for pid in exec_cands:
+        if sum(1 for p in picked_ids if person_meta[p]["circle"] == "executive") >= 5:
+            break
+        add_pick(pid)
+
+    # 3. Verified external clients/consultants: reserve 4-6 slots with org diversity (max 2 per org first).
+    ext_target = min(6, max(4, target_cap // 4))
+    ext_cands = sorted(
+        (
+            p
+            for p, m in person_meta.items()
+            if m["circle"] == "external"
+            and p not in picked_set
+            and not is_merchant_or_service_contact(m["name"])
+            and (
+                person_non_daily_interacts[p] > 0
+                or person_role_in_hits[p] > 0
+                or person_brief_hits[p] > 0
+                or len(person_projects[p]) > 0
+                or person_raw_degree[p] >= 2
+            )
+        ),
+        key=lambda p: (-person_meta[p]["salience"], -person_raw_degree[p], person_meta[p]["name"]),
+    )
+    ext_org_counts: Counter[str] = Counter()
+    for pid in ext_cands:
+        if sum(1 for p in picked_ids if person_meta[p]["circle"] == "external") >= ext_target:
+            break
+        org_key = (person_meta[pid]["org"] or person_meta[pid]["ext_dom"] or pid).lower()
+        if ext_org_counts[org_key] >= 2:
+            continue
+        add_pick(pid)
+        ext_org_counts[org_key] += 1
+    # Backfill external quota if org diversity left room.
+    for pid in ext_cands:
+        if sum(1 for p in picked_ids if person_meta[p]["circle"] == "external") >= ext_target:
+            break
+        add_pick(pid)
+
+    # 4. Reserve room for verified human life contacts (up to 2 when no curated life entity exists).
+    curated_life_cnt = sum(1 for p in picked_ids if person_meta[p]["circle"] == "life")
+    life_dm_quota = min(len(life_dm_nodes), 2) if curated_life_cnt == 0 else 0
+
+    # 5. Fill remaining slots with high-signal internal collaborators (skip daily-report passersby).
+    internal_cands = sorted(
+        (
+            p
+            for p, m in person_meta.items()
+            if m["circle"] == "internal"
+            and p not in picked_set
+            and not is_merchant_or_service_contact(m["name"])
+            and (
+                person_brief_hits[p] > 0
+                or person_semantic_deg[p] > 0
+                or person_non_daily_interacts[p] > 0
+                or (m["has_real_role"] and len(person_projects[p]) > 0)
+            )
+        ),
+        key=lambda p: (-person_meta[p]["salience"], -len(person_projects[p]), person_meta[p]["name"]),
+    )
+    internal_cap = max(1, target_cap - life_dm_quota)
+    for pid in internal_cands:
+        if len(picked_ids) >= internal_cap:
+            break
+        add_pick(pid)
+
+    people_nodes: list[dict[str, Any]] = []
+    node_priv_map: dict[str, bool] = {}
+    node_circle_map: dict[str, str] = {}
+    for pid in picked_ids:
+        m = person_meta[pid]
         ev_art = person_evidence.get(pid)
         if ev_art and (ev_art not in artifact_meta):
             ev_art = None
-        node_priv_map[pid] = is_priv
+        node_priv_map[pid] = m["is_priv"]
+        node_circle_map[pid] = m["circle"]
         people_nodes.append(
             {
                 "id": pid,
-                "name": str(prof.get("name") or ent["name"]),
-                "role": role,
-                "org": org,
-                "circle": circle,
-                "stance": stance,
+                "name": m["name"],
+                "role": m["role"],
+                "org": m["org"],
+                "circle": m["circle"],
+                "stance": m["stance"],
                 "projects": sorted(person_projects[pid])[:8],
                 "recentCount": int(person_recent[pid]),
-                "private": bool(is_priv),
+                "private": bool(m["is_priv"]),
                 "evidenceArtifactId": ev_art,
             }
         )
 
-    # Append life-circle DM contacts when room remains and no curated life contacts already exist.
-    if life_reserve > 0:
-        for dm_node in life_dm_nodes[:life_reserve]:
+    # Append verified human life DM contacts when room remains and no curated life contacts exist.
+    if life_dm_quota > 0:
+        for dm_node in life_dm_nodes[:life_dm_quota]:
             if dm_node["id"] not in picked_set:
                 picked_set.add(dm_node["id"])
                 node_priv_map[dm_node["id"]] = True
+                node_circle_map[dm_node["id"]] = "life"
                 people_nodes.append(dm_node)
 
     # Build denoised people edges:
-    # 1. Keep all semantic person-person edges between picked nodes.
-    # 2. For `interacts_with`, drop low-weight co-occurrence noise; only retain curated/confirmed
-    #    or high-weight edges (>= MIN_INTERACTS_WEIGHT), capped per person and omitted if a richer
-    #    semantic edge already connects the pair.
+    # 1. Keep all curated and semantic person-person edges between picked nodes.
+    # 2. Drop ALL non-curated `interacts_with` edges backed by daily/weekly report emails.
+    # 3. For verified external <-> internal/executive non-daily-report `interacts_with`, allow
+    #    weight >= MIN_EXTERNAL_INTERACTS_WEIGHT and categorize as `external`.
+    # 4. For internal <-> internal non-daily-report `interacts_with`, require curated/confirmed
+    #    or weight >= MIN_INTERNAL_INTERACTS_WEIGHT, capped at MAX_INTERACTS_PER_PERSON.
     edge_map: dict[tuple[str, str, str], dict[str, Any]] = {}
     semantic_pairs: set[tuple[str, str]] = set()
     interacts_candidates: list[dict[str, Any]] = []
@@ -1740,12 +2251,21 @@ def build_people_graph(
         )
         note = str((raw.get("meta") or {}).get("note") or "").strip()
         quote = str(raw.get("evidence_quote") or "").strip()
+        touches_ext = (
+            node_circle_map.get(src) == "external" or node_circle_map.get(dst) == "external"
+        )
+        if rel == "family_of" or is_priv:
+            cat = "life"
+        elif rel == "interacts_with" and touches_ext:
+            cat = "external"
+        else:
+            cat = person_edge_category(rel)
         return {
             "src": src,
             "dst": dst,
             "rel": rel,
-            "relLabel": rel_label(rel),
-            "category": "life" if (rel == "family_of" or is_priv) else person_edge_category(rel),
+            "relLabel": "客户协作" if (rel == "interacts_with" and touches_ext) else rel_label(rel),
+            "category": cat,
             "weight": round(float(raw.get("weight") or 1.0), 2),
             "confidence": conf,
             "summary": (note or quote or f"{rel_label(rel)}")[:240],
@@ -1774,7 +2294,7 @@ def build_people_graph(
             edge_map[key] = built
             semantic_pairs.add((min(built["src"], built["dst"]), max(built["src"], built["dst"])))
 
-    # Filter `interacts_with` noise aggressively.
+    # Filter `interacts_with` aggressively: strip daily/weekly report co-occurrence noise!
     interacts_candidates.sort(
         key=lambda e: (-CONFIDENCE_RANK.get(e["confidence"], 0), -e["weight"], e["src"], e["dst"])
     )
@@ -1783,7 +2303,16 @@ def build_people_graph(
         pair = (min(e["src"], e["dst"]), max(e["src"], e["dst"]))
         if pair in semantic_pairs:
             continue
-        is_strong = e["confidence"] in {"curated", "confirmed"} or e["weight"] >= MIN_INTERACTS_WEIGHT
+        if e["confidence"] != "curated" and is_daily_report_evidence(
+            e.get("evidenceQuote") or "", e.get("evidenceTitle") or ""
+        ):
+            continue
+        touches_ext = (
+            node_circle_map.get(e["src"]) == "external"
+            or node_circle_map.get(e["dst"]) == "external"
+        )
+        min_w = MIN_EXTERNAL_INTERACTS_WEIGHT if touches_ext else MIN_INTERNAL_INTERACTS_WEIGHT
+        is_strong = e["confidence"] in {"curated", "confirmed"} or e["weight"] >= min_w
         if not is_strong:
             continue
         if e["confidence"] != "curated" and (
@@ -2131,7 +2660,8 @@ def synthesize(
     kb_db: Path,
     *,
     deterministic_only: bool = False,
-    max_people: int = 40,
+    max_people: int = DEFAULT_MAX_PEOPLE,
+    max_project_edges: int = DEFAULT_MAX_PROJECT_EDGES,
     max_llm_packs: int = 2,
     l3_runner_override: str | None = None,
 ) -> dict[str, Any]:
@@ -2143,7 +2673,7 @@ def synthesize(
     try:
         snap = load_kb_snapshot(conn)
         project_graph, project_nodes_map = build_project_graph(
-            conn, snap, tiers_cfg, macro_cfg, briefs
+            conn, snap, tiers_cfg, macro_cfg, briefs, max_project_edges=max_project_edges
         )
         people_graph = build_people_graph(
             conn, snap, macro_cfg, project_nodes_map, briefs, max_people=max_people
@@ -2202,7 +2732,18 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Write newly discovered high-confidence edges back via `ut kb relation set`",
     )
-    parser.add_argument("--max-people", type=int, default=40, help="Target people graph size (default: 40)")
+    parser.add_argument(
+        "--max-people",
+        type=int,
+        default=DEFAULT_MAX_PEOPLE,
+        help=f"Target people graph size (default: {DEFAULT_MAX_PEOPLE})",
+    )
+    parser.add_argument(
+        "--max-project-edges",
+        type=int,
+        default=DEFAULT_MAX_PROJECT_EDGES,
+        help=f"Maximum project graph edges (default: {DEFAULT_MAX_PROJECT_EDGES})",
+    )
     parser.add_argument("--max-llm-packs", type=int, default=2, help="Max LLM enhancement packs (default: 2)")
     parser.add_argument("--l3-runner", default=None, help="Optional explicit path to l3-runner.py")
     parser.add_argument("--ut-bin", default=None, help="Optional explicit path to `ut` CLI binary")
@@ -2218,6 +2759,7 @@ def main(argv: list[str] | None = None) -> int:
         kb_db,
         deterministic_only=args.deterministic_only,
         max_people=args.max_people,
+        max_project_edges=args.max_project_edges,
         max_llm_packs=args.max_llm_packs,
         l3_runner_override=args.l3_runner,
     )

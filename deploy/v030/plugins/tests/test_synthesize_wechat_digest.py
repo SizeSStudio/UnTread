@@ -360,6 +360,69 @@ else:
             self.assertEqual(top["title"], "MCP 生产实践与权限隔离")
             self.assertEqual(top["artifactId"], "plugin:wechat-local:wechat_intel:ai1:2026-12-21")
 
+    def test_life_dms_filter_out_merchants_shops_and_service_bots(self) -> None:
+        mod = load_module()
+        now_secs = 1797920000
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            db_path = create_wechat_fixture(home, now_secs)
+            conn = sqlite3.connect(db_path)
+            extras = [
+                (
+                    "plugin:wechat-local:wechat_dm:cake:2026-12-21",
+                    "wechat_dm",
+                    "personal:wechat",
+                    "private_self",
+                    "[笑屋大蛋糕-芭菲（愚园路店）] 微信私聊实录 (2026-12-21, 5条)",
+                    "蛋糕预订",
+                    "source://cake",
+                    now_secs - 1000,
+                    "canonical",
+                    "- 会话：笑屋大蛋糕-芭菲（愚园路店）\n## 对话实录\n- `12:00` · **店员**: [小程序] 联名上新限时下单",
+                ),
+                (
+                    "plugin:wechat-local:wechat_dm:coffee:2026-12-21",
+                    "wechat_dm",
+                    "personal:wechat",
+                    "private_self",
+                    "[瑞幸首席幸运官lucky] 微信私聊实录 (2026-12-21, 3条)",
+                    "联名周边",
+                    "source://coffee",
+                    now_secs - 900,
+                    "canonical",
+                    "- 会话：瑞幸首席幸运官lucky\n## 对话实录\n- `12:10` · **瑞幸首席幸运官lucky**: [小程序] 联名周边再上新",
+                ),
+                (
+                    "plugin:wechat-local:wechat_dm:kefu:2026-12-21",
+                    "wechat_dm",
+                    "personal:wechat",
+                    "private_self",
+                    "[MeloMelo 客服1号] 微信私聊实录 (2026-12-21, 2条)",
+                    "售后",
+                    "source://kefu",
+                    now_secs - 800,
+                    "canonical",
+                    "- 会话：MeloMelo 客服1号\n## 对话实录\n- `12:20` · **MeloMelo 客服1号**: 您的快递明天发出",
+                ),
+            ]
+            for aid, kind, dom, sens, title, summary, uri, mtime, life, body in extras:
+                conn.execute(
+                    "INSERT INTO artifacts VALUES(?,?,?,?,?,?,?,?,?)",
+                    (aid, kind, dom, sens, title, summary, uri, mtime, life),
+                )
+                conn.execute(
+                    "INSERT INTO chunks(artifact_id, ordinal, heading, raw_text) VALUES(?, 0, ?, ?)",
+                    (aid, title, body),
+                )
+            conn.commit()
+            conn.close()
+
+            res = mod.synthesize_digest(home, db_path, lookback_days=7, now_epoch=now_secs)
+            dm_contacts = [d["contact"] for d in res["lifeNotes"]["recentDms"]]
+            self.assertEqual(dm_contacts, ["Friend One"])
+            rem_sources = [r["source"] for r in res["lifeNotes"]["reminders"]]
+            self.assertFalse(any("蛋糕" in s or "瑞幸" in s or "客服" in s for s in rem_sources))
+
 
 if __name__ == "__main__":
     unittest.main()

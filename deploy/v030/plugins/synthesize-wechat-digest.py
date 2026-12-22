@@ -160,6 +160,66 @@ PROMO_SPAM_CUES: tuple[str, ...] = (
     "免费领",
 )
 
+MERCHANT_OR_SERVICE_HINTS: tuple[str, ...] = (
+    "店",
+    "蛋糕",
+    "手作",
+    "铺",
+    "馆",
+    "客服",
+    "助手",
+    "咨询",
+    "快递",
+    "物业",
+    "面包",
+    "奶茶",
+    "咖啡",
+    "超市",
+    "银行",
+    "官方",
+    "通知",
+    "机器人",
+    "bot",
+    "瑞幸",
+    "福利官",
+    "幸运官",
+    "首席",
+    "门店",
+    "分店",
+    "旗舰店",
+    "商城",
+    "外卖",
+    "代购",
+    "甜品",
+    "烘焙",
+    "美甲",
+    "理发",
+    "美容",
+    "诊所",
+    "药房",
+    "酒店",
+    "民宿",
+    "餐厅",
+    "饭店",
+    "营业厅",
+    "售后",
+    "预约",
+    "鲜花",
+    "订阅",
+    "服务号",
+    "公众号",
+    "团购",
+    "中介",
+    "房产",
+    "装修",
+    "洗车",
+    "4s",
+    "维修",
+    "芭菲",
+    "联名",
+    "成品号",
+)
+
 ARTICLE_TAG_RULES: list[tuple[str, tuple[str, ...]]] = [
     ("AI/Agent", ("agent", "llm", "ai", "claude", "gpt", "gemini", "openai", "模型", "智能体", "大模型", "提示词", "mcp", "coding")),
     ("具身/机器人", ("具身", "机器人", "自动驾驶", "无人驾驶", "robot", "embodied", "vla", "牵引车")),
@@ -237,6 +297,27 @@ def is_promo_article(title: str, account: str, summary: str) -> bool:
     hay = f"{title} {account} {summary}".lower()
     hits = sum(1 for cue in PROMO_SPAM_CUES if cue in hay)
     return hits >= 2 or any(k in title for k in ("领券", "券包", "大促", "团购", "满赠", "截单"))
+
+
+def is_merchant_or_service_contact(contact: str, messages: list[dict[str, Any]] | None = None) -> bool:
+    """Filters shops, promo accounts, customer service bots, and non-human service DMs."""
+    s = (contact or "").strip()
+    if not s or len(s) > 48:
+        return True
+    low = s.lower()
+    if any(h in low for h in MERCHANT_OR_SERVICE_HINTS):
+        return True
+    if "/" in s and any(k in low for k in ("咨询", "客服", "店", "售", "预约")):
+        return True
+    if re.search(r"[（(][^）)]*店[）)]", s):
+        return True
+    if messages:
+        joined = " ".join(str(m.get("text") or "") for m in messages).lower()
+        if "[小程序]" in joined and any(
+            k in joined for k in ("联名", "上新", "下单", "领券", "优惠", "商城", "周边", "限时")
+        ):
+            return True
+    return False
 
 
 def extract_urls(text: str) -> list[str]:
@@ -697,8 +778,13 @@ def build_life_notes(
     reminders: list[dict[str, Any]] = []
     seen_rem: set[str] = set()
 
-    # 1. Extract time-bound/actionable reminders from life groups & DMs.
-    for rec in sorted(life_group_records + dm_records, key=lambda r: r["mtime"], reverse=True):
+    # 1. Extract time-bound/actionable reminders from life groups & human DMs (exclude merchant/service DMs).
+    human_dm_records = [
+        rec
+        for rec in dm_records
+        if not is_merchant_or_service_contact(rec["parsed"]["groupName"], rec["parsed"]["messages"])
+    ]
+    for rec in sorted(life_group_records + human_dm_records, key=lambda r: r["mtime"], reverse=True):
         parsed = rec["parsed"]
         source = parsed["groupName"]
         date_str = parsed["date"]
@@ -746,9 +832,9 @@ def build_life_notes(
         if len(reminders) >= 24:
             break
 
-    # 2. Recent DMs grouped by contact (newest substantive exchange per contact).
+    # 2. Recent DMs grouped by contact (newest substantive exchange per human contact; drop merchants/service bots).
     dm_by_contact: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for rec in dm_records:
+    for rec in human_dm_records:
         dm_by_contact[rec["parsed"]["groupName"]].append(rec)
 
     recent_dms: list[dict[str, Any]] = []
