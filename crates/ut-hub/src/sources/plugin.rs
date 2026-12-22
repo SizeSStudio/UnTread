@@ -96,6 +96,29 @@ fn line_requests_personal_isolation(is_private: Option<bool>, domain: Option<&st
     })
 }
 
+fn is_wechat_private_or_dm(
+    kind: &str,
+    chat_type: Option<&str>,
+    sensitivity: Option<Sensitivity>,
+) -> bool {
+    let kind_low = kind.trim().to_ascii_lowercase();
+    if kind_low == "wechat_dm" {
+        return true;
+    }
+    if !kind_low.starts_with("wechat") {
+        return false;
+    }
+    if sensitivity == Some(Sensitivity::PrivateSelf) {
+        return true;
+    }
+    chat_type.is_some_and(|t| {
+        matches!(
+            t.trim().to_ascii_lowercase().as_str(),
+            "p2p" | "dm" | "private"
+        )
+    })
+}
+
 fn non_empty_trimmed(raw: Option<String>) -> Option<String> {
     raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
@@ -197,8 +220,10 @@ pub fn parse_output(plugin: &ExternalPluginConfig, stdout: &str) -> Parsed {
         };
         // A plugin line may only NARROW visibility (`Work -> Personal` / `PrivateSelf`),
         // never escalate a `Personal` plugin into `Work`.
+        let parsed_sensitivity = parse_sensitivity(line.sensitivity.as_deref());
         let narrowed_private =
-            line_requests_personal_isolation(line.is_private, line.domain.as_deref());
+            line_requests_personal_isolation(line.is_private, line.domain.as_deref())
+                || is_wechat_private_or_dm(&kind, line.chat_type.as_deref(), parsed_sensitivity);
         let effective_domain = if narrowed_private {
             super::SourceDomain::Personal
         } else {
@@ -207,7 +232,7 @@ pub fn parse_output(plugin: &ExternalPluginConfig, stdout: &str) -> Parsed {
         let effective_sensitivity = if narrowed_private {
             Some(Sensitivity::PrivateSelf)
         } else {
-            parse_sensitivity(line.sensitivity.as_deref())
+            parsed_sensitivity
         };
         let effective_project_hint = if narrowed_private {
             None
@@ -633,6 +658,180 @@ EOF"##,
         assert_eq!(
             parsed_unknown.items[0].sensitivity,
             Some(Sensitivity::PrivateSelf)
+        );
+    }
+
+    #[tokio::test]
+    async fn plugin_supports_wechat_sources_and_fail_closed_privacy_isolation() {
+        use crate::sources::sync_once;
+
+        let (dir, hub) = hub_with_projects().await;
+        let sink_path = dir.path().join("events.ndjson");
+        let bin = script(
+            dir.path(),
+            "wechat-local-plugin.sh",
+            r##"cat <<'EOF'
+{"id":"wechat_group:workhash0001:2026-12-22","kind":"wechat_group","title":"[港口交付群] 微信群实录 (2026-12-22, 3条)","summary":"PRJ-9001 岸桥联调进度同步","body":"# [港口交付群] 微信群实录\n\nwechat-work-group-token","ts":"2026-12-22T02:00:00Z","domain":"work","sensitivity":"standard","is_private":false,"project_hint":"ent:proj:harbor-roster","chat_id":"10001@chatroom","chat_type":"group","sender_name":"Alice"}
+{"id":"wechat_intel:intelhash001:2026-12-22","kind":"wechat_intel","title":"[AI 行业干货群] 微信行业干货群实录 (2026-12-22, 12条)","summary":"PRJ-9001 讨论摘要","body":"# [AI 行业干货群]\n\nwechat-intel-private-token","ts":"2026-12-22T02:05:00Z","domain":"personal:wechat_intel","sensitivity":"private_self","is_private":true,"project_hint":"ent:proj:harbor-roster","emit_project_event":true,"chat_id":"10002@chatroom","chat_type":"group","sender_name":"Bob"}
+{"id":"wechat_group:pershash0001:2026-12-22","kind":"wechat_group","title":"[修学与家人群] 微信群实录 (2026-12-22, 5条)","summary":"PRJ-9001 家里安排","body":"# [修学与家人群]\n\nwechat-personal-group-secret-token","ts":"2026-12-22T02:10:00Z","domain":"personal:wechat","sensitivity":"private_self","is_private":true,"project_hint":"PRJ-9001","emit_project_event":true,"chat_id":"10003@chatroom","chat_type":"group","sender_name":"Family"}
+{"id":"wechat_dm:dmhash000001:2026-12-22","kind":"wechat_dm","title":"[密友] 微信私聊实录 (2026-12-22, 2条)","summary":"PRJ-9001 私聊底线","body":"# [密友] 微信私聊实录\n\nwechat-dm-secret-token","ts":"2026-12-22T02:15:00Z","domain":"personal:wechat","sensitivity":"private_self","is_private":true,"project_hint":"PRJ-9001","emit_project_event":true,"chat_id":"wxid_peer_1","chat_type":"p2p","sender_name":"Peer"}
+{"id":"wechat_dm:dmhash000002:2026-12-22","kind":"wechat_dm","title":"[误标工作域私聊] 微信私聊实录 (2026-12-22, 1条)","summary":"PRJ-9001 误标私聊","body":"wechat-dm-mislabeled-secret-token","ts":"2026-12-22T02:20:00Z","domain":"work","sensitivity":"standard","is_private":false,"project_hint":"ent:proj:harbor-roster","emit_project_event":true,"chat_id":"wxid_peer_2","chat_type":"private","sender_name":"Peer2"}
+{"id":"wechat_article:biz1_1001_1","kind":"wechat_article","title":"[公众号·航运观察] 智能码头周报","summary":"行业周报摘要","body":"# 智能码头周报\n\nwechat-article-work-token","url":"https://mp.weixin.qq.com/s?__biz=biz1&mid=1001&idx=1","ts":"2026-12-22T01:00:00Z","domain":"work:intel:wechat","sensitivity":"standard","is_private":false,"chat_id":"gh_sample","chat_type":"official_account","sender_name":"航运观察"}
+{"id":"wechat_article:biz2_1002_1","kind":"wechat_article","title":"[公众号·私人书单] 个人修学笔记","summary":"个人文章","body":"# 个人修学笔记\n\nwechat-article-private-token","url":"https://mp.weixin.qq.com/s?__biz=biz2&mid=1002&idx=1","ts":"2026-12-22T01:30:00Z","domain":"personal:wechat","sensitivity":"private_self","is_private":true,"chat_id":"gh_personal","chat_type":"official_account","sender_name":"私人书单"}
+EOF"##,
+        );
+        let yaml = format!(
+            "event_sink:\n  ndjson_path: {}\nplugins:\n  - id: wechat-local\n    command: [{}]\n    domain: work\n",
+            sink_path.display(),
+            bin
+        );
+        let sources_cfg = SourcesConfig::parse(&yaml).unwrap().unwrap();
+        let ctx = SourcesContext {
+            hub: Some(hub.clone()),
+            ..SourcesContext::for_cli(dir.path(), dir.path().join("lark"))
+        };
+        let lines = sync_once(&ctx, &sources_cfg, None).await;
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].status.ok, "{:?}", lines[0].status);
+        assert_eq!(lines[0].status.added, 7);
+        assert_eq!(lines[0].status.project_events, 0);
+
+        let pool = ut_kb::store::ReadPool::open(&ctx.kb_db).unwrap();
+        let conn = pool.connection().unwrap();
+        let row = |id: &str| -> (String, String, String, Option<String>) {
+            conn.query_row(
+                "SELECT mount_id, domain, sensitivity, entity_id FROM artifacts WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+        };
+
+        // 1. Work group routes via `ent:proj:harbor-roster` into Harbor Roster project.
+        assert_eq!(
+            row("plugin:wechat-local:wechat_group:workhash0001:2026-12-22"),
+            (
+                "source:wechat_group".into(),
+                "work:project:harbor-roster".into(),
+                "standard".into(),
+                Some("ent:proj:harbor-roster".into())
+            )
+        );
+        // 2. Default intel group lands in `source:wechat_intel` + `personal:wechat_intel` + `private_self` + NULL entity.
+        assert_eq!(
+            row("plugin:wechat-local:wechat_intel:intelhash001:2026-12-22"),
+            (
+                "source:wechat_intel".into(),
+                "personal:wechat_intel".into(),
+                "private_self".into(),
+                None
+            )
+        );
+        // 3. Personal/life group forced to `personal:wechat` + `private_self` + NULL entity.
+        assert_eq!(
+            row("plugin:wechat-local:wechat_group:pershash0001:2026-12-22"),
+            (
+                "source:wechat_group".into(),
+                "personal:wechat".into(),
+                "private_self".into(),
+                None
+            )
+        );
+        // 4. Both normal and mislabeled `wechat_dm` are forced to `personal:wechat` + `private_self` + NULL entity.
+        for dm_id in [
+            "plugin:wechat-local:wechat_dm:dmhash000001:2026-12-22",
+            "plugin:wechat-local:wechat_dm:dmhash000002:2026-12-22",
+        ] {
+            assert_eq!(
+                row(dm_id),
+                (
+                    "source:wechat_dm".into(),
+                    "personal:wechat".into(),
+                    "private_self".into(),
+                    None
+                )
+            );
+        }
+        // 5. Work article lands in `source:wechat_article` + `work:intel:wechat`, personal article in `personal:wechat`.
+        assert_eq!(
+            row("plugin:wechat-local:wechat_article:biz1_1001_1"),
+            (
+                "source:wechat_article".into(),
+                "work:intel:wechat".into(),
+                "standard".into(),
+                None
+            )
+        );
+        assert_eq!(
+            row("plugin:wechat-local:wechat_article:biz2_1002_1"),
+            (
+                "source:wechat_article".into(),
+                "personal:wechat".into(),
+                "private_self".into(),
+                None
+            )
+        );
+
+        // WorkOnly reads work group and work article cleanly.
+        for work_tok in ["wechat-work-group-token", "wechat-article-work-token"] {
+            assert_eq!(
+                ut_kb::search::search(&pool, AccessScope::WorkOnly, work_tok, None, 10, 0)
+                    .unwrap()
+                    .hits
+                    .len(),
+                1,
+                "expected WorkOnly to see {work_tok}"
+            );
+        }
+
+        // WorkOnly & NonSensitive MUST see ZERO WeChat DMs, personal groups, private intel groups, or personal articles.
+        for secret in [
+            "wechat-intel-private-token",
+            "wechat-personal-group-secret-token",
+            "wechat-dm-secret-token",
+            "wechat-dm-mislabeled-secret-token",
+            "wechat-article-private-token",
+        ] {
+            assert!(
+                ut_kb::search::search(&pool, AccessScope::WorkOnly, secret, None, 10, 0)
+                    .unwrap()
+                    .hits
+                    .is_empty(),
+                "private wechat item leaked to WorkOnly: {secret}"
+            );
+            assert!(
+                ut_kb::search::search(&pool, AccessScope::NonSensitive, secret, None, 10, 0)
+                    .unwrap()
+                    .hits
+                    .is_empty(),
+                "private wechat item leaked to NonSensitive: {secret}"
+            );
+            assert_eq!(
+                ut_kb::search::search(&pool, AccessScope::Owner, secret, None, 10, 0)
+                    .unwrap()
+                    .hits
+                    .len(),
+                1,
+                "expected Owner to read {secret}"
+            );
+        }
+
+        // Events table has all four WeChat kinds recorded cleanly.
+        let ev_kinds: Vec<String> = conn
+            .prepare("SELECT DISTINCT kind FROM events ORDER BY kind")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            ev_kinds,
+            vec![
+                "wechat_article",
+                "wechat_dm",
+                "wechat_group",
+                "wechat_intel"
+            ]
         );
     }
 

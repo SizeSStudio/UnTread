@@ -1,6 +1,6 @@
-# UnTread v0.30 采集插件与事件吐出口（Wave 3A / 5A）
+# UnTread v0.30 采集插件与事件吐出口（Wave 3A / 5A / 6）
 
-本目录提供 5 个零第三方依赖（仅 Python 3 标准库）的只读采集与适配脚本，配合 `ut-hub` 的 `event_sink`（Single Capture, Dual Consumers）实现统一入库与事件吐出：
+本目录提供 6 个零第三方依赖（仅 Python 3 标准库）的只读采集与适配脚本，配合 `ut-hub` 的 `event_sink`（Single Capture, Dual Consumers）实现统一入库与事件吐出：
 
 | 脚本 | 运行方式 | 用途 | 默认敏感度 / 隔离保证 |
 |---|---|---|---|
@@ -8,6 +8,7 @@
 | `feishu-minutes-docs.py` | `ut sources sync --only plugins` | 0-token 只读增量拉取飞书妙记（摘要/待办/章节/逐字稿）与群聊/邮件引用的飞书云文档/Wiki | 妙记 `standard`；**仅在私聊/`private_self` 出现的云文档强制 `private_self` + `personal`（fail-closed）** |
 | `feishu-user-events.py` | 独立 `launchd` 长连接进程 | 订阅 4 类 `auth=user` 飞书实时事件并按统一 schema 追加到 `event_sink` NDJSON（可选双写本地收件箱） | 默认 `standard`，按 `event_id` 内存有界去重 |
 | `local-sessions.py` | `ut sources sync --only plugins` | 只读增量扫描 Orca / Antigravity / Claude Code / Codex 本地会话日志 | 默认 `private_self`；仅明确配置为工作项目时可设为 `standard` |
+| `wechat-local.py` | `ut sources sync --only plugins` | 0-token 只读调用本机 macOS `wx` CLI，按白名单三层（工作群/行业干货群/生活群）按天聚合微信会话并抓取 `mp.weixin.qq.com` 公众号文章 | **白名单分层 + 双保险 fail-closed**：`life_groups`/`personal_groups`、默认 `intel_groups`（`personal:wechat_intel`）与所有 1:1 私聊强制 `private_self` + `personal:*` + `entity_id=NULL`（`WorkOnly` 0 可读） |
 | `l3-runner.py` | `ut kb ontology --l3 --l3-cmd` | 非交互本地 L3 语义本体抽取适配器（`claude -p` / `codex exec`，禁工具、剥离 Markdown JSON fence） | 仅从 stdin 读入脱敏非私密 L3 pack，输出严格校验后的单对象 JSON |
 
 ---
@@ -100,6 +101,19 @@ plugins:
       # LOCAL_SESSIONS_WORK_PROJECTS: "PoF,PNC"
       # 可选自定义路径映射与敏感度规则 JSON：
       # LOCAL_SESSIONS_CONFIG: /Users/<you>/.local/share/ut-rs/home/local-sessions.json
+
+  # 4) 本机 macOS 微信 0-token 采集（白名单三层分桶 + 公众号文章，私聊/生活群/默认干货群强制 private_self）
+  - id: wechat-local
+    enabled: true
+    command: [python3, /path/to/SStudioBot/deploy/v030/plugins/wechat-local.py]
+    domain: work
+    interval_secs: 900
+    timeout_secs: 120
+    env:
+      WX_BIN: /Users/<you>/.local/bin/wx
+      WECHAT_LOCAL_TZ: "Asia/Shanghai"
+      # 默认读取 $UT_HOME/config/wechat-sources.yaml（模板见 docs/tech/v030/wechat-sources.example.yaml）
+      # WECHAT_SOURCES_CONFIG: /Users/<you>/.local/share/ut-rs/home/config/wechat-sources.yaml
 ```
 
 ---
@@ -142,7 +156,28 @@ python3 /path/to/SStudioBot/deploy/v030/plugins/feishu-user-events.py \
 
 ---
 
-## 5. 本地单测
+## 5. `wechat-local.py` 配置与隐私隔离要点
+
+- **外挂白名单配置（绝不把真实群名/联系人提交进仓库）**：
+  复制 `docs/tech/v030/wechat-sources.example.yaml` 到 `$UT_HOME/config/wechat-sources.yaml`（权限 `0600`），按需配置三层群分桶：
+  1. `work_groups`：`kind=wechat_group`、`domain=work`、`sensitivity=standard`，可配 `project_hint`（支持 `ent:proj:<slug>` / slug / 别名）路由至工作项目；
+  2. `intel_groups`（行业/AI/兴趣高流量干货群）：`kind=wechat_intel`（独立 `mount_id=source:wechat_intel`），默认 `domain=personal:wechat_intel` + `sensitivity=private_self`，不混入工作 P0 项目，便于后续每日去水提纯（单群可按需显式设置 `domain: "work:intel:wechat"`）；
+  3. `life_groups` / `personal_groups` 与 1:1 私聊（`include_dms` / `dm_whitelist`）：强制 `domain=personal:wechat` + `sensitivity=private_self` + `is_private=true`，`ut-hub` Rust 侧（`plugin.rs` + `kb_writer.rs`）双保险拦截并置 `entity_id=NULL`，确保 `AccessScope::WorkOnly` 物理不可见；
+  4. `exclude_groups` 优先级最高（`exclude_groups > life_groups/personal_groups > intel_groups > work_groups`），未命中白名单的群聊一律丢弃。
+- **按群 + 本地日聚合与链接/附件保留**：
+  每个会话按本地日（默认 `Asia/Shanghai`）聚合为单条结构化 Markdown（`wechat_group:<chat_hash>:<YYYY-MM-DD>` / `wechat_intel:<chat_hash>:<YYYY-MM-DD>` / `wechat_dm:<chat_hash>:<YYYY-MM-DD>`），自动在正文前汇总 `## 当日分享与附件`（完整保留 URL、文章标题、文件名与视频号标题），当日新增消息时全天无损重聚合，避免碎片轰炸与半天覆盖。
+- **公众号文章增量采集**：
+  通过 `wx articles list` + `wx articles fetch` 增量拉取 `mp.weixin.qq.com` 正文（自动跳过支付/服务通知链接，单篇抓取失败仅告警跳过不中断整批），`external_id` 为 `wechat_article:<biz_mid_idx>`。
+- **本机只读干跑（不写游标、不建锁、不触碰生产库）**：
+  ```bash
+  python3 deploy/v030/plugins/wechat-local.py --config /tmp/wechat-sources.yaml --dry-run
+  ```
+- **容错与并发保护**：
+  非 `--dry-run` 模式通过 `$UT_HOME/state/wechat-local.lock` 非阻塞文件锁防止重入；配置缺失或 `wx` 不可用/未初始化时仅输出结构化 JSON 告警到 `stderr` 并安全退出，不拖垮其他 `ut sources sync` 源。
+
+---
+
+## 6. 本地单测
 
 ```bash
 python3 -m unittest discover -s deploy/v030/plugins/tests -v
