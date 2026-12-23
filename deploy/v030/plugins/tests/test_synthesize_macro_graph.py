@@ -321,6 +321,279 @@ class SynthesizeMacroGraphTests(unittest.TestCase):
             if log_file.exists():
                 self.assertIn("kb relation set", log_file.read_text(encoding="utf-8"))
 
+    def test_wave7c_layering_edge_cap_merchant_filter_external_circle_and_daily_report_denoise(self) -> None:
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            (home / "config").mkdir(parents=True, exist_ok=True)
+            (home / "briefs").mkdir(parents=True, exist_ok=True)
+            (home / "config" / "project-tiers.yaml").write_text(
+                """version: 1
+tiers:
+  ent:proj:annual-vision: P0
+  ent:proj:kickoff-2027: P0
+  ent:proj:core-platform-v2: P0
+  ent:proj:compliance-cra: P0
+  ent:proj:port-hamburg: P0
+  ent:proj:site-neom-fms: P1
+  ent:proj:site-agv-incheon: P0
+  ent:proj:partner-mou: P1
+  ent:proj:site-vision-film: P1
+""",
+                encoding="utf-8",
+            )
+            db_path = home / "ut-kb.sqlite"
+            conn = sqlite3.connect(db_path)
+            conn.executescript(
+                """
+                CREATE TABLE entities(id TEXT PRIMARY KEY, kind TEXT, domain TEXT, name TEXT, summary TEXT, aliases_json TEXT, updated_at TEXT);
+                CREATE TABLE artifacts(id TEXT PRIMARY KEY, kind TEXT, category TEXT, domain TEXT, entity_id TEXT, mount_id TEXT, uri TEXT, title TEXT, summary TEXT, mtime INTEGER, sensitivity TEXT, lifecycle TEXT);
+                CREATE TABLE chunks(id INTEGER PRIMARY KEY, artifact_id TEXT, domain TEXT, entity_id TEXT, ordinal INTEGER, heading TEXT, raw_text TEXT, est_tokens INTEGER);
+                CREATE TABLE relations(src TEXT, dst TEXT, rel TEXT, weight REAL, confidence TEXT, evidence_artifact TEXT, evidence_version TEXT, evidence_quote TEXT, meta_json TEXT, first_seen TEXT, last_seen TEXT, PRIMARY KEY(src,dst,rel));
+                CREATE TABLE human_overrides(target_key TEXT PRIMARY KEY, target_kind TEXT, verdict TEXT, override_lifecycle TEXT, pin_canonical INTEGER, note TEXT, updated_at TEXT);
+                CREATE TABLE entity_merges(alias_id TEXT PRIMARY KEY, canonical_id TEXT, reason TEXT, confidence TEXT, evidence_artifact TEXT, updated_at TEXT);
+
+                INSERT INTO entities VALUES
+                  ('ent:org:acme','org','work:main','Acme Robotics','Internal org','[]','2026-12-20'),
+                  ('ent:org:client-port','org','work:main','Harbor GmbH','External port client','[]','2026-12-20'),
+                  ('ent:org:audit-ey','org','work:main','EY Advisory','External audit','[]','2026-12-20'),
+                  ('ent:proj:annual-vision','project','work:main','五年战略母本','Master strategy','[]','2026-12-20'),
+                  ('ent:proj:kickoff-2027','project','work:main','2027 产研项目规划','Annual plan','[]','2026-12-20'),
+                  ('ent:proj:core-platform-v2','project','work:main','Core 调度平台 (PRJ-03)','Reusable platform','[]','2026-12-20'),
+                  ('ent:proj:compliance-cra','project','work:main','安全与合规（Compliance · CRA）','Compliance base','[]','2026-12-20'),
+                  ('ent:proj:port-hamburg','project','work:main','汉堡港交付与安全','Port delivery mentioning CRA safety','[]','2026-12-20'),
+                  ('ent:proj:site-neom-fms','project','work:main','海外站点项目 FMS 评估','Site FMS assessment','[]','2026-12-20'),
+                  ('ent:proj:site-agv-incheon','project','work:main','港口 54 AGVs 交付项目','Port AGV deployment cooperation','[]','2026-12-20'),
+                  ('ent:proj:partner-mou','project','work:main','海外战略合作与 MOU','Strategic partnership MOU','[]','2026-12-20'),
+                  ('ent:proj:site-vision-film','project','work:main','粮库智能化与愿景片','Promo vision film','[]','2026-12-20'),
+                  ('ent:person:owner','person','work:main','Owner','VP Engineering','["Owner","owner-corp-domain"]','2026-12-20'),
+                  ('ent:person:assistant','person','work:main','Pat Lin','CEO Assistant','["Pat Lin"]','2026-12-20'),
+                  ('ent:person:daily-a','person','work:main','Daily Sender A','协作者（来源：online:feishu）','[]','2026-12-20'),
+                  ('ent:person:daily-b','person','work:main','Daily Sender B','协作者（来源：online:feishu）','[]','2026-12-20'),
+                  ('ent:person:ext-client','person','work:main','Henrik Client','IT Security Lead','["Henrik Client"]','2026-12-20'),
+                  ('ent:person:ext-audit','person','work:main','Forrest Audit','Cybersecurity Manager','["Forrest Audit"]','2026-12-20');
+
+                INSERT INTO artifacts VALUES
+                  ('art:req:1','feishu_mail','external_source','work:main','ent:proj:port-hamburg','source:feishu_mail','mail://1','Port IT Security Requirements','Security spec',1797900000,'standard','canonical'),
+                  ('art:daily:1','feishu_mail','external_source','work:main','ent:proj:port-hamburg','source:feishu_mail','mail://2','Re: 【日报】站点质保项目日报-2026-12-21','Daily report',1797900000,'standard','canonical'),
+                  ('plugin:wechat-local:wechat_dm:shop1:2026-12-21','wechat_dm','external_source','personal:wechat',NULL,'source:wechat_dm','dm://shop1','[笑屋大蛋糕-芭菲（愚园路店）] 微信私聊实录 (2026-12-21, 5条)','[小程序] 联名上新',1797900000,'private_self','canonical'),
+                  ('plugin:wechat-local:wechat_dm:kefu1:2026-12-21','wechat_dm','external_source','personal:wechat',NULL,'source:wechat_dm','dm://kefu1','[某品牌客服1号] 微信私聊实录 (2026-12-21, 5条)','售后回复',1797900000,'private_self','canonical'),
+                  ('plugin:wechat-local:wechat_dm:human1:2026-12-21','wechat_dm','external_source','personal:wechat',NULL,'source:wechat_dm','dm://human1','[宝] 微信私聊实录 (2026-12-21, 6条)','晚饭吃什么',1797900000,'private_self','canonical');
+
+                INSERT INTO chunks(artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens) VALUES
+                  ('art:req:1','work:main','ent:proj:port-hamburg',0,'Req','Port IT security requirements review.',10),
+                  ('art:daily:1','work:main','ent:proj:port-hamburg',0,'Daily','Daily status update.',5),
+                  ('plugin:wechat-local:wechat_dm:shop1:2026-12-21','personal:wechat',NULL,0,'DM','[小程序] 联名上新限时优惠',10),
+                  ('plugin:wechat-local:wechat_dm:human1:2026-12-21','personal:wechat',NULL,0,'DM','晚饭吃什么',5);
+
+                INSERT INTO relations VALUES
+                  ('ent:person:owner','ent:org:acme','belongs_to',1.0,'observed','art:req:1','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:assistant','ent:org:acme','belongs_to',1.0,'observed','art:req:1','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:assistant','ent:proj:port-hamburg','participates_in',0.9,'observed','art:req:1','','Port coordination','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:daily-a','ent:org:acme','belongs_to',1.0,'observed','art:daily:1','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:daily-b','ent:org:acme','belongs_to',1.0,'observed','art:daily:1','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:ext-client','ent:org:client-port','belongs_to',1.0,'observed','art:req:1','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:ext-audit','ent:org:audit-ey','belongs_to',1.0,'observed','art:req:1','','','{}','2026-12-20','2026-12-20'),
+                  -- Duplicate edges between same project pair (must dedupe to single highest priority!)
+                  ('ent:proj:compliance-cra','ent:proj:port-hamburg','constrains',0.95,'curated','art:req:1','','CRA gates port','{}','2026-12-20','2026-12-20'),
+                  ('ent:proj:port-hamburg','ent:proj:compliance-cra','interacts_with',0.8,'inferred','art:req:1','','weak reverse','{}','2026-12-20','2026-12-20'),
+                  ('ent:proj:compliance-cra','ent:proj:port-hamburg','affects',0.7,'inferred','art:req:1','','weak dup','{}','2026-12-20','2026-12-20'),
+                  -- Daily report high-weight interacts_with (MUST be filtered out!)
+                  ('ent:person:daily-a','ent:person:daily-b','interacts_with',4.5,'observed','art:daily:1','','Re: 【日报】站点质保项目日报-2026-12-21','{}','2026-12-20','2026-12-20'),
+                  -- Real external client collaboration (MUST be retained as external!)
+                  ('ent:person:ext-client','ent:person:owner','interacts_with',1.9,'observed','art:req:1','','Port IT Security Requirements','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:ext-audit','ent:person:owner','interacts_with',2.2,'observed','art:req:1','','CRA Compliance Review','{}','2026-12-20','2026-12-20');
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            res = mod.synthesize(home, db_path, deterministic_only=True, max_project_edges=4)
+            by_pid = {n["id"]: n for n in res["projectGraph"]["nodes"]}
+            self.assertEqual(by_pid["ent:proj:annual-vision"]["layer"], "strategy")
+            self.assertEqual(by_pid["ent:proj:kickoff-2027"]["layer"], "strategy")
+            self.assertEqual(by_pid["ent:proj:core-platform-v2"]["layer"], "platform")
+            self.assertEqual(by_pid["ent:proj:compliance-cra"]["layer"], "platform")
+            self.assertEqual(by_pid["ent:proj:port-hamburg"]["layer"], "delivery")
+            self.assertEqual(by_pid["ent:proj:site-neom-fms"]["layer"], "delivery")
+            self.assertEqual(by_pid["ent:proj:site-agv-incheon"]["layer"], "delivery")
+            self.assertEqual(by_pid["ent:proj:partner-mou"]["layer"], "ecosystem")
+            self.assertEqual(by_pid["ent:proj:site-vision-film"]["layer"], "ecosystem")
+
+            # Unordered pair deduplication + max_project_edges cap
+            self.assertLessEqual(len(res["projectGraph"]["edges"]), 4)
+            pair_edges = [
+                e for e in res["projectGraph"]["edges"]
+                if {e["src"], e["dst"]} == {"ent:proj:compliance-cra", "ent:proj:port-hamburg"}
+            ]
+            self.assertEqual(len(pair_edges), 1)
+            self.assertEqual(pair_edges[0]["rel"], "constrains")
+
+            # People circles: verified externals, CEO Assistant stays internal, zero shops in life
+            by_person = {n["id"]: n for n in res["peopleGraph"]["nodes"]}
+            self.assertEqual(by_person["ent:person:ext-client"]["circle"], "external")
+            self.assertEqual(by_person["ent:person:ext-audit"]["circle"], "external")
+            self.assertEqual(by_person["ent:person:assistant"]["circle"], "internal")
+            all_names = [n["name"] for n in res["peopleGraph"]["nodes"]]
+            self.assertFalse(any("蛋糕" in nm or "客服" in nm for nm in all_names))
+            self.assertIn("宝", all_names)
+
+            # Daily report interacts_with dropped, real external interactions kept
+            self.assertFalse(
+                any("日报" in e["evidenceQuote"] for e in res["peopleGraph"]["edges"])
+            )
+            self.assertTrue(
+                any(
+                    e["category"] == "external" and "ent:person:ext-client" in {e["src"], e["dst"]}
+                    for e in res["peopleGraph"]["edges"]
+                )
+            )
+
+    def test_accuracy_project_ranking_dirty_filter_whitespace_dedupe_role_gate_and_external_isolation(
+        self,
+    ) -> None:
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            (home / "config").mkdir(parents=True, exist_ok=True)
+            (home / "briefs").mkdir(parents=True, exist_ok=True)
+            (home / "config" / "project-tiers.yaml").write_text(
+                """version: 1
+tiers:
+  ent:proj:master-vision: P0
+  ent:proj:compliance-cra: P0
+  ent:proj:eurogate: P0
+  ent:proj:dpw-brisbane: P0
+  ent:proj:ao-audit: P2
+""",
+                encoding="utf-8",
+            )
+            db_path = home / "ut-kb.sqlite"
+            conn = sqlite3.connect(db_path)
+            conn.executescript(
+                """
+                CREATE TABLE entities(id TEXT PRIMARY KEY, kind TEXT, domain TEXT, name TEXT, summary TEXT, aliases_json TEXT, updated_at TEXT);
+                CREATE TABLE artifacts(id TEXT PRIMARY KEY, kind TEXT, category TEXT, domain TEXT, entity_id TEXT, mount_id TEXT, uri TEXT, title TEXT, summary TEXT, mtime INTEGER, sensitivity TEXT, lifecycle TEXT);
+                CREATE TABLE chunks(id INTEGER PRIMARY KEY, artifact_id TEXT, domain TEXT, entity_id TEXT, ordinal INTEGER, heading TEXT, raw_text TEXT, est_tokens INTEGER);
+                CREATE TABLE relations(src TEXT, dst TEXT, rel TEXT, weight REAL, confidence TEXT, evidence_artifact TEXT, evidence_version TEXT, evidence_quote TEXT, meta_json TEXT, first_seen TEXT, last_seen TEXT, PRIMARY KEY(src,dst,rel));
+                CREATE TABLE human_overrides(target_key TEXT PRIMARY KEY, target_kind TEXT, verdict TEXT, override_lifecycle TEXT, pin_canonical INTEGER, note TEXT, updated_at TEXT);
+                CREATE TABLE entity_merges(alias_id TEXT PRIMARY KEY, canonical_id TEXT, reason TEXT, confidence TEXT, evidence_artifact TEXT, updated_at TEXT);
+
+                INSERT INTO entities VALUES
+                  ('ent:org:acme','org','work:main','Acme Tech','Internal corp','[]','2026-12-20'),
+                  ('ent:org:eurogate','org','work:main','EUROGATE','External port','[]','2026-12-20'),
+                  ('ent:org:ey','org','work:main','EY (安永)','External audit','[]','2026-12-20'),
+                  ('ent:org:tuv','org','work:main','TÜV','External certification','[]','2026-12-20'),
+                  ('ent:org:hkaa','org','work:main','香港机管局（AA / HKAA）','External airport authority','[]','2026-12-20'),
+                  ('ent:proj:master-vision','project','work:main','五年战略母本','Master strategy','[]','2026-12-20'),
+                  ('ent:proj:compliance-cra','project','work:main','安全与合规（Compliance · CRA）','Compliance base','[]','2026-12-20'),
+                  ('ent:proj:eurogate','project','work:main','EUROGATE 汉堡交付与安全','Port delivery','[]','2026-12-20'),
+                  ('ent:proj:dpw-brisbane','project','work:main','DPW 澳大利亚布里斯班 Q-Chassis 35 套 1 期','Port delivery','[]','2026-12-20'),
+                  ('ent:proj:dpw-dup','project','work:main','DPW 澳大利亚布里斯班Q-Chassis35套1期','Duplicate whitespace project','[]','2026-12-20'),
+                  ('ent:proj:ao-audit','project','work:main','AO-Audit 操作评价与班次复盘系统','Minor audit tool','[]','2026-12-20'),
+                  ('ent:proj:dirty-404','project','work:main','404','Dirty HTTP code entity','[]','2026-12-20'),
+                  ('ent:proj:dirty-18','project','work:main','18','Dirty bare number','[]','2026-12-20'),
+                  ('ent:person:owner','person','work:main','Owner One','VP Software','["Owner One"]','2026-12-20'),
+                  ('ent:person:ceo','person','work:main','Big Boss','创始人 / CEO','["Big Boss"]','2026-12-20'),
+                  ('ent:person:action-user','person','work:main','Action Engineer','被指派拟定先进模型确定预算并与项目预算池机制对齐，负责后续补充方案。','[]','2026-12-20'),
+                  ('ent:person:event-user','person','work:main','Event Colleague','参与2026-10-13数据中台项目过会的关键内部干系人','[]','2026-12-20'),
+                  ('ent:person:internal-client-handler','person','work:main','Internal Delivery','确认 Auto Charging 属合同交付项，并补充客户的 Operational Log 导出需求。','["Joseph"]','2026-12-20'),
+                  ('ent:person:ext-joseph','person','work:main','Joseph Client','Group Head of Automation at EUROGATE Group attending Day 1 morning; focused on safety.','["Joseph"]','2026-12-20'),
+                  ('ent:person:ext-alex-rich','person','work:main','Alexander Client','EUROGATE 核心项目对接人（Alex），为系统设计交付物主收件与评审人之一。','["Alex","Client, Alexander"]','2026-12-20'),
+                  ('ent:person:ext-alex-dup','person','work:main','Alexander','协作者（本体骨架抽取）','["Alex","Client, Alexander"]','2026-12-20'),
+                  ('ent:person:ext-tuv','person','work:main','Tuv Liaison','公司目前的 TÜV 联系人及 CE 对接人，组织了专家交流并整理评估建议。','[]','2026-12-20'),
+                  ('ent:person:ext-ey-1','person','work:main','Forrest Consultant','协作者（本体骨架抽取）','["Forrest Consultant","许顾问"]','2026-12-20'),
+                  ('ent:person:ext-ey-2','person','work:main','许顾问 Forrest','协作者（本体骨架抽取）','["许顾问 Forrest"]','2026-12-20'),
+                  ('ent:person:ext-airport','person','work:main','Airport Lead','持份者总经理','[]','2026-12-20');
+
+                INSERT INTO artifacts VALUES
+                  ('art:work:1','feishu_doc','external_source','work:main','ent:proj:master-vision','source:feishu_doc','doc://1','Master Strategy','Strategy doc',1797900000,'standard','canonical'),
+                  ('art:work:2','feishu_mail','external_source','work:main','ent:proj:eurogate','source:feishu_mail','mail://2','EUROGATE Design','Design review',1797900000,'standard','canonical'),
+                  ('plugin:wechat-local:wechat_dm:promo1:2026-12-21','wechat_dm','external_source','personal:wechat',NULL,'source:wechat_dm','dm://promo1','[小海马-阿真] 微信私聊实录 (2026-12-21, 3条)','快！积分商城上新啦！立即兑换',1797900000,'private_self','canonical');
+
+                INSERT INTO chunks(artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens) VALUES
+                  ('art:work:1','work:main','ent:proj:master-vision',0,'Doc','Master strategy review.',10),
+                  ('art:work:2','work:main','ent:proj:eurogate',0,'Mail','EUROGATE security design.',10),
+                  ('plugin:wechat-local:wechat_dm:promo1:2026-12-21','personal:wechat',NULL,0,'DM','快！积分商城上新啦！好运市集来咯~ 立即兑换',10);
+
+                INSERT INTO relations VALUES
+                  ('ent:person:owner','ent:org:acme','belongs_to',1.0,'observed','art:work:1','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:owner','ent:proj:dirty-404','participates_in',0.9,'observed','art:work:1','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:owner','ent:proj:dirty-18','participates_in',0.9,'observed','art:work:1','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:owner','ent:proj:dpw-brisbane','participates_in',0.9,'observed','art:work:1','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:owner','ent:proj:dpw-dup','participates_in',0.8,'observed','art:work:1','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:ceo','ent:org:acme','belongs_to',1.0,'observed','art:work:1','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:ceo','ent:proj:ao-audit','participates_in',0.9,'observed','art:work:1','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:ceo','ent:proj:master-vision','participates_in',0.8,'observed','art:work:1','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:action-user','ent:org:acme','belongs_to',1.0,'observed','art:work:1','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:action-user','ent:proj:compliance-cra','role_in',0.9,'observed','art:work:1','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:action-user','ent:person:owner','interacts_with',1.8,'observed','art:work:1','','Budget sync','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:event-user','ent:org:acme','belongs_to',1.0,'observed','art:work:1','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:event-user','ent:proj:compliance-cra','participates_in',0.9,'observed','art:work:1','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:event-user','ent:person:owner','interacts_with',1.8,'observed','art:work:1','','Platform review','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:internal-client-handler','ent:org:acme','participates_in',0.9,'observed','art:work:2','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:internal-client-handler','ent:proj:eurogate','role_in',0.9,'observed','art:work:2','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:internal-client-handler','ent:person:owner','interacts_with',2.0,'observed','art:work:2','','Contract delivery','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:ext-joseph','ent:org:eurogate','role_in',0.9,'observed','art:work:2','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:ext-joseph','ent:proj:eurogate','participates_in',0.9,'observed','art:work:2','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:ext-alex-rich','ent:org:eurogate','belongs_to',1.0,'observed','art:work:2','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:ext-alex-rich','ent:proj:eurogate','participates_in',0.9,'observed','art:work:2','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:ext-alex-dup','ent:person:owner','interacts_with',2.0,'observed','art:work:2','','EUROGATE review','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:ext-tuv','ent:org:tuv','interacts_with',0.9,'inferred','art:work:2','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:ext-tuv','ent:proj:compliance-cra','role_in',0.9,'observed','art:work:2','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:ext-ey-1','ent:org:ey','role_in',0.9,'observed','art:work:2','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:ext-ey-2','ent:proj:compliance-cra','participates_in',0.9,'observed','art:work:2','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:ext-ey-2','ent:org:acme','participates_in',0.8,'observed','art:work:2','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:ext-airport','ent:org:hkaa','belongs_to',1.0,'observed','art:work:2','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:ext-airport','ent:person:owner','interacts_with',1.8,'observed','art:work:2','','Airport review','{}','2026-12-20','2026-12-20');
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            res = mod.synthesize(home, db_path, deterministic_only=True, max_people=30)
+            by_pid = {n["id"]: n for n in res["peopleGraph"]["nodes"]}
+
+            # 1. P0 strategy project ranks FIRST for executive (never bumped by alphabetical AO-Audit)
+            self.assertEqual(by_pid["ent:person:ceo"]["projects"][0], "五年战略母本")
+            # Dirty project names ('404', '18') filtered; whitespace duplicates collapsed to 1
+            owner_projs = by_pid["ent:person:owner"]["projects"]
+            self.assertNotIn("404", owner_projs)
+            self.assertNotIn("18", owner_projs)
+            self.assertEqual(
+                sum(1 for p in owner_projs if "DPW" in p),
+                1,
+            )
+
+            # 2. Action-sentence roles rejected; lead-clause titles extracted cleanly
+            self.assertNotIn("被指派", by_pid["ent:person:action-user"]["role"])
+            self.assertNotIn("参与2026", by_pid["ent:person:event-user"]["role"])
+            self.assertEqual(by_pid["ent:person:ext-alex-rich"]["role"], "EUROGATE 核心项目对接人（Alex）")
+            self.assertEqual(by_pid["ent:person:ext-tuv"]["role"], "TÜV 联系人及 CE 对接人")
+            self.assertEqual(by_pid["ent:person:ext-joseph"]["role"], "EUROGATE 外部对接人")
+
+            # 3. Single-word alias "Joseph" does NOT merge internal employee into external EUROGATE head
+            self.assertIn("ent:person:internal-client-handler", by_pid)
+            self.assertEqual(by_pid["ent:person:internal-client-handler"]["circle"], "internal")
+            self.assertEqual(by_pid["ent:person:ext-joseph"]["circle"], "external")
+            self.assertEqual(by_pid["ent:person:ext-joseph"]["org"], "EUROGATE")
+
+            # 4. Verified external contacts (EUROGATE, TÜV, EY, Airport Authority) land 100% in external
+            self.assertEqual(by_pid["ent:person:ext-alex-rich"]["circle"], "external")
+            self.assertEqual(by_pid["ent:person:ext-tuv"]["circle"], "external")
+            self.assertEqual(by_pid["ent:person:ext-airport"]["circle"], "external")
+            # Duplicate EY consultant merged into one canonical external entry with compliance project preserved
+            ey_nodes = [
+                n for n in res["peopleGraph"]["nodes"]
+                if n["id"] in {"ent:person:ext-ey-1", "ent:person:ext-ey-2"}
+            ]
+            self.assertEqual(len(ey_nodes), 1)
+            self.assertEqual(ey_nodes[0]["circle"], "external")
+            self.assertIn("安全与合规（Compliance · CRA）", ey_nodes[0]["projects"])
+
+            # 5. Points-mall promo DM ('小海马-阿真') excluded from life circle
+            self.assertFalse(any("小海马" in n["name"] for n in res["peopleGraph"]["nodes"]))
+
 
 if __name__ == "__main__":
     unittest.main()
