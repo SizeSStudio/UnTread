@@ -330,6 +330,100 @@ class LocalSessionsTests(unittest.TestCase):
         self.assertEqual(len(recs), 1)
         self.assertEqual(recs[0]["ts"], "2026-12-21T04:09:00Z")
 
+    def test_filters_orca_automation_echoes_and_preserves_human_sessions(self) -> None:
+        orca_base = self.root / "orca-agy" / "profile-1" / "brain"
+
+        def write_orca_transcript(conv_id: str, lines: list[dict[str, object]]) -> None:
+            p = orca_base / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n", encoding="utf-8")
+
+        echo_cases = [
+            ("echo-auto", "[Orca sent this automation run. No person sent a new message.]\nCheck queue."),
+            ("echo-bridge", "──── From: FEISHU-ORCA-BRIDGE (feishu-orca-bridge) (handoff) ────\nForward ping"),
+            ("echo-peer", "──── From: ORCA_SESSION_ID:11142E4B-AB7F-43E9-B081-2D55A138FB86 ────\nWorker status"),
+            ("echo-first-run", "[Orca: you are in your first run until your owner's first message here is handled.]"),
+            ("echo-other-chats", "[Orca: your other chats active in the last 48 h, newest first.]"),
+            ("echo-item", "[Orca: Item 15 is In progress but nothing is running for it.]"),
+            ("echo-tidy", "Tidy-up: tidy your memory using your chats since your last tidy-up."),
+            ("echo-worker", "You are working inside Orca, a multi-agent IDE. You are a dispatched worker.\nTask A"),
+        ]
+        for cid, prompt in echo_cases:
+            write_orca_transcript(
+                cid,
+                [
+                    {
+                        "type": "USER_INPUT",
+                        "created_at": "2026-12-23T08:00:00Z",
+                        "content": f"<USER_REQUEST>\n{prompt}\n</USER_REQUEST>",
+                    },
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-23T08:01:00Z",
+                        "content": "Done.",
+                    },
+                ],
+            )
+
+        # Assistant-only subagent log (zero USER_INPUT turns) -> must be skipped
+        write_orca_transcript(
+            "echo-subagent-no-user",
+            [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-23T08:02:00Z",
+                    "content": "Image generated and sent to the caller agent.",
+                }
+            ],
+        )
+
+        # Genuine human-initiated Orca session -> MUST be preserved!
+        write_orca_transcript(
+            "human-orca-1",
+            [
+                {
+                    "type": "USER_INPUT",
+                    "created_at": "2026-12-23T09:00:00Z",
+                    "content": "Command Working Directory: /Users/dev/workspaces/UnTread/main\n<USER_REQUEST>\n帮我复盘本周架构改动并列出风险项\n</USER_REQUEST>",
+                },
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-23T09:02:00Z",
+                    "content": "已梳理本周 3 项架构风险。",
+                },
+            ],
+        )
+
+        # Genuine human-initiated Claude session -> MUST be preserved!
+        claude_dir = self.root / "claude" / "-Users-dev-workspaces-SStudioBot-main"
+        claude_dir.mkdir(parents=True)
+        (claude_dir / "human-claude-1.jsonl").write_text(
+            json.dumps(
+                {
+                    "type": "user",
+                    "sessionId": "human-claude-1",
+                    "cwd": "/Users/dev/workspaces/SStudioBot/main",
+                    "timestamp": "2026-12-23T09:05:00Z",
+                    "message": {"role": "user", "content": "排查宏图谱人员过滤边界"},
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        env = self._base_env()
+        proc = subprocess.run(
+            [sys.executable, str(PLUGIN_PATH), "--dry-run"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        recs = [json.loads(l) for l in proc.stdout.splitlines() if l.strip()]
+        ids = {r["id"] for r in recs}
+        self.assertEqual(ids, {"orca:human-orca-1", "claude:human-claude-1"})
+
 
 if __name__ == "__main__":
     unittest.main()

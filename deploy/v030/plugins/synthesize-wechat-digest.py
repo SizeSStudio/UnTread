@@ -49,7 +49,37 @@ EMOJI_BRACKET_RE = re.compile(r"\[[^\]]{1,10}\]")
 SHARE_TAG_PREFIX_RE = re.compile(
     r"^(?:\[?(?:链接|文件|视频号|小程序|文章)\]\s*)+"
 )
-TIME_CUE_RE = re.compile(r"(?:\d{1,2}\s*[点時时]|\d{1,2}:\d{2}|\d{1,2}月\d{1,2}[日号])")
+TIME_CUE_RE = re.compile(
+    r"(?:[一二三四五六七八九十\d]{1,2}月\d{1,2}[日号]|\d{1,2}\s*[点時时]|\d{1,2}:\d{2})"
+)
+XML_OR_SYSTEM_RE = re.compile(r"<(?:msg|location|appmsg|sysmsg|!\[CDATA\[)", re.IGNORECASE)
+WELCOME_MSG_RE = re.compile(r"欢迎.{0,40}加入")
+AGGREGATE_TAIL_RE = re.compile(r"^共\s*\d+\s*条\s*·")
+ACTIONABLE_TIME_RE = re.compile(
+    r"(?:明天|明儿|后天|明后天|下周[一二三四五六日天]?|本周[一二三四五六日天]|(?<![上这])周[一二三四五六日天]|今晚|今天(?:上午|下午|晚上|一会儿)|[一二三四五六七八九十\d]{1,2}月\d{1,2}[日号]|\d{1,2}\s*[点時时]|\d{1,2}:\d{2})"
+)
+ACTIONABLE_SHORT_CUES_RE = re.compile(
+    r"(?:来访|拜访|(?<![大签违合节简条公])约(?!了|过)|预约|预定|预订|晚饭|午饭|早饭|聚餐|吃饭|约饭|(?<![股发投支钞])票(?!房|价|据|选)|耳塞|体检|确认|记得|别忘|提醒|快递|取件|航班|酒店|生日|缴费|账单|出发|接送|登上去|验证下|催我)"
+)
+RETROSPECTIVE_CUES: tuple[str, ...] = (
+    "昨晚",
+    "昨天",
+    "前天",
+    "上上周",
+    "上周",
+    "去年",
+    "前几年",
+    "刚才",
+    "刚刚",
+    "以前",
+    "协商过了",
+    "同意了",
+    "忘记了",
+    "去过",
+    "去了一家",
+    "加了您微信",
+    "约了会议",
+)
 
 NOISE_TEXT_EXACT: frozenset[str] = frozenset(
     {
@@ -119,6 +149,7 @@ REMINDER_CUES: tuple[str, ...] = (
     "明天",
     "明儿",
     "后天",
+    "明后天",
     "周末",
     "周六",
     "周日",
@@ -135,10 +166,9 @@ REMINDER_CUES: tuple[str, ...] = (
     "航班",
     "酒店",
     "车票",
+    "门票",
+    "耳塞",
     "体检",
-    "医院",
-    "开诊",
-    "门诊",
     "聚餐",
     "晚饭",
     "午饭",
@@ -147,12 +177,11 @@ REMINDER_CUES: tuple[str, ...] = (
     "账单",
     "出发",
     "接送",
-    "门票",
     "预定",
     "预订",
-    "过来",
     "来访",
-    "协商",
+    "拜访",
+    "确认",
 )
 
 PROMO_SPAM_CUES: tuple[str, ...] = (
@@ -164,6 +193,7 @@ PROMO_SPAM_CUES: tuple[str, ...] = (
     "早鸟",
     "截单",
     "限时特惠",
+    "限时优惠",
     "满赠",
     "买一送一",
     "买一赠一",
@@ -185,6 +215,7 @@ PROMO_SPAM_CUES: tuple[str, ...] = (
     "盛大开业",
     "发货vlog",
     "跨年限定",
+    "圣诞限定",
     "抢拍",
     "狂欢季",
     "双旦狂欢",
@@ -193,6 +224,77 @@ PROMO_SPAM_CUES: tuple[str, ...] = (
     "早餐上新",
     "免费喝",
     "抢先看",
+    "一日店长",
+    "生日应援",
+    "见面会",
+    "拥抱日",
+    "新年福袋",
+    "必吃榜",
+    "配镜优惠",
+    "白金权益",
+    "好礼甄选",
+    "礼遇佳肴",
+    "热乎上市",
+)
+
+MEDICAL_SERVICE_ACCOUNT_CUES: tuple[str, ...] = (
+    "医院",
+    "患者移动服务",
+    "互联网医院",
+    "医疗服务",
+    "健康云",
+    "健康播报",
+    "皮肤病医院",
+    "岳阳医院",
+    "红房子",
+    "华山医院",
+    "市中医",
+    "瑞慈体检",
+)
+
+MEDICAL_AND_EVENT_AD_CUES: tuple[str, ...] = (
+    "膏方",
+    "门诊",
+    "调经养血",
+    "固本养发",
+    "妇科",
+    "产科",
+    "月经",
+    "卵巢",
+    "分娩",
+    "孕产妇",
+    "弹力袜",
+    "宫颈",
+    "银屑病",
+    "腱鞘",
+    "皮肤健康",
+    "皮肤影像",
+    "医保微课堂",
+    "名医谈疾病",
+    "科普大赛",
+    "科普月",
+    "健康科普",
+    "健康脱口秀",
+    "体医融合",
+    "直播预告",
+    "讲座预告",
+    "医直播",
+    "活动通知",
+    "【市中医|",
+    "治未病",
+    "益生菌",
+    "便秘",
+    "肾穿刺",
+    "风湿免疫",
+    "肺部真菌",
+    "护肾",
+    "降压药",
+    "冬至养生",
+    "藏养",
+    "放疗",
+    "患者招募",
+    "挂号",
+    "开诊",
 )
 
 AD_ACCOUNT_OR_TITLE_CUES: tuple[str, ...] = (
@@ -203,6 +305,18 @@ AD_ACCOUNT_OR_TITLE_CUES: tuple[str, ...] = (
     "美罗城",
     "舜元天地",
     "长宁国际",
+    "来福士",
+    "外滩金融中心",
+    "凯德晶萃",
+    "城市集市",
+    "citymart",
+    "luone",
+    "去茶山",
+    "沪小福",
+    "莲华化生",
+    "水裹",
+    "grande amoo",
+    "商户资讯",
     "购物中心",
     "鲜花",
     "花加",
@@ -245,6 +359,17 @@ AD_ACCOUNT_OR_TITLE_CUES: tuple[str, ...] = (
     "分享图片",
 )
 
+LOW_RELEVANCE_ARTICLE_CUES: tuple[str, ...] = (
+    "校招",
+    "管培生",
+    "微课堂",
+    "养车有道",
+    "电车百科",
+    "友情转发",
+    "学习教育",
+    "电影展映",
+)
+
 HIGH_VALUE_TECH_CUES: tuple[str, ...] = (
     "agent",
     "llm",
@@ -266,6 +391,9 @@ HIGH_VALUE_TECH_CUES: tuple[str, ...] = (
     "cra",
     "图表能力",
     "年终汇报",
+    "多维表",
+    "跨境数字贸易",
+    "鸿蒙",
 )
 
 MERCHANT_OR_SERVICE_HINTS: tuple[str, ...] = (
@@ -329,6 +457,21 @@ MERCHANT_OR_SERVICE_HINTS: tuple[str, ...] = (
     "芭菲",
     "联名",
     "成品号",
+    "海马体",
+    "小海马",
+    "照相馆",
+    "摄影",
+    "心理顾问",
+    "课程顾问",
+    "招生顾问",
+    "留学顾问",
+    "置业顾问",
+    "美容顾问",
+    "健康顾问",
+    "招生",
+    "助教",
+    "班主任",
+    "习练室",
 )
 
 BROKER_OR_GROUP_SPAM_CUES: tuple[str, ...] = (
@@ -344,6 +487,80 @@ BROKER_OR_GROUP_SPAM_CUES: tuple[str, ...] = (
     "#接龙",
     "<sysmsg",
     "@chatroom:",
+    "海马体照相馆",
+    "视频号直播",
+    "限时优惠",
+    "畅拍专场",
+    "拍新年照",
+    "自带好运",
+    "心理学硕士",
+    "在职硕士",
+    "量身打造",
+    "学信网可查",
+    "兼顾家庭和工作",
+    "上课、考试及论文",
+    "拓展人脉资源",
+    "放生法会",
+    "慈悲启愿",
+    "阿弥陀佛",
+    "师兄冬至吉祥",
+    "救度生灵",
+    "广种福田",
+    "灾厉不起",
+    "正法长住",
+    "供养三宝",
+    "燃灯供佛",
+    "道场兴盛",
+    "学佛闻法",
+    "您的服务已升级",
+    "接替我的工作，继续为您服务",
+    "将在24小时后添加为你的企业微信联系人",
+)
+
+LIFE_GROUP_SPAM_NAME_HINTS: tuple[str, ...] = (
+    "小红书咨询",
+    "房产",
+    "中介",
+    "笋盘",
+    "客服",
+    "官方",
+    "手作",
+    "铺",
+    "习练室",
+    "习练分享",
+    "心髓",
+    "放生",
+    "寺院",
+)
+
+WORK_DM_CONTACT_HINTS: tuple[str, ...] = (
+    "西井",
+    "westwell",
+)
+
+WORK_DM_CONTENT_CUES: tuple[str, ...] = (
+    "律所",
+    "核查说明",
+    "模型清单",
+    "芯片法案",
+    "自动驾驶",
+    "无人驾驶",
+    "拜访",
+    "报价",
+    "合同",
+    "战略合作协议",
+    "自愿性公告",
+    "reewell",
+    "eurogate",
+    "igct",
+    "mawani",
+    "gplc",
+    "西井科技",
+    "西井",
+    "westwell",
+    "港口",
+    "码头",
+    "技术交流",
 )
 
 ARTICLE_TAG_RULES: list[tuple[str, tuple[str, ...]]] = [
@@ -450,19 +667,39 @@ def is_broker_or_spam_message(text: str) -> bool:
     return False
 
 
+def _matches_cue(text_low: str, cue: str) -> bool:
+    """Matches a cue case-insensitively with ASCII word boundaries for pure-ASCII tokens.
+
+    Prevents short English cues like `ai` or `port` from false-matching substrings
+    inside `shanghai`, `daily`, `report`, or `support` while still matching `AI应用`.
+    """
+    c = cue.lower()
+    if c.isascii() and c.isalnum():
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(c)}(?![a-z0-9])", text_low))
+    return c in text_low
+
+
 def is_ad_or_placeholder_article(title: str, account: str, one_liner: str, body_preview: str = "") -> bool:
-    """Identifies mall/dining/flower/retail promo ads and '微信扫一扫可打开此内容' placeholders."""
-    combined = f"{title} {account} {one_liner} {body_preview[:300]}".lower()
+    """Identifies hospital/medical service spam, mall/dining/flower/retail promos & scan placeholders."""
+    acct_low = (account or "").lower()
+    title_low = (title or "").lower()
+    acct_title = f"{acct_low} {title_low}"
+    combined = f"{title_low} {acct_low} {(one_liner or '').lower()} {(body_preview or '')[:300].lower()}"
     if "微信扫一扫可打开此内容" in combined or title.strip() in {"分享图片", "图片"}:
         return True
-    # Protect genuine deep tech / industry / productivity articles from over-filtering.
-    if any(k in f"{title} {one_liner}".lower() for k in HIGH_VALUE_TECH_CUES):
+    # Hospital / patient-service accounts and gynecology/clinic/livestream/promo broadcasts
+    # are unconditionally filtered into filteredAdArticles.
+    if any(_matches_cue(acct_low, cue) for cue in MEDICAL_SERVICE_ACCOUNT_CUES):
+        return True
+    if any(_matches_cue(acct_title, cue) for cue in MEDICAL_AND_EVENT_AD_CUES):
+        return True
+    # Protect genuine deep tech / industry / productivity articles from commercial over-filtering.
+    if any(_matches_cue(f"{title_low} {(one_liner or '').lower()}", k) for k in HIGH_VALUE_TECH_CUES):
         return False
-    promo_hits = sum(1 for cue in PROMO_SPAM_CUES if cue in combined)
+    promo_hits = sum(1 for cue in PROMO_SPAM_CUES if _matches_cue(combined, cue))
     if promo_hits >= 1:
         return True
-    acct_title = f"{account} {title}".lower()
-    if any(cue in acct_title for cue in AD_ACCOUNT_OR_TITLE_CUES):
+    if any(_matches_cue(acct_title, cue) for cue in AD_ACCOUNT_OR_TITLE_CUES):
         return True
     return False
 
@@ -478,12 +715,12 @@ def _normalize_signal_dedupe_key(text: str) -> str:
 
 
 def is_merchant_or_service_contact(contact: str, messages: list[dict[str, Any]] | None = None) -> bool:
-    """Filters shops, promo accounts, customer service bots, and non-human service DMs."""
+    """Filters shops, promo accounts, course/recruiting advisors, religious mass broadcasts, and bots."""
     s = (contact or "").strip()
     if not s or len(s) > 48:
         return True
     low = s.lower()
-    if any(h in low for h in MERCHANT_OR_SERVICE_HINTS):
+    if any(_matches_cue(low, h) for h in MERCHANT_OR_SERVICE_HINTS):
         return True
     if "/" in s and any(k in low for k in ("咨询", "客服", "店", "售", "预约")):
         return True
@@ -491,13 +728,124 @@ def is_merchant_or_service_contact(contact: str, messages: list[dict[str, Any]] 
         return True
     if messages:
         joined = " ".join(str(m.get("text") or "") for m in messages).lower()
-        if any(k in joined for k in ("积分商城", "好运市集", "立即兑换", "满五唯一", "笋盘")):
+        if any(
+            k in joined
+            for k in (
+                "积分商城",
+                "好运市集",
+                "立即兑换",
+                "满五唯一",
+                "笋盘",
+                "海马体照相馆",
+                "视频号直播",
+                "畅拍专场",
+                "心理学硕士",
+                "在职硕士",
+                "学信网可查",
+                "放生法会",
+                "慈悲启愿",
+                "阿弥陀佛",
+                "师兄冬至吉祥",
+                "您的服务已升级",
+                "接替我的工作，继续为您服务",
+                "将在24小时后添加为你的企业微信联系人",
+                "营业结束后闭店",
+                "探索通会员",
+            )
+        ):
             return True
         if "[小程序]" in joined and any(
             k in joined for k in ("联名", "上新", "下单", "领券", "优惠", "商城", "周边", "限时")
         ):
             return True
+        non_noise = [m for m in messages if not is_noise_message(str(m.get("text") or ""))]
+        if non_noise and all(is_broker_or_spam_message(str(m.get("text") or "")) for m in non_noise):
+            return True
     return False
+
+
+def is_work_dm(contact: str, messages: list[dict[str, Any]]) -> bool:
+    """Identifies work-related WeChat DMs to split out of lifeNotes.recentDms into workDms[]."""
+    clow = (contact or "").strip().lower()
+    if any(_matches_cue(clow, h) for h in WORK_DM_CONTACT_HINTS):
+        return True
+    non_noise = [
+        str(m.get("text") or "")
+        for m in messages
+        if not is_noise_message(str(m.get("text") or ""))
+    ]
+    if not non_noise:
+        return False
+    # Inspect the latest substantive slice so casual friends with 60+ personal msgs
+    # aren't misrouted by a single passing mention of a generic word.
+    recent_joined = " ".join(non_noise[-8:]).lower()
+    hits = [cue for cue in WORK_DM_CONTENT_CUES if _matches_cue(recent_joined, cue)]
+    if len(hits) >= 2:
+        return True
+    if len(hits) == 1:
+        # Strong work-specific terms split immediately; broader words require shorter/focused threads.
+        strong_single = {
+            "律所",
+            "核查说明",
+            "模型清单",
+            "芯片法案",
+            "自动驾驶",
+            "无人驾驶",
+            "拜访",
+            "报价",
+            "战略合作协议",
+            "自愿性公告",
+            "reewell",
+            "eurogate",
+            "igct",
+            "mawani",
+            "gplc",
+            "西井科技",
+            "西井",
+            "westwell",
+            "技术交流",
+        }
+        if hits[0] in strong_single or len(non_noise) <= 12:
+            return True
+    return False
+
+
+def score_actionable_reminder(text: str) -> int:
+    """Returns >0 priority score ONLY for concrete actionable reminders; 0 for chatter/XML/welcome/prayer."""
+    s = (text or "").strip()
+    if not s or is_noise_message(s) or is_broker_or_spam_message(s):
+        return 0
+    if XML_OR_SYSTEM_RE.search(s) or WELCOME_MSG_RE.search(s) or AGGREGATE_TAIL_RE.search(s):
+        return 0
+    if "@所有人" in s or re.search(r"挂号\s*\d+\s*元", s):
+        return 0
+    if s.lstrip().startswith(("[链接] #接龙", "#接龙")):
+        return 0
+
+    has_time = bool(ACTIONABLE_TIME_RE.search(s))
+    has_todo = bool(ACTIONABLE_SHORT_CUES_RE.search(s)) or any(cue in s for cue in REMINDER_CUES)
+    if not (has_time or has_todo):
+        return 0
+
+    vis_len = visible_text_length(s)
+    if vis_len < 5:
+        return 0
+    if vis_len < 8 and not (
+        has_time or any(k in s for k in ("票", "耳塞", "体检", "取件", "来访", "拜访", "晚饭", "午饭"))
+    ):
+        return 0
+
+    # Reject past-tense chatter ("昨晚吃了晚饭", "前几年的我", "我周五忘记了", "协商过了") unless it carries an explicit future cue.
+    has_future_cue = bool(
+        re.search(r"(?:明天|明儿|后天|明后天|下周|今晚|今天|本周|[一二三四五六七八九十\d]{1,2}月\d{1,2}[日号])", s)
+    )
+    if any(rc in s for rc in RETROSPECTIVE_CUES) and not has_future_cue:
+        return 0
+
+    score = (3 if has_time else 0) + (2 if has_todo else 0)
+    if any(k in s for k in ("明天", "明后天", "后天", "下周", "来访", "拜访", "点", ":", "月", "票", "耳塞")):
+        score += 2
+    return score
 
 
 def extract_urls(text: str) -> list[str]:
@@ -654,7 +1002,7 @@ def parse_article_markdown(title: str, uri: str, summary: str, raw_text: str, mt
     if any(m in f"{account} {clean_title}" for m in ("医院", "门诊", "中医", "科普】")):
         tags = ["医疗/健康"]
     else:
-        tags = [tag for tag, cues in ARTICLE_TAG_RULES if any(c in tag_hay for c in cues)]
+        tags = [tag for tag, cues in ARTICLE_TAG_RULES if any(_matches_cue(tag_hay, c) for c in cues)]
         if not tags:
             tags = ["行业资讯"]
 
@@ -972,9 +1320,19 @@ def build_articles(records: list[dict[str, Any]]) -> tuple[list[dict[str, Any]],
             "url": parsed["url"],
             "artifactId": rec["id"],
         }
-        # Rank work/tech/industry/productivity articles ahead of generic lifestyle/medical pieces.
-        tech_boost = 1 if any(t != "行业资讯" for t in parsed["tags"]) else 0
-        kept.append((tech_boost, rec["mtime"], item))
+        # Rank tech/AI/robotics/logistics/engineering/strategy articles ahead of generic lifestyle/career pieces.
+        title_acct_low = f"{parsed['account']} {parsed['title']}".lower()
+        is_low_rel = any(c in title_acct_low for c in LOW_RELEVANCE_ARTICLE_CUES)
+        tag_set = set(parsed["tags"])
+        if not is_low_rel and (tag_set & {"AI/Agent", "具身/机器人", "港口/物流"}):
+            rank_tier = 3
+        elif not is_low_rel and (tag_set & {"产品/工程", "商业/战略", "合规/安全"}):
+            rank_tier = 2
+        elif not is_low_rel:
+            rank_tier = 1
+        else:
+            rank_tier = 0
+        kept.append((rank_tier, rec["mtime"], item))
 
     kept.sort(key=lambda x: (-x[0], -x[1]))
     return [item for _, _, item in kept[:35]], filtered_ads
@@ -983,93 +1341,76 @@ def build_articles(records: list[dict[str, Any]]) -> tuple[list[dict[str, Any]],
 def build_life_notes(
     life_group_records: list[dict[str, Any]],
     dm_records: list[dict[str, Any]],
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     reminders: list[dict[str, Any]] = []
     seen_rem: set[str] = set()
 
-    # Exclude merchant/shop/broker/service-bot DMs and broker/service groups.
+    # Exclude merchant/shop/broker/recruiting/religious/service-bot DMs (at contact level across all days)
+    # and noisy groups.
+    dm_msgs_by_contact: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for rec in dm_records:
+        dm_msgs_by_contact[rec["parsed"]["groupName"]].extend(rec["parsed"]["messages"])
+    blocked_dm_contacts = {
+        contact
+        for contact, msgs in dm_msgs_by_contact.items()
+        if is_merchant_or_service_contact(contact, msgs)
+    }
     human_dm_records = [
-        rec
-        for rec in dm_records
-        if not is_merchant_or_service_contact(rec["parsed"]["groupName"], rec["parsed"]["messages"])
+        rec for rec in dm_records if rec["parsed"]["groupName"] not in blocked_dm_contacts
     ]
     clean_life_groups = [
         rec
         for rec in life_group_records
         if not any(
             k in rec["parsed"]["groupName"].lower()
-            for k in ("小红书咨询", "房产", "中介", "笋盘", "客服", "官方")
+            for k in LIFE_GROUP_SPAM_NAME_HINTS
         )
     ]
 
-    # 1. Extract explicit time-bound / appointment / negotiation / action reminders (>= 8 visible chars).
+    # 1. Extract ONLY explicit actionable reminders (time/date/appointment/todo cues);
+    #    never fall back to noisy `共 N 条 · <random last message>` chat tails.
     for rec in sorted(clean_life_groups + human_dm_records, key=lambda r: r["mtime"], reverse=True):
         parsed = rec["parsed"]
         source = parsed["groupName"]
         date_str = parsed["date"]
         aid = rec["id"]
-        matched_in_rec = False
+        best_msg: dict[str, Any] | None = None
+        best_score = 0
         for msg in reversed(parsed["messages"]):
-            txt = msg["text"]
-            if is_noise_message(txt) or is_broker_or_spam_message(txt):
-                continue
-            if visible_text_length(txt) < 8:
-                continue
-            if any(cue in txt for cue in REMINDER_CUES) or TIME_CUE_RE.search(txt):
-                summary = clip(f"{msg['sender']}：{txt}", 160)
-                key = f"{source}|{date_str}|{summary[:36]}"
-                if key not in seen_rem:
-                    seen_rem.add(key)
-                    reminders.append(
-                        {
-                            "source": source,
-                            "date": date_str,
-                            "summary": summary,
-                            "artifactId": aid,
-                        }
-                    )
-                    matched_in_rec = True
-                    break
-        # Fallback for active life groups ONLY when there is a real substantive message (>= 12 visible chars).
-        if not matched_in_rec and rec["kind"] == "wechat_group" and len(reminders) < 16:
-            substantive = [
-                m
-                for m in parsed["messages"]
-                if not is_noise_message(m["text"])
-                and not is_broker_or_spam_message(m["text"])
-                and visible_text_length(m["text"]) >= 12
-                and not m["text"].lstrip().startswith("[链接] #接龙")
-            ]
-            if substantive:
-                latest_msg = substantive[-1]
-                summary = clip(
-                    f"共 {parsed['messageCount']} 条 · {latest_msg['sender']}：{latest_msg['text']}",
-                    160,
+            sc = score_actionable_reminder(msg["text"])
+            if sc > best_score:
+                best_score = sc
+                best_msg = msg
+        if best_msg is not None:
+            summary = clip(f"{best_msg['sender']}：{best_msg['text']}", 160)
+            norm_key = _normalize_signal_dedupe_key(best_msg["text"])
+            key = f"{source}|{norm_key}"
+            if key not in seen_rem:
+                seen_rem.add(key)
+                reminders.append(
+                    {
+                        "source": source,
+                        "date": date_str,
+                        "summary": summary,
+                        "artifactId": aid,
+                    }
                 )
-                key = f"{source}|{date_str}"
-                if key not in seen_rem:
-                    seen_rem.add(key)
-                    reminders.append(
-                        {
-                            "source": source,
-                            "date": date_str,
-                            "summary": summary,
-                            "artifactId": aid,
-                        }
-                    )
         if len(reminders) >= 20:
             break
 
-    # 2. Recent DMs grouped by contact (newest substantive exchange per human contact; drop merchants/service bots).
+    # 2. Recent DMs grouped by contact: split work DMs into `workDms[]` (still `private_self` isolated!)
+    #    and keep personal life DMs in `lifeNotes.recentDms`.
     dm_by_contact: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for rec in human_dm_records:
         dm_by_contact[rec["parsed"]["groupName"]].append(rec)
 
     recent_dms: list[dict[str, Any]] = []
+    work_dms: list[dict[str, Any]] = []
     for contact, items in dm_by_contact.items():
         items.sort(key=lambda r: r["mtime"], reverse=True)
         latest = items[0]
         parsed = latest["parsed"]
+        all_msgs = [m for it in items for m in it["parsed"]["messages"]]
         substantive = [
             m
             for m in parsed["messages"]
@@ -1080,25 +1421,44 @@ def build_life_notes(
         else:
             # Skip DMs whose entire day consisted purely of `[图片] local_id=` / stickers.
             continue
-        recent_dms.append(
-            {
-                "contact": contact,
-                "date": parsed["date"],
-                "summary": clip(preview, 180),
-                "artifactId": latest["id"],
-                "_mtime": latest["mtime"],
-            }
-        )
+        if is_work_dm(contact, parsed["messages"]):
+            work_dms.append(
+                {
+                    "contact": contact,
+                    "date": parsed["date"],
+                    "summary": clip(preview, 180),
+                    "artifactId": latest["id"],
+                    "private": True,
+                    "sensitivity": "private_self",
+                    "_mtime": latest["mtime"],
+                }
+            )
+        else:
+            recent_dms.append(
+                {
+                    "contact": contact,
+                    "date": parsed["date"],
+                    "summary": clip(preview, 180),
+                    "artifactId": latest["id"],
+                    "_mtime": latest["mtime"],
+                }
+            )
 
     recent_dms.sort(key=lambda x: -x["_mtime"])
     for item in recent_dms:
         item.pop("_mtime", None)
+    work_dms.sort(key=lambda x: -x["_mtime"])
+    for item in work_dms:
+        item.pop("_mtime", None)
 
-    return {
-        "private": True,
-        "reminders": reminders[:20],
-        "recentDms": recent_dms[:25],
-    }
+    return (
+        {
+            "private": True,
+            "reminders": reminders[:20],
+            "recentDms": recent_dms[:25],
+        },
+        work_dms[:25],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1354,7 +1714,7 @@ def synthesize_digest(
     work_groups = build_work_groups(work_records)
     intel_digest = build_intel_digest(intel_records)
     articles, filtered_ad_articles = build_articles(article_records)
-    life_notes = build_life_notes(life_group_records, dm_records)
+    life_notes, work_dms = build_life_notes(life_group_records, dm_records)
 
     if use_llm:
         llm_stats = refine_with_llm(
@@ -1376,6 +1736,7 @@ def synthesize_digest(
         "workGroups": work_groups,
         "intelDigest": intel_digest,
         "articles": articles,
+        "workDms": work_dms,
         "lifeNotes": life_notes,
     }
 
@@ -1447,6 +1808,8 @@ def main(argv: list[str] | None = None) -> int:
             "intelGroups": len(result["intelDigest"]),
             "intelTopics": sum(len(g["topics"]) for g in result["intelDigest"]),
             "articles": len(result["articles"]),
+            "filteredAdArticles": int(result["filteredAdArticles"]),
+            "workDms": len(result["workDms"]),
             "lifeReminders": len(result["lifeNotes"]["reminders"]),
             "recentDms": len(result["lifeNotes"]["recentDms"]),
         },
