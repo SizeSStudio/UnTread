@@ -296,7 +296,87 @@ MERCHANT_OR_SERVICE_HINTS: tuple[str, ...] = (
     "芭菲",
     "联名",
     "成品号",
+    "海马体",
+    "小海马",
+    "照相馆",
+    "摄影",
+    "心理顾问",
+    "课程顾问",
+    "招生顾问",
+    "留学顾问",
+    "置业顾问",
+    "美容顾问",
+    "健康顾问",
+    "招生",
 )
+
+WEAK_PROJECT_LINK_ROLES: frozenset[str] = frozenset(
+    {
+        "cc",
+        "bcc",
+        "recipient",
+        "mail_cc",
+        "mail_recipient",
+        "抄送",
+    }
+)
+
+WEAK_PROJECT_QUOTE_RE = re.compile(r"^(?:cc|bcc|recipient|抄送)\s*[·:：\-]", re.IGNORECASE)
+
+HR_PERSON_RE = re.compile(r"(?:(?<![a-z])hr(?:bp)?(?![a-z])|人力资源)", re.IGNORECASE)
+
+HR_FORBIDDEN_PROJECT_HINTS: tuple[str, ...] = (
+    "cra",
+    "compliance",
+    "reewell",
+    "fms",
+    "ecs",
+    "agv",
+    "igv",
+    "aiv",
+    "itv",
+    "港口",
+    "码头",
+    "机场",
+    "空港",
+    "交付",
+    "质保",
+    "试运行",
+    "poc",
+    "eurogate",
+    "busan",
+    "dpw",
+    "igct",
+    "pof",
+    "rizhao",
+    "evergreen",
+    "haikou",
+    "meilan",
+    "aa-aet",
+    "dnata",
+    "安全与合规",
+)
+
+HR_ALLOWED_PROJECT_HINTS: tuple[str, ...] = (
+    "kickoff-2027",
+    "2027 产研项目规划",
+    "2027",
+    "招聘",
+    "recruit",
+    "hiring",
+    "组织",
+    "reorg",
+    "org-upgrade",
+    "org-planning",
+    "hc",
+    "绩效",
+    "人才",
+    "年度规划",
+    "hr",
+)
+
+NEGATED_CLAUSE_RE = re.compile(r"(?:不承担|非狭义|不涉及|并不|非外部门|与[^，。；；）)]*无关)[^；。，,）)]*")
+PACK_KEY_ENTITY_RE = re.compile(r"^pack:(ent:(?:proj|project|program|workstream):[a-z0-9._-]+)", re.IGNORECASE)
 
 DAILY_REPORT_HINTS: tuple[str, ...] = (
     "日报",
@@ -549,6 +629,7 @@ EXTERNAL_SUMMARY_CUES: tuple[str, ...] = (
 
 PROJECT_LINK_REL_PRIORITY: dict[str, int] = {
     "owns_project": 4,
+    "owns_workstream": 4,
     "brief_key_person": 3,
     "role_in": 2,
     "participates_in": 1,
@@ -999,11 +1080,77 @@ def is_merchant_or_service_contact(name: str, sample_text: str = "") -> bool:
     if sample_text:
         st_low = sample_text.lower()
         # Promotional mini-program / points-mall / mass-broadcast DMs without real human conversation
-        if any(k in st_low for k in ("积分商城", "好运市集", "立即兑换", "满五唯一", "笋盘")):
+        if any(
+            k in st_low
+            for k in (
+                "积分商城",
+                "好运市集",
+                "立即兑换",
+                "满五唯一",
+                "笋盘",
+                "海马体照相馆",
+                "视频号直播",
+                "限时优惠",
+                "畅拍专场",
+                "心理学硕士",
+                "在职硕士",
+                "学信网可查",
+                "放生法会",
+                "阿弥陀佛",
+                "师兄冬至吉祥",
+            )
+        ):
             return True
         if "[小程序]" in st_low and any(k in st_low for k in ("联名", "上新", "下单", "领券", "优惠", "商城", "周边", "限时")):
             return True
     return False
+
+
+def is_hr_person(role: str, org: str = "") -> bool:
+    return bool(HR_PERSON_RE.search(f"{role or ''} {org or ''}"))
+
+
+def is_hr_allowed_project(proj_eid: str | None, proj_name: str) -> bool:
+    hay = f"{proj_eid or ''} {proj_name or ''}".lower()
+    if any(h in hay for h in HR_FORBIDDEN_PROJECT_HINTS):
+        return False
+    return any(h in hay for h in HR_ALLOWED_PROJECT_HINTS)
+
+
+def is_weak_project_link(rel_row: dict[str, Any], artifact_meta: dict[str, dict[str, Any]]) -> bool:
+    """Excludes cc/recipient/抄送 observed weak edges and daily-report participates_in noise."""
+    conf = (rel_row.get("confidence") or "observed").strip().lower()
+    if conf == "curated":
+        return False
+    rel = (rel_row.get("rel") or "").strip().lower()
+    meta = rel_row.get("meta") or {}
+    meta_role = str(meta.get("role") or "").strip().lower()
+    ev_quote = (rel_row.get("evidence_quote") or "").strip()
+    if meta_role in WEAK_PROJECT_LINK_ROLES or "抄送" in meta_role:
+        return True
+    if WEAK_PROJECT_QUOTE_RE.match(ev_quote):
+        return True
+    if rel in {"participates_in", "collaborates_on"} and conf == "observed":
+        ev_id = rel_row.get("evidence_artifact")
+        ev_title = artifact_meta.get(ev_id, {}).get("title", "") if ev_id else ""
+        if is_daily_report_evidence(ev_quote, ev_title):
+            return True
+    return False
+
+
+def _strip_negated_clauses(text: str) -> str:
+    return NEGATED_CLAUSE_RE.sub("", text or "")
+
+
+def _term_matches_text(text_low: str, term: str) -> bool:
+    t = (term or "").strip().lower()
+    if not t:
+        return False
+    if t.isascii():
+        if len(t) < 3 or t in GENERIC_STOP_ALIASES:
+            return False
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(t)}(?![a-z0-9])", text_low))
+    return len(t) >= 2 and t in text_low
 
 
 def is_daily_report_evidence(quote: str, title: str = "") -> bool:
@@ -1956,6 +2103,7 @@ def build_people_graph(
             art_cnt = int(snap["artifact_count_by_entity"].get(proj_eid or "", 0))
         rel_prio = PROJECT_LINK_REL_PRIORITY.get(rel, 1)
         cand = {
+            "eid": proj_eid or "",
             "name": clean_name,
             "tier_prio": tier_prio,
             "is_strategy": is_strategy,
@@ -1971,6 +2119,10 @@ def build_people_graph(
             # Keep highest-priority tier/rel/weight/recency; prefer P0/P1 canonical display name.
             if cand["tier_prio"] > prev["tier_prio"]:
                 prev["name"] = cand["name"]
+                if cand["eid"]:
+                    prev["eid"] = cand["eid"]
+            elif not prev.get("eid") and cand["eid"]:
+                prev["eid"] = cand["eid"]
             prev["tier_prio"] = max(prev["tier_prio"], cand["tier_prio"])
             prev["is_strategy"] = max(prev["is_strategy"], cand["is_strategy"])
             prev["rel_prio"] = max(prev["rel_prio"], cand["rel_prio"])
@@ -2005,6 +2157,7 @@ def build_people_graph(
     person_brief_hits: Counter[str] = Counter()
     person_role_in_hits: Counter[str] = Counter()
     person_non_daily_interacts: Counter[str] = Counter()
+    person_pack_projects: dict[str, set[str]] = defaultdict(set)
 
     for proj_eid, brief in briefs.items():
         if proj_eid not in proj_ids:
@@ -2081,6 +2234,12 @@ def build_people_graph(
             continue
 
         if src_is_p and not dst_is_p:
+            pk = str(r["meta"].get("pack_key") or "").strip()
+            pk_m = PACK_KEY_ENTITY_RE.match(pk)
+            if pk_m:
+                pk_eid = follow_merge(merges, pk_m.group(1))
+                if pk_eid in entities and entities[pk_eid]["kind"] in {"project", "program", "workstream"}:
+                    person_pack_projects[src].add(pk_eid)
             target = entities.get(dst)
             if not target:
                 continue
@@ -2095,7 +2254,9 @@ def build_people_graph(
                     or bool(EXTERNAL_ASCII_RE.search(target["name"]))
                 ):
                     person_orgs[src].append((r["weight"] * 0.5, target["name"]))
-            elif rel in {"owns_project", "role_in", "participates_in", "collaborates_on"}:
+            elif rel in {"owns_project", "owns_workstream", "role_in", "participates_in", "collaborates_on"}:
+                if is_weak_project_link(r, artifact_meta):
+                    continue
                 if dst in proj_ids:
                     record_person_project(
                         src,
@@ -2364,6 +2525,16 @@ def build_people_graph(
         else:
             role = "核心协作者"
 
+        # Enforce HR-line project boundary: HR roles may only carry org/HC/recruiting/2027 planning projects,
+        # never CRA / ReeWell / technical delivery sites.
+        if is_hr_person(role, org):
+            person_project_links[pid] = {
+                k: v
+                for k, v in person_project_links[pid].items()
+                if is_hr_allowed_project(v.get("eid"), v["name"])
+            }
+            top_projects = ranked_person_projects(pid, is_executive=(circle == "executive"), limit=6)
+
         is_curated = pid in curated_profiles or pid in person_curated_endpoints
         has_real_role = bool(curated_role) or bool(summary_role) or bool(clean_roles)
         p0_proj_cnt = sum(1 for it in person_project_links[pid].values() if it["tier_prio"] >= 3)
@@ -2396,6 +2567,238 @@ def build_people_graph(
             "salience": salience,
             "name": str(prof.get("name") or ent["name"]),
         }
+
+    # Grounded project backfill for verified (curated) core people:
+    # Strictly requires real entities existing in `entities` table; never invents projects.
+    # 1) Build distinctive match terms for P0/P1 projects in `project_nodes_map` (existing in `entities`).
+    p01_match_terms: list[tuple[str, int, list[str]]] = []
+    for proj_eid, pnode in project_nodes_map.items():
+        if proj_eid not in entities:
+            continue
+        ent_p = entities[proj_eid]
+        terms: list[str] = []
+        raw_t = [pnode["name"], ent_p["name"], *ent_p["aliases"]]
+        # Add distinctive product lead token (e.g. 'ReeWell' for `ent:proj:reewell-v2`) when unique to slug.
+        lead_tok = re.split(r"[\s（(·/&]+", pnode["name"].strip())[0]
+        if lead_tok and len(lead_tok) >= 4 and lead_tok.isascii():
+            raw_t.append(lead_tok)
+        # Exclude owner corporate org stems (e.g. company name) from standalone project match terms
+        # so an employee summary like "<Company> 首席工程师" never false-matches an unrelated "<Company> IPO ..." workstream.
+        seen_t: set[str] = set()
+        for t in raw_t:
+            c = t.strip()
+            cl = c.lower()
+            if not c or cl in seen_t or cl in GENERIC_STOP_ALIASES or cl in owner_org_stems:
+                continue
+            if c.isascii() and len(c) < 3:
+                continue
+            if not c.isascii() and len(c) < 3:
+                continue
+            seen_t.add(cl)
+            terms.append(c)
+        p01_match_terms.append((proj_eid, 3 if pnode["tier"] == "P0" else 2, terms))
+    p01_match_terms.sort(key=lambda x: (-x[1], x[0]))
+
+    # 2) Build secondary match catalog over non-P0/P1 real project/program/workstream entities in `entities`.
+    secondary_proj_catalog: list[tuple[str, str, str, list[str]]] = []
+    kind_rank = {"project": 3, "program": 2, "workstream": 1}
+    for ent_id, ent_obj in entities.items():
+        if ent_id in project_nodes_map:
+            continue
+        if ent_obj["kind"] not in kind_rank or is_private_domain(ent_obj["domain"]):
+            continue
+        ename = (ent_obj["name"] or "").strip()
+        if is_dirty_project_name(ename):
+            continue
+        terms = []
+        seen_t = set()
+        # Use entity name, short lead stem (e.g. "香港菜鸟" from "香港菜鸟 E-Hub 项目"), aliases, and clean slug.
+        cands = [ename, *ent_obj["aliases"]]
+        m_lead = re.match(r"^([\u4e00-\u9fff]{3,8})(?:\s|[A-Za-z]|项目|工作流)", ename)
+        if m_lead:
+            lead_cjk = m_lead.group(1)
+            if lead_cjk.lower() not in owner_org_stems and not any(
+                st in lead_cjk.lower() for st in owner_org_stems if len(st) >= 2
+            ):
+                cands.append(lead_cjk)
+        slug = ent_id.rsplit(":", 1)[-1]
+        if len(slug) >= 4 and slug.isascii() and slug.lower() not in GENERIC_STOP_ALIASES:
+            cands.append(slug)
+        for t in cands:
+            c = t.strip()
+            cl = c.lower()
+            if not c or cl in seen_t or cl in GENERIC_STOP_ALIASES or cl in owner_org_stems:
+                continue
+            if c.isascii() and len(c) < 4:
+                continue
+            if not c.isascii() and len(c) < 3:
+                continue
+            seen_t.add(cl)
+            terms.append(c)
+        if terms:
+            secondary_proj_catalog.append((ent_id, ent_obj["kind"], ename, terms))
+    secondary_proj_catalog.sort(
+        key=lambda x: (-kind_rank.get(x[1], 0), -snap["artifact_count_by_entity"].get(x[0], 0), len(x[2]), x[0])
+    )
+
+    # Index curated relation notes & verified peers per person.
+    curated_notes_by_person: dict[str, list[str]] = defaultdict(list)
+    verified_peers_by_person: dict[str, list[tuple[int, float, str]]] = defaultdict(list)
+    for e in raw_person_edges:
+        s_id, d_id = e["src"], e["dst"]
+        note_txt = str((e.get("meta") or {}).get("note") or "").strip()
+        ev_id = e.get("evidence_artifact")
+        ev_title = artifact_meta.get(ev_id, {}).get("title", "") if ev_id else ""
+        if e["confidence"] == "curated" and note_txt:
+            curated_notes_by_person[s_id].append(note_txt)
+            curated_notes_by_person[d_id].append(note_txt)
+        if e["confidence"] == "curated" or (
+            e["rel"] != "interacts_with"
+            or not is_daily_report_evidence(e.get("evidence_quote") or "", ev_title)
+        ):
+            prio = 2 if e["confidence"] == "curated" else 1
+            verified_peers_by_person[s_id].append((prio, float(e.get("weight") or 1.0), d_id))
+            verified_peers_by_person[d_id].append((prio, float(e.get("weight") or 1.0), s_id))
+
+    for pid, meta_p in person_meta.items():
+        if not meta_p["is_curated"] or meta_p["circle"] == "life":
+            continue
+        hr_flag = is_hr_person(meta_p["role"], meta_p["org"])
+        prof = curated_profiles.get(pid, {})
+        ent = person_entities[pid]
+        raw_texts = [
+            str(prof.get("summary") or ""),
+            str(prof.get("stance") or ""),
+            str(ent.get("summary") or ""),
+            *curated_notes_by_person.get(pid, []),
+        ]
+        pos_text = " ".join(_strip_negated_clauses(t) for t in raw_texts if t)
+        pos_low = pos_text.lower()
+        pos_compact = re.sub(r"\s+", "", pos_low)
+
+        has_p01 = any(it["tier_prio"] >= 2 for it in person_project_links[pid].values())
+        added = 0
+
+        # Pass 1: Backfill explicit P0/P1 project entity mentions when person has no P0/P1 projects yet
+        # (e.g. 李思慧 missing ReeWell 2.0, 张仲胤 missing CRA, 金李哲 missing 北京机场).
+        if not has_p01 and pos_low:
+            for proj_eid, _tp, terms in p01_match_terms:
+                if added >= 2:
+                    break
+                pname = project_nodes_map[proj_eid]["name"]
+                if hr_flag and not is_hr_allowed_project(proj_eid, pname):
+                    continue
+                if any(_term_matches_text(pos_low, t) or (not t.isascii() and t.lower() in pos_compact) for t in terms):
+                    record_person_project(
+                        pid,
+                        pname,
+                        proj_eid=proj_eid,
+                        entity_kind=entities[proj_eid]["kind"],
+                        rel="role_in",
+                        weight=0.85,
+                    )
+                    added += 1
+
+        # Pass 2: If curated person STILL has 0 projects, match real DB project/program/workstream entities
+        # from summary, pack_key evidence, or verified collaborators (max 1-2, strictly grounded in `entities`).
+        if not person_project_links[pid]:
+            # 2a. Explicit mention of real DB project/program/workstream entities in summary/stance/notes.
+            if pos_low:
+                for ent_id, ekind, ename, terms in secondary_proj_catalog:
+                    if added >= 2:
+                        break
+                    if hr_flag and not is_hr_allowed_project(ent_id, ename):
+                        continue
+                    matched = any(
+                        _term_matches_text(pos_low, t)
+                        or (not t.isascii() and len(re.sub(r"\s+", "", t)) >= 3 and re.sub(r"\s+", "", t).lower() in pos_compact)
+                        for t in terms
+                    )
+                    if not matched and not hr_flag:
+                        # Match normalized CJK/ASCII phrase like "AI基建" against "Goal 4 · 完善公司内部 AI 基建".
+                        ename_compact = re.sub(r"\s+", "", ename.lower())
+                        for tok in re.findall(r"[a-z]{2,}[\u4e00-\u9fff]{2,}", pos_compact):
+                            if len(tok) >= 4 and tok in ename_compact:
+                                matched = True
+                                break
+                    if matched:
+                        record_person_project(
+                            pid,
+                            ename,
+                            proj_eid=ent_id,
+                            entity_kind=ekind,
+                            rel="role_in",
+                            weight=0.75,
+                        )
+                        added += 1
+
+            # 2b. Grounded `pack_key` entity from person's own DB relations (e.g. 赵艳霞 -> datai-reorg).
+            if added < 2:
+                for pk_eid in sorted(person_pack_projects.get(pid, set())):
+                    if added >= 2:
+                        break
+                    ent_pk = entities.get(pk_eid)
+                    if not ent_pk or is_dirty_project_name(ent_pk["name"]):
+                        continue
+                    if hr_flag and not is_hr_allowed_project(pk_eid, ent_pk["name"]):
+                        continue
+                    record_person_project(
+                        pid,
+                        ent_pk["name"],
+                        proj_eid=pk_eid,
+                        entity_kind=ent_pk["kind"],
+                        rel="role_in",
+                        weight=0.72,
+                    )
+                    added += 1
+
+            # 2c. Verified collaborator inheritance for HR/planning roles when still empty (e.g. 吕笑雨 / 赵艳霞 -> kickoff-2027 / 数智研发中心招聘).
+            if added < 2 and hr_flag:
+                peers = sorted(verified_peers_by_person.get(pid, []), key=lambda x: (-x[0], -x[1], x[2]))
+                # Also allow same-org HR peers (e.g. HRBP carrying 数智研发中心招聘).
+                hr_peers = [
+                    other_id
+                    for other_id, other_m in person_meta.items()
+                    if other_id != pid and other_m["is_curated"] and is_hr_person(other_m["role"], other_m["org"])
+                ]
+                ordered_peer_ids: list[str] = []
+                for _, _, other_id in peers:
+                    if other_id not in ordered_peer_ids:
+                        ordered_peer_ids.append(other_id)
+                for other_id in hr_peers:
+                    if other_id not in ordered_peer_ids:
+                        ordered_peer_ids.append(other_id)
+                for other_id in ordered_peer_ids:
+                    if added >= 2:
+                        break
+                    for plink in sorted(
+                        person_project_links.get(other_id, {}).values(),
+                        key=lambda it: (-it["tier_prio"], -it["weight"], it["name"]),
+                    ):
+                        if added >= 2:
+                            break
+                        peid = plink.get("eid") or ""
+                        if not peid or peid not in entities:
+                            continue
+                        if not is_hr_allowed_project(peid, plink["name"]):
+                            continue
+                        norm_k = normalize_project_key(plink["name"])
+                        if norm_k in person_project_links[pid]:
+                            continue
+                        record_person_project(
+                            pid,
+                            plink["name"],
+                            proj_eid=peid,
+                            entity_kind=entities[peid]["kind"],
+                            rel="participates_in",
+                            weight=0.7,
+                        )
+                        added += 1
+
+        if added > 0:
+            meta_p["projects"] = ranked_person_projects(
+                pid, is_executive=(meta_p["circle"] == "executive"), limit=6
+            )
 
     # Circle-quota selection (default target 20-24 high-value people):
     # - All curated executives + owner

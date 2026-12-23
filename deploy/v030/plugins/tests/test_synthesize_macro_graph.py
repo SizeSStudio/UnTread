@@ -594,6 +594,158 @@ tiers:
             # 5. Points-mall promo DM ('小海马-阿真') excluded from life circle
             self.assertFalse(any("小海马" in n["name"] for n in res["peopleGraph"]["nodes"]))
 
+    def test_wave7d_cc_exclusion_hr_project_boundary_and_grounded_curated_backfill(self) -> None:
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            (home / "config").mkdir(parents=True, exist_ok=True)
+            (home / "briefs").mkdir(parents=True, exist_ok=True)
+            (home / "config" / "project-tiers.yaml").write_text(
+                """version: 1
+tiers:
+  ent:proj:kickoff-2027: P0
+  ent:proj:reewell-v2: P0
+  ent:proj:compliance-cra: P0
+  ent:proj:evergreen: P1
+  ent:proj:beijing-airport: P1
+""",
+                encoding="utf-8",
+            )
+            (home / "config" / "macro-relations.yaml").write_text(
+                """version: 1
+people_profiles:
+  - id: ent:person:owner
+    name: "Owner Lead"
+    summary: "软件研发负责人"
+    role: "软件研发负责人"
+    org: "Acme Tech"
+    circle: executive
+  - id: ent:person:hr-head
+    name: "Martin HR"
+    summary: "人力资源中心负责人（HR 线；负责公司组织架构、HC 编制与人才规划，不承担 CRA 或研发预算）"
+    role: "人力资源中心负责人 (HR)"
+    org: "Acme Tech · 人力资源中心"
+    circle: internal
+  - id: ent:person:hrbp
+    name: "Vic HRBP"
+    summary: "产研对口 HRBP"
+    role: "产研对口 HRBP"
+    org: "Acme Tech · 人力资源中心"
+    circle: internal
+  - id: ent:person:ai-chief
+    name: "Chief AI Engineer"
+    summary: "Acme Tech 首席工程师（AI创研核心负责人）"
+    role: "首席工程师"
+    org: "Acme Tech · AI创研"
+    circle: internal
+  - id: ent:person:pm-cosmo
+    name: "Cosmo PM"
+    summary: "软件产品（12-15 负责反提 ReeWell 功能清单）"
+    role: "软件产品"
+    org: "Acme Tech · Cosmo"
+    circle: internal
+  - id: ent:person:it-lead
+    name: "IT Expansion Lead"
+    summary: "新场景拓展兼 IT 负责人；牵头北京机场拓展与机房治理，无虚构项目"
+    role: "新场景拓展 / IT 负责人"
+    org: "Acme Tech · IT"
+    circle: internal
+  - id: ent:person:phantom-mention
+    name: "No Real Entity Person"
+    summary: "负责某个不存在的虚构代号项目 Phantom-XYZ-999"
+    role: "专项负责人"
+    org: "Acme Tech"
+    circle: internal
+relations:
+  - src: ent:person:owner
+    rel: collaborates_with
+    dst: ent:person:hr-head
+    weight: 0.9
+    visibility: standard
+    note: "组织规划与 HC 对齐"
+  - src: ent:person:owner
+    rel: collaborates_with
+    dst: ent:person:pm-cosmo
+    weight: 0.85
+    visibility: standard
+    note: "ReeWell 2.0 功能清单核对"
+""",
+                encoding="utf-8",
+            )
+            db_path = home / "ut-kb.sqlite"
+            conn = sqlite3.connect(db_path)
+            conn.executescript(
+                """
+                CREATE TABLE entities(id TEXT PRIMARY KEY, kind TEXT, domain TEXT, name TEXT, summary TEXT, aliases_json TEXT, updated_at TEXT);
+                CREATE TABLE artifacts(id TEXT PRIMARY KEY, kind TEXT, category TEXT, domain TEXT, entity_id TEXT, mount_id TEXT, uri TEXT, title TEXT, summary TEXT, mtime INTEGER, sensitivity TEXT, lifecycle TEXT);
+                CREATE TABLE chunks(id INTEGER PRIMARY KEY, artifact_id TEXT, domain TEXT, entity_id TEXT, ordinal INTEGER, heading TEXT, raw_text TEXT, est_tokens INTEGER);
+                CREATE TABLE relations(src TEXT, dst TEXT, rel TEXT, weight REAL, confidence TEXT, evidence_artifact TEXT, evidence_version TEXT, evidence_quote TEXT, meta_json TEXT, first_seen TEXT, last_seen TEXT, PRIMARY KEY(src,dst,rel));
+                CREATE TABLE human_overrides(target_key TEXT PRIMARY KEY, target_kind TEXT, verdict TEXT, override_lifecycle TEXT, pin_canonical INTEGER, note TEXT, updated_at TEXT);
+                CREATE TABLE entity_merges(alias_id TEXT PRIMARY KEY, canonical_id TEXT, reason TEXT, confidence TEXT, evidence_artifact TEXT, updated_at TEXT);
+
+                INSERT INTO entities VALUES
+                  ('ent:org:acme','org','work:main','Acme Tech','Internal corp','[]','2026-12-20'),
+                  ('ent:proj:kickoff-2027','project','work:main','2027 产研项目规划','Annual planning','["kickoff-2027"]','2026-12-20'),
+                  ('ent:proj:reewell-v2','project','work:main','ReeWell 2.0 & 调度平台 (PRJ-03)','Core dispatch platform','["ReeWell 2.0","PRJ-03"]','2026-12-20'),
+                  ('ent:proj:compliance-cra','project','work:main','安全与合规（Compliance · CRA）','EU CRA compliance','["CRA","Compliance"]','2026-12-20'),
+                  ('ent:proj:evergreen','project','work:main','高雄长荣七柜项目','Port delivery site','["高雄长荣"]','2026-12-20'),
+                  ('ent:proj:beijing-airport','project','work:main','北京机场 · 空港 ReeWell','Beijing airport project','["北京机场"]','2026-12-20'),
+                  ('ent:proj:pactl','project','work:main','pactl','P2 cargo project','[]','2026-12-20'),
+                  ('ent:workstream:datai-recruiting','workstream','work:main','数智研发中心招聘','Recruiting stream','[]','2026-12-20'),
+                  ('ent:workstream:acme-ipo-pr','workstream','work:main','Acme Tech IPO 舆情巡检','Unrelated PR stream','[]','2026-12-20'),
+                  ('ent:person:owner','person','work:main','Owner Lead','软件研发负责人','[]','2026-12-20'),
+                  ('ent:person:hr-head','person','work:main','Martin HR','人力资源中心负责人','[]','2026-12-20'),
+                  ('ent:person:hrbp','person','work:main','Vic HRBP','产研对口 HRBP','[]','2026-12-20'),
+                  ('ent:person:ai-chief','person','work:main','Chief AI Engineer','Acme Tech 首席工程师','[]','2026-12-20'),
+                  ('ent:person:pm-cosmo','person','work:main','Cosmo PM','软件产品','[]','2026-12-20'),
+                  ('ent:person:it-lead','person','work:main','IT Expansion Lead','新场景拓展 / IT 负责人','[]','2026-12-20'),
+                  ('ent:person:phantom-mention','person','work:main','No Real Entity Person','专项负责人','[]','2026-12-20');
+
+                INSERT INTO artifacts VALUES
+                  ('art:mail:cc','feishu_mail','external_source','work:main','ent:proj:evergreen','source:feishu_mail','mail://cc','高雄长荣七柜事故说明','CC mail',1797900000,'standard','canonical'),
+                  ('art:mail:daily','feishu_mail','external_source','work:main','ent:proj:reewell-v2','source:feishu_mail','mail://daily','Re: 项目日报（2026/12/22）','Daily report',1797900000,'standard','canonical'),
+                  ('art:doc:plan','feishu_doc','external_source','work:main','ent:proj:kickoff-2027','source:feishu_doc','doc://plan','2027 产研项目规划','Plan',1797900000,'standard','canonical');
+
+                INSERT INTO relations VALUES
+                  ('ent:person:owner','ent:org:acme','belongs_to',1.0,'observed','art:doc:plan','','','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:owner','ent:proj:kickoff-2027','owns_project',1.0,'curated','art:doc:plan','','Owner leads 2027 planning','{}','2026-12-20','2026-12-20'),
+                  -- HR head erroneously attached to CRA (role_in) and ReeWell (cc daily report) -> MUST be stripped!
+                  ('ent:person:hr-head','ent:proj:compliance-cra','role_in',0.9,'inferred','art:doc:plan','','督促各团队反馈','{}','2026-12-20','2026-12-20'),
+                  ('ent:person:hr-head','ent:proj:reewell-v2','participates_in',0.4,'observed','art:mail:daily','','cc · Re: 项目日报（2026/12/22）','{"role":"cc"}','2026-12-20','2026-12-20'),
+                  -- HRBP owns recruiting workstream -> allowed for HR
+                  ('ent:person:hrbp','ent:workstream:datai-recruiting','owns_workstream',0.9,'inferred','art:doc:plan','','招聘对接','{}','2026-12-20','2026-12-20'),
+                  -- AI chief only CC'd on Evergreen delivery site -> MUST be stripped!
+                  ('ent:person:ai-chief','ent:proj:evergreen','participates_in',0.4,'observed','art:mail:cc','','cc · 高雄长荣七柜事故说明','{"role":"cc"}','2026-12-20','2026-12-20'),
+                  -- Cosmo PM has P2 pactl only in DB, summary+curated note mention ReeWell -> MUST recover ReeWell 2.0!
+                  ('ent:person:pm-cosmo','ent:proj:pactl','participates_in',0.9,'inferred','art:doc:plan','','重新招标调整','{}','2026-12-20','2026-12-20');
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            res = mod.synthesize(home, db_path, deterministic_only=True, max_people=20)
+            by_pid = {n["id"]: n for n in res["peopleGraph"]["nodes"]}
+
+            # 1. HR head: zero CRA/ReeWell; cleanly backfilled with HR-allowed 2027 planning & recruiting
+            hr_projs = by_pid["ent:person:hr-head"]["projects"]
+            self.assertFalse(any("CRA" in p or "ReeWell" in p for p in hr_projs))
+            self.assertIn("2027 产研项目规划", hr_projs)
+            self.assertIn("数智研发中心招聘", hr_projs)
+
+            # 2. AI chief: CC-only delivery site removed, no false match to unrelated company IPO workstream
+            self.assertEqual(by_pid["ent:person:ai-chief"]["projects"], [])
+
+            # 3. Cosmo PM: ReeWell 2.0 recovered and ranked ahead of P2 pactl
+            pm_projs = by_pid["ent:person:pm-cosmo"]["projects"]
+            self.assertEqual(pm_projs[0], "ReeWell 2.0 & 调度平台 (PRJ-03)")
+            self.assertIn("pactl", pm_projs)
+
+            # 4. IT lead: 北京机场 grounded from real DB entity
+            self.assertEqual(by_pid["ent:person:it-lead"]["projects"], ["北京机场 · 空港 ReeWell"])
+
+            # 5. Non-existent project name in summary is NEVER fabricated
+            self.assertEqual(by_pid["ent:person:phantom-mention"]["projects"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

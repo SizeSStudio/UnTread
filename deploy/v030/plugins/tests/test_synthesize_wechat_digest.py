@@ -652,6 +652,283 @@ else:
             dm_contacts = [d["contact"] for d in res["lifeNotes"]["recentDms"]]
             self.assertEqual(dm_contacts, ["Friend Visit"])
 
+    def test_wave7d_medical_articles_dm_spam_work_dms_split_and_actionable_reminders(self) -> None:
+        mod = load_module()
+        now_secs = 1798010000
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            db_path = home / "ut-kb.sqlite"
+            conn = sqlite3.connect(db_path)
+            conn.executescript(
+                """
+                CREATE TABLE artifacts(
+                    id TEXT PRIMARY KEY,
+                    kind TEXT,
+                    domain TEXT,
+                    sensitivity TEXT,
+                    title TEXT,
+                    summary TEXT,
+                    uri TEXT,
+                    mtime INTEGER,
+                    lifecycle TEXT
+                );
+                CREATE TABLE chunks(
+                    id INTEGER PRIMARY KEY,
+                    artifact_id TEXT,
+                    ordinal INTEGER,
+                    heading TEXT,
+                    raw_text TEXT
+                );
+                """
+            )
+            rows = [
+                # 1. Medical/hospital/broadcast articles -> MUST be filtered into filteredAdArticles
+                (
+                    "plugin:wechat-local:wechat_article:med1",
+                    "wechat_article",
+                    "personal:wechat",
+                    "private_self",
+                    "[公众号·上海岳阳医院服务中心] 【膏方门诊】固本养发：脱发的膏方调补",
+                    "膏方门诊",
+                    "https://mp.example.org/med1",
+                    now_secs - 100,
+                    "canonical",
+                    "- 公众号：上海岳阳医院服务中心\n- 发布时间：2026-12-23\n---\n冬季调经养血膏方门诊。",
+                ),
+                (
+                    "plugin:wechat-local:wechat_article:med2",
+                    "wechat_article",
+                    "personal:wechat",
+                    "private_self",
+                    "[公众号·红房子医院患者移动服务平台] 做好这几点，分娩更安全！| 红·live直播预告",
+                    "分娩直播预告",
+                    "https://mp.example.org/med2",
+                    now_secs - 110,
+                    "canonical",
+                    "- 公众号：红房子医院患者移动服务平台\n- 发布时间：2026-12-23\n---\n妇科医生讲解好月经与弹力袜、宫颈科科普月。",
+                ),
+                (
+                    "plugin:wechat-local:wechat_article:med3",
+                    "wechat_article",
+                    "personal:wechat",
+                    "private_self",
+                    "[公众号·上海市皮肤病医院] 名医谈疾病 | 银屑病关节炎会表现为腱鞘滑膜炎吗？",
+                    "名医谈疾病",
+                    "https://mp.example.org/med3",
+                    now_secs - 120,
+                    "canonical",
+                    "- 公众号：上海市皮肤病医院\n- 发布时间：2026-12-23\n---\n医保微课堂与科普大赛。",
+                ),
+                (
+                    "plugin:wechat-local:wechat_article:mall_shanghai",
+                    "wechat_article",
+                    "personal:wechat",
+                    "private_self",
+                    "[公众号·杭州来福士] 商户资讯丨冬日见面会与一日店长",
+                    "商户资讯",
+                    "https://mp.example.org/mall1",
+                    now_secs - 130,
+                    "canonical",
+                    "- 公众号：杭州来福士\n- 发布时间：2026-12-23\n---\nshanghai daily cafe event.",
+                ),
+                # 2. Generic article vs Tech/AI/Logistics article (tech must rank FIRST even if slightly older)
+                (
+                    "plugin:wechat-local:wechat_article:generic1",
+                    "wechat_article",
+                    "personal:wechat",
+                    "private_self",
+                    "[公众号·综合观察] 校招 | 2027 管培生项目启动",
+                    "校招启动",
+                    "https://mp.example.org/generic1",
+                    now_secs - 200,
+                    "canonical",
+                    "- 公众号：综合观察\n- 发布时间：2026-12-23\n---\n校园招聘宣讲信息。",
+                ),
+                (
+                    "plugin:wechat-local:wechat_article:tech1",
+                    "wechat_article",
+                    "personal:wechat",
+                    "private_self",
+                    "[公众号·产业前沿] 港口自动驾驶与 AI Agent 协同调度实践",
+                    "港口无人驾驶与智能体协同。",
+                    "https://mp.example.org/tech1",
+                    now_secs - 500,
+                    "canonical",
+                    "- 公众号：产业前沿\n- 发布时间：2026-12-22\n---\n深度拆解集装箱码头 AI Agent 调度架构。",
+                ),
+                # 3. New DM spam: Haimati livestream, psychology master recruiting, temple release broadcast
+                (
+                    "plugin:wechat-local:wechat_dm:haimati:2026-12-23",
+                    "wechat_dm",
+                    "personal:wechat",
+                    "private_self",
+                    "[小海马-阿真] 微信私聊实录 (2026-12-23, 2条)",
+                    "海马体直播",
+                    "source://haimati",
+                    now_secs - 300,
+                    "canonical",
+                    "- 会话：小海马-阿真\n- 日期：2026-12-23\n## 对话实录\n"
+                    "- `10:00` · **小海马-阿真**: 拍新年照限时优惠，明天截止\n"
+                    "- `10:01` · **小海马-阿真**: [视频号直播] 海马体照相馆: 新年畅拍专场-2套更划算",
+                ),
+                (
+                    "plugin:wechat-local:wechat_dm:psych:2026-12-23",
+                    "wechat_dm",
+                    "personal:wechat",
+                    "private_self",
+                    "[糖心理顾问5] 微信私聊实录 (2026-12-23, 1条)",
+                    "在职硕士",
+                    "source://psych",
+                    now_secs - 310,
+                    "canonical",
+                    "- 会话：糖心理顾问5\n- 日期：2026-12-23\n## 对话实录\n"
+                    "- `10:05` · **糖心理顾问5**: 您是否要读这个专为在职“量身打造”的心理学硕士？周末上课，学信网可查。",
+                ),
+                (
+                    "plugin:wechat-local:wechat_dm:temple:2026-12-23",
+                    "wechat_dm",
+                    "personal:wechat",
+                    "private_self",
+                    "[星霜荏苒🎈] 微信私聊实录 (2026-12-23, 1条)",
+                    "放生法会",
+                    "source://temple",
+                    now_secs - 320,
+                    "canonical",
+                    "- 会话：星霜荏苒🎈\n- 日期：2026-12-23\n## 对话实录\n"
+                    "- `10:10` · **星霜荏苒🎈**: 师兄冬至吉祥，寺院阿弥陀佛圣诞放生法会慈悲启愿！",
+                ),
+                # 4. Work DMs -> MUST split out of lifeNotes.recentDms into workDms[] (private_self isolated!)
+                (
+                    "plugin:wechat-local:wechat_dm:work_colleague:2026-12-23",
+                    "wechat_dm",
+                    "personal:wechat",
+                    "private_self",
+                    "[Phoebe 西井] 微信私聊实录 (2026-12-23, 2条)",
+                    "律所核查说明",
+                    "source://work_colleague",
+                    now_secs - 400,
+                    "canonical",
+                    "- 会话：Phoebe 西井\n- 日期：2026-12-23\n## 对话实录\n"
+                    "- `14:00` · **Owner**: [文件] 修改清单与三家律所封闭式核查说明.docx\n"
+                    "- `14:05` · **Phoebe 西井**: 收到，我转给法务确认合同条款。",
+                ),
+                (
+                    "plugin:wechat-local:wechat_dm:work_topic:2026-12-23",
+                    "wechat_dm",
+                    "personal:wechat",
+                    "private_self",
+                    "[乐按兰] 微信私聊实录 (2026-12-23, 2条)",
+                    "海外模型清单",
+                    "source://work_topic",
+                    now_secs - 410,
+                    "canonical",
+                    "- 会话：乐按兰\n- 日期：2026-12-23\n## 对话实录\n"
+                    "- `14:10` · **乐按兰**: 我安排同事整理一下海外模型清单，发给您看下\n"
+                    "- `14:12` · **乐按兰**: 好的 下周二上午还是下午方便",
+                ),
+                # 5. Noise groups (welcome, XML <msg><location>, noisy 96-msg tail) vs real life DMs/reminders
+                (
+                    "plugin:wechat-local:wechat_group:welcome_grp:2026-12-23",
+                    "wechat_group",
+                    "personal:wechat",
+                    "private_self",
+                    "[社区兴趣群] 微信群聊实录 (2026-12-23, 5条)",
+                    "欢迎新人",
+                    "source://welcome_grp",
+                    now_secs - 420,
+                    "canonical",
+                    "- 会话：社区兴趣群\n- 日期：2026-12-23\n- 消息数：5 条\n## 对话实录\n"
+                    "- `09:00` · **群主**: 欢迎新同学小明加入我们的练习群，明天欢迎打卡！",
+                ),
+                (
+                    "plugin:wechat-local:wechat_group:xml_loc_grp:2026-12-23",
+                    "wechat_group",
+                    "personal:wechat",
+                    "private_self",
+                    "[好友聚会群] 微信群聊实录 (2026-12-23, 96条)",
+                    "定位与闲聊",
+                    "source://xml_loc_grp",
+                    now_secs - 430,
+                    "canonical",
+                    "- 会话：好友聚会群\n- 日期：2026-12-23\n- 消息数：96 条\n## 对话实录\n"
+                    '- `12:00` · **群友A**: <msg> / <location x="31.3" y="121.5" label="上海市某路1号" poiname="火锅店"/>\n'
+                    "- `12:05` · **群友B**: 没必要用手写，让 llm 按你预期写就行，反正大家都在水群聊天。",
+                ),
+                (
+                    "plugin:wechat-local:wechat_dm:real_family:2026-12-23",
+                    "wechat_dm",
+                    "personal:wechat",
+                    "private_self",
+                    "[宝] 微信私聊实录 (2026-12-23, 3条)",
+                    "一月2号票",
+                    "source://real_family",
+                    now_secs - 200,
+                    "canonical",
+                    "- 会话：宝\n- 日期：2026-12-23\n## 对话实录\n"
+                    "- `11:59` · **宝**: 一月2号票还没出来\n"
+                    "- `12:00` · **宝**: 我要买个耳塞",
+                ),
+                (
+                    "plugin:wechat-local:wechat_dm:real_guest:2026-12-23",
+                    "wechat_dm",
+                    "personal:wechat",
+                    "private_self",
+                    "[张孟伦] 微信私聊实录 (2026-12-23, 2条)",
+                    "明天到访",
+                    "source://real_guest",
+                    now_secs - 250,
+                    "canonical",
+                    "- 会话：张孟伦\n- 日期：2026-12-23\n## 对话实录\n"
+                    "- `13:00` · **张孟伦**: 收到，明天上午十点半前到\n"
+                    "- `13:01` · **Owner**: okok",
+                ),
+            ]
+            for aid, kind, dom, sens, title, summary, uri, mtime, life, body in rows:
+                conn.execute(
+                    "INSERT INTO artifacts VALUES(?,?,?,?,?,?,?,?,?)",
+                    (aid, kind, dom, sens, title, summary, uri, mtime, life),
+                )
+                conn.execute(
+                    "INSERT INTO chunks(artifact_id, ordinal, heading, raw_text) VALUES(?, 0, ?, ?)",
+                    (aid, title, body),
+                )
+            conn.commit()
+            conn.close()
+
+            res = mod.synthesize_digest(home, db_path, lookback_days=7, now_epoch=now_secs)
+
+            # 1. Hospital/medical/mall spam filtered & counted; tech/AI article ranks FIRST
+            self.assertEqual(res["filteredAdArticles"], 4)
+            self.assertEqual(len(res["articles"]), 2)
+            self.assertEqual(res["articles"][0]["account"], "产业前沿")
+            self.assertIn("港口/物流", res["articles"][0]["tags"])
+
+            # 2. New DM spam completely removed from recentDms, workDms, and reminders
+            all_dm_contacts = [d["contact"] for d in res["lifeNotes"]["recentDms"]] + [
+                d["contact"] for d in res["workDms"]
+            ]
+            for banned in ("小海马-阿真", "糖心理顾问5", "星霜荏苒🎈"):
+                self.assertNotIn(banned, all_dm_contacts)
+                self.assertFalse(any(banned in r["source"] for r in res["lifeNotes"]["reminders"]))
+
+            # 3. Work DMs split out of lifeNotes.recentDms into private_self workDms[] (not workGroups)
+            work_dm_contacts = [d["contact"] for d in res["workDms"]]
+            self.assertEqual(set(work_dm_contacts), {"Phoebe 西井", "乐按兰"})
+            for wd in res["workDms"]:
+                self.assertTrue(wd["private"])
+                self.assertEqual(wd["sensitivity"], "private_self")
+            self.assertEqual(res["workGroups"], [])
+            life_dm_contacts = [d["contact"] for d in res["lifeNotes"]["recentDms"]]
+            self.assertEqual(set(life_dm_contacts), {"宝", "张孟伦"})
+
+            # 4. Reminders strip welcome / <msg><location> / 共96条 tails and surface real actionable todos
+            rems = res["lifeNotes"]["reminders"]
+            rem_summaries = [r["summary"] for r in rems]
+            self.assertFalse(any("欢迎" in s or "<msg>" in s or "<location" in s or "共 96 条" in s for s in rem_summaries))
+            self.assertTrue(any("一月2号票" in s for s in rem_summaries))
+            self.assertTrue(any("明天上午十点半前到" in s for s in rem_summaries))
+            self.assertTrue(any("下周二" in s for s in rem_summaries))
+
 
 if __name__ == "__main__":
     unittest.main()

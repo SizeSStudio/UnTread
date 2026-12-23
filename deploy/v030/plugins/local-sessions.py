@@ -45,6 +45,18 @@ NOISE_PATH_MARKERS = (
     "scratchpad",
 )
 
+AUTOMATION_ECHO_PREFIXES: tuple[str, ...] = (
+    "[Orca sent this automation run",
+    "──── From: FEISHU-ORCA-BRIDGE",
+    "──── From: ORCA_SESSION_ID:",
+    "[Orca: you are in your first run",
+    "[Orca: your other chats active",
+    "[Orca: Item ",
+    "Tidy-up: tidy your memory",
+    "You are working inside Orca, a multi-agent IDE. You are a dispatched worker.",
+    "[T3 Code: the agent in T3 thread",
+)
+
 GENERIC_DIR_NAMES = {
     "",
     "/",
@@ -181,6 +193,29 @@ def ms_to_iso(ts_ms: int) -> str:
 def _is_noise_path(text: str) -> bool:
     low = text.lower()
     return any(marker in low for marker in NOISE_PATH_MARKERS)
+
+
+def is_automation_echo_text(text: str) -> bool:
+    """Returns True for Orca/bridge/subagent automation echoes that should not pollute KB."""
+    s = (text or "").lstrip()
+    if not s:
+        return False
+    return any(s.startswith(prefix) for prefix in AUTOMATION_ECHO_PREFIXES)
+
+
+def is_automation_echo_session(parsed: dict[str, Any]) -> bool:
+    """Detects automated Orca/bridge/dispatched-worker/subagent echo sessions while keeping human chats."""
+    turns: list[tuple[str, str]] = parsed.get("turns") or []
+    user_turns = [t for role, t in turns if role == "user" and t.strip()]
+    if not user_turns:
+        # Assistant-only subagent logs with zero human USER_INPUT turns are internal echoes.
+        return True
+    if is_automation_echo_text(user_turns[0]):
+        return True
+    custom_title = str(parsed.get("custom_title") or "").strip()
+    if custom_title and is_automation_echo_text(custom_title):
+        return True
+    return False
 
 
 def _extract_content_text(content: Any) -> str:
@@ -738,7 +773,7 @@ def collect(
 
         tracked[key] = {"mtime_ns": st.st_mtime_ns, "size": st.st_size}
         dirty = True
-        if parsed is None:
+        if parsed is None or is_automation_echo_session(parsed):
             continue
 
         max_mtime_ns = max(max_mtime_ns, st.st_mtime_ns)
