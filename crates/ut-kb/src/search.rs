@@ -153,6 +153,547 @@ pub fn search_with_policy(
     )
 }
 
+/// Configurable two-stage search options for `ut_context_pack`:
+/// Stage 1 filters out low-signal chat pleasantries/media placeholders and cuts candidates
+/// below `min_raw_relevance` purely on raw lexical relevance; Stage 2 ranks survivors by
+/// time-decay (`exp(-ln2 * age_days / half_life_days)`) and packs within `token_budget`.
+#[derive(Debug, Clone)]
+pub struct ContextSearchOptions<'a> {
+    pub half_life_days: f64,
+    pub min_raw_relevance: f64,
+    pub noise_filter_enabled: bool,
+    pub min_fact_body_chars: usize,
+    pub extra_noise_patterns: &'a [String],
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContextSearchStats {
+    pub filtered_low_signal: usize,
+    pub filtered_below_raw_threshold: usize,
+    pub media_or_unparsed_omitted: usize,
+    pub budget_truncated: bool,
+}
+
+const MEDIA_PLACEHOLDERS: &[&str] = &[
+    "[video call]",
+    "[image]",
+    "[sticker]",
+    "[file]",
+    "[audio]",
+    "[voice]",
+    "[attachment]",
+    "[media]",
+    "[location]",
+    "[red packet]",
+    "[card]",
+    "[图片]",
+    "[视频]",
+    "[文件]",
+    "[语音]",
+    "[表情]",
+    "[动画表情]",
+    "[视频通话]",
+    "[语音通话]",
+    "[附件]",
+];
+
+const LOW_SIGNAL_NOISE_PHRASES: &[&str] = &[
+    "ok",
+    "okay",
+    "好的",
+    "好哒",
+    "好嘞",
+    "收到",
+    "嗯",
+    "嗯嗯",
+    "明白",
+    "知道了",
+    "了解",
+    "行",
+    "可以",
+    "没问题",
+    "谢谢",
+    "感谢",
+    "晚点",
+    "稍等",
+    "马上",
+    "开会",
+    "一个会",
+    "进会",
+    "通话",
+    "拉个会",
+    "拉会",
+    "打个电话",
+    "哈哈",
+    "thanks",
+    "thx",
+    "got it",
+    "sure",
+    "later",
+    "busy",
+    "in a meeting",
+    "call you",
+];
+
+fn is_chat_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "feishu_chat" | "feishu_dm" | "wechat_dm" | "wechat_group"
+    )
+}
+
+fn is_chat_header_line(line: &str) -> bool {
+    let l = line.trim_start();
+    [
+        "Chat:",
+        "Type:",
+        "Sender:",
+        "Message-ID:",
+        "Time:",
+        "Thread:",
+        "Reply-To:",
+    ]
+    .iter()
+    .any(|p| l.starts_with(p))
+}
+
+/// Strips `Chat:/Type:/Sender:/Message-ID:/Time:` metadata headers from chat records to expose
+/// the actual message body.
+pub fn strip_chat_metadata_header(raw: &str) -> &str {
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    if let Some((head, body)) = trimmed
+        .split_once("\n\n")
+        .or_else(|| trimmed.split_once("\r\n\r\n"))
+    {
+        let header_lines: Vec<&str> = head.lines().filter(|l| !l.trim().is_empty()).collect();
+        if header_lines.len() >= 2 && header_lines.iter().all(|l| is_chat_header_line(l)) {
+            return body.trim();
+        }
+    }
+    trimmed.trim()
+}
+
+fn format_context_snippet(kind: &str, raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    if is_chat_kind(kind)
+        && let Some((head, body)) = trimmed
+            .split_once("\n\n")
+            .or_else(|| trimmed.split_once("\r\n\r\n"))
+    {
+        let header_lines: Vec<&str> = head.lines().filter(|l| !l.trim().is_empty()).collect();
+        if header_lines.len() >= 2 && header_lines.iter().all(|l| is_chat_header_line(l)) {
+            let mut sender: Option<&str> = None;
+            let mut time_str: Option<&str> = None;
+            for line in &header_lines {
+                if let Some(rest) = line.trim_start().strip_prefix("Sender:") {
+                    let clean = rest.trim();
+                    sender = Some(
+                        clean
+                            .split_once(" (")
+                            .map(|(name, _)| name.trim())
+                            .unwrap_or(clean),
+                    );
+                } else if let Some(rest) = line.trim_start().strip_prefix("Time:") {
+                    time_str = Some(rest.trim());
+                }
+            }
+            let body_clean = body.trim();
+            let composed = match (time_str, sender) {
+                (Some(t), Some(s)) if !s.is_empty() => format!("[{t}] {s}: {body_clean}"),
+                (None, Some(s)) if !s.is_empty() => format!("{s}: {body_clean}"),
+                _ => body_clean.to_owned(),
+            };
+            return composed.chars().take(max_chars).collect();
+        }
+    }
+    raw.chars().take(max_chars).collect()
+}
+
+fn is_cjk_or_ascii_punct(c: char) -> bool {
+    c.is_ascii_punctuation()
+        || matches!(
+            c,
+            '，' | '。'
+                | '！'
+                | '？'
+                | '、'
+                | '；'
+                | '：'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+                | '…'
+                | '—'
+                | '～'
+                | '·'
+                | '　'
+        )
+}
+
+fn effective_body_chars(body: &str) -> usize {
+    body.chars()
+        .filter(|c| !c.is_whitespace() && !is_cjk_or_ascii_punct(*c))
+        .count()
+}
+
+pub fn contains_media_placeholder(text: &str) -> bool {
+    let low = text.to_lowercase();
+    MEDIA_PLACEHOLDERS.iter().any(|p| low.contains(p))
+}
+
+fn is_pure_media_placeholder(body: &str) -> bool {
+    let mut low = body.trim().to_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    let mut matched_any = false;
+    for p in MEDIA_PLACEHOLDERS {
+        if low.contains(p) {
+            matched_any = true;
+            low = low.replace(p, " ");
+        }
+    }
+    if !matched_any {
+        return false;
+    }
+    // Strip leading @mentions (e.g., "@alice [Image]") before checking leftover text.
+    let leftover: String = low
+        .split_whitespace()
+        .filter(|tok| !tok.starts_with('@'))
+        .collect();
+    effective_body_chars(&leftover) == 0
+}
+
+fn matches_low_signal_noise(body: &str, extra_patterns: &[String]) -> bool {
+    let low = body.to_lowercase();
+    if MEDIA_PLACEHOLDERS.iter().any(|p| low.contains(p)) {
+        return true;
+    }
+    if LOW_SIGNAL_NOISE_PHRASES.iter().any(|p| {
+        if p.is_ascii() {
+            // Avoid matching ASCII "ok" inside words like "token" or "book".
+            contains_ascii_token(&low, p)
+        } else {
+            low.contains(p)
+        }
+    }) {
+        return true;
+    }
+    matches_extra_noise(&low, extra_patterns)
+}
+
+fn matches_extra_noise(lower_body: &str, extra_patterns: &[String]) -> bool {
+    extra_patterns.iter().any(|p| {
+        let pat = p.trim().to_lowercase();
+        !pat.is_empty() && lower_body.contains(&pat)
+    })
+}
+
+fn contains_ascii_token(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let end = idx + nlen;
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+/// Two-stage context-pack search:
+/// 1) Stage 1: Hard low-signal noise/placeholder filter + raw lexical relevance gate
+///    (`min_raw_relevance`, strictly independent of age).
+/// 2) Stage 2: Exponential time-decay ranking (`half_life_days`) + token budget packing.
+#[allow(clippy::too_many_arguments)]
+pub fn search_for_context_pack(
+    pool: &ReadPool,
+    scope: AccessScope,
+    policy: &ScopePolicy,
+    query: &str,
+    domain: Option<&str>,
+    entity_id: Option<&str>,
+    limit: u32,
+    token_budget: i64,
+    opts: &ContextSearchOptions<'_>,
+) -> Result<(SearchResult, ContextSearchStats), SearchError> {
+    let expr = match_expr(query);
+    if expr.is_empty() {
+        return Ok((
+            SearchResult {
+                query: query.into(),
+                hits: vec![],
+                completeness: Completeness {
+                    status: "empty query".into(),
+                    returned: 0,
+                    token_budget,
+                    used_tokens: 0,
+                    reasons: vec!["empty_query".into()],
+                },
+            },
+            ContextSearchStats::default(),
+        ));
+    }
+    let conn = pool.connection()?;
+    let art_f = artifact_filter_with_policy(policy, scope, "a");
+    let cap = i64::from(limit.clamp(1, 50));
+    let fetch_cap = (cap * 10).min(240);
+
+    struct RawHit {
+        chunk_id: i64,
+        artifact_id: String,
+        title: String,
+        kind: String,
+        domain: String,
+        heading: String,
+        text: String,
+        est: i64,
+        bm25_abs: f64,
+        version: String,
+        mtime_raw: i64,
+    }
+
+    let run_query = |fts_prelimit: Option<i64>| -> Result<Vec<RawHit>, SearchError> {
+        let mut sql = if fts_prelimit.is_some() {
+            format!(
+                "WITH fts_top AS MATERIALIZED (
+                    SELECT rowid, bm25(chunks_fts) AS rank
+                    FROM chunks_fts
+                    WHERE chunks_fts MATCH ?
+                    ORDER BY rank
+                    LIMIT ?
+                 )
+                 SELECT c.id,c.artifact_id,a.title,a.kind,a.domain,c.heading,c.raw_text,c.est_tokens,fts_top.rank,{},a.mtime
+                 FROM fts_top
+                 JOIN chunks c ON c.id=fts_top.rowid
+                 JOIN artifacts a ON a.id=c.artifact_id
+                 WHERE {}",
+                version_sql("a"),
+                art_f.sql
+            )
+        } else {
+            format!(
+                "SELECT c.id,c.artifact_id,a.title,a.kind,a.domain,c.heading,c.raw_text,c.est_tokens,bm25(chunks_fts),{},a.mtime
+                 FROM chunks_fts JOIN chunks c ON c.id=chunks_fts.rowid JOIN artifacts a ON a.id=c.artifact_id
+                 WHERE chunks_fts MATCH ? AND {}",
+                version_sql("a"),
+                art_f.sql
+            )
+        };
+        let mut sql_params: Vec<SqlValue> = Vec::with_capacity(art_f.params.len() + 5);
+        sql_params.push(SqlValue::Text(expr.clone()));
+        if let Some(pre) = fts_prelimit {
+            sql_params.push(SqlValue::Integer(pre));
+        }
+        sql_params.extend(art_f.params.clone());
+        if let Some(d) = domain {
+            sql.push_str(" AND a.domain=?");
+            sql_params.push(SqlValue::Text(d.to_owned()));
+        }
+        if let Some(eid) = entity_id {
+            sql.push_str(" AND a.entity_id=?");
+            sql_params.push(SqlValue::Text(eid.to_owned()));
+        }
+        if fts_prelimit.is_some() {
+            sql.push_str(" ORDER BY fts_top.rank,c.id LIMIT ?");
+        } else {
+            sql.push_str(" ORDER BY bm25(chunks_fts),c.id LIMIT ?");
+        }
+        sql_params.push(SqlValue::Integer(fetch_cap));
+
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(sql_params))?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let text: String = r.get(6)?;
+            let est = r.get::<_, i64>(7)?;
+            let est = if est > 0 {
+                est
+            } else {
+                estimate_tokens(&text).max(1)
+            };
+            out.push(RawHit {
+                chunk_id: r.get(0)?,
+                artifact_id: r.get(1)?,
+                title: r.get(2)?,
+                kind: r.get(3)?,
+                domain: r.get(4)?,
+                heading: r.get(5)?,
+                text,
+                est,
+                bm25_abs: r.get::<_, f64>(8)?.abs(),
+                version: r.get(9)?,
+                mtime_raw: r.get::<_, i64>(10)?,
+            });
+        }
+        Ok(out)
+    };
+
+    let fast = run_query(Some(320))?;
+    let candidates = if fast.len() < cap as usize {
+        run_query(None)?
+    } else {
+        fast
+    };
+
+    let mut stats = ContextSearchStats::default();
+    let max_bm25 = candidates
+        .iter()
+        .map(|c| c.bm25_abs)
+        .fold(0.0_f64, f64::max)
+        .max(1e-6);
+    let q_tokens = cjk_tokens(query);
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    // Stage 1: Raw lexical relevance cutoff + low-signal noise/placeholder gate (NO time boost).
+    let mut survivors: Vec<(RawHit, f64)> = Vec::with_capacity(candidates.len());
+    for c in candidates {
+        let chat_like = is_chat_kind(&c.kind)
+            || (c.text.trim_start().starts_with("Chat:") && c.text.contains("\n\n"));
+        let body = if chat_like {
+            strip_chat_metadata_header(&c.text)
+        } else {
+            c.text.trim()
+        };
+        let has_media = contains_media_placeholder(body);
+
+        if opts.noise_filter_enabled {
+            if is_pure_media_placeholder(body) {
+                stats.filtered_low_signal += 1;
+                stats.media_or_unparsed_omitted += 1;
+                continue;
+            }
+            if chat_like && opts.min_fact_body_chars > 0 {
+                let eff = effective_body_chars(body);
+                if eff == 0
+                    || eff <= 3
+                    || (eff <= opts.min_fact_body_chars
+                        && matches_low_signal_noise(body, opts.extra_noise_patterns))
+                {
+                    stats.filtered_low_signal += 1;
+                    if has_media {
+                        stats.media_or_unparsed_omitted += 1;
+                    }
+                    continue;
+                }
+            } else if !opts.extra_noise_patterns.is_empty() && opts.min_fact_body_chars > 0 {
+                let eff = effective_body_chars(body);
+                if eff <= opts.min_fact_body_chars
+                    && matches_extra_noise(&body.to_lowercase(), opts.extra_noise_patterns)
+                {
+                    stats.filtered_low_signal += 1;
+                    if has_media {
+                        stats.media_or_unparsed_omitted += 1;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let bm25_norm = (c.bm25_abs / max_bm25).clamp(0.0, 1.0);
+        let token_cov = if q_tokens.is_empty() {
+            1.0
+        } else {
+            let hay = format!("{} {}", c.title, body).to_lowercase();
+            let matched = q_tokens.iter().filter(|t| hay.contains(t.as_str())).count();
+            matched as f64 / q_tokens.len() as f64
+        };
+        let raw_relevance = bm25_norm * (0.4 + 0.6 * token_cov);
+        if opts.min_raw_relevance > 0.0 && raw_relevance < opts.min_raw_relevance {
+            stats.filtered_below_raw_threshold += 1;
+            continue;
+        }
+
+        if has_media {
+            stats.media_or_unparsed_omitted += 1;
+        }
+
+        // Stage 2: Time-decay ranking strictly on Stage-1 survivors.
+        let mtime_secs = normalize_epoch_secs(c.mtime_raw);
+        let age_days = if mtime_secs > 0 && now_secs > mtime_secs {
+            (now_secs - mtime_secs) as f64 / 86_400.0
+        } else {
+            0.0
+        };
+        let decay = 0.5_f64.powf(age_days / opts.half_life_days.max(1.0));
+        survivors.push((c, raw_relevance * decay));
+    }
+
+    survivors.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.chunk_id.cmp(&b.0.chunk_id))
+    });
+
+    let mut reasons = Vec::new();
+    let mut hits = Vec::new();
+    let mut used_tokens = 0i64;
+    for (c, score) in survivors {
+        if hits.len() as i64 >= cap {
+            reasons.push("limit".to_owned());
+            break;
+        }
+        let snippet = format_context_snippet(&c.kind, &c.text, 280);
+        let snippet_est = estimate_tokens(&snippet).max(1).min(c.est);
+        if token_budget > 0 && snippet_est > token_budget - used_tokens {
+            stats.budget_truncated = true;
+            if !reasons.iter().any(|r| r == "token_budget") {
+                reasons.push("token_budget".into());
+            }
+            continue;
+        }
+        used_tokens = used_tokens.saturating_add(snippet_est);
+        hits.push(SearchHit {
+            chunk_id: c.chunk_id,
+            artifact_id: c.artifact_id,
+            title: c.title,
+            kind: c.kind,
+            domain: c.domain,
+            heading: c.heading,
+            snippet,
+            score,
+            est_tokens: snippet_est,
+            version: c.version,
+            updated_at: c.mtime_raw.to_string(),
+            lifecycle: "canonical".into(),
+        });
+    }
+    if hits.is_empty() && reasons.is_empty() {
+        reasons.push("no_match".into());
+    }
+    let partial = reasons.iter().any(|r| r != "no_match");
+    let n = hits.len();
+    Ok((
+        SearchResult {
+            query: query.into(),
+            hits,
+            completeness: Completeness {
+                status: if partial { "partial" } else { "complete" }.into(),
+                returned: n,
+                token_budget,
+                used_tokens,
+                reasons,
+            },
+        },
+        stats,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn search_with_policy_and_decay(
     pool: &ReadPool,

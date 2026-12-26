@@ -261,6 +261,11 @@ fn kb_context_pack(args: &[String]) -> ExitCode {
         .map(|h| h.root().to_path_buf())
         .or_else(|| kb_db.parent().map(PathBuf::from));
 
+    let capture_queue_pending = home_dir
+        .as_deref()
+        .map(ut_hub::kb::count_pending_capture)
+        .unwrap_or(0);
+
     match ut_kb::build_context_pack(
         &pool,
         home_dir.as_deref(),
@@ -274,6 +279,7 @@ fn kb_context_pack(args: &[String]) -> ExitCode {
             lookback_days,
             token_budget,
             include_decisions,
+            capture_queue_pending,
         },
     ) {
         Ok(pack) => {
@@ -287,7 +293,7 @@ fn kb_context_pack(args: &[String]) -> ExitCode {
     }
 }
 
-const KB_DECISION_USAGE: &str = "usage: ut kb decision <record|sync|rebuild|due|recall|apply-calibration|verify|import-revisits> [options]";
+const KB_DECISION_USAGE: &str = "usage: ut kb decision <record|sync|rebuild|due|recall|conflicts|apply-calibration|verify|import-revisits> [options]";
 
 fn kb_decision(args: &[String]) -> ExitCode {
     let Some(sub) = args.first().map(String::as_str) else {
@@ -450,6 +456,23 @@ fn kb_decision(args: &[String]) -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => fail_code(format!("ut kb decision recall: {e}")),
+            }
+        }
+        "conflicts" => {
+            let scope_raw = flag_str(rest, "--scope").unwrap_or_else(|| "owner".to_owned());
+            let scope = match ut_kb::policy::parse_scope(Some(&scope_raw)) {
+                Ok(s) => s,
+                Err(e) => return fail_code(format!("ut kb decision conflicts: {e}")),
+            };
+            match ut_kb::list_decision_conflicts(home.root(), scope, &policy, &cfg) {
+                Ok(items) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".into())
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail_code(format!("ut kb decision conflicts: {e}")),
             }
         }
         "apply-calibration" => {

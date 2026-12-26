@@ -24,10 +24,10 @@ use crate::model::AccessScope;
 use crate::policy::{ScopePolicy, ScopeTable};
 use crate::runtime_config::{CalibrationMode, DecisionTrust, UtRuntimeConfig};
 use crate::search::{
-    ClaimsQuery, cjk_tokens, claims_filtered_with_policy, estimate_tokens,
-    search_with_policy_and_decay,
+    ClaimsQuery, ContextSearchOptions, cjk_tokens, claims_filtered_with_policy, estimate_tokens,
+    search_for_context_pack,
 };
-use crate::store::ReadPool;
+use crate::store::{ReadPool, normalize_epoch_secs};
 
 const MAX_INBOX_LINE_BYTES: usize = 4096;
 const MAX_SNIPPET_CHARS: usize = 240;
@@ -124,6 +124,16 @@ pub enum LedgerEntry {
     Calibration(Box<CalibrationRecord>),
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DecisionConflictWarning {
+    pub decision_key: String,
+    pub conflicting_key: String,
+    pub reason: String,
+    pub conflicting_topic: String,
+    pub conflicting_status: String,
+    pub conflicting_text_preview: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DecisionWithCalibration {
     #[serde(flatten)]
@@ -134,6 +144,8 @@ pub struct DecisionWithCalibration {
     pub unconfirmed_proposal: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_warnings: Vec<DecisionConflictWarning>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -156,6 +168,8 @@ pub struct RecordOutcome {
     pub content_sha256: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queued_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_warnings: Vec<DecisionConflictWarning>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -165,6 +179,8 @@ pub struct SyncReport {
     pub deduped: u64,
     pub rejected: u64,
     pub ledger_total: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_warnings: Vec<DecisionConflictWarning>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -202,6 +218,16 @@ pub struct ContextPackQuery<'a> {
     pub lookback_days: u64,
     pub token_budget: Option<i64>,
     pub include_decisions: bool,
+    pub capture_queue_pending: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextGap {
+    pub code: String,
+    pub severity: String,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -211,6 +237,8 @@ pub struct ContextPackResult {
     pub claims: Vec<serde_json::Value>,
     pub recent_facts: Vec<serde_json::Value>,
     pub related_decisions: Vec<DecisionWithCalibration>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_warnings: Vec<DecisionConflictWarning>,
     pub timeline: Vec<serde_json::Value>,
     pub completeness: ContextPackCompleteness,
 }
@@ -223,6 +251,10 @@ pub struct ContextPackCompleteness {
     pub half_life_days: f64,
     pub dropped_sections: Vec<String>,
     pub sentinel_redacted: u64,
+    pub filtered_low_signal: usize,
+    pub filtered_below_raw_threshold: usize,
+    #[serde(default)]
+    pub gaps: Vec<ContextGap>,
 }
 
 /// Deterministic normalized SHA-256 content hash (`sha256(lower(trim(topic))|trim(decision_text)|trim(expected_outcome))`).
@@ -722,12 +754,16 @@ pub fn append_inbox_proposal(
         source: e,
     })?;
 
+    let conflict_warnings =
+        detect_conflicts_for_record(home, AccessScope::Owner, policy, cfg, &record)?;
+
     Ok(RecordOutcome {
         status: "queued".to_owned(),
         decision_key: record.decision_key,
         trust: record.trust,
         content_sha256: record.content_sha256,
         queued_to: Some(inbox_path.display().to_string()),
+        conflict_warnings,
     })
 }
 
@@ -1119,12 +1155,15 @@ pub fn record_decision_direct(
     if inserted {
         append_ledger_entry(&ledger_path, &LedgerEntry::Decision(Box::new(rec.clone())))?;
     }
+    let conflict_warnings =
+        detect_conflicts_for_record(home, AccessScope::Owner, policy, cfg, &rec)?;
     Ok(RecordOutcome {
         status: if inserted { "recorded" } else { "deduped" }.to_owned(),
         decision_key: rec.decision_key,
         trust: rec.trust,
         content_sha256: rec.content_sha256,
         queued_to: None,
+        conflict_warnings,
     })
 }
 
@@ -1172,14 +1211,26 @@ pub fn sync_decisions(
             }
             tx.commit()?;
         }
-        for rec in accepted_entries {
-            append_ledger_entry(&ledger_path, &LedgerEntry::Decision(Box::new(rec)))?;
+        for rec in &accepted_entries {
+            append_ledger_entry(&ledger_path, &LedgerEntry::Decision(Box::new(rec.clone())))?;
         }
         // Truncate drained inbox cleanly (keep file with 0600)
         std::fs::write(&inbox_path, b"").map_err(|e| DecisionError::Io {
             path: inbox_path.clone(),
             source: e,
         })?;
+        if cfg.decisions.conflict_detection.enabled && !accepted_entries.is_empty() {
+            let active = load_active_decisions_for_conflict(home, AccessScope::Owner, policy, cfg)?;
+            let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
+            for rec in &accepted_entries {
+                for w in compute_conflicts_against(rec, &active, &cfg.decisions.conflict_detection) {
+                    let pair = (w.decision_key.clone(), w.conflicting_key.clone());
+                    if seen_pairs.insert(pair) {
+                        report.conflict_warnings.push(w);
+                    }
+                }
+            }
+        }
     }
 
     report.ledger_total = conn.query_row("SELECT count(*) FROM decisions", [], |r| r.get::<_, i64>(0))? as u64;
@@ -1483,7 +1534,267 @@ pub fn due_decisions(
             decision: rec,
             latest_calibration: latest,
             score: None,
+            conflict_warnings: Vec::new(),
         });
+    }
+    Ok(out)
+}
+
+fn normalize_topic_for_conflict(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !c.is_ascii_punctuation()
+                && !matches!(
+                    c,
+                    '，' | '。'
+                        | '！'
+                        | '？'
+                        | '、'
+                        | '；'
+                        | '：'
+                        | '“'
+                        | '”'
+                        | '‘'
+                        | '’'
+                        | '（'
+                        | '）'
+                        | '【'
+                        | '】'
+                        | '《'
+                        | '》'
+                        | '…'
+                        | '—'
+                        | '～'
+                        | '·'
+                )
+        })
+        .collect()
+}
+
+fn longest_common_substring_chars(a: &str, b: &str) -> usize {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    if ac.is_empty() || bc.is_empty() {
+        return 0;
+    }
+    let mut prev = vec![0usize; bc.len() + 1];
+    let mut cur = vec![0usize; bc.len() + 1];
+    let mut best = 0usize;
+    for &ca in &ac {
+        for (j, &cb) in bc.iter().enumerate() {
+            if ca == cb {
+                let v = prev[j] + 1;
+                cur[j + 1] = v;
+                if v > best {
+                    best = v;
+                }
+            } else {
+                cur[j + 1] = 0;
+            }
+        }
+        std::mem::swap(&mut prev, &mut cur);
+        cur.fill(0);
+    }
+    best
+}
+
+fn is_active_conflict_status(status: &str) -> bool {
+    matches!(status, "open" | "proposed")
+}
+
+fn is_superseded_pair(a: &DecisionRecord, b: &DecisionRecord) -> bool {
+    a.supersedes_key.as_deref() == Some(b.decision_key.as_str())
+        || b.supersedes_key.as_deref() == Some(a.decision_key.as_str())
+        || a.superseded_by.as_deref() == Some(b.decision_key.as_str())
+        || b.superseded_by.as_deref() == Some(a.decision_key.as_str())
+}
+
+fn load_active_decisions_for_conflict(
+    home: &Path,
+    scope: AccessScope,
+    policy: &ScopePolicy,
+    cfg: &UtRuntimeConfig,
+) -> Result<Vec<DecisionRecord>, DecisionError> {
+    let cd = &cfg.decisions.conflict_detection;
+    if !cd.enabled {
+        return Ok(Vec::new());
+    }
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let cutoff_secs = now_secs.saturating_sub(i64::from(cd.max_age_days) * 86_400);
+    let cutoff_iso = epoch_secs_to_utc_iso(cutoff_secs);
+
+    let db_path = cfg.decisions.resolve_db_path(home);
+    let mut active: Vec<DecisionRecord> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+
+    if let Some(conn) = open_decisions_ro(&db_path)? {
+        let scope_f = policy.sql_filter(scope, ScopeTable::Decisions, "d");
+        let mut params = scope_f.params;
+        params.push(SqlValue::Text(cutoff_iso));
+        let sql = format!(
+            "SELECT d.id, d.decision_key, d.topic, d.domain, d.entity_id, d.visibility, d.trust, d.kind,
+                    d.context_summary, d.decision_text, d.rationale, d.expected_outcome, d.confidence,
+                    d.revisit_at, d.status, d.superseded_by, d.source_agent, d.source_artifact,
+                    d.source_ref, d.content_sha256, d.created_at, d.updated_at
+             FROM decisions d
+             WHERE ({})
+               AND d.status IN ('open', 'proposed')
+               AND COALESCE(d.superseded_by, '') = ''
+               AND d.updated_at >= ?
+             ORDER BY d.updated_at DESC, d.id DESC
+             LIMIT 500",
+            scope_f.sql
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params_from_iter(params), row_to_decision_with_id)?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (_, rec) in rows {
+            if seen_keys.insert(rec.decision_key.clone()) {
+                active.push(rec);
+            }
+        }
+    }
+
+    // Under Owner scope, include un-drained inbox proposals so write-before-sync conflicts are caught immediately.
+    if scope == AccessScope::Owner {
+        let inbox_path = cfg.decisions.resolve_inbox_path(home);
+        for rec in read_inbox_proposals(&inbox_path) {
+            if !is_active_conflict_status(&rec.status) {
+                continue;
+            }
+            if parse_utc_iso_to_secs(&rec.updated_at).is_some_and(|ts| ts < cutoff_secs) {
+                continue;
+            }
+            if seen_keys.insert(rec.decision_key.clone()) {
+                active.push(rec);
+            }
+        }
+    }
+    Ok(active)
+}
+
+fn compute_conflicts_against(
+    target: &DecisionRecord,
+    candidates: &[DecisionRecord],
+    cd: &crate::runtime_config::ConflictDetectionConfig,
+) -> Vec<DecisionConflictWarning> {
+    if !cd.enabled || !is_active_conflict_status(&target.status) {
+        return Vec::new();
+    }
+    // Collect all keys explicitly superseded by any active candidate (e.g., pending inbox supersedes_key).
+    let mut superseded_keys: HashSet<&str> = HashSet::new();
+    if let Some(ref sk) = target.supersedes_key {
+        superseded_keys.insert(sk.as_str());
+    }
+    for c in candidates {
+        if let Some(ref sk) = c.supersedes_key {
+            superseded_keys.insert(sk.as_str());
+        }
+    }
+
+    let target_norm = normalize_topic_for_conflict(&target.topic);
+    let min_overlap = cd.min_topic_overlap_chars.max(1);
+    let mut warnings = Vec::new();
+
+    for other in candidates {
+        if other.decision_key == target.decision_key {
+            continue;
+        }
+        if !is_active_conflict_status(&other.status) {
+            continue;
+        }
+        if is_superseded_pair(target, other) || superseded_keys.contains(other.decision_key.as_str())
+        {
+            continue;
+        }
+        let reason = if cd.match_by_entity
+            && let (Some(e1), Some(e2)) = (
+                target.entity_id.as_deref().filter(|s| !s.is_empty()),
+                other.entity_id.as_deref().filter(|s| !s.is_empty()),
+            )
+            && e1 == e2
+        {
+            Some("same_entity")
+        } else if cd.match_by_topic {
+            let other_norm = normalize_topic_for_conflict(&other.topic);
+            let t_len = target_norm.chars().count();
+            let o_len = other_norm.chars().count();
+            if t_len >= min_overlap
+                && o_len >= min_overlap
+                && (target_norm.contains(&other_norm)
+                    || other_norm.contains(&target_norm)
+                    || longest_common_substring_chars(&target_norm, &other_norm) >= min_overlap)
+            {
+                Some("overlapping_topic")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(r) = reason {
+            warnings.push(DecisionConflictWarning {
+                decision_key: target.decision_key.clone(),
+                conflicting_key: other.decision_key.clone(),
+                reason: r.to_owned(),
+                conflicting_topic: other.topic.clone(),
+                conflicting_status: other.status.clone(),
+                conflicting_text_preview: truncate_chars(&other.decision_text, 120),
+            });
+        }
+    }
+    warnings
+}
+
+fn detect_conflicts_for_record(
+    home: &Path,
+    scope: AccessScope,
+    policy: &ScopePolicy,
+    cfg: &UtRuntimeConfig,
+    target: &DecisionRecord,
+) -> Result<Vec<DecisionConflictWarning>, DecisionError> {
+    if !cfg.decisions.conflict_detection.enabled {
+        return Ok(Vec::new());
+    }
+    let active = load_active_decisions_for_conflict(home, scope, policy, cfg)?;
+    Ok(compute_conflicts_against(
+        target,
+        &active,
+        &cfg.decisions.conflict_detection,
+    ))
+}
+
+/// Lists all unresolved active decision conflicts visible under `scope` (deduplicated unordered pairs).
+pub fn list_decision_conflicts(
+    home: &Path,
+    scope: AccessScope,
+    policy: &ScopePolicy,
+    cfg: &UtRuntimeConfig,
+) -> Result<Vec<DecisionConflictWarning>, DecisionError> {
+    if !cfg.decisions.conflict_detection.enabled {
+        return Ok(Vec::new());
+    }
+    let active = load_active_decisions_for_conflict(home, scope, policy, cfg)?;
+    let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
+    let mut out = Vec::new();
+    for rec in &active {
+        for w in compute_conflicts_against(rec, &active, &cfg.decisions.conflict_detection) {
+            let pair = if w.decision_key <= w.conflicting_key {
+                (w.decision_key.clone(), w.conflicting_key.clone())
+            } else {
+                (w.conflicting_key.clone(), w.decision_key.clone())
+            };
+            if seen_pairs.insert(pair) {
+                out.push(w);
+            }
+        }
     }
     Ok(out)
 }
@@ -1636,6 +1947,7 @@ pub fn recall_decisions(
                 decision: rec,
                 latest_calibration: latest,
                 score: Some((score * 1000.0).round() / 1000.0),
+                conflict_warnings: Vec::new(),
             });
         }
     }
@@ -1676,6 +1988,7 @@ pub fn recall_decisions(
                 decision: rec,
                 latest_calibration: None,
                 score: Some(0.1),
+                conflict_warnings: Vec::new(),
             });
         }
     }
@@ -1690,6 +2003,16 @@ pub fn recall_decisions(
         });
     }
     results.truncate(cap);
+    if cfg.decisions.conflict_detection.enabled && !results.is_empty() {
+        let active = load_active_decisions_for_conflict(home, scope, policy, cfg)?;
+        for item in &mut results {
+            item.conflict_warnings = compute_conflicts_against(
+                &item.decision,
+                &active,
+                &cfg.decisions.conflict_detection,
+            );
+        }
+    }
     Ok(results)
 }
 
@@ -1958,9 +2281,16 @@ pub fn build_context_pack(
     }
     let brief_leftover = (brief_budget - brief_used).max(0);
 
-    // 4. Time-decayed chunks + recent timeline
+    // 4. Two-stage filtered + time-decayed chunks + recent timeline
     let chunk_budget = ((total_budget as f64) * w_chunk).round() as i64 + brief_leftover;
-    let search_res = search_with_policy_and_decay(
+    let search_opts = ContextSearchOptions {
+        half_life_days,
+        min_raw_relevance: cfg.context_pack.min_raw_relevance,
+        noise_filter_enabled: cfg.context_pack.noise_filter_enabled,
+        min_fact_body_chars: cfg.context_pack.min_fact_body_chars,
+        extra_noise_patterns: &cfg.context_pack.extra_noise_patterns,
+    };
+    let (search_res, search_stats) = search_for_context_pack(
         kb_pool,
         scope,
         policy,
@@ -1969,7 +2299,7 @@ pub fn build_context_pack(
         q.entity_id,
         8,
         chunk_budget.max(200),
-        Some(half_life_days),
+        &search_opts,
     )
     .map_err(|e| DecisionError::Search(e.to_string()))?;
     let mut recent_facts = Vec::new();
@@ -2072,10 +2402,151 @@ pub fn build_context_pack(
         }
     }
 
-    let status = if dropped_sections.is_empty() {
-        "complete"
-    } else {
+    // Collect deduplicated decision conflict warnings from recalled decisions.
+    let mut pack_conflicts: Vec<DecisionConflictWarning> = Vec::new();
+    let mut seen_conflict_pairs: HashSet<(String, String)> = HashSet::new();
+    for item in &related_decisions {
+        for w in &item.conflict_warnings {
+            let pair = if w.decision_key <= w.conflicting_key {
+                (w.decision_key.clone(), w.conflicting_key.clone())
+            } else {
+                (w.conflicting_key.clone(), w.decision_key.clone())
+            };
+            if seen_conflict_pairs.insert(pair) {
+                pack_conflicts.push(w.clone());
+            }
+        }
+    }
+
+    // Build real, DB/ledger-grounded completeness gaps.
+    let mut gaps: Vec<ContextGap> = Vec::new();
+
+    // Gap 1: stale_source_data (newest scoped canonical artifact mtime older than stale_after_hours)
+    let newest_mtime_secs = query_newest_artifact_mtime_secs(&kb_conn, scope, policy)?;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let stale_limit_secs = (cfg.context_pack.stale_after_hours as i64).saturating_mul(3600);
+    match newest_mtime_secs {
+        None => {
+            gaps.push(ContextGap {
+                code: "stale_source_data".to_owned(),
+                severity: "warn".to_owned(),
+                detail: "no canonical artifacts found in scoped KB".to_owned(),
+                count: None,
+            });
+        }
+        Some(newest) if newest > 0 && now_secs.saturating_sub(newest) > stale_limit_secs => {
+            let age_hours = now_secs.saturating_sub(newest) / 3600;
+            gaps.push(ContextGap {
+                code: "stale_source_data".to_owned(),
+                severity: "warn".to_owned(),
+                detail: format!(
+                    "newest scoped artifact is {age_hours}h old (threshold {}h)",
+                    cfg.context_pack.stale_after_hours
+                ),
+                count: None,
+            });
+        }
+        _ => {}
+    }
+
+    // Gap 2: pending_capture_queue
+    if q.capture_queue_pending > 0 {
+        gaps.push(ContextGap {
+            code: "pending_capture_queue".to_owned(),
+            severity: "warn".to_owned(),
+            detail: format!(
+                "{} captured entries pending drain into ut-kb",
+                q.capture_queue_pending
+            ),
+            count: Some(q.capture_queue_pending as usize),
+        });
+    }
+
+    // Gap 3: media_or_unparsed_omitted
+    if search_stats.media_or_unparsed_omitted > 0 {
+        gaps.push(ContextGap {
+            code: "media_or_unparsed_omitted".to_owned(),
+            severity: "info".to_owned(),
+            detail: format!(
+                "{} matched candidate(s) contained unparsed media/attachment placeholders",
+                search_stats.media_or_unparsed_omitted
+            ),
+            count: Some(search_stats.media_or_unparsed_omitted),
+        });
+    }
+
+    // Gap 4: filtered_low_signal
+    if search_stats.filtered_low_signal > 0 {
+        let suffix = if recent_facts.is_empty() {
+            " (all matched fact candidates were filtered out)"
+        } else {
+            ""
+        };
+        gaps.push(ContextGap {
+            code: "filtered_low_signal".to_owned(),
+            severity: "info".to_owned(),
+            detail: format!(
+                "{} low-signal chat/placeholder candidate(s) filtered before time-decay ranking{suffix}",
+                search_stats.filtered_low_signal
+            ),
+            count: Some(search_stats.filtered_low_signal),
+        });
+    }
+
+    // Gap 5: budget_truncated
+    if !dropped_sections.is_empty() || search_stats.budget_truncated {
+        let detail = if dropped_sections.is_empty() {
+            format!("candidate facts truncated by token_budget={total_budget}")
+        } else {
+            format!(
+                "sections truncated by token_budget={total_budget}: {}",
+                dropped_sections.join(", ")
+            )
+        };
+        gaps.push(ContextGap {
+            code: "budget_truncated".to_owned(),
+            severity: "warn".to_owned(),
+            detail,
+            count: None,
+        });
+    }
+
+    // Gap 6: decision_conflicts_present
+    if !pack_conflicts.is_empty() {
+        gaps.push(ContextGap {
+            code: "decision_conflicts_present".to_owned(),
+            severity: "warn".to_owned(),
+            detail: format!(
+                "{} unresolved overlapping/conflicting active decision pair(s) detected",
+                pack_conflicts.len()
+            ),
+            count: Some(pack_conflicts.len()),
+        });
+    }
+
+    // Gap 7: unconfirmed_decisions_present
+    let unconfirmed_count = related_decisions
+        .iter()
+        .filter(|d| d.unconfirmed_proposal)
+        .count();
+    if unconfirmed_count > 0 {
+        gaps.push(ContextGap {
+            code: "unconfirmed_decisions_present".to_owned(),
+            severity: "info".to_owned(),
+            detail: format!(
+                "{unconfirmed_count} recalled decision(s) have trust='agent_proposed' awaiting owner confirmation"
+            ),
+            count: Some(unconfirmed_count),
+        });
+    }
+
+    let status = if !dropped_sections.is_empty() || gaps.iter().any(|g| g.severity == "warn") {
         "partial"
+    } else {
+        "complete"
     }
     .to_owned();
 
@@ -2085,6 +2556,7 @@ pub fn build_context_pack(
         claims: claims_out,
         recent_facts,
         related_decisions,
+        conflict_warnings: pack_conflicts,
         timeline: timeline_out,
         completeness: ContextPackCompleteness {
             status,
@@ -2093,8 +2565,66 @@ pub fn build_context_pack(
             half_life_days,
             dropped_sections,
             sentinel_redacted,
+            filtered_low_signal: search_stats.filtered_low_signal,
+            filtered_below_raw_threshold: search_stats.filtered_below_raw_threshold,
+            gaps,
         },
     })
+}
+
+fn query_newest_artifact_mtime_secs(
+    conn: &Connection,
+    scope: AccessScope,
+    policy: &ScopePolicy,
+) -> Result<Option<i64>, DecisionError> {
+    // Fast O(mounts) path via `freshness` (~0.02ms on production DBs) without full artifacts scan.
+    let mut stmt = conn.prepare(
+        "SELECT id, CAST(last_indexed_at AS INTEGER) FROM freshness WHERE NULLIF(last_indexed_at,'') IS NOT NULL",
+    )?;
+    let mut best_fresh: Option<i64> = None;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+    for row in rows {
+        let (mount_id, raw_ts) = row?;
+        if raw_ts <= 0 {
+            continue;
+        }
+        if scope == AccessScope::WorkOnly {
+            let banned = crate::policy::BUILTIN_WORK_ONLY_BANNED_MOUNT_PREFIXES
+                .iter()
+                .any(|p| mount_id.starts_with(p))
+                || policy
+                    .work_only
+                    .banned_mount_prefixes
+                    .iter()
+                    .any(|p| !p.is_empty() && mount_id.starts_with(p.as_str()));
+            if banned {
+                continue;
+            }
+        } else if scope == AccessScope::NonSensitive
+            && (mount_id.starts_with("personal") || mount_id.starts_with("self"))
+        {
+            continue;
+        }
+        let ts = normalize_epoch_secs(raw_ts);
+        best_fresh = Some(best_fresh.map_or(ts, |prev| prev.max(ts)));
+    }
+    if best_fresh.is_some() {
+        return Ok(best_fresh);
+    }
+
+    // Fallback for minimal fixtures/tests where `freshness` is unpopulated.
+    let art_f = policy.sql_filter(scope, ScopeTable::Artifacts, "a");
+    let raw: Option<i64> = conn.query_row(
+        &format!(
+            "SELECT MAX(CASE WHEN a.mtime > 100000000000 THEN a.mtime / 1000 ELSE a.mtime END)
+             FROM artifacts a
+             WHERE ({}) AND a.lifecycle = 'canonical'",
+            art_f.sql
+        ),
+        params_from_iter(art_f.params),
+        |r| r.get(0),
+    )?;
+    Ok(raw.map(normalize_epoch_secs))
 }
 
 fn load_anchor_entity_fast(
@@ -2529,6 +3059,7 @@ mod tests {
                 lookback_days: 14,
                 token_budget: Some(1200),
                 include_decisions: true,
+                capture_queue_pending: 0,
             },
         )
         .unwrap();
@@ -2538,5 +3069,378 @@ mod tests {
         assert!(!work_json.contains("art:dm1"), "feishu_dm leaked to work_only!");
         assert!(!work_json.contains("rev_demo_1"), "private revisit leaked to work_only!");
         assert!(work_pack.completeness.used_tokens <= 1200);
+    }
+
+    #[test]
+    fn decision_conflict_detection_handles_entity_topic_supersedes_and_scope() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let policy = sample_policy();
+        let cfg = UtRuntimeConfig::default();
+
+        // 1. Seed base confirmed decision on ent:proj:alpha
+        let base = DecisionInput {
+            decision_key: Some("dec:conf-base".into()),
+            topic: "Alpha Airport 20-Vehicle Software Pricing".into(),
+            decision_text: "Quote 300k CNY for software R&D customization".into(),
+            visibility: "work".into(),
+            domain: Some("work:project:alpha".into()),
+            entity_id: Some("ent:proj:alpha".into()),
+            kind: Some("decision".into()),
+            context_summary: None,
+            rationale: None,
+            expected_outcome: Some("Customer signs quote".into()),
+            confidence: Some(0.8),
+            revisit_at: Some("2026-12-30".into()),
+            source_agent: Some("owner".into()),
+            source_artifact: None,
+            source_ref: None,
+            supersedes_key: None,
+        };
+        let r0 = record_decision_direct(home, None, &policy, &cfg, &base, true).unwrap();
+        assert!(r0.conflict_warnings.is_empty());
+
+        // 2. Same entity -> non-blocking warning with reason=same_entity
+        let same_ent = DecisionInput {
+            decision_key: Some("dec:conf-entity".into()),
+            topic: "Unrelated Hardware Delivery Schedule".into(),
+            decision_text: "Ship 20 tractors in two batches".into(),
+            entity_id: Some("ent:proj:alpha".into()),
+            ..base.clone()
+        };
+        let r1 = record_decision_direct(home, None, &policy, &cfg, &same_ent, true).unwrap();
+        assert_eq!(r1.status, "recorded");
+        assert_eq!(r1.conflict_warnings.len(), 1);
+        assert_eq!(r1.conflict_warnings[0].conflicting_key, "dec:conf-base");
+        assert_eq!(r1.conflict_warnings[0].reason, "same_entity");
+
+        // 3. Overlapping topic (no entity_id) via inbox -> warning surfaced immediately + on sync
+        let overlap_topic = DecisionInput {
+            decision_key: Some("dec:conf-topic".into()),
+            topic: "Alpha Airport 20-Vehicle Scope Cut".into(),
+            decision_text: "Exclude custom dispatch platform from scope".into(),
+            entity_id: None,
+            ..base.clone()
+        };
+        let r2 = append_inbox_proposal(home, None, &policy, &cfg, &overlap_topic).unwrap();
+        assert_eq!(r2.status, "queued");
+        assert!(
+            r2.conflict_warnings
+                .iter()
+                .any(|w| w.conflicting_key == "dec:conf-base" && w.reason == "overlapping_topic")
+        );
+        let sync_rep = sync_decisions(home, &policy, &cfg).unwrap();
+        assert_eq!(sync_rep.accepted, 1);
+        assert!(
+            sync_rep
+                .conflict_warnings
+                .iter()
+                .any(|w| w.decision_key == "dec:conf-topic" && w.conflicting_key == "dec:conf-base")
+        );
+
+        // 4. Private overlapping decision must NEVER leak into work_only conflicts
+        let priv_dec = DecisionInput {
+            decision_key: Some("dec:conf-private".into()),
+            topic: "Alpha Airport Personal Reflection".into(),
+            decision_text: "Private reminder on personal bandwidth".into(),
+            visibility: "private".into(),
+            domain: Some("personal:context".into()),
+            entity_id: None,
+            ..base.clone()
+        };
+        record_decision_direct(home, None, &policy, &cfg, &priv_dec, true).unwrap();
+        let work_conflicts =
+            list_decision_conflicts(home, AccessScope::WorkOnly, &policy, &cfg).unwrap();
+        assert!(
+            work_conflicts
+                .iter()
+                .all(|w| w.decision_key != "dec:conf-private" && w.conflicting_key != "dec:conf-private")
+        );
+
+        // 5. Explicit supersedes_key does NOT false-positive against the superseded key
+        let superseding = DecisionInput {
+            decision_key: Some("dec:conf-base-v2".into()),
+            topic: "Alpha Airport 20-Vehicle Software Pricing v2".into(),
+            decision_text: "Updated quote to 350k CNY with integration scope".into(),
+            entity_id: Some("ent:proj:alpha".into()),
+            supersedes_key: Some("dec:conf-base".into()),
+            ..base.clone()
+        };
+        let r3 = record_decision_direct(home, None, &policy, &cfg, &superseding, true).unwrap();
+        assert_eq!(r3.status, "recorded");
+        assert!(
+            r3.conflict_warnings
+                .iter()
+                .all(|w| w.conflicting_key != "dec:conf-base"),
+            "supersedes_key must not warn against superseded key: {:?}",
+            r3.conflict_warnings
+        );
+
+        // Recall also surfaces conflict warnings on active overlapping decisions
+        let recalled = recall_decisions(
+            home,
+            AccessScope::WorkOnly,
+            &policy,
+            &cfg,
+            &RecallQuery {
+                query: Some("Alpha Airport"),
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            recalled
+                .iter()
+                .any(|d| d.decision.decision_key == "dec:conf-base-v2" && !d.conflict_warnings.is_empty())
+        );
+    }
+
+    #[test]
+    fn context_pack_noise_filter_raw_relevance_decoupling_and_all_gaps() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let db_path = home.join("ut-kb.sqlite");
+        let store = Store::create(&db_path).unwrap();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        // Make newest artifact 48h old so stale_source_data triggers (default 24h)
+        let recent_48h = now_secs - 48 * 3600;
+        let older_12d = now_secs - 12 * 86_400;
+        let chat_hdr = "Chat: 机场20台车合同沟通 (chat-demo-1)\nType: group\nSender: 成员A (user-demo-1)\nMessage-ID: msg-demo-1\nTime: 2026-12-25T07:58:00Z\n\n";
+        let filler = "unrelated quarterly office logistics summary report ".repeat(40);
+        store
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO entities(id,kind,domain,name,summary,aliases_json,updated_at)
+                     VALUES('ent:proj:airport','project','work:project:airport','机场20台车','Airport fleet project','[]','2026-12-25')",
+                    [],
+                )?;
+                let artifacts = [
+                    ("art:noise_vc", "feishu_chat", "[机场20台车合同沟通] 成员A: [Video call]", recent_48h, format!("{chat_hdr}[Video call]")),
+                    ("art:noise_late", "feishu_chat", "[机场20台车合同沟通] 成员B: 我得晚点", recent_48h, format!("{chat_hdr}我得晚点")),
+                    ("art:noise_ok", "feishu_chat", "[机场20台车合同沟通] 成员A: OK，那晚点", recent_48h, format!("{chat_hdr}OK，那晚点")),
+                    ("art:noise_meet", "feishu_chat", "[机场20台车合同沟通] 成员B: 我马上要进入一个会了", recent_48h, format!("{chat_hdr}我马上要进入一个会了")),
+                    ("art:real_quote", "feishu_chat", "[机场20台车合同沟通] 成员C: 软件研发费用列了30万", older_12d, format!("{chat_hdr}机场20台车项目软件研发费用方案估算30万，需确认接口清单和验收范围")),
+                    ("art:real_scope", "feishu_chat", "[机场20台车合同沟通] 成员D: 软件合同对接运控中心数据", older_12d, format!("{chat_hdr}机场20台车软件合同不包含新建平台，直接对接运控中心业务数据做车辆调度")),
+                    // Brand-new (48h) weak match: only 1 peripheral word buried in long unrelated filler
+                    ("art:weak_new", "markdown", "季度行政记录", recent_48h, format!("{filler} 机场 {filler}")),
+                ];
+                for (i, (id, kind, title, mtime, text)) in artifacts.iter().enumerate() {
+                    tx.execute(
+                        "INSERT INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,doc_class,lifecycle,lifecycle_source,content_sha256)
+                         VALUES(?,?,'external_source','work:project:airport','ent:proj:airport','source:chat',?,?,?,?,'public_work','note','canonical','source',?)",
+                        params![id, kind, format!("source://{id}"), title, title, mtime, format!("sha-{i}")],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO chunks(id,artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens)
+                         VALUES(?,?,'work:project:airport','ent:proj:airport',0,'msg',?,30)",
+                        params![(i + 1) as i64, id, text],
+                    )?;
+                }
+                crate::store::rebuild_fts(tx)?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+
+        let policy = sample_policy();
+        let cfg = UtRuntimeConfig::default();
+
+        // Seed 2 conflicting decisions (1 confirmed + 1 agent_proposed) to trigger both decision gaps
+        record_decision_direct(
+            home,
+            None,
+            &policy,
+            &cfg,
+            &DecisionInput {
+                decision_key: Some("dec:air-1".into()),
+                topic: "机场20台车软件报价".into(),
+                decision_text: "按30万软件研发预算报价并明确不含新建平台".into(),
+                visibility: "work".into(),
+                domain: Some("work:project:airport".into()),
+                entity_id: Some("ent:proj:airport".into()),
+                kind: Some("decision".into()),
+                context_summary: None,
+                rationale: None,
+                expected_outcome: None,
+                confidence: Some(0.85),
+                revisit_at: Some("2026-12-30".into()),
+                source_agent: Some("owner".into()),
+                source_artifact: None,
+                source_ref: None,
+                supersedes_key: None,
+            },
+            true,
+        )
+        .unwrap();
+        record_decision_direct(
+            home,
+            None,
+            &policy,
+            &cfg,
+            &DecisionInput {
+                decision_key: Some("dec:air-2".into()),
+                topic: "机场20台车软件范围提案".into(),
+                decision_text: "评估是否纳入统一管理平台二期接口".into(),
+                visibility: "work".into(),
+                domain: Some("work:project:airport".into()),
+                entity_id: Some("ent:proj:airport".into()),
+                kind: Some("decision".into()),
+                context_summary: None,
+                rationale: None,
+                expected_outcome: None,
+                confidence: Some(0.65),
+                revisit_at: Some("2026-12-30".into()),
+                source_agent: Some("agent".into()),
+                source_artifact: None,
+                source_ref: None,
+                supersedes_key: None,
+            },
+            false,
+        )
+        .unwrap();
+
+        let pool = ReadPool::open(&db_path).unwrap();
+        let pack = build_context_pack(
+            &pool,
+            Some(home),
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &ContextPackQuery {
+                topic: "机场20台车软件",
+                entity_id: None,
+                domain: None,
+                lookback_days: 14,
+                token_budget: Some(1400),
+                include_decisions: true,
+                capture_queue_pending: 3,
+            },
+        )
+        .unwrap();
+
+        // Noise chats cleared; substantive facts preserved; weak brand-new chunk cut off in Stage 1
+        let fact_ids: Vec<&str> = pack
+            .recent_facts
+            .iter()
+            .filter_map(|v| v["artifact_id"].as_str())
+            .collect();
+        assert!(fact_ids.contains(&"art:real_quote"), "got {fact_ids:?}");
+        assert!(fact_ids.contains(&"art:real_scope"), "got {fact_ids:?}");
+        assert!(!fact_ids.contains(&"art:noise_vc"));
+        assert!(!fact_ids.contains(&"art:noise_late"));
+        assert!(!fact_ids.contains(&"art:noise_ok"));
+        assert!(!fact_ids.contains(&"art:noise_meet"));
+        assert!(!fact_ids.contains(&"art:weak_new"), "weak new doc should be cut by min_raw_relevance");
+        assert_eq!(pack.completeness.filtered_low_signal, 4);
+        assert!(pack.completeness.filtered_below_raw_threshold >= 1);
+
+        let gap_codes: Vec<&str> = pack
+            .completeness
+            .gaps
+            .iter()
+            .map(|g| g.code.as_str())
+            .collect();
+        for expected in [
+            "stale_source_data",
+            "pending_capture_queue",
+            "media_or_unparsed_omitted",
+            "filtered_low_signal",
+            "decision_conflicts_present",
+            "unconfirmed_decisions_present",
+        ] {
+            assert!(
+                gap_codes.contains(&expected),
+                "missing expected gap {expected}, got {gap_codes:?}"
+            );
+        }
+
+        // Tight token budget triggers budget_truncated gap
+        let tight = build_context_pack(
+            &pool,
+            Some(home),
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &ContextPackQuery {
+                topic: "机场20台车软件",
+                entity_id: None,
+                domain: None,
+                lookback_days: 14,
+                token_budget: Some(400),
+                include_decisions: true,
+                capture_queue_pending: 0,
+            },
+        )
+        .unwrap();
+        assert!(
+            tight
+                .completeness
+                .gaps
+                .iter()
+                .any(|g| g.code == "budget_truncated"),
+            "expected budget_truncated gap, got {:?}",
+            tight.completeness.gaps
+        );
+    }
+
+    #[test]
+    fn context_pack_all_noise_candidates_degrade_gracefully_with_explicit_gap() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let db_path = home.join("ut-kb.sqlite");
+        let store = Store::create(&db_path).unwrap();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let chat_hdr = "Chat: 噪音测试群 (chat-demo-2)\nType: group\nSender: 成员A (user-demo-2)\nMessage-ID: msg-demo-2\nTime: 2026-12-26T00:00:00Z\n\n";
+        store
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,doc_class,lifecycle,lifecycle_source,content_sha256)
+                     VALUES('art:only_noise','feishu_chat','external_source','work:demo',NULL,'source:chat','source://n1','[噪音测试群] 成员A: [Video call]','noise',?,'public_work','note','canonical','source','sha-n1')",
+                    params![now_secs],
+                )?;
+                tx.execute(
+                    "INSERT INTO chunks(id,artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens)
+                     VALUES(1,'art:only_noise','work:demo',NULL,0,'msg',?,10)",
+                    params![format!("{chat_hdr}[Video call]")],
+                )?;
+                crate::store::rebuild_fts(tx)?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+
+        let pool = ReadPool::open(&db_path).unwrap();
+        let pack = build_context_pack(
+            &pool,
+            Some(home),
+            AccessScope::Owner,
+            &sample_policy(),
+            &UtRuntimeConfig::default(),
+            &ContextPackQuery {
+                topic: "噪音测试群",
+                entity_id: None,
+                domain: None,
+                lookback_days: 14,
+                token_budget: Some(1400),
+                include_decisions: false,
+                capture_queue_pending: 0,
+            },
+        )
+        .unwrap();
+        assert!(pack.recent_facts.is_empty());
+        assert_eq!(pack.completeness.filtered_low_signal, 1);
+        assert!(
+            pack.completeness
+                .gaps
+                .iter()
+                .any(|g| g.code == "filtered_low_signal" && g.detail.contains("all matched"))
+        );
     }
 }
