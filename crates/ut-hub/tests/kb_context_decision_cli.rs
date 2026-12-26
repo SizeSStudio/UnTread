@@ -330,4 +330,85 @@ fn decision_cli_full_closed_loop_record_sync_rebuild_due_calibrate_verify() {
     assert_eq!(rec_arr[0]["status"], "calibrated");
     assert_eq!(rec_arr[0]["latest_calibration"]["owner_verified"], true);
     assert_eq!(rec_arr[0]["latest_calibration"]["verdict"], "hit");
+
+    // 8. Overlapping open decision triggers non-blocking conflict_warnings & `decision conflicts` CLI
+    let rec_a = Command::new(ut_bin())
+        .args([
+            "kb",
+            "decision",
+            "record",
+            "--confirm",
+            "--key",
+            "dec:cli-conflict-a",
+            "--topic",
+            "Beta Pricing Tier Strategy",
+            "--decision-text",
+            "Charge annual enterprise license for Beta",
+            "--visibility",
+            "work",
+            "--domain",
+            "work:project:beta",
+            "--entity-id",
+            "ent:proj:beta",
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(rec_a.status.success());
+
+    let rec_b = Command::new(ut_bin())
+        .args([
+            "kb",
+            "decision",
+            "record",
+            "--confirm",
+            "--key",
+            "dec:cli-conflict-b",
+            "--topic",
+            "Beta Pricing Tier Discount",
+            "--decision-text",
+            "Offer 20 percent pilot discount on Beta",
+            "--visibility",
+            "work",
+            "--domain",
+            "work:project:beta",
+            "--entity-id",
+            "ent:proj:beta",
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(rec_b.status.success());
+    let rec_b_json: Value = serde_json::from_slice(&rec_b.stdout).unwrap();
+    assert!(
+        !rec_b_json["conflict_warnings"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "expected conflict_warnings in record output: {rec_b_json}"
+    );
+
+    let conf_cli = Command::new(ut_bin())
+        .args([
+            "kb",
+            "decision",
+            "conflicts",
+            "--scope",
+            "work_only",
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(conf_cli.status.success());
+    let conf_arr: Value = serde_json::from_slice(&conf_cli.stdout).unwrap();
+    assert!(
+        !conf_arr.as_array().unwrap().is_empty(),
+        "expected conflict pair in `ut kb decision conflicts`: {conf_arr}"
+    );
 }

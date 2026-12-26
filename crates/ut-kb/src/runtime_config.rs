@@ -81,6 +81,49 @@ impl CalibrationMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub struct ConflictDetectionConfig {
+    #[serde(default = "default_conflict_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_conflict_match_by_entity")]
+    pub match_by_entity: bool,
+    #[serde(default = "default_conflict_match_by_topic")]
+    pub match_by_topic: bool,
+    #[serde(default = "default_conflict_min_topic_overlap_chars")]
+    pub min_topic_overlap_chars: usize,
+    #[serde(default = "default_conflict_max_age_days")]
+    pub max_age_days: u32,
+}
+
+fn default_conflict_enabled() -> bool {
+    true
+}
+fn default_conflict_match_by_entity() -> bool {
+    true
+}
+fn default_conflict_match_by_topic() -> bool {
+    true
+}
+fn default_conflict_min_topic_overlap_chars() -> usize {
+    4
+}
+fn default_conflict_max_age_days() -> u32 {
+    90
+}
+
+impl Default for ConflictDetectionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_conflict_enabled(),
+            match_by_entity: default_conflict_match_by_entity(),
+            match_by_topic: default_conflict_match_by_topic(),
+            min_topic_overlap_chars: default_conflict_min_topic_overlap_chars(),
+            max_age_days: default_conflict_max_age_days(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct DecisionsConfig {
     #[serde(default = "default_ledger_path")]
     pub ledger_path: String,
@@ -92,6 +135,8 @@ pub struct DecisionsConfig {
     pub default_trust: DecisionTrust,
     #[serde(default = "default_rate_limit_per_hour")]
     pub rate_limit_per_hour: u32,
+    #[serde(default)]
+    pub conflict_detection: ConflictDetectionConfig,
 }
 
 fn default_ledger_path() -> String {
@@ -118,6 +163,7 @@ impl Default for DecisionsConfig {
             inbox_path: default_inbox_path(),
             default_trust: default_trust(),
             rate_limit_per_hour: default_rate_limit_per_hour(),
+            conflict_detection: ConflictDetectionConfig::default(),
         }
     }
 }
@@ -228,6 +274,16 @@ pub struct ContextPackConfig {
     pub section_weights: SectionWeights,
     #[serde(default = "default_max_decisions")]
     pub max_decisions: u32,
+    #[serde(default = "default_min_raw_relevance")]
+    pub min_raw_relevance: f64,
+    #[serde(default = "default_noise_filter_enabled")]
+    pub noise_filter_enabled: bool,
+    #[serde(default = "default_min_fact_body_chars")]
+    pub min_fact_body_chars: usize,
+    #[serde(default)]
+    pub extra_noise_patterns: Vec<String>,
+    #[serde(default = "default_stale_after_hours")]
+    pub stale_after_hours: u64,
 }
 
 fn default_token_budget() -> i64 {
@@ -239,6 +295,18 @@ fn default_half_life_days() -> f64 {
 fn default_max_decisions() -> u32 {
     8
 }
+fn default_min_raw_relevance() -> f64 {
+    0.15
+}
+fn default_noise_filter_enabled() -> bool {
+    true
+}
+fn default_min_fact_body_chars() -> usize {
+    12
+}
+fn default_stale_after_hours() -> u64 {
+    24
+}
 
 impl Default for ContextPackConfig {
     fn default() -> Self {
@@ -247,6 +315,11 @@ impl Default for ContextPackConfig {
             half_life_days: default_half_life_days(),
             section_weights: SectionWeights::default(),
             max_decisions: default_max_decisions(),
+            min_raw_relevance: default_min_raw_relevance(),
+            noise_filter_enabled: default_noise_filter_enabled(),
+            min_fact_body_chars: default_min_fact_body_chars(),
+            extra_noise_patterns: Vec::new(),
+            stale_after_hours: default_stale_after_hours(),
         }
     }
 }
@@ -395,6 +468,67 @@ impl UtRuntimeConfig {
                 ))
             })?;
         }
+        if let Ok(v) = std::env::var("UT_DECISION_CONFLICT_DETECTION_ENABLED")
+            && !v.trim().is_empty()
+        {
+            self.decisions.conflict_detection.enabled = parse_bool_env(
+                "UT_DECISION_CONFLICT_DETECTION_ENABLED",
+                &v,
+            )?;
+        }
+        if let Ok(v) = std::env::var("UT_DECISION_CONFLICT_MIN_TOPIC_OVERLAP_CHARS")
+            && !v.trim().is_empty()
+        {
+            self.decisions.conflict_detection.min_topic_overlap_chars =
+                v.trim().parse::<usize>().map_err(|_| {
+                    RuntimeConfigError::Invalid(format!(
+                        "UT_DECISION_CONFLICT_MIN_TOPIC_OVERLAP_CHARS must be integer, got {v:?}"
+                    ))
+                })?;
+        }
+        if let Ok(v) = std::env::var("UT_DECISION_CONFLICT_MAX_AGE_DAYS")
+            && !v.trim().is_empty()
+        {
+            self.decisions.conflict_detection.max_age_days =
+                v.trim().parse::<u32>().map_err(|_| {
+                    RuntimeConfigError::Invalid(format!(
+                        "UT_DECISION_CONFLICT_MAX_AGE_DAYS must be integer, got {v:?}"
+                    ))
+                })?;
+        }
+        if let Ok(v) = std::env::var("UT_CONTEXT_PACK_MIN_RAW_RELEVANCE")
+            && !v.trim().is_empty()
+        {
+            self.context_pack.min_raw_relevance = v.trim().parse::<f64>().map_err(|_| {
+                RuntimeConfigError::Invalid(format!(
+                    "UT_CONTEXT_PACK_MIN_RAW_RELEVANCE must be float, got {v:?}"
+                ))
+            })?;
+        }
+        if let Ok(v) = std::env::var("UT_CONTEXT_PACK_NOISE_FILTER_ENABLED")
+            && !v.trim().is_empty()
+        {
+            self.context_pack.noise_filter_enabled =
+                parse_bool_env("UT_CONTEXT_PACK_NOISE_FILTER_ENABLED", &v)?;
+        }
+        if let Ok(v) = std::env::var("UT_CONTEXT_PACK_MIN_FACT_BODY_CHARS")
+            && !v.trim().is_empty()
+        {
+            self.context_pack.min_fact_body_chars = v.trim().parse::<usize>().map_err(|_| {
+                RuntimeConfigError::Invalid(format!(
+                    "UT_CONTEXT_PACK_MIN_FACT_BODY_CHARS must be integer, got {v:?}"
+                ))
+            })?;
+        }
+        if let Ok(v) = std::env::var("UT_CONTEXT_PACK_STALE_AFTER_HOURS")
+            && !v.trim().is_empty()
+        {
+            self.context_pack.stale_after_hours = v.trim().parse::<u64>().map_err(|_| {
+                RuntimeConfigError::Invalid(format!(
+                    "UT_CONTEXT_PACK_STALE_AFTER_HOURS must be integer, got {v:?}"
+                ))
+            })?;
+        }
         Ok(())
     }
 
@@ -417,6 +551,19 @@ impl UtRuntimeConfig {
             return Err(RuntimeConfigError::Invalid(format!(
                 "decisions.rate_limit_per_hour={} out of range [1, 500]",
                 self.decisions.rate_limit_per_hour
+            )));
+        }
+        let cd = &self.decisions.conflict_detection;
+        if !(1..=120).contains(&cd.min_topic_overlap_chars) {
+            return Err(RuntimeConfigError::Invalid(format!(
+                "decisions.conflict_detection.min_topic_overlap_chars={} out of range [1, 120]",
+                cd.min_topic_overlap_chars
+            )));
+        }
+        if !(1..=3650).contains(&cd.max_age_days) {
+            return Err(RuntimeConfigError::Invalid(format!(
+                "decisions.conflict_detection.max_age_days={} out of range [1, 3650]",
+                cd.max_age_days
             )));
         }
         let thr = self.calibration.auto_confidence_threshold;
@@ -449,6 +596,24 @@ impl UtRuntimeConfig {
                 self.context_pack.max_decisions
             )));
         }
+        let mrr = self.context_pack.min_raw_relevance;
+        if !mrr.is_finite() || !(0.0..=1.0).contains(&mrr) {
+            return Err(RuntimeConfigError::Invalid(format!(
+                "context_pack.min_raw_relevance={mrr} out of range [0.0, 1.0]"
+            )));
+        }
+        if self.context_pack.min_fact_body_chars > 500 {
+            return Err(RuntimeConfigError::Invalid(format!(
+                "context_pack.min_fact_body_chars={} exceeds 500",
+                self.context_pack.min_fact_body_chars
+            )));
+        }
+        if !(1..=8760).contains(&self.context_pack.stale_after_hours) {
+            return Err(RuntimeConfigError::Invalid(format!(
+                "context_pack.stale_after_hours={} out of range [1, 8760]",
+                self.context_pack.stale_after_hours
+            )));
+        }
         let w = &self.context_pack.section_weights;
         for (name, val) in [
             ("decisions", w.decisions),
@@ -468,6 +633,16 @@ impl UtRuntimeConfig {
             ));
         }
         Ok(())
+    }
+}
+
+fn parse_bool_env(name: &str, raw: &str) -> Result<bool, RuntimeConfigError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => Err(RuntimeConfigError::Invalid(format!(
+            "{name} must be boolean, got {other:?}"
+        ))),
     }
 }
 
@@ -535,5 +710,75 @@ mod tests {
             UtRuntimeConfig::load_optional(Some(&bad_val)),
             Err(RuntimeConfigError::Invalid(_))
         ));
+
+        let bad_mrr = dir.path().join("bad-mrr.json");
+        std::fs::write(
+            &bad_mrr,
+            r#"{"version":1,"context_pack":{"min_raw_relevance":1.5}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            UtRuntimeConfig::load_optional(Some(&bad_mrr)),
+            Err(RuntimeConfigError::Invalid(_))
+        ));
+
+        let bad_stale = dir.path().join("bad-stale.json");
+        std::fs::write(
+            &bad_stale,
+            r#"{"version":1,"context_pack":{"stale_after_hours":0}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            UtRuntimeConfig::load_optional(Some(&bad_stale)),
+            Err(RuntimeConfigError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn legacy_v1_runtime_config_without_new_fields_loads_backwards_compatibly() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let legacy_path = dir.path().join("ut-runtime-config.json");
+        // Exact v1 layout from Step 1 deployment (no conflict_detection / signal / stale fields)
+        std::fs::write(
+            &legacy_path,
+            r#"{
+              "version": 1,
+              "decisions": {
+                "ledger_path": "decisions/ledger.jsonl",
+                "db_path": "ut-decisions.sqlite",
+                "inbox_path": "decisions/inbox.ndjson",
+                "default_trust": "agent_proposed",
+                "rate_limit_per_hour": 30
+              },
+              "calibration": {
+                "mode": "owner_card",
+                "auto_confidence_threshold": 0.85,
+                "default_revisit_days": 7
+              },
+              "context_pack": {
+                "default_token_budget": 1400,
+                "half_life_days": 14.0,
+                "section_weights": {
+                  "decisions": 0.25,
+                  "entities": 0.15,
+                  "briefs": 0.2,
+                  "chunks": 0.4
+                },
+                "max_decisions": 8
+              }
+            }"#,
+        )
+        .unwrap();
+        let cfg = UtRuntimeConfig::load_optional(Some(&legacy_path)).unwrap();
+        assert!(cfg.decisions.conflict_detection.enabled);
+        assert!(cfg.decisions.conflict_detection.match_by_entity);
+        assert!(cfg.decisions.conflict_detection.match_by_topic);
+        assert_eq!(cfg.decisions.conflict_detection.min_topic_overlap_chars, 4);
+        assert_eq!(cfg.decisions.conflict_detection.max_age_days, 90);
+        assert!((cfg.context_pack.min_raw_relevance - 0.15).abs() < 1e-9);
+        assert!(cfg.context_pack.noise_filter_enabled);
+        assert_eq!(cfg.context_pack.min_fact_body_chars, 12);
+        assert!(cfg.context_pack.extra_noise_patterns.is_empty());
+        assert_eq!(cfg.context_pack.stale_after_hours, 24);
     }
 }

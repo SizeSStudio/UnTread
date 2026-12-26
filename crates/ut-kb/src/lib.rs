@@ -43,21 +43,23 @@ pub use ontology_l3::{
     apply_l3_extraction, build_l3_packs, ontology_stats, parse_l3_json, verify_quote_grounding,
 };
 pub use decisions::{
-    CalibrationInput, CalibrationRecord, ContextPackCompleteness, ContextPackQuery,
-    ContextPackResult, DecisionError, DecisionInput, DecisionRecord, DecisionWithCalibration,
-    ImportRevisitsReport, LedgerEntry, RecallQuery, RecordOutcome, SyncReport,
-    append_inbox_proposal, apply_calibration, build_context_pack, contains_high_risk_secret,
-    decision_content_sha256, due_decisions, import_revisits_jsonl, init_decisions_schema,
-    rebuild_from_ledger, recall_decisions, record_decision_direct, sync_decisions,
+    CalibrationInput, CalibrationRecord, ContextGap, ContextPackCompleteness, ContextPackQuery,
+    ContextPackResult, DecisionConflictWarning, DecisionError, DecisionInput, DecisionRecord,
+    DecisionWithCalibration, ImportRevisitsReport, LedgerEntry, RecallQuery, RecordOutcome,
+    SyncReport, append_inbox_proposal, apply_calibration, build_context_pack,
+    contains_high_risk_secret, decision_content_sha256, due_decisions, import_revisits_jsonl,
+    init_decisions_schema, list_decision_conflicts, rebuild_from_ledger, recall_decisions,
+    record_decision_direct, sync_decisions,
 };
 pub use parity::{ParityCounts, ParityError, ParityReport, compare, compare_with_vault};
 pub use policy::{PolicyError, ScopeFilter, ScopePolicy, ScopeTable, WorkOnlyRules};
 pub use runtime_config::{
-    CalibrationConfig, CalibrationMode, ContextPackConfig, DecisionTrust, DecisionsConfig,
-    RuntimeConfigError, SectionWeights, UtRuntimeConfig,
+    CalibrationConfig, CalibrationMode, ConflictDetectionConfig, ContextPackConfig, DecisionTrust,
+    DecisionsConfig, RuntimeConfigError, SectionWeights, UtRuntimeConfig,
 };
 pub use search::{
-    ClaimRow, ClaimsQuery, Completeness, Outline, Overview, RecentItem, RecentQuery, SearchError,
-    SearchHit, SearchResult, TimelineItem, TimelineQuery, TimelineResult, ViewRow,
+    ClaimRow, ClaimsQuery, Completeness, ContextSearchOptions, ContextSearchStats, Outline,
+    Overview, RecentItem, RecentQuery, SearchError, SearchHit, SearchResult, TimelineItem,
+    TimelineQuery, TimelineResult, ViewRow,
 };
 pub use store::{ReadPool, Store, StoreError};

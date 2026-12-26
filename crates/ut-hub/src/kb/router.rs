@@ -654,6 +654,7 @@ impl NativeKbBridge {
                                 .get("include_decisions")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(true),
+                            capture_queue_pending: provenance.capture_queue_pending,
                         },
                     )
                     .map_err(|e| e.to_string())?;
