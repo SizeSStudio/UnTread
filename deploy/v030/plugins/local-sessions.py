@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Read-only incremental collector for local AI coding/agent sessions (Orca, Antigravity,
-Claude Code, Codex) following the `ut sources` NDJSON plugin protocol.
+Claude Code, Codex, Alma) following the `ut sources` NDJSON plugin protocol.
 
 Design guarantees:
 - Strictly read-only on session directories; every scan path can be overridden via environment
@@ -11,6 +11,9 @@ Design guarantees:
 - Privacy-first default: emits `sensitivity = "private_self"` by default so private owner AI
   conversations never leak to `AccessScope::WorkOnly`. Projects explicitly listed in
   `LOCAL_SESSIONS_WORK_PROJECTS` or config `project_rules` can opt into `"standard"`.
+- Alma threads come from its SQLite store (`chat_threads.db`, opened `mode=ro`), cursored per thread
+  by `(updated_at, message count)`; incognito/cron threads and cron/dispatch/recovery turns are
+  automation echoes and never emitted.
 - Infers a meaningful `project_hint` from workspace `cwd` / repo directory / explicit rules so
   sessions route to their project instead of falling into `study:personal` or generic buckets.
 """
@@ -23,6 +26,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
 import time
 from typing import Any
@@ -56,6 +60,11 @@ AUTOMATION_ECHO_PREFIXES: tuple[str, ...] = (
     "You are working inside Orca, a multi-agent IDE. You are a dispatched worker.",
     "[T3 Code: the agent in T3 thread",
 )
+
+# Alma marks non-human user turns via `metadata.source`; only `app` (typed by a person) is kept.
+ALMA_AUTOMATION_SOURCES = {"cron", "dispatch", "recovery"}
+# Alma auto-creates per-chat scratch workspaces; their dir names are not project names.
+ALMA_SCRATCH_MARKERS = ("/documents/alma/", "/application support/alma/workspaces/")
 
 GENERIC_DIR_NAMES = {
     "",
@@ -522,6 +531,122 @@ def parse_antigravity_transcript(path: Path, tool: str) -> dict[str, Any] | None
     }
 
 
+def _alma_part_text(parts: Any) -> str:
+    if not isinstance(parts, list):
+        return ""
+    out = [
+        str(p.get("text") or "").strip()
+        for p in parts
+        if isinstance(p, dict) and p.get("type") == "text" and str(p.get("text") or "").strip()
+    ]
+    return "\n".join(out).strip()
+
+
+def list_alma_threads(db_path: Path, cutoff_epoch: float) -> list[dict[str, Any]]:
+    """Lists non-incognito, non-cron Alma threads updated since cutoff (read-only)."""
+    if not db_path.is_file():
+        return []
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+    except sqlite3.Error as exc:
+        _warn(f"failed opening alma db {db_path}: {exc}")
+        return []
+    try:
+        rows = conn.execute(
+            """SELECT t.id, t.title, t.metadata, t.updated_at, COALESCE(t.is_incognito, 0), w.path,
+                      (SELECT COUNT(*) FROM chat_messages m WHERE m.thread_id = t.id)
+               FROM chat_threads t LEFT JOIN workspaces w ON w.id = t.workspace_id"""
+        ).fetchall()
+    except sqlite3.Error as exc:
+        _warn(f"failed reading alma threads {db_path}: {exc}")
+        return []
+    finally:
+        conn.close()
+    threads: list[dict[str, Any]] = []
+    for tid, title, meta_raw, updated_at, incognito, ws_path, n_msgs in rows:
+        if incognito:
+            continue
+        try:
+            meta = json.loads(meta_raw or "{}")
+        except json.JSONDecodeError:
+            meta = {}
+        if not isinstance(meta, dict) or meta.get("isCron") or meta.get("cronFor"):
+            continue
+        ts_ms = parse_ts_ms(updated_at)
+        if ts_ms is None or ts_ms / 1000 < cutoff_epoch:
+            continue
+        threads.append(
+            {
+                "id": str(tid),
+                "title": str(title or "").strip(),
+                "active_path": meta.get("activePath") if isinstance(meta.get("activePath"), list) else None,
+                "updated_at": str(updated_at),
+                "ts_ms": ts_ms,
+                "workspace": str(ws_path or ""),
+                "messages": int(n_msgs or 0),
+            }
+        )
+    threads.sort(key=lambda t: t["ts_ms"], reverse=True)
+    return threads
+
+
+def parse_alma_thread(db_path: Path, thread: dict[str, Any]) -> dict[str, Any] | None:
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+        try:
+            rows = conn.execute(
+                "SELECT id, message, metadata, timestamp FROM chat_messages WHERE thread_id = ? ORDER BY timestamp",
+                (thread["id"],),
+            ).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        _warn(f"failed reading alma thread {thread['id']}: {exc}")
+        return None
+    by_id = {r[0]: r for r in rows}
+    order = thread.get("active_path")
+    # Follow the visible branch when Alma recorded one; edited/regenerated siblings are not the chat.
+    if order and all(isinstance(x, str) for x in order) and any(x in by_id for x in order):
+        rows = [by_id[x] for x in order if x in by_id]
+    turns: list[tuple[str, str]] = []
+    latest_ts_ms: int | None = None
+    for _mid, msg_raw, meta_raw, ts in rows:
+        try:
+            msg = json.loads(msg_raw or "{}")
+            meta = json.loads(meta_raw or "{}")
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "")
+        if role == "user" and isinstance(meta, dict) and str(meta.get("source") or "") in ALMA_AUTOMATION_SOURCES:
+            continue
+        if role not in {"user", "assistant"}:
+            continue
+        txt = _strip_system_wrapper(_alma_part_text(msg.get("parts")))
+        if not txt:
+            continue
+        turns.append((role, txt))
+        ts_ms = parse_ts_ms(ts)
+        if ts_ms is not None:
+            latest_ts_ms = max(latest_ts_ms or 0, ts_ms)
+    if not turns:
+        return None
+    cwd = thread.get("workspace") or ""
+    if cwd and (_is_noise_path(cwd) or any(m in cwd.lower() for m in ALMA_SCRATCH_MARKERS)):
+        cwd = ""
+    return {
+        "tool": "alma",
+        "session_id": thread["id"],
+        "cwd": cwd,
+        "fallback_dir": "",
+        "branch": "",
+        "custom_title": thread.get("title") or "",
+        "turns": turns,
+        "ts_ms": latest_ts_ms or thread.get("ts_ms"),
+    }
+
+
 def _select_key_turns(turns: list[tuple[str, str]]) -> list[tuple[str, str]]:
     if len(turns) <= MAX_TURNS_KEPT:
         return turns
@@ -651,6 +776,11 @@ def load_config(script_path: Path, env: dict[str, str]) -> dict[str, Any]:
             "antigravity_dir",
             home / ".gemini" / "antigravity" / "brain",
         ),
+        "alma_db": _dir(
+            "LOCAL_SESSIONS_ALMA_DB",
+            "alma_db",
+            home / "Library" / "Application Support" / "alma" / "chat_threads.db",
+        ),
         "state_file": state_file,
         "max_age_days": _parse_int(
             env.get("LOCAL_SESSIONS_MAX_AGE_DAYS"), int(cfg.get("max_age_days", 14)), 1, 365
@@ -745,6 +875,9 @@ def collect(
 
     candidates = discover_session_files(cfg, cutoff)
     live_keys = {str(path) for _, path, _ in candidates}
+    alma_db: Path | None = cfg.get("alma_db")
+    alma_threads = list_alma_threads(alma_db, cutoff) if alma_db else []
+    live_keys.update(f"alma:{t['id']}" for t in alma_threads)
     # Prune stale cursor entries for deleted or aged-out files so state stays bounded.
     pruned = False
     for old_key in list(tracked.keys()):
@@ -786,6 +919,30 @@ def collect(
             cursor_token=str(max_mtime_ns),
         )
         records.append(rec)
+
+    for thread in alma_threads:
+        if len(records) >= cfg["max_items"]:
+            break
+        key = f"alma:{thread['id']}"
+        prev = tracked.get(key) if isinstance(tracked.get(key), dict) else None
+        if prev and prev.get("updated_at") == thread["updated_at"] and prev.get("messages") == thread["messages"]:
+            continue
+        parsed = parse_alma_thread(alma_db, thread)  # type: ignore[arg-type]
+        tracked[key] = {"updated_at": thread["updated_at"], "messages": thread["messages"]}
+        dirty = True
+        if parsed is None or is_automation_echo_session(parsed):
+            continue
+        max_mtime_ns = max(max_mtime_ns, int(thread["ts_ms"]) * 1_000_000)
+        records.append(
+            build_session_record(
+                parsed,
+                file_mtime_ms=int(thread["ts_ms"]),
+                rules=cfg["project_rules"],
+                work_projects=cfg["work_projects"],
+                default_sensitivity=cfg["default_sensitivity"],
+                cursor_token=str(max_mtime_ns),
+            )
+        )
 
     if dirty and not dry_run:
         state["updated_at"] = ms_to_iso(int(now * 1000))

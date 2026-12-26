@@ -33,6 +33,7 @@
   - `python3 -m unittest discover -s deploy/v030/plugins/tests`
   - `bash scripts/leak-guard.sh`
   - shell 脚本变更需通过 `bash -n` 与 `bash scripts/test/v030-pr-autopilot.test.sh`
+- 本机替换 `~/.local/bin/ut` 一律走 `scripts/install-local-ut.sh --bin target/release/ut`（原子替换 + 重载引用它的 LaunchAgents，防 launchd exit 78）；出问题 `--rollback`。不要手动 `cp` 覆盖。
 - CI（`.github/workflows/check.yml`）保留分支保护所需的 4 个 job：`check`、`rust`、`rust-windows`、`release-toolchain`。
 
 ## 底线

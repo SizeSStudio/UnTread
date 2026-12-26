@@ -24,6 +24,8 @@ jobs:
         run: python3 -m unittest discover -s deploy/v030/plugins/tests -v
       - name: v030-pr-autopilot (sensitivity gate, CI verdict classification, sweep dedupe)
         run: bash scripts/test/v030-pr-autopilot.test.sh
+      - name: local ut install script tests
+        run: bash scripts/test/install-local-ut.test.sh
 
   rust:
     # Slimmed Rust workspace gate (`ut-kb` + `ut-hub`/`ut` CLI & MCP).

@@ -174,6 +174,10 @@ out_path.write_text(json.dumps({
             self.assertIn("auth token expired", proc.stderr)
 
     def test_select_backend_auto_prefers_claude_then_codex(self) -> None:
+        # Hermetic: a real ~/.pi/agent/models.json on the dev machine would make auto pick magpie.
+        no_magpie = mock.patch.object(self.mod, "_magpie_configured", return_value=False)
+        no_magpie.start()
+        self.addCleanup(no_magpie.stop)
         with mock.patch.object(
             self.mod, "resolve_binary", side_effect=lambda name: "/usr/bin/claude" if name == "claude" else None
         ):
@@ -187,6 +191,17 @@ out_path.write_text(json.dumps({
         with mock.patch.object(self.mod, "resolve_binary", return_value=None):
             with self.assertRaises(RuntimeError):
                 self.mod.select_backend("auto")
+
+    def test_select_backend_defaults_to_magpie_and_auto_prefers_it_when_configured(self) -> None:
+        with mock.patch.dict(os.environ, {"MAGPIE_API_KEY": "test-key", "UT_KB_L3_BACKEND": ""}):
+            backend, target = self.mod.select_backend()
+            self.assertEqual(backend, "magpie")
+            self.assertTrue(target.startswith("http://127.0.0.1:"))
+            self.assertEqual(self.mod.select_backend("auto")[0], "magpie")
+        with mock.patch.object(self.mod, "MODELS_JSON_PATH", Path("/nonexistent/models.json")):
+            with mock.patch.dict(os.environ, {"MAGPIE_API_KEY": ""}):
+                with self.assertRaises(RuntimeError):
+                    self.mod._load_magpie_api_key(Path("/nonexistent/models.json"))
 
 
 if __name__ == "__main__":

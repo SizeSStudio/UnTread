@@ -749,6 +749,10 @@ def acquire_lock(lock_path: Path) -> Any | None:
 # ---------------------------------------------------------------------------
 
 
+class WxUnavailable(RuntimeError):
+    """wx is installed but its daemon/session listing failed (e.g. lost macOS TCC/FDA)."""
+
+
 def run_wx_json(cfg: dict[str, Any], args: list[str], *, timeout_secs: int | None = None) -> tuple[Any, str | None]:
     cmd = [cfg["wx_bin"], *args]
     timeout = timeout_secs if timeout_secs is not None else int(cfg["timeout_secs"])
@@ -1475,7 +1479,12 @@ def collect(
         sess_data, err = run_wx_json(cfg, ["sessions", "-n", str(cfg["max_sessions"]), "--json"])
         if err is not None:
             _warn("wx_unavailable", f"wx sessions failed: {err}")
-            return [], stats
+            if err.endswith("not installed"):
+                # No wx on this machine: nothing to collect, not an outage.
+                return [], stats
+            # Never run `wx daemon stop` from launchd: a respawned daemon loses macOS TCC/FDA inherited from the user's terminal.
+            # Fail the run so `ut sources` shows the outage and keeps the cursor, instead of a silent empty sync.
+            raise WxUnavailable(f"wx sessions failed: {err}")
 
         raw_sessions = (
             sess_data.get("sessions")
@@ -1662,7 +1671,10 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         state = load_state(cfg["state_file"])
-        records, stats = collect(cfg, state)
+        try:
+            records, stats = collect(cfg, state)
+        except WxUnavailable:
+            return 2
 
         # Attach opaque cursor token on the last item so `ut-hub` records sync progress.
         cursor_token = ms_to_iso(int(datetime.now(timezone.utc).timestamp() * 1000))

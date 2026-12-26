@@ -2312,6 +2312,29 @@ fn follow_merge_map<'a>(merges: &'a HashMap<String, String>, id: &'a str) -> &'a
     cur
 }
 
+/// True when a generic term is the entity's own identity (in its id slug or as a word of its name),
+/// e.g. `Compliance` on `ent:proj:compliance-cra`. That alias routes nothing new and pollutes no
+/// other project, so warning on (or cleaning) it every build is noise.
+fn alias_names_entity_itself(id: &str, name: &str, norm_alias: &str) -> bool {
+    let words = |text: &str| -> String {
+        let spaced: String = text
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
+            .collect();
+        format!(
+            " {} ",
+            spaced.split_whitespace().collect::<Vec<_>>().join(" ")
+        )
+    };
+    let needle = words(norm_alias);
+    if needle.trim().is_empty() {
+        return false;
+    }
+    let slug = entity_tail_slug(id).unwrap_or(id);
+    words(slug).contains(&needle) || words(name).contains(&needle)
+}
+
 /// Inspects `entities` for generic technical aliases attached to customer/org/project entities.
 pub fn detect_generic_aliases(pool: &ReadPool) -> Result<Vec<AliasWarning>, StoreError> {
     pool.with_connection(detect_generic_aliases_conn)
@@ -2336,7 +2359,9 @@ fn detect_generic_aliases_conn(conn: &Connection) -> Result<Vec<AliasWarning>, S
         let aliases: Vec<String> = serde_json::from_str(&aliases_json).unwrap_or_default();
         for alias in aliases {
             let norm = alias.trim().to_ascii_lowercase();
-            if GENERIC_ALIAS_TERMS.contains(&norm.as_str()) {
+            if GENERIC_ALIAS_TERMS.contains(&norm.as_str())
+                && !alias_names_entity_itself(&id, &name, &norm)
+            {
                 warnings.push(AliasWarning {
                     entity_id: id.clone(),
                     entity_name: name.clone(),
@@ -3649,6 +3674,24 @@ mod utf8_tests {
         let mixed = person_lookup_keys("Alex（产品）");
         assert!(mixed.contains(&"alex".to_owned()), "mixed={mixed:?}");
         assert!(mixed.contains(&"产品".to_owned()), "mixed={mixed:?}");
+    }
+
+    #[test]
+    fn generic_alias_that_names_the_entity_itself_is_not_pollution() {
+        let own = alias_names_entity_itself;
+        assert!(own(
+            "ent:proj:compliance-cra",
+            "安全与合规（Compliance · 含 EU CRA）",
+            "compliance"
+        ));
+        assert!(own(
+            "ent:proj:x",
+            "Harbor Component Register",
+            "component register"
+        ));
+        assert!(!own("ent:acme", "Acme Harbor", "fms"));
+        // Substrings are not words: "systems" must not exempt "system".
+        assert!(!own("ent:org:harbor-systems", "Harbor Systems", "system"));
     }
 
     #[test]

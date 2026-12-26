@@ -305,6 +305,11 @@ fn kb_decision(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let rest = &args[1..];
+    // `ut kb decision recall --help` used to run a real recall and dump decisions.
+    if has_flag(rest, "-h") || has_flag(rest, "--help") {
+        println!("{KB_DECISION_USAGE}");
+        return ExitCode::SUCCESS;
+    }
     let home = match kb_home(rest) {
         Ok(h) => h,
         Err(e) => return fail_code(format!("ut kb decision: {e}")),
