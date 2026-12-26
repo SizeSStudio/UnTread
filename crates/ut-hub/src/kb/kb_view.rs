@@ -835,7 +835,15 @@ pub fn generate_kb_views(opts: &KbViewOptions<'_>) -> Result<KbViewReport, Strin
         if macro_src.is_file()
             && let Ok(macro_html) = std::fs::read_to_string(&macro_src)
         {
-            write_private_html(&opts.out_dir.join("macro-constellation.html"), &macro_html)?;
+            // Support `?embed=1` mode when embedded inside index.html so the SVG constellation
+            // fills 100% of the left canvas without duplicate topbars or stacked inspector panels.
+            let embed_patch = r#"<script>(function(){if(new URLSearchParams(location.search).get('embed')==='1'){var s=document.createElement('style');s.textContent='.page{padding:0!important;gap:0!important;max-width:none!important}.topbar,.inspector{display:none!important}.workspace{grid-template-columns:1fr!important}.canvas-card{border:0!important;border-radius:0!important;box-shadow:none!important}';document.head.appendChild(s);}})();</script></body>"#;
+            let patched = if macro_html.contains("</body>") {
+                macro_html.replacen("</body>", embed_patch, 1)
+            } else {
+                macro_html
+            };
+            write_private_html(&opts.out_dir.join("macro-constellation.html"), &patched)?;
             has_macro_constellation = true;
         }
     }
@@ -1498,7 +1506,7 @@ const INDEX_TEMPLATE: &str = r##"<!DOCTYPE html>
     document.getElementById('openMacroFull').style.display = 'inline-flex';
     const iframe = document.createElement('iframe');
     iframe.className = 'constellation-frame';
-    iframe.src = 'macro-constellation.html';
+    iframe.src = 'macro-constellation.html?embed=1';
     iframe.title = 'UnTread 宏观全景星图';
     ovLeftBody.appendChild(iframe);
   } else {
@@ -1525,10 +1533,11 @@ const INDEX_TEMPLATE: &str = r##"<!DOCTYPE html>
     ovLeftBody.appendChild(wrap);
   }
 
-  // Right-top: Decisions queue sorted by revisit_at
+  // Right-top: Decisions queue sorted by revisit_at (`DecisionWithCalibration` flattens DecisionRecord)
+  const decOf = (item) => (item && item.decision) ? item.decision : (item || {});
   const sortedDecisions = [...D.decisions].sort((a, b) => {
-    const da = dueDelta(a.decision && a.decision.revisit_at);
-    const db = dueDelta(b.decision && b.decision.revisit_at);
+    const da = dueDelta(decOf(a).revisit_at);
+    const db = dueDelta(decOf(b).revisit_at);
     if (da !== null && db !== null) return da - db;
     if (da !== null) return -1;
     if (db !== null) return 1;
@@ -1539,7 +1548,7 @@ const INDEX_TEMPLATE: &str = r##"<!DOCTYPE html>
     ovDecList.appendChild(el('div', 'empty', '暂无活跃决策'));
   } else {
     sortedDecisions.slice(0, 18).forEach((item) => {
-      const d = item.decision || {};
+      const d = decOf(item);
       const row = el('div', 'q-row');
       row.addEventListener('click', () => {
         highlightedDecisionKey = d.decision_key;
@@ -1547,7 +1556,7 @@ const INDEX_TEMPLATE: &str = r##"<!DOCTYPE html>
         renderDecisions();
       });
       const top = el('div', 'q-top');
-      top.appendChild(el('span', 'q-title', d.topic || d.decision_key));
+      top.appendChild(el('span', 'q-title', d.topic || d.decision_key || '未命名决策'));
       const dd = dueDelta(d.revisit_at);
       if (dd !== null) {
         const cls = dd < 0 ? 'b-red' : (dd <= 7 ? 'b-amber' : '');
@@ -1590,12 +1599,14 @@ const INDEX_TEMPLATE: &str = r##"<!DOCTYPE html>
     });
   }
 
-  // Bottom strip: 14-day timeline events
+  // Bottom strip: 14-day timeline events (de-emphasize routine [8580] bot scorecards when real events exist)
   const strip = document.getElementById('ovTimelineStrip');
-  if (!D.timeline.length) {
+  const humanEvents = D.timeline.filter((ev) => !String(ev.summary || '').startsWith('[8580]'));
+  const tlShow = humanEvents.length >= 4 ? humanEvents : D.timeline;
+  if (!tlShow.length) {
     strip.appendChild(el('div', 'empty', '近 14 天暂无时间线事件'));
   } else {
-    D.timeline.slice(0, 24).forEach((ev) => {
+    tlShow.slice(0, 24).forEach((ev) => {
       const chip = el('div', 'tl-chip');
       chip.addEventListener('click', () => { showView('recent'); });
       const m = el('div', 'tl-meta');
@@ -1691,12 +1702,12 @@ const INDEX_TEMPLATE: &str = r##"<!DOCTYPE html>
     }
 
     // Related decisions from sidecar ledger
-    const relDecs = D.decisions.filter((x) => p.entity_id && x.decision && x.decision.entity_id === p.entity_id);
+    const relDecs = D.decisions.filter((x) => p.entity_id && decOf(x).entity_id === p.entity_id);
     if (relDecs.length) {
       const sec = el('div', 'sec');
       sec.appendChild(el('div', 'sec-t', `决策账本关联 (${relDecs.length})`));
       relDecs.forEach((item) => {
-        const d = item.decision;
+        const d = decOf(item);
         const b = el('div', 'ins-box');
         b.style.cursor = 'pointer';
         b.addEventListener('click', () => {
@@ -1800,7 +1811,7 @@ const INDEX_TEMPLATE: &str = r##"<!DOCTYPE html>
     clear(grid);
     const q = decQuery.trim().toLowerCase();
     const list = sortedDecisions.filter((item) => {
-      const d = item.decision || {};
+      const d = decOf(item);
       const dd = dueDelta(d.revisit_at);
       if (decFilter === 'due' && !(dd !== null && dd <= 7)) return false;
       if (decFilter === 'confirmed' && d.trust !== 'owner_confirmed') return false;
@@ -1817,7 +1828,7 @@ const INDEX_TEMPLATE: &str = r##"<!DOCTYPE html>
       return;
     }
     list.forEach((item) => {
-      const d = item.decision || {};
+      const d = decOf(item);
       const card = el('article', `dec-card${highlightedDecisionKey === d.decision_key ? ' hl' : ''}`);
       const hd = el('div', 'q-top');
       hd.appendChild(el('div', 'q-title', d.topic || d.decision_key));
