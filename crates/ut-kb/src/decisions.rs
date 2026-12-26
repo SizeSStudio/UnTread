@@ -9,7 +9,7 @@
 //!   updates `ut-decisions.sqlite` (standard non-contentless FTS5). Dropping `ut-decisions.sqlite`
 //!   and calling `rebuild_from_ledger` restores 100% of decisions & calibrations without loss.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -210,6 +210,17 @@ pub struct ImportRevisitsReport {
     pub skipped_existing: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct ImportEventsReport {
+    pub dry_run: bool,
+    pub scanned: u64,
+    pub imported: u64,
+    pub skipped: u64,
+    pub skipped_reasons: BTreeMap<String, u64>,
+    pub by_agent: BTreeMap<String, u64>,
+    pub by_visibility: BTreeMap<String, u64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ContextPackQuery<'a> {
     pub topic: &'a str,
@@ -341,7 +352,71 @@ fn valid_decision_key(s: &str) -> bool {
     let len = s.len();
     (3..=80).contains(&len)
         && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '_' | '-'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '_' | '-' | '/' | '#'))
+}
+
+fn normalize_event_decision_key(event_id: i64, event_key: Option<&str>) -> String {
+    let raw = event_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| event_id.to_string());
+    let candidate = format!("evt:{raw}");
+    if valid_decision_key(&candidate) {
+        return candidate;
+    }
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '_' | '-' | '/' | '#') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let full = format!("evt:{sanitized}");
+    if valid_decision_key(&full) {
+        return full;
+    }
+    let mut h = Sha256::new();
+    h.update(raw.as_bytes());
+    let hash8 = &hex::encode(h.finalize())[..8];
+    let prefix: String = sanitized.chars().take(67).collect();
+    format!("evt:{prefix}:{hash8}")
+}
+
+fn normalize_event_ts(ts: &str) -> String {
+    let s = ts.trim();
+    if s.len() == 10 && valid_iso_date(s) {
+        return format!("{s}T00:00:00Z");
+    }
+    if s.len() == 16
+        && valid_iso_date(&s[..10])
+        && matches!(s.as_bytes()[10], b' ' | b'T')
+        && s.as_bytes()[13] == b':'
+        && s[11..13].parse::<u32>().is_ok_and(|h| h <= 23)
+        && s[14..16].parse::<u32>().is_ok_and(|m| m <= 59)
+    {
+        return format!("{}T{}:00Z", &s[..10], &s[11..16]);
+    }
+    if s.len() >= 19
+        && valid_iso_date(&s[..10])
+        && matches!(s.as_bytes()[10], b' ' | b'T')
+        && parse_utc_iso_to_secs(s).is_some()
+    {
+        let tail = &s[11..];
+        let has_tz = tail.ends_with('Z')
+            || tail.ends_with('z')
+            || tail.contains('+')
+            || tail[8..].contains('-');
+        return if has_tz {
+            format!("{}T{tail}", &s[..10])
+        } else {
+            format!("{}T{tail}Z", &s[..10])
+        };
+    }
+    now_utc_iso()
 }
 
 fn now_utc_iso() -> String {
@@ -429,6 +504,17 @@ fn validate_and_build_record(
     policy: &ScopePolicy,
     trust: DecisionTrust,
     status_override: Option<&str>,
+) -> Result<DecisionRecord, DecisionError> {
+    validate_and_build_record_at(input, kb_pool, policy, trust, status_override, None)
+}
+
+fn validate_and_build_record_at(
+    input: &DecisionInput,
+    kb_pool: Option<&ReadPool>,
+    policy: &ScopePolicy,
+    trust: DecisionTrust,
+    status_override: Option<&str>,
+    timestamp_override: Option<&str>,
 ) -> Result<DecisionRecord, DecisionError> {
     let topic = input.topic.trim();
     let topic_len = topic.chars().count();
@@ -634,7 +720,11 @@ fn validate_and_build_record(
     }
 
     let sha = decision_content_sha256(topic, decision_text, &expected_outcome);
-    let now = now_utc_iso();
+    let now = timestamp_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(now_utc_iso);
     let date_prefix = &now[..10];
     let decision_key = match input
         .decision_key
@@ -645,7 +735,7 @@ fn validate_and_build_record(
         Some(k) => {
             if !valid_decision_key(k) {
                 return Err(DecisionError::InvalidInput(format!(
-                    "invalid decision_key {k:?} (expected 3..=80 of [A-Za-z0-9:._-])"
+                    "invalid decision_key {k:?} (expected 3..=80 of [A-Za-z0-9:._-/#])"
                 )));
             }
             k.to_owned()
@@ -1477,6 +1567,300 @@ pub fn import_revisits_jsonl(
                 newly_imported.push(rec);
             } else {
                 report.skipped_existing += 1;
+            }
+        }
+        tx.commit()?;
+    }
+    for rec in newly_imported {
+        append_ledger_entry(&ledger_path, &LedgerEntry::Decision(Box::new(rec)))?;
+    }
+    Ok(report)
+}
+
+#[derive(Debug)]
+struct KbDecisionEventRow {
+    id: i64,
+    event_key: Option<String>,
+    domain: String,
+    entity_id: Option<String>,
+    ts: String,
+    agent: String,
+    summary: String,
+    artifact_id: Option<String>,
+    sensitivity: String,
+    artifact_exists: bool,
+    artifact_work_allowed: bool,
+}
+
+fn first_nonempty_line(s: &str) -> &str {
+    s.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+}
+
+/// Idempotently backfills `events.kind='decision'` from read-only `ut-kb.sqlite` into
+/// `ledger.jsonl` + `ut-decisions.sqlite` using the exact same validation (`validate_and_build_record_at`)
+/// and write path (`upsert_decision_tx` + `append_ledger_entry`) as `record`/`sync`.
+pub fn import_decision_events(
+    home: &Path,
+    kb_pool: &ReadPool,
+    policy: &ScopePolicy,
+    cfg: &UtRuntimeConfig,
+    dry_run: bool,
+) -> Result<ImportEventsReport, DecisionError> {
+    let events: Vec<KbDecisionEventRow> = kb_pool
+        .with_connection(|c| {
+            let mut stmt = c.prepare(
+                "SELECT ev.id, ev.event_key, ev.domain, ev.entity_id, ev.ts, ev.agent, ev.summary,
+                        ev.artifact_id, ev.sensitivity,
+                        a.id IS NOT NULL, a.sensitivity, a.domain, a.kind, a.mount_id
+                 FROM events ev
+                 LEFT JOIN artifacts a ON a.id = ev.artifact_id
+                 WHERE ev.kind = 'decision'
+                 ORDER BY ev.ts ASC, ev.id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let art_exists: bool = r.get(9)?;
+                    let art_sens: Option<String> = r.get(10)?;
+                    let art_dom: Option<String> = r.get(11)?;
+                    let art_kind: Option<String> = r.get(12)?;
+                    let art_mount: Option<String> = r.get(13)?;
+                    let artifact_work_allowed = !art_exists
+                        || (matches!(
+                            art_sens.as_deref().unwrap_or(""),
+                            "standard" | "public_work" | "internal"
+                        ) && art_dom
+                            .as_deref()
+                            .is_some_and(|d| policy.is_allowed_work_domain(d))
+                            && art_kind
+                                .as_deref()
+                                .is_some_and(|k| policy.is_allowed_work_kind(k))
+                            && art_mount
+                                .as_deref()
+                                .is_none_or(|m| policy.is_allowed_work_mount(m)));
+                    Ok(KbDecisionEventRow {
+                        id: r.get(0)?,
+                        event_key: r.get(1)?,
+                        domain: r.get(2)?,
+                        entity_id: r.get(3)?,
+                        ts: r.get(4)?,
+                        agent: r.get(5)?,
+                        summary: r.get(6)?,
+                        artifact_id: r.get(7)?,
+                        sensitivity: r.get(8)?,
+                        artifact_exists: art_exists,
+                        artifact_work_allowed,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .map_err(|e| DecisionError::Search(e.to_string()))?;
+
+    let db_path = cfg.decisions.resolve_db_path(home);
+    let ledger_path = cfg.decisions.resolve_ledger_path(home);
+    if !dry_run && !db_path.is_file() && ledger_path.is_file() {
+        rebuild_from_ledger(home, cfg)?;
+    }
+
+    // Load existing keys + (entity_id, content_sha256, created_secs) for exact dry-run parity.
+    let mut existing_keys: HashSet<String> = HashSet::new();
+    let mut existing_shas: HashMap<(Option<String>, String), Vec<i64>> = HashMap::new();
+    if let Some(ro_conn) = open_decisions_ro(&db_path)? {
+        let mut stmt = ro_conn
+            .prepare("SELECT decision_key, entity_id, content_sha256, created_at FROM decisions")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (dk, eid, sha, created) in rows {
+            existing_keys.insert(dk);
+            if let Some(secs) = parse_utc_iso_to_secs(&created) {
+                existing_shas.entry((eid, sha)).or_default().push(secs);
+            }
+        }
+    }
+
+    let mut report = ImportEventsReport {
+        dry_run,
+        scanned: events.len() as u64,
+        ..Default::default()
+    };
+
+    let mut prepared: Vec<(DecisionRecord, String)> = Vec::new();
+    for ev in &events {
+        let decision_key = normalize_event_decision_key(ev.id, ev.event_key.as_deref());
+        if existing_keys.contains(&decision_key) {
+            report.skipped += 1;
+            *report
+                .skipped_reasons
+                .entry("existing_decision_key".to_owned())
+                .or_insert(0) += 1;
+            continue;
+        }
+
+        let summary_trimmed = ev.summary.trim();
+        let topic = truncate_chars(first_nonempty_line(summary_trimmed), 120);
+        let decision_text = truncate_chars(summary_trimmed, 800);
+        let domain_trimmed = ev.domain.trim();
+        let entity_id = ev
+            .entity_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let raw_artifact_id = ev
+            .artifact_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let source_ref = match &raw_artifact_id {
+            Some(aid) => format!("event:{}|{aid}", ev.id),
+            None => format!("event:{}", ev.id),
+        };
+        let source_artifact = if ev.artifact_exists {
+            raw_artifact_id.clone()
+        } else {
+            None
+        };
+
+        // Visibility mapping:
+        // - sensitivity='private_self' ALWAYS -> 'private'.
+        // - Otherwise 'work' only if domain, entity_id, linked artifact, and text all satisfy work_only policy;
+        //   disallowed personal/side-project domains or sentinel text are conservatively mapped to 'private'
+        //   so Owner decisions are preserved without ever entering work_only scope.
+        let is_private_sens = ev.sensitivity.trim().eq_ignore_ascii_case("private_self");
+        let visibility = if !is_private_sens
+            && ev.artifact_work_allowed
+            && policy.is_allowed_work_domain(domain_trimmed)
+            && entity_id
+                .as_deref()
+                .is_none_or(|eid| policy.is_allowed_work_entity_id(eid))
+            && !policy.contains_sentinel(&topic)
+            && !policy.contains_sentinel(&decision_text)
+            && !policy.contains_sentinel(&source_ref)
+        {
+            "work"
+        } else {
+            "private"
+        };
+
+        let ts_iso = normalize_event_ts(&ev.ts);
+        let input = DecisionInput {
+            decision_key: Some(decision_key),
+            topic,
+            decision_text,
+            visibility: visibility.to_owned(),
+            domain: if domain_trimmed.is_empty() {
+                None
+            } else {
+                Some(domain_trimmed.to_owned())
+            },
+            entity_id,
+            kind: Some("decision".to_owned()),
+            context_summary: None,
+            rationale: None,
+            expected_outcome: None,
+            confidence: Some(0.75),
+            revisit_at: None,
+            source_agent: Some(ev.agent.trim().to_owned()),
+            source_artifact,
+            source_ref: Some(source_ref),
+            supersedes_key: None,
+        };
+
+        let rec = match validate_and_build_record_at(
+            &input,
+            Some(kb_pool),
+            policy,
+            DecisionTrust::OwnerConfirmed,
+            Some("open"),
+            Some(&ts_iso),
+        ) {
+            Ok(r) => r,
+            Err(DecisionError::PolicyViolation(_)) => {
+                report.skipped += 1;
+                *report
+                    .skipped_reasons
+                    .entry("policy_violation".to_owned())
+                    .or_insert(0) += 1;
+                continue;
+            }
+            Err(DecisionError::InvalidInput(_)) => {
+                report.skipped += 1;
+                *report
+                    .skipped_reasons
+                    .entry("invalid_input".to_owned())
+                    .or_insert(0) += 1;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+
+        let agent_label = if rec.source_agent.is_empty() {
+            "(empty)".to_owned()
+        } else {
+            rec.source_agent.clone()
+        };
+
+        if dry_run {
+            let rec_secs = parse_utc_iso_to_secs(&rec.created_at).unwrap_or(0);
+            let cutoff = rec_secs.saturating_sub(86_400);
+            let sha_key = (rec.entity_id.clone(), rec.content_sha256.clone());
+            let dup_24h = existing_shas
+                .get(&sha_key)
+                .is_some_and(|ts_list| ts_list.iter().any(|&t| t >= cutoff));
+            if dup_24h {
+                report.skipped += 1;
+                *report
+                    .skipped_reasons
+                    .entry("duplicate_content_24h".to_owned())
+                    .or_insert(0) += 1;
+            } else {
+                existing_keys.insert(rec.decision_key.clone());
+                existing_shas.entry(sha_key).or_default().push(rec_secs);
+                report.imported += 1;
+                *report.by_agent.entry(agent_label).or_insert(0) += 1;
+                *report.by_visibility.entry(rec.visibility.clone()).or_insert(0) += 1;
+            }
+        } else {
+            existing_keys.insert(rec.decision_key.clone());
+            prepared.push((rec, agent_label));
+        }
+    }
+
+    if dry_run || prepared.is_empty() {
+        return Ok(report);
+    }
+
+    let mut conn = open_decisions_rw(&db_path)?;
+    let mut newly_imported = Vec::new();
+    {
+        let tx = conn.transaction()?;
+        for (rec, agent_label) in prepared {
+            match upsert_decision_tx(&tx, &rec)? {
+                true => {
+                    report.imported += 1;
+                    *report.by_agent.entry(agent_label).or_insert(0) += 1;
+                    *report.by_visibility.entry(rec.visibility.clone()).or_insert(0) += 1;
+                    newly_imported.push(rec);
+                }
+                false => {
+                    report.skipped += 1;
+                    *report
+                        .skipped_reasons
+                        .entry("duplicate_content_24h".to_owned())
+                        .or_insert(0) += 1;
+                }
             }
         }
         tx.commit()?;
@@ -2375,7 +2759,8 @@ pub fn build_context_pack(
             .collect::<Result<Vec<_>, _>>()?;
         for (id, event_key, kind, ts, summary, artifact_id) in rows {
             if let Some(ref ek) = event_key
-                && recalled_decision_keys.contains(ek)
+                && (recalled_decision_keys.contains(ek)
+                    || recalled_decision_keys.contains(&format!("evt:{ek}")))
             {
                 continue;
             }
@@ -3442,5 +3827,198 @@ mod tests {
                 .iter()
                 .any(|g| g.code == "filtered_low_signal" && g.detail.contains("all matched"))
         );
+    }
+
+    #[test]
+    fn import_decision_events_maps_fields_is_idempotent_and_enforces_work_only_isolation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let db_path = home.join("ut-kb.sqlite");
+        let store = Store::create(&db_path).unwrap();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let long_first_line = format!("Decision headline: {}", "x".repeat(150));
+        let multi_line_summary = format!("{long_first_line}\nSecond line with execution details.");
+        store
+            .transaction(|tx| {
+                tx.execute_batch(&format!(
+                    "INSERT INTO entities(id,kind,domain,name,summary,aliases_json,updated_at) VALUES
+                       ('ent:proj:alpha','project','work:project:alpha','Alpha Core','Enterprise project','[]','2026-12-26'),
+                       ('ent:proj:secret-side','project','work:personal-dev','Side Repo','Personal side repo','[]','2026-12-26');
+                     INSERT INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,doc_class,lifecycle,lifecycle_source,content_sha256) VALUES
+                       ('art:work-ev1','project_event','repo_doc','work:project:alpha','ent:proj:alpha','repo:alpha','file:///work/ev1.md','Alpha Decision','Work summary',{now_secs},'standard','note','canonical','source','sha-w1'),
+                       ('art:priv-ev1','markdown','wiki_note','personal:notes',NULL,'personal-wiki','file:///priv/ev1.md','Personal Note','Private summary',{now_secs},'private_self','note','canonical','source','sha-p1'),
+                       ('art:side-ev1','markdown','repo_doc','work:personal-dev','ent:proj:secret-side','repo:side','file:///side/ev1.md','Side Note','Side summary',{now_secs},'public_work','note','canonical','source','sha-s1');"
+                ))?;
+                // 1. Standard work decision with event_key containing '/' and '#' (like PR keys)
+                tx.execute(
+                    "INSERT INTO events(id,event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity)
+                     VALUES(101,'online:gh:pr:demo-org/alpha-repo#42','decision','work:project:alpha','ent:proj:alpha','2026-11-30 09:47','git-remote',?,'art:work-ev1','standard')",
+                    params![multi_line_summary],
+                )?;
+                // 2. Private sensitivity event without event_key (fallback to numeric id)
+                tx.execute(
+                    "INSERT INTO events(id,event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity)
+                     VALUES(102,NULL,'decision','work:project:alpha',NULL,'2026-12-08T10:34:00Z','planner','Keep private personal diary isolated from enterprise views','art:priv-ev1','private_self')",
+                    [],
+                )?;
+                // 3. Event in a scope-policy banned work domain -> must map to visibility='private'
+                tx.execute(
+                    "INSERT INTO events(id,event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity)
+                     VALUES(103,'ev:side:1','decision','work:personal-dev','ent:proj:secret-side','2026-12-10T11:00:00Z','','Side project roadmap stays local to owner','art:side-ev1','public_work')",
+                    [],
+                )?;
+                // 4. Non-decision event (must be ignored completely)
+                tx.execute(
+                    "INSERT INTO events(id,event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity)
+                     VALUES(104,'ev:note:1','note','work:project:alpha','ent:proj:alpha','2026-12-11T11:00:00Z','git-remote','Ordinary non-decision note','art:work-ev1','standard')",
+                    [],
+                )?;
+                // 5. Event with dangling artifact_id (artifact deleted) -> still imports with source_ref preserved
+                tx.execute(
+                    "INSERT INTO events(id,event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity)
+                     VALUES(105,'ev:dangling:1','decision','work:project:alpha','ent:proj:alpha','2026-12-12T08:00:00Z','git-remote','Retain historical milestone even if artifact pruned','art:missing-999','public_work')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+
+        let pool = ReadPool::open(&db_path).unwrap();
+        let policy = sample_policy();
+        let cfg = UtRuntimeConfig::default();
+
+        // Dry run: reports exact counts without creating ledger.jsonl or ut-decisions.sqlite
+        let dry = import_decision_events(home, &pool, &policy, &cfg, true).unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.scanned, 4);
+        assert_eq!(dry.imported, 4);
+        assert_eq!(dry.skipped, 0);
+        assert_eq!(dry.by_agent.get("git-remote"), Some(&2));
+        assert_eq!(dry.by_agent.get("planner"), Some(&1));
+        assert_eq!(dry.by_agent.get("(empty)"), Some(&1));
+        assert_eq!(dry.by_visibility.get("work"), Some(&2));
+        assert_eq!(dry.by_visibility.get("private"), Some(&2));
+        assert!(!cfg.decisions.resolve_db_path(home).exists());
+        assert!(!cfg.decisions.resolve_ledger_path(home).exists());
+
+        // Real import
+        let real = import_decision_events(home, &pool, &policy, &cfg, false).unwrap();
+        assert!(!real.dry_run);
+        assert_eq!(real.scanned, 4);
+        assert_eq!(real.imported, 4);
+        assert_eq!(real.skipped, 0);
+        assert_eq!(real.by_agent, dry.by_agent);
+        assert_eq!(real.by_visibility, dry.by_visibility);
+
+        // Idempotent second run: 0 imported, all 4 skipped with existing_decision_key
+        let again = import_decision_events(home, &pool, &policy, &cfg, false).unwrap();
+        assert_eq!(again.scanned, 4);
+        assert_eq!(again.imported, 0);
+        assert_eq!(again.skipped, 4);
+        assert_eq!(again.skipped_reasons.get("existing_decision_key"), Some(&4));
+
+        // Verify field mappings under Owner scope
+        let owner_all = recall_decisions(
+            home,
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &RecallQuery {
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(owner_all.len(), 4);
+
+        let pr_dec = owner_all
+            .iter()
+            .find(|d| d.decision.decision_key == "evt:online:gh:pr:demo-org/alpha-repo#42")
+            .unwrap();
+        assert!(pr_dec.decision.topic.chars().count() <= 120);
+        assert!(!pr_dec.decision.topic.contains('\n'));
+        assert_eq!(pr_dec.decision.domain, "work:project:alpha");
+        assert_eq!(pr_dec.decision.entity_id.as_deref(), Some("ent:proj:alpha"));
+        assert_eq!(pr_dec.decision.visibility, "work");
+        assert_eq!(pr_dec.decision.trust, "owner_confirmed");
+        assert_eq!(pr_dec.decision.created_at, "2026-11-30T09:47:00Z");
+        assert_eq!(pr_dec.decision.source_ref, "event:101|art:work-ev1");
+        assert_eq!(pr_dec.decision.source_artifact.as_deref(), Some("art:work-ev1"));
+        assert!(pr_dec.latest_calibration.is_none()); // owner_verified=0 (uncalibrated)
+
+        let priv_dec = owner_all
+            .iter()
+            .find(|d| d.decision.decision_key == "evt:102")
+            .unwrap();
+        assert_eq!(priv_dec.decision.visibility, "private");
+        assert_eq!(priv_dec.decision.trust, "owner_confirmed");
+
+        let side_dec = owner_all
+            .iter()
+            .find(|d| d.decision.decision_key == "evt:ev:side:1")
+            .unwrap();
+        assert_eq!(side_dec.decision.visibility, "private");
+        assert_eq!(side_dec.decision.domain, "work:personal-dev");
+
+        let dangling_dec = owner_all
+            .iter()
+            .find(|d| d.decision.decision_key == "evt:ev:dangling:1")
+            .unwrap();
+        assert_eq!(dangling_dec.decision.source_artifact, None);
+        assert_eq!(dangling_dec.decision.source_ref, "event:105|art:missing-999");
+
+        // WorkOnly scope MUST NOT see private_self or banned-domain imported items
+        let work_all = recall_decisions(
+            home,
+            AccessScope::WorkOnly,
+            &policy,
+            &cfg,
+            &RecallQuery {
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(work_all.len(), 2);
+        assert!(
+            work_all
+                .iter()
+                .all(|d| d.decision.visibility == "work" && d.decision.decision_key != "evt:102" && d.decision.decision_key != "evt:ev:side:1")
+        );
+
+        // Querying specifically for private terms under WorkOnly returns 0 hits
+        let work_priv_q = recall_decisions(
+            home,
+            AccessScope::WorkOnly,
+            &policy,
+            &cfg,
+            &RecallQuery {
+                query: Some("diary"),
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(work_priv_q.is_empty());
+
+        // Rebuild from ledger.jsonl restores all 4 imported decisions cleanly
+        let replayed = rebuild_from_ledger(home, &cfg).unwrap();
+        assert_eq!(replayed, 4);
+        let owner_after = recall_decisions(
+            home,
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &RecallQuery {
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(owner_after.len(), 4);
     }
 }

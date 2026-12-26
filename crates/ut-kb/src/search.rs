@@ -1,5 +1,8 @@
 //! Governed search and hierarchical reads over the native store.
 
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+
 use crate::curation::{lifecycle_sql, noise_sql};
 use crate::model::{AccessScope, Lifecycle};
 use crate::policy::{ScopeFilter, ScopePolicy, ScopeTable};
@@ -945,50 +948,344 @@ pub fn overview(pool: &ReadPool, scope: AccessScope) -> Result<Overview, SearchE
     overview_with_policy(pool, scope, &ScopePolicy::default())
 }
 
+#[derive(Debug, Clone)]
+struct OverrideDecision {
+    lifecycle: String,
+    pin_canonical: i64,
+    updated_at: String,
+    target_key: String,
+}
+
+impl OverrideDecision {
+    fn ranks_above(&self, other: &Self) -> bool {
+        (
+            self.updated_at.as_str(),
+            self.pin_canonical,
+            Reverse(self.target_key.as_str()),
+        ) > (
+            other.updated_at.as_str(),
+            other.pin_canonical,
+            Reverse(other.target_key.as_str()),
+        )
+    }
+}
+
+struct OverrideSnapshot {
+    noise_keys: HashSet<String>,
+    lifecycle_by_key: HashMap<String, OverrideDecision>,
+    family_winner: HashMap<String, String>,
+}
+
+impl OverrideSnapshot {
+    fn load(conn: &rusqlite::Connection) -> Result<Self, SearchError> {
+        let mut noise_keys = HashSet::new();
+        let mut lifecycle_by_key = HashMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT target_key, verdict, override_lifecycle, pin_canonical, updated_at
+                 FROM human_overrides",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let target_key: String = r.get(0)?;
+                let verdict: String = r.get(1)?;
+                let override_lifecycle: Option<String> = r.get(2)?;
+                let pin_canonical: i64 = r.get(3)?;
+                let updated_at: String = r.get(4)?;
+                if verdict == "noise" {
+                    noise_keys.insert(target_key.clone());
+                }
+                let effective = if pin_canonical == 1 {
+                    Some("canonical".to_owned())
+                } else {
+                    match override_lifecycle.as_deref() {
+                        Some("canonical" | "draft" | "legacy" | "superseded") => override_lifecycle,
+                        _ => None,
+                    }
+                };
+                if let Some(lifecycle) = effective {
+                    lifecycle_by_key.insert(
+                        target_key.clone(),
+                        OverrideDecision {
+                            lifecycle,
+                            pin_canonical,
+                            updated_at,
+                            target_key,
+                        },
+                    );
+                }
+            }
+        }
+
+        let mut snap = Self {
+            noise_keys,
+            lifecycle_by_key,
+            family_winner: HashMap::new(),
+        };
+
+        // Only families with a non-noise, non-ingest_missing sibling whose effective override is
+        // 'canonical' can have a pinned sibling election in `lifecycle_sql`.
+        let mut candidate_ids: Vec<String> = snap
+            .lifecycle_by_key
+            .iter()
+            .filter(|(_, d)| d.lifecycle == "canonical")
+            .map(|(tk, _)| {
+                tk.strip_prefix("doc:")
+                    .or_else(|| tk.strip_prefix("artifact:"))
+                    .unwrap_or(tk)
+                    .to_owned()
+            })
+            .collect();
+        candidate_ids.sort();
+        candidate_ids.dedup();
+
+        let mut best_by_family: HashMap<String, (i64, String, String)> = HashMap::new();
+        for chunk in candidate_ids.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT id, doc_family_id FROM artifacts
+                 WHERE id IN ({placeholders})
+                   AND doc_family_id <> ''
+                   AND lifecycle_source != 'ingest_missing'"
+            );
+            let params: Vec<SqlValue> = chunk.iter().cloned().map(SqlValue::Text).collect();
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(params))?;
+            while let Some(r) = rows.next()? {
+                let sid: String = r.get(0)?;
+                let fam: String = r.get(1)?;
+                if snap.is_artifact_noise(&sid) {
+                    continue;
+                }
+                let Some(dec) = snap.artifact_decision(&sid) else {
+                    continue;
+                };
+                if dec.lifecycle != "canonical" {
+                    continue;
+                }
+                let cand = (dec.pin_canonical, dec.updated_at.clone(), sid);
+                let replace = match best_by_family.get(&fam) {
+                    None => true,
+                    Some(prev) => cand > *prev,
+                };
+                if replace {
+                    best_by_family.insert(fam, cand);
+                }
+            }
+        }
+        snap.family_winner = best_by_family
+            .into_iter()
+            .map(|(fam, (_, _, sid))| (fam, sid))
+            .collect();
+        Ok(snap)
+    }
+
+    fn is_artifact_noise(&self, aid: &str) -> bool {
+        if self.noise_keys.is_empty() {
+            return false;
+        }
+        self.noise_keys.contains(aid)
+            || self.noise_keys.contains(&format!("doc:{aid}"))
+            || self.noise_keys.contains(&format!("artifact:{aid}"))
+    }
+
+    fn is_evidence_noise(&self, kind_prefix: &str, id: i64, key: Option<&str>) -> bool {
+        if self.noise_keys.is_empty() {
+            return false;
+        }
+        if self.noise_keys.contains(&format!("{kind_prefix}:{id}")) {
+            return true;
+        }
+        key.is_some_and(|k| self.noise_keys.contains(&format!("{kind_prefix}:{k}")))
+    }
+
+    fn artifact_decision(&self, aid: &str) -> Option<&OverrideDecision> {
+        if self.lifecycle_by_key.is_empty() {
+            return None;
+        }
+        let doc_k = format!("doc:{aid}");
+        let art_k = format!("artifact:{aid}");
+        let mut best: Option<&OverrideDecision> = None;
+        for candidate in [
+            self.lifecycle_by_key.get(doc_k.as_str()),
+            self.lifecycle_by_key.get(art_k.as_str()),
+            self.lifecycle_by_key.get(aid),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if best.is_none_or(|cur| candidate.ranks_above(cur)) {
+                best = Some(candidate);
+            }
+        }
+        best
+    }
+
+    /// Exact mirror of `curation::lifecycle_sql(alias, false) == 'canonical'`.
+    fn is_artifact_canonical(
+        &self,
+        aid: &str,
+        lifecycle: &str,
+        lifecycle_source: &str,
+        doc_family_id: &str,
+    ) -> bool {
+        if self.is_artifact_noise(aid) || lifecycle_source == "ingest_missing" {
+            return false;
+        }
+        let dec_lc = self.artifact_decision(aid).map(|d| d.lifecycle.as_str());
+        if matches!(dec_lc, Some("draft" | "legacy" | "superseded")) {
+            return false;
+        }
+        let eff = if !doc_family_id.is_empty()
+            && let Some(winner) = self.family_winner.get(doc_family_id)
+        {
+            if winner == aid {
+                "canonical"
+            } else if matches!(lifecycle, "draft" | "legacy") {
+                lifecycle
+            } else {
+                "superseded"
+            }
+        } else {
+            dec_lc.unwrap_or(lifecycle)
+        };
+        eff == "canonical"
+    }
+}
+
 pub fn overview_with_policy(
     pool: &ReadPool,
     scope: AccessScope,
     policy: &ScopePolicy,
 ) -> Result<Overview, SearchError> {
     let conn = pool.connection()?;
-    let art_f = artifact_filter_with_policy(policy, scope, "a");
+    // Single read snapshot avoids per-row correlated `lifecycle_sql` subqueries across chunks/events/claims
+    // while preserving 100% exact override, pin-election, and source_version semantics.
+    let tx = conn.unchecked_transaction()?;
+
     let ent_f = policy.sql_filter(scope, ScopeTable::Entities, "e");
-    let ev_f = event_filter_with_policy(policy, scope, "ev", false);
-    let cl_f = claim_filter_with_policy(policy, scope, false);
-    let entities = conn.query_row(
+    let entities = tx.query_row(
         &format!("SELECT count(*) FROM entities e WHERE {}", ent_f.sql),
         params_from_iter(ent_f.params),
         |r| r.get::<_, i64>(0),
     )?;
-    let artifacts = conn.query_row(
-        &format!("SELECT count(*) FROM artifacts a WHERE {}", art_f.sql),
-        params_from_iter(art_f.params.clone()),
-        |r| r.get::<_, i64>(0),
-    )?;
-    let chunks = conn.query_row(
-        &format!(
-            "SELECT count(*) FROM chunks c JOIN artifacts a ON a.id=c.artifact_id WHERE {}",
-            art_f.sql
-        ),
-        params_from_iter(art_f.params),
-        |r| r.get::<_, i64>(0),
-    )?;
-    let events = conn.query_row(
-        &format!("SELECT count(*) FROM events ev WHERE {}", ev_f.sql),
-        params_from_iter(ev_f.params),
-        |r| r.get::<_, i64>(0),
-    )?;
-    let claims = conn.query_row(
-        &format!("SELECT count(*) FROM claims c WHERE {}", cl_f.sql),
-        params_from_iter(cl_f.params),
-        |r| r.get::<_, i64>(0),
-    )?;
+
+    let overrides = OverrideSnapshot::load(&tx)?;
+
+    let art_scope = policy.sql_filter(scope, ScopeTable::Artifacts, "a");
+    let mut canonical_versions: HashMap<String, String> = HashMap::new();
+    {
+        let sql = format!(
+            "SELECT a.id, a.lifecycle, a.lifecycle_source, a.doc_family_id, {}
+             FROM artifacts a
+             WHERE {}",
+            version_sql("a"),
+            art_scope.sql
+        );
+        let mut stmt = tx.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(art_scope.params))?;
+        while let Some(r) = rows.next()? {
+            let aid: String = r.get(0)?;
+            let lifecycle: String = r.get(1)?;
+            let lifecycle_source: String = r.get(2)?;
+            let doc_family_id: String = r.get(3)?;
+            if overrides.is_artifact_canonical(&aid, &lifecycle, &lifecycle_source, &doc_family_id) {
+                let version: String = r.get(4)?;
+                canonical_versions.insert(aid, version);
+            }
+        }
+    }
+    let artifacts = canonical_versions.len() as u64;
+
+    // Covering index scan on `idx_chunks_artifact` avoids joining 80k+ chunk rows against `lifecycle_sql`.
+    let mut chunks = 0u64;
+    if !canonical_versions.is_empty() {
+        let mut stmt = tx.prepare("SELECT artifact_id, COUNT(*) FROM chunks GROUP BY artifact_id")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let aid: String = r.get(0)?;
+            if canonical_versions.contains_key(&aid) {
+                chunks += r.get::<_, i64>(1)? as u64;
+            }
+        }
+    }
+
+    let ev_scope = policy.sql_filter(scope, ScopeTable::Events, "ev");
+    let mut events = 0u64;
+    {
+        let sql = format!(
+            "SELECT ev.id, ev.event_key, ev.artifact_id, ev.source_version
+             FROM events ev
+             WHERE {}",
+            ev_scope.sql
+        );
+        let mut stmt = tx.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(ev_scope.params))?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let key: Option<String> = r.get(1)?;
+            if overrides.is_evidence_noise("event", id, key.as_deref()) {
+                continue;
+            }
+            let aid: Option<String> = r.get(2)?;
+            let visible = match aid {
+                None => true,
+                Some(ref a) => {
+                    let sver: Option<String> = r.get(3)?;
+                    sver.as_deref().is_some_and(|v| {
+                        canonical_versions.get(a).map(String::as_str) == Some(v)
+                    })
+                }
+            };
+            if visible {
+                events += 1;
+            }
+        }
+    }
+
+    let cl_scope = policy.sql_filter(scope, ScopeTable::Claims, "c");
+    let mut claims = 0u64;
+    {
+        let sql = format!(
+            "SELECT c.id, c.claim_key, c.source_artifact, c.source_version
+             FROM claims c
+             WHERE c.status IN ('active','disputed')
+               AND COALESCE(c.superseded_by,'')=''
+               AND ({})",
+            cl_scope.sql
+        );
+        let mut stmt = tx.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(cl_scope.params))?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let key: Option<String> = r.get(1)?;
+            if overrides.is_evidence_noise("claim", id, key.as_deref()) {
+                continue;
+            }
+            let sa: Option<String> = r.get(2)?;
+            let visible = match sa {
+                None => true,
+                Some(ref a) => {
+                    let sver: Option<String> = r.get(3)?;
+                    sver.as_deref().is_some_and(|v| {
+                        canonical_versions.get(a).map(String::as_str) == Some(v)
+                    })
+                }
+            };
+            if visible {
+                claims += 1;
+            }
+        }
+    }
+
     Ok(Overview {
         entities: entities as u64,
-        artifacts: artifacts as u64,
-        chunks: chunks as u64,
-        events: events as u64,
-        claims: claims as u64,
+        artifacts,
+        chunks,
+        events,
+        claims,
     })
 }
 
@@ -2183,4 +2480,206 @@ pub fn claims_filtered_with_policy(
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod overview_tests {
+    use super::*;
+    use crate::policy::WorkOnlyRules;
+    use crate::store::Store;
+
+    fn legacy_sql_overview(
+        pool: &ReadPool,
+        scope: AccessScope,
+        policy: &ScopePolicy,
+    ) -> Overview {
+        let conn = pool.connection().unwrap();
+        let art_f = artifact_filter_with_policy(policy, scope, "a");
+        let ent_f = policy.sql_filter(scope, ScopeTable::Entities, "e");
+        let ev_f = event_filter_with_policy(policy, scope, "ev", false);
+        let cl_f = claim_filter_with_policy(policy, scope, false);
+        let entities = conn
+            .query_row(
+                &format!("SELECT count(*) FROM entities e WHERE {}", ent_f.sql),
+                params_from_iter(ent_f.params),
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap() as u64;
+        let artifacts = conn
+            .query_row(
+                &format!("SELECT count(*) FROM artifacts a WHERE {}", art_f.sql),
+                params_from_iter(art_f.params.clone()),
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap() as u64;
+        let chunks = conn
+            .query_row(
+                &format!(
+                    "SELECT count(*) FROM chunks c JOIN artifacts a ON a.id=c.artifact_id WHERE {}",
+                    art_f.sql
+                ),
+                params_from_iter(art_f.params),
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap() as u64;
+        let events = conn
+            .query_row(
+                &format!("SELECT count(*) FROM events ev WHERE {}", ev_f.sql),
+                params_from_iter(ev_f.params),
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap() as u64;
+        let claims = conn
+            .query_row(
+                &format!("SELECT count(*) FROM claims c WHERE {}", cl_f.sql),
+                params_from_iter(cl_f.params),
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap() as u64;
+        Overview {
+            entities,
+            artifacts,
+            chunks,
+            events,
+            claims,
+        }
+    }
+
+    #[test]
+    fn overview_matches_legacy_sql_with_overrides_pins_noise_and_scopes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = dir.path().join("ut-kb.sqlite");
+        let store = Store::create(&db).unwrap();
+        store
+            .transaction(|tx| {
+                tx.execute_batch(
+                    "INSERT INTO entities(id,kind,domain,name,summary,aliases_json,updated_at) VALUES
+                       ('ent:proj:alpha','project','work:project:alpha','Alpha','Work proj','[]','2026-12-26'),
+                       ('ent:proj:side','project','work:personal-dev','Side','Personal dev','[]','2026-12-26'),
+                       ('ent:person:life:a','person','personal:life','Life','Private','[]','2026-12-26');
+                     INSERT INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,doc_class,doc_family_id,lifecycle,lifecycle_source,content_sha256) VALUES
+                       ('a:canon','markdown','repo_doc','work:project:alpha','ent:proj:alpha','repo:alpha','file:///a1.md','A1','s',100,'public_work','spec','','canonical','source','sha1'),
+                       ('a:noise','markdown','repo_doc','work:project:alpha','ent:proj:alpha','repo:alpha','file:///a2.md','A2','s',100,'public_work','spec','','canonical','source','sha2'),
+                       ('a:missing','markdown','repo_doc','work:project:alpha','ent:proj:alpha','repo:alpha','file:///a3.md','A3','s',100,'public_work','spec','','canonical','ingest_missing','sha3'),
+                       ('a:ov_sup','markdown','repo_doc','work:project:alpha','ent:proj:alpha','repo:alpha','file:///a4.md','A4','s',100,'public_work','spec','','canonical','source','sha4'),
+                       ('a:fam_old','markdown','repo_doc','work:project:alpha','ent:proj:alpha','repo:alpha','file:///f1.md','F1','s',100,'public_work','spec','fam:1','superseded','source','shaf1'),
+                       ('a:fam_new','markdown','repo_doc','work:project:alpha','ent:proj:alpha','repo:alpha','file:///f2.md','F2','s',200,'public_work','spec','fam:1','canonical','source','shaf2'),
+                       ('a:side','markdown','repo_doc','work:personal-dev','ent:proj:side','repo:side','file:///side.md','Side','s',100,'public_work','spec','','canonical','source','shaside'),
+                       ('a:priv','markdown','wiki_note','personal:notes',NULL,'personal-wiki','file:///priv.md','Priv','s',100,'private_self','note','','canonical','source','shapriv');
+                     INSERT INTO chunks(id,artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens) VALUES
+                       (1,'a:canon','work:project:alpha','ent:proj:alpha',0,'h','t1',5),
+                       (2,'a:canon','work:project:alpha','ent:proj:alpha',1,'h','t2',5),
+                       (3,'a:noise','work:project:alpha','ent:proj:alpha',0,'h','t3',5),
+                       (4,'a:fam_old','work:project:alpha','ent:proj:alpha',0,'h','t4',5),
+                       (5,'a:fam_new','work:project:alpha','ent:proj:alpha',0,'h','t5',5),
+                       (6,'a:priv','personal:notes',NULL,0,'h','t6',5),
+                       (7,'a:side','work:personal-dev','ent:proj:side',0,'h','t7',5);
+                     INSERT INTO human_overrides(target_key,target_kind,verdict,override_lifecycle,pin_canonical,note,updated_at) VALUES
+                       ('artifact:a:noise','artifact','noise',NULL,0,'n','2026-12-20T00:00:00Z'),
+                       ('a:ov_sup','artifact','override','superseded',0,'s','2026-12-20T00:00:00Z'),
+                       ('doc:a:fam_old','artifact','keep',NULL,1,'pin old','2026-12-21T00:00:00Z'),
+                       ('event:ev:noise','event','noise',NULL,0,'ev noise','2026-12-20T00:00:00Z'),
+                       ('claim:cl:noise','claim','noise',NULL,0,'cl noise','2026-12-20T00:00:00Z');
+                     INSERT INTO events(id,event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity,source_version) VALUES
+                       (1,'ev:ok','decision','work:project:alpha','ent:proj:alpha','2026-12-26','a','ok','a:canon','public_work','sha1'),
+                       (2,'ev:stale','decision','work:project:alpha','ent:proj:alpha','2026-12-26','a','stale','a:canon','public_work','sha-old'),
+                       (3,'ev:noart','decision','work:project:alpha',NULL,'2026-12-26','a','noart',NULL,'standard',NULL),
+                       (4,'ev:noise','decision','work:project:alpha',NULL,'2026-12-26','a','noise',NULL,'standard',NULL),
+                       (5,'ev:pinned','decision','work:project:alpha','ent:proj:alpha','2026-12-26','a','pinned','a:fam_old','public_work','shaf1'),
+                       (6,'ev:unpinned','decision','work:project:alpha','ent:proj:alpha','2026-12-26','a','unpinned','a:fam_new','public_work','shaf2'),
+                       (7,'ev:priv','decision','personal:notes',NULL,'2026-12-26','a','priv','a:priv','private_self','shapriv');
+                     INSERT INTO claims(id,claim_key,domain,entity_id,topic,text,status,superseded_by,source_artifact,doc_date,sensitivity,source_version) VALUES
+                       (1,'cl:ok','work:project:alpha','ent:proj:alpha','t','ok','active',NULL,'a:canon','2026-12-26','public_work','sha1'),
+                       (2,'cl:stale','work:project:alpha','ent:proj:alpha','t','stale','active',NULL,'a:canon','2026-12-26','public_work','wrong'),
+                       (3,'cl:noise','work:project:alpha',NULL,'t','noise','active',NULL,NULL,'2026-12-26','standard',NULL),
+                       (4,'cl:rej','work:project:alpha',NULL,'t','rej','rejected',NULL,NULL,'2026-12-26','standard',NULL),
+                       (5,'cl:priv','personal:notes',NULL,'t','priv','active',NULL,'a:priv','2026-12-26','private_self','shapriv');",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+
+        let pool = ReadPool::open(&db).unwrap();
+        let policy = ScopePolicy {
+            version: 1,
+            work_only: WorkOnlyRules {
+                banned_domains: vec!["work:personal-dev".into()],
+                banned_entity_ids: vec!["ent:proj:side".into()],
+                banned_entity_prefixes: vec!["ent:person:life:".into()],
+                ..Default::default()
+            },
+        };
+        for scope in [
+            AccessScope::Owner,
+            AccessScope::NonSensitive,
+            AccessScope::WorkOnly,
+        ] {
+            let fast = overview_with_policy(&pool, scope, &policy).unwrap();
+            let legacy = legacy_sql_overview(&pool, scope, &policy);
+            assert_eq!(fast, legacy, "mismatch under scope {scope:?}");
+        }
+    }
+
+    #[test]
+    fn overview_performance_regression_stays_well_under_200ms() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = dir.path().join("ut-kb.sqlite");
+        let store = Store::create(&db).unwrap();
+        store
+            .transaction(|tx| {
+                let mut art_stmt = tx.prepare(
+                    "INSERT INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,doc_class,doc_family_id,lifecycle,lifecycle_source,content_sha256)
+                     VALUES(?,'markdown','repo_doc','work:project:perf',NULL,'repo:perf',?,'Title','Summary',1700000000,'public_work','note',?,'canonical','source',?)",
+                )?;
+                let mut chk_stmt = tx.prepare(
+                    "INSERT INTO chunks(artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens)
+                     VALUES(?,'work:project:perf',NULL,?,'h','body text',10)",
+                )?;
+                let mut ev_stmt = tx.prepare(
+                    "INSERT INTO events(event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity,source_version)
+                     VALUES(?,'decision','work:project:perf',NULL,'2026-12-26','agent','summary',?,'public_work',?)",
+                )?;
+                for i in 0..1000u32 {
+                    let aid = format!("a:{i}");
+                    let uri = format!("file:///perf/{i}.md");
+                    let fam = if i % 5 == 0 {
+                        format!("fam:{}", i / 5)
+                    } else {
+                        String::new()
+                    };
+                    let sha = format!("sha:{i}");
+                    art_stmt.execute(rusqlite::params![aid, uri, fam, sha])?;
+                    for ord in 0..8i64 {
+                        chk_stmt.execute(rusqlite::params![aid, ord])?;
+                    }
+                    if i % 2 == 0 {
+                        ev_stmt.execute(rusqlite::params![format!("ev:{i}"), aid, sha])?;
+                    }
+                }
+                for i in 0..50u32 {
+                    tx.execute(
+                        "INSERT INTO human_overrides(target_key,target_kind,verdict,override_lifecycle,pin_canonical,note,updated_at)
+                         VALUES(?,'artifact','keep',NULL,0,'n','2026-12-26T00:00:00Z')",
+                        [format!("a:{i}")],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+
+        let pool = ReadPool::open(&db).unwrap();
+        let policy = ScopePolicy::default();
+        let t0 = std::time::Instant::now();
+        let ov = overview_with_policy(&pool, AccessScope::Owner, &policy).unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(ov.artifacts, 1000);
+        assert_eq!(ov.chunks, 8000);
+        assert_eq!(ov.events, 500);
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "overview_with_policy took {elapsed:?} on 1k artifacts / 8k chunks (budget < 200ms)"
+        );
+    }
 }
