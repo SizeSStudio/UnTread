@@ -11,7 +11,7 @@
 - **Rust Workspace**（根 `Cargo.toml`，`edition = "2024"`，MSRV `1.97`）：
   - `crates/ut-kb`：核心知识库引擎——Schema v5、WAL + OS 只读连接池（`ReadPool`）、FTS5 全文检索、Vault、Importer、Ingest、Curation、L2/L3 本体图谱、工作态 People/Staffing 负载层（`work_*` 专表）、决策旁路库与 `ut_context_pack`、Scope 隔离（`Owner` / `NonSensitive` / `WorkOnly`）。
   - `crates/ut-hub`：轻量库 + 唯一二进制 `ut`，封装：
-    - `ut kb status|import|ingest|parity|ontology [--build|--l3]|people|staffing|context-pack|decision|mcp`（含独立只读 `rmcp` stdio MCP 服务 `ut kb mcp` 与独立无锁 L3 抽取器 `L3Runner`）；
+    - `ut kb status|import|ingest|parity|ontology [--build|--l3]|people|staffing|view|context-pack|decision|mcp`（含独立只读 `rmcp` stdio MCP 服务 `ut kb mcp`、离线只读 HTML 视图生成 `ut kb view` 与独立无锁 L3 抽取器 `L3Runner`）；
     - `ut sources status|sync [--only mail|git|plugins]`（含 `event_sink` 事件吐出口、飞书邮箱 `feishu_mail`、`git`、外部 NDJSON `plugin` 采集）；
     - `ut status`（只读查看 `UT_HOME`、`ut-kb`、`sources` 与可选 `ut.db` 状态）；
     - 基础工具模块：`home`、`boot`（`private_file` fd 权限校验与 `secrets.env` 只写不漏加载）、`redact`、`internal_id`、`config/project`、`store`（可选 `ut.db` 兼容层）、`chart`（仅用于 Owner 私有 `self/people.yaml` 人物画像）。

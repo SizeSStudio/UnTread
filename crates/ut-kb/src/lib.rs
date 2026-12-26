@@ -46,8 +46,8 @@ pub use staffing::{
     StaffingPersonInput, StaffingPostInput, StaffingProjectInput, StaffingProjectMapConfig,
     StaffingRunMeta, StaffingSnapshotPayload, StaffingStatusReport, WeekLoadSummary,
     WorkRosterEntry, WorkRosterFile, apply_staffing_snapshot, apply_work_roster,
-    is_placeholder_person_summary, load_project_staffing_context, staffing_status,
-    validate_staffing_snapshot,
+    is_placeholder_person_summary, list_project_staffing_contexts, load_project_staffing_context,
+    staffing_status, validate_staffing_snapshot,
 };
 pub use ontology_l3::{
     CanonicalEntityHint, L3_PROMPT_VERSION, L3ApplyReport, L3EntityProposal, L3ExtractionPayload,

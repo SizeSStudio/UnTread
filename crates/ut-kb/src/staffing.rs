@@ -2162,6 +2162,64 @@ pub fn load_project_staffing_context(
     }))
 }
 
+/// Lists staffing summaries for all projects in the latest successful staffing run,
+/// sorted descending by this-week total FTE, ahead confirmed person-weeks, and name.
+pub fn list_project_staffing_contexts(
+    pool: &ReadPool,
+    today_opt: Option<&str>,
+) -> Result<Vec<ProjectStaffingContext>, StoreError> {
+    let conn = pool.connection()?;
+    let Some(run) = load_latest_run(&conn, "ok")? else {
+        return Ok(Vec::new());
+    };
+    let projects = load_projects_for_run(&conn, run.id)?;
+    let bookings = load_bookings_for_run(&conn, run.id)?;
+
+    let mut seen_names: BTreeSet<String> = BTreeSet::new();
+    let mut targets: Vec<(Option<String>, String)> = Vec::new();
+    for pr in &projects {
+        if seen_names.insert(pr.project_name.clone()) {
+            let eid = if pr.project_entity_id.is_empty() {
+                None
+            } else {
+                Some(pr.project_entity_id.clone())
+            };
+            targets.push((eid, pr.project_name.clone()));
+        }
+    }
+    for b in &bookings {
+        if seen_names.insert(b.project_name.clone()) {
+            let eid = if b.project_entity_id.is_empty() {
+                None
+            } else {
+                Some(b.project_entity_id.clone())
+            };
+            targets.push((eid, b.project_name.clone()));
+        }
+    }
+
+    let mut out = Vec::with_capacity(targets.len());
+    for (eid, name) in targets {
+        if let Some(ctx) =
+            load_project_staffing_context(&conn, eid.as_deref(), &name, today_opt)?
+        {
+            out.push(ctx);
+        }
+    }
+    out.sort_by(|a, b| {
+        b.now_total_fte
+            .partial_cmp(&a.now_total_fte)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                b.ahead_confirmed_pw
+                    .partial_cmp(&a.ahead_confirmed_pw)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.project_name.cmp(&b.project_name))
+    });
+    Ok(out)
+}
+
 /// Read-only status summary of the work roster and latest staffing runs.
 pub fn staffing_status(
     pool: &ReadPool,
