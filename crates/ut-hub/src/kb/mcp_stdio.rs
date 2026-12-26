@@ -103,7 +103,7 @@ pub fn kb_tool_description(name: &str) -> &'static str {
             "Query temporal/epistemic claims by topic, status, entity_id, artifact_id, or domain."
         }
         "kb_people" => {
-            "Directory of recognized collaborator/person entities and their linked summaries."
+            "Directory of collaborator/person entities with work roster profiles, staffing workload (FTE/locks/next 8 weeks), and filters (status: idle|overloaded|on_leave|active|offboarded, tag, project, org)."
         }
         "kb_views" => {
             "Inspect isolated observer viewpoints/external references separated from canonical facts."
@@ -271,6 +271,13 @@ pub fn kb_tool_schema(name: &str) -> Value {
         }
         "kb_people" => {
             props.insert("query".into(), json!({"type":"string"}));
+            props.insert(
+                "status".into(),
+                json!({"type":"string","enum":["idle","overloaded","on_leave","active","offboarded"]}),
+            );
+            props.insert("tag".into(), json!({"type":"string"}));
+            props.insert("project".into(), json!({"type":"string"}));
+            props.insert("org".into(), json!({"type":"string"}));
             props.insert(
                 "limit".into(),
                 json!({"type":"integer","minimum":1,"maximum":100}),

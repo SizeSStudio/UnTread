@@ -182,6 +182,12 @@ pub struct EntityCard {
     pub docs: Vec<serde_json::Value>,
     pub claims: Vec<serde_json::Value>,
     pub events: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_profile: Option<crate::staffing::PersonWorkProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staffing: Option<crate::staffing::PersonStaffingSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_staffing: Option<crate::staffing::ProjectStaffingContext>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -233,6 +239,10 @@ pub struct PersonSummary {
     pub projects: Vec<String>,
     pub top_peers: Vec<String>,
     pub doc_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_profile: Option<crate::staffing::PersonWorkProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staffing: Option<crate::staffing::PersonStaffingSummary>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -2517,6 +2527,25 @@ pub fn entity_card_with_policy(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
+    let (work_profile, staffing, project_staffing) = if entity.kind == "person" {
+        let enrich = crate::staffing::WorkPeopleEnrichmentIndex::load(&conn, None)?;
+        (
+            enrich.work_profile(&entity.id, &entity.name, &entity.aliases),
+            enrich.staffing(&entity.id, &entity.name, &entity.aliases),
+            None,
+        )
+    } else if entity.kind == "project" {
+        let pctx = crate::staffing::load_project_staffing_context(
+            &conn,
+            Some(&entity.id),
+            &entity.name,
+            None,
+        )?;
+        (None, None, pctx)
+    } else {
+        (None, None, None)
+    };
+
     Ok(Some(EntityCard {
         entity,
         outgoing,
@@ -2524,6 +2553,9 @@ pub fn entity_card_with_policy(
         docs,
         claims: claims_json,
         events,
+        work_profile,
+        staffing,
+        project_staffing,
     }))
 }
 
@@ -2699,6 +2731,26 @@ pub fn people_directory_with_policy(
     query: Option<&str>,
     limit: u32,
 ) -> Result<Vec<PersonSummary>, StoreError> {
+    people_directory_filtered_with_policy(
+        pool,
+        scope,
+        policy,
+        &crate::staffing::PeopleDirectoryFilter {
+            query,
+            limit,
+            ..Default::default()
+        },
+    )
+}
+
+/// Policy-aware people directory query with work-roster & staffing enrichment and structured
+/// filters (`status`: `idle|overloaded|on_leave|active|offboarded`, `tag`, `project`, `org`).
+pub fn people_directory_filtered_with_policy(
+    pool: &ReadPool,
+    scope: AccessScope,
+    policy: &ScopePolicy,
+    filter: &crate::staffing::PeopleDirectoryFilter<'_>,
+) -> Result<Vec<PersonSummary>, StoreError> {
     let conn = pool.connection()?;
     let ent_f = policy.sql_filter(scope, ScopeTable::Entities, "e");
     let ent_summary = entity_summary_sql("e");
@@ -2710,9 +2762,30 @@ pub fn people_directory_with_policy(
          ORDER BY e.name ASC",
         ent_f.sql
     ))?;
-    let q_lower = query
+    let q_lower = filter
+        .query
         .map(str::trim)
         .filter(|q| !q.is_empty())
+        .map(str::to_lowercase);
+    let status_filter = filter
+        .status
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let tag_filter = filter
+        .tag
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let project_filter = filter
+        .project
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let org_filter = filter
+        .org
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_lowercase);
     let people = stmt
         .query_map(params_from_iter(ent_f.params), |r| {
@@ -2727,20 +2800,47 @@ pub fn people_directory_with_policy(
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
 
+    let enrich = crate::staffing::WorkPeopleEnrichmentIndex::load(&conn, filter.today)?;
     let edges = load_scoped_edges(&conn, scope, policy, None, None, true, false)?;
     let mut out = Vec::new();
     for (id, domain, name, summary, aliases_json) in people {
         let aliases: Vec<String> = serde_json::from_str(&aliases_json).unwrap_or_default();
+        let work_profile = enrich.work_profile(&id, &name, &aliases);
+        let staffing = enrich.staffing(&id, &name, &aliases);
+
         if let Some(ref q) = q_lower {
             let matched = name.to_lowercase().contains(q)
                 || id.to_lowercase().contains(q)
-                || aliases.iter().any(|a| a.to_lowercase().contains(q));
+                || aliases.iter().any(|a| a.to_lowercase().contains(q))
+                || work_profile.as_ref().is_some_and(|wp| {
+                    wp.role_title.to_lowercase().contains(q)
+                        || wp.dept.to_lowercase().contains(q)
+                        || wp.tags.iter().any(|t| t.to_lowercase().contains(q))
+                });
             if !matched {
                 continue;
             }
         }
         let mut orgs = BTreeSet::new();
         let mut projects = BTreeSet::new();
+        if let Some(ref wp) = work_profile {
+            if !wp.org.is_empty() {
+                orgs.insert(wp.org.clone());
+            }
+            if !wp.dept.is_empty() {
+                orgs.insert(wp.dept.clone());
+            }
+            for pr in &wp.project_roles {
+                projects.insert(pr.project.clone());
+            }
+        }
+        if let Some(ref st) = staffing {
+            for w in &st.weeks {
+                for slot in &w.slots {
+                    projects.insert(slot.project.clone());
+                }
+            }
+        }
         let mut peers: Vec<(f64, String)> = Vec::new();
         for e in &edges {
             if e.src == id && e.rel == "belongs_to" && e.peer_kind == "org" {
@@ -2748,7 +2848,7 @@ pub fn people_directory_with_policy(
             } else if e.src == id
                 && matches!(
                     e.rel.as_str(),
-                    "participates_in" | "role_in" | "collaborates_on"
+                    "participates_in" | "role_in" | "collaborates_on" | "owns_project"
                 )
                 && matches!(
                     e.peer_kind.as_str(),
@@ -2765,6 +2865,64 @@ pub fn people_directory_with_policy(
                 peers.push((e.weight, peer_name));
             }
         }
+
+        // Apply structured filters (status / tag / project / org).
+        if let Some(ref sf) = status_filter {
+            let ok = match sf.as_str() {
+                "idle" => staffing.as_ref().is_some_and(|s| s.idle),
+                "overloaded" => staffing
+                    .as_ref()
+                    .is_some_and(|s| s.overloaded || s.overloaded_any_week),
+                "on_leave" => {
+                    staffing.as_ref().is_some_and(|s| s.on_leave)
+                        || work_profile
+                            .as_ref()
+                            .is_some_and(|wp| wp.employment_status == "on_leave")
+                }
+                "active" => work_profile
+                    .as_ref()
+                    .is_some_and(|wp| wp.employment_status == "active"),
+                "offboarded" => work_profile
+                    .as_ref()
+                    .is_some_and(|wp| wp.employment_status == "offboarded"),
+                _ => false,
+            };
+            if !ok {
+                continue;
+            }
+        }
+        if let Some(ref tf) = tag_filter {
+            let ok = work_profile
+                .as_ref()
+                .is_some_and(|wp| wp.tags.iter().any(|t| t.to_lowercase().contains(tf)));
+            if !ok {
+                continue;
+            }
+        }
+        if let Some(ref pf) = project_filter {
+            let ok = projects.iter().any(|p| p.to_lowercase().contains(pf))
+                || staffing.as_ref().is_some_and(|st| {
+                    st.weeks.iter().any(|w| {
+                        w.slots.iter().any(|slot| {
+                            slot.project.to_lowercase().contains(pf)
+                                || slot
+                                    .project_entity_id
+                                    .as_deref()
+                                    .is_some_and(|eid| eid.to_lowercase().contains(pf))
+                        })
+                    })
+                });
+            if !ok {
+                continue;
+            }
+        }
+        if let Some(ref of) = org_filter {
+            let ok = orgs.iter().any(|o| o.to_lowercase().contains(of));
+            if !ok {
+                continue;
+            }
+        }
+
         peers.sort_by(|a, b| {
             b.0.partial_cmp(&a.0)
                 .unwrap_or(std::cmp::Ordering::Equal)
@@ -2805,15 +2963,26 @@ pub fn people_directory_with_policy(
             projects: projects.into_iter().collect(),
             top_peers,
             doc_count: doc_count.max(0) as u64,
+            work_profile,
+            staffing,
         });
     }
     out.sort_by(|a, b| {
         let score = |p: &PersonSummary| {
-            (p.projects.len() * 3 + p.orgs.len() * 2 + p.top_peers.len()) as u64 + p.doc_count
+            let roster_bonus = u64::from(p.work_profile.is_some()) * 4
+                + u64::from(p.staffing.is_some()) * 6;
+            (p.projects.len() * 3 + p.orgs.len() * 2 + p.top_peers.len()) as u64
+                + p.doc_count
+                + roster_bonus
         };
         score(b).cmp(&score(a)).then_with(|| a.name.cmp(&b.name))
     });
-    out.truncate(limit.clamp(1, 100) as usize);
+    let cap = if filter.limit == 0 {
+        30
+    } else {
+        filter.limit.clamp(1, 100)
+    };
+    out.truncate(cap as usize);
     Ok(out)
 }
 

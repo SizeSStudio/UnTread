@@ -597,12 +597,19 @@ impl NativeKbBridge {
                     .map_err(|e| e.to_string())?
                 }
                 "kb_people" => {
-                    let list = ontology::people_directory_with_policy(
+                    let list = ontology::people_directory_filtered_with_policy(
                         pool,
                         native_scope,
                         &self.policy,
-                        args.get("query").and_then(Value::as_str),
-                        u32_arg(args, "limit", 30),
+                        &ut_kb::PeopleDirectoryFilter {
+                            query: args.get("query").and_then(Value::as_str),
+                            status: args.get("status").and_then(Value::as_str),
+                            tag: args.get("tag").and_then(Value::as_str),
+                            project: args.get("project").and_then(Value::as_str),
+                            org: args.get("org").and_then(Value::as_str),
+                            limit: u32_arg(args, "limit", 30),
+                            today: None,
+                        },
                     )
                     .map_err(|e| e.to_string())?;
                     let mut val = serde_json::to_value(&list).map_err(|e| e.to_string())?;

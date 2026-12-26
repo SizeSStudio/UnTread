@@ -9,16 +9,17 @@
 ## 代码拓扑
 
 - **Rust Workspace**（根 `Cargo.toml`，`edition = "2024"`，MSRV `1.97`）：
-  - `crates/ut-kb`：核心知识库引擎——Schema v5、WAL + OS 只读连接池（`ReadPool`）、FTS5 全文检索、Vault、Importer、Ingest、Curation、L2/L3 本体图谱、Scope 隔离（`Owner` / `NonSensitive` / `WorkOnly`）。
+  - `crates/ut-kb`：核心知识库引擎——Schema v5、WAL + OS 只读连接池（`ReadPool`）、FTS5 全文检索、Vault、Importer、Ingest、Curation、L2/L3 本体图谱、工作态 People/Staffing 负载层（`work_*` 专表）、决策旁路库与 `ut_context_pack`、Scope 隔离（`Owner` / `NonSensitive` / `WorkOnly`）。
   - `crates/ut-hub`：轻量库 + 唯一二进制 `ut`，封装：
-    - `ut kb status|import|ingest|parity|ontology [--build|--l3]|mcp`（含独立只读 `rmcp` stdio MCP 服务 `ut kb mcp` 与独立无锁 L3 抽取器 `L3Runner`）；
+    - `ut kb status|import|ingest|parity|ontology [--build|--l3]|people|staffing|context-pack|decision|mcp`（含独立只读 `rmcp` stdio MCP 服务 `ut kb mcp` 与独立无锁 L3 抽取器 `L3Runner`）；
     - `ut sources status|sync [--only mail|git|plugins]`（含 `event_sink` 事件吐出口、飞书邮箱 `feishu_mail`、`git`、外部 NDJSON `plugin` 采集）；
     - `ut status`（只读查看 `UT_HOME`、`ut-kb`、`sources` 与可选 `ut.db` 状态）；
     - 基础工具模块：`home`、`boot`（`private_file` fd 权限校验与 `secrets.env` 只写不漏加载）、`redact`、`internal_id`、`config/project`、`store`（可选 `ut.db` 兼容层）、`chart`（仅用于 Owner 私有 `self/people.yaml` 人物画像）。
 - **外部采集插件**（`deploy/v030/plugins/`，纯 Python 3 标准库，零三方依赖）：
   - `feishu-user-im.py`：只读增量拉取飞书 `auth=user` 1:1 私聊（强制 `private_self`）与工作群；
   - `feishu-user-events.py`：订阅 4 类 `auth=user` 实时事件并写入统一 `event_sink` NDJSON；
-  - `local-sessions.py`：只读增量采集本机 Orca / Antigravity / Claude Code / Codex 会话。
+  - `local-sessions.py`：只读增量采集本机 Alma / Orca / Antigravity / Claude Code / Codex 会话；
+  - `staffing-collector.py`：严格只读 Staffing 排期/负载采集插件（支持 REST/JSON、SQLite 只读导入与可选 Streamlit 看板协议，fail-closed 快照留痕）。
 - **存储与隔离**：`rusqlite`（`bundled` + FTS5）；只读查询严格使用 OS 级只读打开；私聊与 `self/` 强制 `private_self`，在 `WorkOnly` Scope 下物理不可见。
 - **命名**：新写代码、文档一律用 `ut`，不再用 `sbot`。注释写“为什么”，简短。
 
