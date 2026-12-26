@@ -696,3 +696,227 @@ fn decision_import_events_cli_skips_pr_merges_lowers_machine_trust_and_supports_
         "evt:hub:project_events:pe_beta_dec1"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn pending_replies_cli_and_decision_optimistic_lock_cli_end_to_end() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let home = dir.path();
+    let db_path = home.join("ut-kb.sqlite");
+    let store = Store::create(&db_path).unwrap();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let two_hours_ago = now_secs - 7200;
+    let one_hour_ago = now_secs - 3600;
+
+    store
+        .transaction(|tx| {
+            tx.execute_batch(&format!(
+                "INSERT INTO entities(id,kind,domain,name,summary,aliases_json,updated_at) VALUES
+                   ('ent:person:owner','person','work:main','Alex Rivera','Owner','[\"Alex\",\"usr_owner_cli\"]','2026-12-26');
+                 INSERT INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,doc_class,lifecycle,lifecycle_source,content_sha256) VALUES
+                   ('plugin:wechat-local:wechat_dm:hash_priv:2026-12-26','wechat_dm','external_source','personal:wechat',NULL,'source:wechat_dm','source://wc/1','[Morgan] 微信私聊实录 (2026-12-26, 1条)','Morgan: 晚饭吃什么',{two_hours_ago},'private_self','note','canonical','source','sha-wc1'),
+                   ('plugin:feishu-user-im:chat_grp_work:m1','feishu_chat','external_source','work:project:beta',NULL,'source:feishu_chat','source://fs/1','[Beta Ops] Casey: @Alex 确认发布时间','Casey: @Alex 确认发布时间',{one_hour_ago},'standard','note','canonical','source','sha-fs1');
+                 INSERT INTO chunks(id,artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens) VALUES
+                   (1,'plugin:wechat-local:wechat_dm:hash_priv:2026-12-26','personal:wechat',NULL,0,'WC','- 会话：Morgan\n- 分层：dm\n\n## 对话实录\n\n- `18:00` · **Morgan**: 晚饭吃什么',16),
+                   (2,'plugin:feishu-user-im:chat_grp_work:m1','work:project:beta',NULL,0,'FS','Chat: Beta Ops (chat_grp_work)\nType: group\nSender: Casey (usr_casey_cli)\nMessage-ID: m1\n\n@Alex 确认发布时间',16);"
+            ))?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+
+    // 1. work_only fails closed without 0600 scope-policy.json
+    let fail_closed = Command::new(ut_bin())
+        .args([
+            "kb",
+            "pending",
+            "--scope",
+            "work_only",
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!fail_closed.status.success());
+
+    let pol_path = home.join("scope-policy.json");
+    std::fs::write(&pol_path, r#"{"version":1,"work_only":{}}"#).unwrap();
+    std::fs::set_permissions(&pol_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // 2. Owner sees both private DM (high) and work group (normal)
+    let owner_out = Command::new(ut_bin())
+        .args([
+            "kb",
+            "pending",
+            "--scope",
+            "owner",
+            "--min-age-mins",
+            "30",
+            "--limit",
+            "10",
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        owner_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&owner_out.stderr)
+    );
+    let owner_json: Value = serde_json::from_slice(&owner_out.stdout).unwrap();
+    assert_eq!(owner_json["total_pending"], 2);
+    assert_eq!(owner_json["items"][0]["source_kind"], "wechat_dm");
+    assert_eq!(owner_json["items"][0]["priority"], "high");
+    assert_eq!(owner_json["items"][1]["source_kind"], "feishu_chat");
+    assert_eq!(owner_json["items"][1]["priority"], "normal");
+
+    // 3. WorkOnly physically excludes private wechat_dm and only returns work group
+    let work_out = Command::new(ut_bin())
+        .args([
+            "kb",
+            "pending",
+            "--scope",
+            "work_only",
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        work_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&work_out.stderr)
+    );
+    let work_str = String::from_utf8_lossy(&work_out.stdout);
+    assert!(!work_str.contains("wechat_dm"));
+    assert!(!work_str.contains("Morgan"));
+    assert!(!work_str.contains("晚饭吃什么"));
+    let work_json: Value = serde_json::from_slice(&work_out.stdout).unwrap();
+    assert_eq!(work_json["items"].as_array().unwrap().len(), 1);
+    assert_eq!(work_json["items"][0]["conversation_title"], "Beta Ops");
+
+    // 4. Decision CLI optimistic lock: create v1 -> update with --expected-version 1 -> v2 -> stale v1 fails
+    let rec1 = Command::new(ut_bin())
+        .args([
+            "kb",
+            "decision",
+            "record",
+            "--key",
+            "dec:cli:optlock",
+            "--topic",
+            "CLI Lock Policy",
+            "--decision-text",
+            "Use version 1 release window",
+            "--visibility",
+            "work",
+            "--domain",
+            "work",
+            "--expected-version",
+            "0",
+            "--confirm",
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rec1.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&rec1.stderr)
+    );
+    let rec1_json: Value = serde_json::from_slice(&rec1.stdout).unwrap();
+    assert_eq!(rec1_json["version"], 1);
+
+    let rec2 = Command::new(ut_bin())
+        .args([
+            "kb",
+            "decision",
+            "record",
+            "--key",
+            "dec:cli:optlock",
+            "--topic",
+            "CLI Lock Policy",
+            "--decision-text",
+            "Use version 2 release window after review",
+            "--visibility",
+            "work",
+            "--domain",
+            "work",
+            "--expected-version",
+            "1",
+            "--confirm",
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rec2.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&rec2.stderr)
+    );
+    let rec2_json: Value = serde_json::from_slice(&rec2.stdout).unwrap();
+    assert_eq!(rec2_json["status"], "updated");
+    assert_eq!(rec2_json["version"], 2);
+
+    let rec_conflict = Command::new(ut_bin())
+        .args([
+            "kb",
+            "decision",
+            "record",
+            "--key",
+            "dec:cli:optlock",
+            "--topic",
+            "CLI Lock Policy",
+            "--decision-text",
+            "Conflicting stale overwrite attempt",
+            "--visibility",
+            "work",
+            "--domain",
+            "work",
+            "--expected-version",
+            "1",
+            "--confirm",
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!rec_conflict.status.success());
+    let conflict_err = String::from_utf8_lossy(&rec_conflict.stderr);
+    assert!(
+        conflict_err.contains("version conflict"),
+        "stderr={conflict_err}"
+    );
+
+    // 5. Recall CLI exposes current version == 2
+    let recall_out = Command::new(ut_bin())
+        .args([
+            "kb",
+            "decision",
+            "recall",
+            "--query",
+            "CLI Lock Policy",
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(recall_out.status.success());
+    let recall_arr: Value = serde_json::from_slice(&recall_out.stdout).unwrap();
+    assert_eq!(recall_arr.as_array().unwrap().len(), 1);
+    assert_eq!(recall_arr[0]["version"], 2);
+}

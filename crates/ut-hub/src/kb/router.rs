@@ -12,7 +12,7 @@ use ut_kb::model::{AccessScope, Lifecycle};
 use ut_kb::policy::{ScopePolicy, ScopeTable};
 use ut_kb::runtime_config::UtRuntimeConfig;
 use ut_kb::store::ReadPool;
-use ut_kb::{decisions, ontology, search};
+use ut_kb::{decisions, ontology, pending, search};
 
 #[derive(Debug, Clone)]
 pub struct NativeKbBridge {
@@ -694,6 +694,35 @@ impl NativeKbBridge {
                     )
                     .map_err(|e| e.to_string())?;
                     serde_json::to_value(items).map_err(|e| e.to_string())?
+                }
+                "ut_pending_replies" => {
+                    let min_age_mins = args
+                        .get("min_age_mins")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let limit = u32_arg(args, "limit", 20);
+                    let lookback_days = args
+                        .get("lookback_days")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(30);
+                    let include_groups = args
+                        .get("include_groups")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let res = pending::pending_replies_with_policy(
+                        pool,
+                        native_scope,
+                        &self.policy,
+                        &pending::PendingRepliesQuery {
+                            min_age_mins,
+                            limit,
+                            lookback_days,
+                            include_groups,
+                            ..Default::default()
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                    serde_json::to_value(res).map_err(|e| e.to_string())?
                 }
                 _ => return Err(format!("unknown KB tool: {name}")),
             };
