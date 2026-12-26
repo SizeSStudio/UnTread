@@ -2908,6 +2908,57 @@ pub fn build_context_pack(
             }
         }
     }
+    // 1.5 Optional project staffing summary (high-signal, compact ~80-150 tokens; placed right
+    // after anchor entity so default token budgets never starve project staffing & risk alerts).
+    let mut staffing_summary = None;
+    let mut staffing_gaps: Vec<ContextGap> = Vec::new();
+    let anchor_entity_id: Option<String> = entities_out
+        .first()
+        .and_then(|e| e.get("id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            q.entity_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+    let anchor_name: String = entities_out
+        .first()
+        .and_then(|e| e.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| topic.to_owned());
+    if let Some(mut pctx) = crate::staffing::load_project_staffing_context(
+        &kb_conn,
+        anchor_entity_id.as_deref(),
+        &anchor_name,
+        None,
+    )
+    .map_err(|e| DecisionError::Search(e.to_string()))?
+    {
+        pctx.members_this_week.truncate(8);
+        let serialized = serde_json::to_string(&pctx).unwrap_or_default();
+        if scope == AccessScope::WorkOnly && policy.contains_sentinel(&serialized) {
+            sentinel_redacted += 1;
+        } else {
+            let est = estimate_tokens(&serialized);
+            if used_tokens + est <= total_budget {
+                used_tokens += est;
+                for alert in &pctx.alerts {
+                    staffing_gaps.push(ContextGap {
+                        code: alert.code.clone(),
+                        severity: alert.severity.clone(),
+                        detail: alert.detail.clone(),
+                        count: None,
+                    });
+                }
+                staffing_summary = Some(pctx);
+            } else {
+                dropped_sections.push("staffing_summary".to_owned());
+            }
+        }
+    }
     let ent_leftover = (ent_budget - used_tokens).max(0);
 
     // 2. Related decisions section (strictly honoring trust + scope)
@@ -3323,49 +3374,7 @@ pub fn build_context_pack(
         });
     }
 
-    // Optional project staffing summary (work-domain only, strictly scoped & budgeted).
-    let anchor_entity_id: Option<String> = entities_out
-        .first()
-        .and_then(|e| e.get("id"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| q.entity_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned));
-    let anchor_name: String = entities_out
-        .first()
-        .and_then(|e| e.get("name"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| topic.to_owned());
-    let mut staffing_summary = None;
-    if let Some(pctx) = crate::staffing::load_project_staffing_context(
-        &kb_conn,
-        anchor_entity_id.as_deref(),
-        &anchor_name,
-        None,
-    )
-    .map_err(|e| DecisionError::Search(e.to_string()))?
-    {
-        let serialized = serde_json::to_string(&pctx).unwrap_or_default();
-        if scope == AccessScope::WorkOnly && policy.contains_sentinel(&serialized) {
-            sentinel_redacted += 1;
-        } else {
-            let est = estimate_tokens(&serialized);
-            if used_tokens + est <= total_budget {
-                used_tokens += est;
-                for alert in &pctx.alerts {
-                    gaps.push(ContextGap {
-                        code: alert.code.clone(),
-                        severity: alert.severity.clone(),
-                        detail: alert.detail.clone(),
-                        count: None,
-                    });
-                }
-                staffing_summary = Some(pctx);
-            } else {
-                dropped_sections.push("staffing_summary".to_owned());
-            }
-        }
-    }
+    gaps.extend(staffing_gaps);
 
     let status = if !dropped_sections.is_empty() || gaps.iter().any(|g| g.severity == "warn") {
         "partial"
