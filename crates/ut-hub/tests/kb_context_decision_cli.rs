@@ -416,7 +416,20 @@ fn decision_cli_full_closed_loop_record_sync_rebuild_due_calibrate_verify() {
 #[test]
 fn decision_subcommand_help_prints_usage_without_touching_data() {
     let dir = tempfile::TempDir::new().unwrap();
-    for sub in ["recall", "due", "conflicts", "import-events"] {
+    let expected_flags: &[(&str, &str)] = &[
+        ("record", "--topic"),
+        ("sync", "--runtime-config"),
+        ("rebuild", "--home"),
+        ("due", "--before"),
+        ("recall", "--include-proposed"),
+        ("conflicts", "--scope"),
+        ("apply-calibration", "--stdin-json"),
+        ("verify", "--verdict"),
+        ("import-revisits", "--file"),
+        ("import-events", "--prune-non-decisions"),
+        ("drop", "--reason"),
+    ];
+    for (sub, flag) in expected_flags {
         let out = Command::new(ut_bin())
             .args(["kb", "decision", sub, "--help", "--home"])
             .arg(dir.path())
@@ -424,14 +437,28 @@ fn decision_subcommand_help_prints_usage_without_touching_data() {
             .unwrap();
         assert!(out.status.success(), "{sub}");
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.starts_with("usage: ut kb decision"), "{sub}: {stdout}");
+        let prefix = format!("usage: ut kb decision {sub}");
+        assert!(
+            stdout.starts_with(&prefix),
+            "{sub} must print its own usage starting with {prefix:?}, got: {stdout}"
+        );
+        assert!(
+            stdout.contains(flag),
+            "{sub} usage missing expected flag {flag:?}: {stdout}"
+        );
     }
+    // Unknown subcommand --help fails cleanly with exit 2
+    let unknown = Command::new(ut_bin())
+        .args(["kb", "decision", "unknown-sub", "--help"])
+        .output()
+        .unwrap();
+    assert!(!unknown.status.success());
     // Nothing was created in the home by a help request.
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
 #[test]
-fn decision_import_events_cli_dry_run_idempotent_and_scope_isolated() {
+fn decision_import_events_cli_skips_pr_merges_lowers_machine_trust_and_supports_drop_prune() {
     let dir = tempfile::TempDir::new().unwrap();
     let home = dir.path();
     seed_full_kb(home);
@@ -449,22 +476,24 @@ fn decision_import_events_cli_dry_run_idempotent_and_scope_isolated() {
         std::fs::set_permissions(&pol_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
-    // Seed decision events (work, private_self, banned side-project domain)
+    // Seed decision events: PR merge (skipped), genuine hub:project_events:* (owner_confirmed),
+    // private machine collector (agent_proposed), banned side-project (private + agent_proposed)
     let store = Store::open(home.join("ut-kb.sqlite")).unwrap();
     store
         .transaction(|tx| {
             tx.execute_batch(
                 "INSERT INTO events(id,event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity) VALUES
-                   (1,'online:gh:pr:demo/beta#1','decision','work:project:beta','ent:proj:beta','2026-12-20 14:30','git-remote','Adopt beta rollout gate\nDetails on canary checks','art:beta1','standard'),
-                   (2,NULL,'decision','study:personal',NULL,'2026-12-21T09:00:00Z','self','Personal private study goal must never leak','art:priv1','private_self'),
-                   (3,'ev:side:2','decision','work:personal-dev','ent:proj:side','2026-12-22T09:00:00Z','','Side project decision stays private','art:side1','public_work');",
+                   (1,'online:gh:pr:demo/beta#1','decision','work:project:beta','ent:proj:beta','2026-12-20 14:30','git-remote','[PR #1 MERGED] Adopt beta rollout gate','art:beta1','standard'),
+                   (2,'hub:project_events:pe_beta_dec1','decision','work:project:beta','ent:proj:beta','2026-12-20 15:00','','Adopt beta rollout gate\nDetails on canary checks','art:beta1','standard'),
+                   (3,NULL,'decision','study:personal',NULL,'2026-12-21T09:00:00Z','self','Personal private study goal must never leak','art:priv1','private_self'),
+                   (4,'ev:side:2','decision','work:personal-dev','ent:proj:side','2026-12-22T09:00:00Z','','Side project decision stays private','art:side1','public_work');",
             )?;
             Ok(())
         })
         .unwrap();
     drop(store);
 
-    // 1. --dry-run --json reports exact preview and writes nothing
+    // 1. --dry-run --json skips PR merge with not_a_decision:pr_merge and writes nothing
     let dry = Command::new(ut_bin())
         .args([
             "kb",
@@ -484,12 +513,12 @@ fn decision_import_events_cli_dry_run_idempotent_and_scope_isolated() {
     );
     let dry_json: Value = serde_json::from_slice(&dry.stdout).unwrap();
     assert_eq!(dry_json["dry_run"], true);
-    assert_eq!(dry_json["scanned"], 3);
+    assert_eq!(dry_json["scanned"], 4);
     assert_eq!(dry_json["imported"], 3);
-    assert_eq!(dry_json["skipped"], 0);
-    assert_eq!(dry_json["by_agent"]["git-remote"], 1);
-    assert_eq!(dry_json["by_agent"]["self"], 1);
-    assert_eq!(dry_json["by_agent"]["(empty)"], 1);
+    assert_eq!(dry_json["skipped"], 1);
+    assert_eq!(dry_json["skipped_reasons"]["not_a_decision:pr_merge"], 1);
+    assert_eq!(dry_json["by_trust"]["owner_confirmed"], 1);
+    assert_eq!(dry_json["by_trust"]["agent_proposed"], 2);
     assert!(!home.join("ut-decisions.sqlite").exists());
 
     // 2. Real import writes ledger + sidecar DB
@@ -526,10 +555,11 @@ fn decision_import_events_cli_dry_run_idempotent_and_scope_isolated() {
     assert!(again.status.success());
     let again_json: Value = serde_json::from_slice(&again.stdout).unwrap();
     assert_eq!(again_json["imported"], 0);
-    assert_eq!(again_json["skipped"], 3);
+    assert_eq!(again_json["skipped"], 4);
+    assert_eq!(again_json["skipped_reasons"]["not_a_decision:pr_merge"], 1);
     assert_eq!(again_json["skipped_reasons"]["existing_decision_key"], 3);
 
-    // 4. Owner recall sees all 3; work_only recall sees ONLY the 1 work decision
+    // 4. Owner recall with --include-proposed sees all 3; work_only recall sees ONLY the 1 confirmed work decision
     let owner_rec = Command::new(ut_bin())
         .args([
             "kb",
@@ -537,6 +567,7 @@ fn decision_import_events_cli_dry_run_idempotent_and_scope_isolated() {
             "recall",
             "--scope",
             "owner",
+            "--include-proposed",
             "--home",
             home.to_str().unwrap(),
             "--json",
@@ -564,6 +595,104 @@ fn decision_import_events_cli_dry_run_idempotent_and_scope_isolated() {
     let work_arr: Value = serde_json::from_slice(&work_rec.stdout).unwrap();
     let arr = work_arr.as_array().unwrap();
     assert_eq!(arr.len(), 1);
-    assert_eq!(arr[0]["decision_key"], "evt:online:gh:pr:demo/beta#1");
+    assert_eq!(arr[0]["decision_key"], "evt:hub:project_events:pe_beta_dec1");
     assert_eq!(arr[0]["visibility"], "work");
+    assert_eq!(arr[0]["trust"], "owner_confirmed");
+
+    // 5. `ut kb decision drop` (dry-run then real) appends to ledger and excludes dropped from recall + survives rebuild
+    let drop_dry = Command::new(ut_bin())
+        .args([
+            "kb",
+            "decision",
+            "drop",
+            "evt:hub:project_events:pe_beta_dec1",
+            "--reason",
+            "not_a_decision:pr_merge",
+            "--dry-run",
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        drop_dry.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&drop_dry.stderr)
+    );
+    let drop_dry_json: Value = serde_json::from_slice(&drop_dry.stdout).unwrap();
+    assert_eq!(drop_dry_json["dry_run"], true);
+    assert_eq!(drop_dry_json["dropped_count"], 1);
+
+    let drop_real = Command::new(ut_bin())
+        .args([
+            "kb",
+            "decision",
+            "drop",
+            "evt:hub:project_events:pe_beta_dec1",
+            "--reason",
+            "not_a_decision:pr_merge",
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(drop_real.status.success());
+    let drop_real_json: Value = serde_json::from_slice(&drop_real.stdout).unwrap();
+    assert_eq!(drop_real_json["dropped_count"], 1);
+
+    // Rebuild sidecar DB from ledger.jsonl -> dropped stays dropped and excluded from default recall
+    let reb = Command::new(ut_bin())
+        .args([
+            "kb",
+            "decision",
+            "rebuild",
+            "--home",
+            home.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(reb.status.success());
+
+    let after_drop_rec = Command::new(ut_bin())
+        .args([
+            "kb",
+            "decision",
+            "recall",
+            "--scope",
+            "work_only",
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(after_drop_rec.status.success());
+    let after_drop_arr: Value = serde_json::from_slice(&after_drop_rec.stdout).unwrap();
+    assert!(after_drop_arr.as_array().unwrap().is_empty());
+
+    // --status dropped still retrieves the dropped record for auditability
+    let audit_dropped = Command::new(ut_bin())
+        .args([
+            "kb",
+            "decision",
+            "recall",
+            "--scope",
+            "owner",
+            "--status",
+            "dropped",
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(audit_dropped.status.success());
+    let audit_arr: Value = serde_json::from_slice(&audit_dropped.stdout).unwrap();
+    assert_eq!(audit_arr.as_array().unwrap().len(), 1);
+    assert_eq!(
+        audit_arr[0]["decision_key"],
+        "evt:hub:project_events:pe_beta_dec1"
+    );
 }

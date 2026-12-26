@@ -293,7 +293,103 @@ fn kb_context_pack(args: &[String]) -> ExitCode {
     }
 }
 
-const KB_DECISION_USAGE: &str = "usage: ut kb decision <record|sync|rebuild|due|recall|conflicts|apply-calibration|verify|import-revisits|import-events> [options]";
+const KB_DECISION_USAGE: &str = "usage: ut kb decision <record|sync|rebuild|due|recall|conflicts|apply-calibration|verify|import-revisits|import-events|drop> [options]";
+
+fn kb_decision_subcommand_usage(sub: &str) -> Option<&'static str> {
+    match sub {
+        "record" => Some(
+            "usage: ut kb decision record --topic <text> --decision-text <text> [--visibility work|private] \
+[--domain <domain>] [--entity-id <id>] [--kind decision|commitment|counsel|forecast] [--key <key>] \
+[--context-summary <text>] [--rationale <text>] [--expected-outcome <text>] [--confidence <0..1>] \
+[--revisit-at YYYY-MM-DD] [--source-agent <name>] [--source-artifact <id>] [--source-ref <ref>] \
+[--supersedes-key <key>] [--confirm | --inbox] [--home <dir>] [--kb-db <path>] \
+[--scope-policy <path>] [--runtime-config <path>] [--json]",
+        ),
+        "sync" => Some(
+            "usage: ut kb decision sync [--home <dir>] [--scope-policy <path>] [--runtime-config <path>] [--json]",
+        ),
+        "rebuild" => Some(
+            "usage: ut kb decision rebuild [--home <dir>] [--runtime-config <path>] [--json]",
+        ),
+        "due" => Some(
+            "usage: ut kb decision due [--before YYYY-MM-DD] [--scope owner|owner_full|non_sensitive|work_only] \
+[--limit <N>] [--home <dir>] [--scope-policy <path>] [--runtime-config <path>] [--json]",
+        ),
+        "recall" => Some(
+            "usage: ut kb decision recall [--query <text>] [--entity-id <id>] [--domain <domain>] \
+[--status proposed|open|calibrated|superseded|dropped|all] \
+[--verdict pending_owner|hit|partial|miss|inconclusive] [--due-before YYYY-MM-DD] \
+[--include-proposed] [--scope owner|owner_full|non_sensitive|work_only] [--limit <N>] \
+[--home <dir>] [--scope-policy <path>] [--runtime-config <path>] [--json]",
+        ),
+        "conflicts" => Some(
+            "usage: ut kb decision conflicts [--scope owner|owner_full|non_sensitive|work_only] \
+[--home <dir>] [--scope-policy <path>] [--runtime-config <path>] [--json]",
+        ),
+        "apply-calibration" => Some(
+            "usage: ut kb decision apply-calibration (--stdin-json | --key <key> \
+[--run-kind auto_digest|owner_manual|weekly_review] \
+[--verdict pending_owner|hit|partial|miss|inconclusive] [--facts <text>] [--lesson <text>] \
+[--model <name>] [--confidence <0..1>] [--owner-verified] [--next-revisit-at YYYY-MM-DD]) \
+[--home <dir>] [--runtime-config <path>] [--json]",
+        ),
+        "verify" => Some(
+            "usage: ut kb decision verify (<decision_key> | --key <key>) \
+--verdict <hit|partial|miss|inconclusive> [--facts <text>] [--lesson <text>] \
+[--next-revisit-at YYYY-MM-DD] [--home <dir>] [--runtime-config <path>] [--json]",
+        ),
+        "import-revisits" => Some(
+            "usage: ut kb decision import-revisits (<path> | --file <path>) \
+[--home <dir>] [--runtime-config <path>] [--json]",
+        ),
+        "import-events" => Some(
+            "usage: ut kb decision import-events [--dry-run] [--prune-non-decisions] [--reason <text>] \
+[--home <dir>] [--kb-db <path>] [--scope-policy <path>] [--runtime-config <path>] [--json]",
+        ),
+        "drop" => Some(
+            "usage: ut kb decision drop <key>... [--key <key>]... [--reason <text>] [--dry-run] \
+[--home <dir>] [--runtime-config <path>] [--json]",
+        ),
+        _ => None,
+    }
+}
+
+fn parse_drop_keys(args: &[String]) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--reason" | "--home" | "--kb-db" | "--scope-policy" | "--runtime-config" => {
+                i += 2;
+            }
+            "--key" => {
+                if let Some(v) = args.get(i + 1) {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        keys.push(trimmed.to_owned());
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--dry-run" | "--json" | "-h" | "--help" => {
+                i += 1;
+            }
+            s if s.starts_with('-') => {
+                i += 1;
+            }
+            pos => {
+                let trimmed = pos.trim();
+                if !trimmed.is_empty() {
+                    keys.push(trimmed.to_owned());
+                }
+                i += 1;
+            }
+        }
+    }
+    keys
+}
 
 fn kb_decision(args: &[String]) -> ExitCode {
     let Some(sub) = args.first().map(String::as_str) else {
@@ -305,10 +401,13 @@ fn kb_decision(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let rest = &args[1..];
-    // `ut kb decision recall --help` used to run a real recall and dump decisions.
     if has_flag(rest, "-h") || has_flag(rest, "--help") {
-        println!("{KB_DECISION_USAGE}");
-        return ExitCode::SUCCESS;
+        if let Some(usage) = kb_decision_subcommand_usage(sub) {
+            println!("{usage}");
+            return ExitCode::SUCCESS;
+        }
+        eprintln!("ut kb decision: unknown subcommand {sub}\n{KB_DECISION_USAGE}");
+        return ExitCode::from(2);
     }
     let home = match kb_home(rest) {
         Ok(h) => h,
@@ -588,23 +687,63 @@ fn kb_decision(args: &[String]) -> ExitCode {
             }
         }
         "import-events" => {
+            let dry_run = has_flag(rest, "--dry-run");
+            let json_out = has_flag(rest, "--json");
+            let prune = has_flag(rest, "--prune-non-decisions");
+            let prune_reason = flag_str(rest, "--reason");
+            let prune_rep = if prune {
+                match ut_kb::prune_non_decision_entries(
+                    home.root(),
+                    &cfg,
+                    prune_reason.as_deref(),
+                    dry_run,
+                ) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        return fail_code(format!(
+                            "ut kb decision import-events --prune-non-decisions: {e}"
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
             let Some(pool) = kb_pool.as_ref() else {
                 return fail_code(format!(
                     "ut kb decision import-events: KB database not found or unreadable: {}",
                     kb_db.display()
                 ));
             };
-            let dry_run = has_flag(rest, "--dry-run");
-            let json_out = has_flag(rest, "--json");
             match ut_kb::import_decision_events(home.root(), pool, &policy, &cfg, dry_run) {
                 Ok(rep) => {
                     if json_out {
+                        let out = if let Some(p) = &prune_rep {
+                            json!({
+                                "dry_run": rep.dry_run,
+                                "scanned": rep.scanned,
+                                "imported": rep.imported,
+                                "skipped": rep.skipped,
+                                "skipped_reasons": rep.skipped_reasons,
+                                "by_agent": rep.by_agent,
+                                "by_visibility": rep.by_visibility,
+                                "by_trust": rep.by_trust,
+                                "prune": p,
+                            })
+                        } else {
+                            serde_json::to_value(&rep).unwrap_or_else(|_| json!({}))
+                        };
                         println!(
                             "{}",
-                            serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".into())
+                            serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
                         );
                     } else {
                         let mode = if rep.dry_run { " (dry-run)" } else { "" };
+                        if let Some(p) = &prune_rep {
+                            println!(
+                                "prune-non-decisions{mode}: dropped={} lowered_trust={} reason={}",
+                                p.dropped_count, p.lowered_trust_count, p.reason
+                            );
+                        }
                         println!(
                             "import-events{mode}: scanned={} imported={} skipped={}",
                             rep.scanned, rep.imported, rep.skipped
@@ -618,10 +757,43 @@ fn kb_decision(args: &[String]) -> ExitCode {
                         if !rep.by_visibility.is_empty() {
                             println!("  by_visibility: {:?}", rep.by_visibility);
                         }
+                        if !rep.by_trust.is_empty() {
+                            println!("  by_trust: {:?}", rep.by_trust);
+                        }
                     }
                     ExitCode::SUCCESS
                 }
                 Err(e) => fail_code(format!("ut kb decision import-events: {e}")),
+            }
+        }
+        "drop" => {
+            let keys = parse_drop_keys(rest);
+            if keys.is_empty() {
+                return fail_code(
+                    "ut kb decision drop: pass one or more <decision_key> arguments (or --key <key>)"
+                        .into(),
+                );
+            }
+            let reason = flag_str(rest, "--reason");
+            let dry_run = has_flag(rest, "--dry-run");
+            let json_out = has_flag(rest, "--json");
+            match ut_kb::drop_decisions(home.root(), &cfg, &keys, reason.as_deref(), dry_run) {
+                Ok(rep) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        let mode = if rep.dry_run { " (dry-run)" } else { "" };
+                        println!(
+                            "drop{mode}: dropped={} already_dropped={} reason={:?}",
+                            rep.dropped_count, rep.already_dropped_count, rep.reason
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail_code(format!("ut kb decision drop: {e}")),
             }
         }
         other => {
