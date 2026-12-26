@@ -416,7 +416,7 @@ fn decision_cli_full_closed_loop_record_sync_rebuild_due_calibrate_verify() {
 #[test]
 fn decision_subcommand_help_prints_usage_without_touching_data() {
     let dir = tempfile::TempDir::new().unwrap();
-    for sub in ["recall", "due", "conflicts"] {
+    for sub in ["recall", "due", "conflicts", "import-events"] {
         let out = Command::new(ut_bin())
             .args(["kb", "decision", sub, "--help", "--home"])
             .arg(dir.path())
@@ -428,4 +428,142 @@ fn decision_subcommand_help_prints_usage_without_touching_data() {
     }
     // Nothing was created in the home by a help request.
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn decision_import_events_cli_dry_run_idempotent_and_scope_isolated() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let home = dir.path();
+    seed_full_kb(home);
+
+    // Add 0600 scope-policy.json banning work:personal-dev / ent:proj:side
+    let pol_path = home.join("scope-policy.json");
+    std::fs::write(
+        &pol_path,
+        r#"{"version":1,"work_only":{"banned_domains":["work:personal-dev"],"banned_entity_ids":["ent:proj:side"]}}"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&pol_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // Seed decision events (work, private_self, banned side-project domain)
+    let store = Store::open(home.join("ut-kb.sqlite")).unwrap();
+    store
+        .transaction(|tx| {
+            tx.execute_batch(
+                "INSERT INTO events(id,event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity) VALUES
+                   (1,'online:gh:pr:demo/beta#1','decision','work:project:beta','ent:proj:beta','2026-12-20 14:30','git-remote','Adopt beta rollout gate\nDetails on canary checks','art:beta1','standard'),
+                   (2,NULL,'decision','study:personal',NULL,'2026-12-21T09:00:00Z','self','Personal private study goal must never leak','art:priv1','private_self'),
+                   (3,'ev:side:2','decision','work:personal-dev','ent:proj:side','2026-12-22T09:00:00Z','','Side project decision stays private','art:side1','public_work');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+
+    // 1. --dry-run --json reports exact preview and writes nothing
+    let dry = Command::new(ut_bin())
+        .args([
+            "kb",
+            "decision",
+            "import-events",
+            "--dry-run",
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dry.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_json: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["scanned"], 3);
+    assert_eq!(dry_json["imported"], 3);
+    assert_eq!(dry_json["skipped"], 0);
+    assert_eq!(dry_json["by_agent"]["git-remote"], 1);
+    assert_eq!(dry_json["by_agent"]["self"], 1);
+    assert_eq!(dry_json["by_agent"]["(empty)"], 1);
+    assert!(!home.join("ut-decisions.sqlite").exists());
+
+    // 2. Real import writes ledger + sidecar DB
+    let real = Command::new(ut_bin())
+        .args([
+            "kb",
+            "decision",
+            "import-events",
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(real.status.success());
+    let real_json: Value = serde_json::from_slice(&real.stdout).unwrap();
+    assert_eq!(real_json["dry_run"], false);
+    assert_eq!(real_json["imported"], 3);
+    assert_eq!(real_json["by_visibility"]["work"], 1);
+    assert_eq!(real_json["by_visibility"]["private"], 2);
+
+    // 3. Re-running is idempotent
+    let again = Command::new(ut_bin())
+        .args([
+            "kb",
+            "decision",
+            "import-events",
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(again.status.success());
+    let again_json: Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(again_json["imported"], 0);
+    assert_eq!(again_json["skipped"], 3);
+    assert_eq!(again_json["skipped_reasons"]["existing_decision_key"], 3);
+
+    // 4. Owner recall sees all 3; work_only recall sees ONLY the 1 work decision
+    let owner_rec = Command::new(ut_bin())
+        .args([
+            "kb",
+            "decision",
+            "recall",
+            "--scope",
+            "owner",
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(owner_rec.status.success());
+    let owner_arr: Value = serde_json::from_slice(&owner_rec.stdout).unwrap();
+    assert_eq!(owner_arr.as_array().unwrap().len(), 3);
+
+    let work_rec = Command::new(ut_bin())
+        .args([
+            "kb",
+            "decision",
+            "recall",
+            "--scope",
+            "work_only",
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(work_rec.status.success());
+    let work_arr: Value = serde_json::from_slice(&work_rec.stdout).unwrap();
+    let arr = work_arr.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["decision_key"], "evt:online:gh:pr:demo/beta#1");
+    assert_eq!(arr[0]["visibility"], "work");
 }

@@ -293,7 +293,7 @@ fn kb_context_pack(args: &[String]) -> ExitCode {
     }
 }
 
-const KB_DECISION_USAGE: &str = "usage: ut kb decision <record|sync|rebuild|due|recall|conflicts|apply-calibration|verify|import-revisits> [options]";
+const KB_DECISION_USAGE: &str = "usage: ut kb decision <record|sync|rebuild|due|recall|conflicts|apply-calibration|verify|import-revisits|import-events> [options]";
 
 fn kb_decision(args: &[String]) -> ExitCode {
     let Some(sub) = args.first().map(String::as_str) else {
@@ -585,6 +585,43 @@ fn kb_decision(args: &[String]) -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => fail_code(format!("ut kb decision import-revisits: {e}")),
+            }
+        }
+        "import-events" => {
+            let Some(pool) = kb_pool.as_ref() else {
+                return fail_code(format!(
+                    "ut kb decision import-events: KB database not found or unreadable: {}",
+                    kb_db.display()
+                ));
+            };
+            let dry_run = has_flag(rest, "--dry-run");
+            let json_out = has_flag(rest, "--json");
+            match ut_kb::import_decision_events(home.root(), pool, &policy, &cfg, dry_run) {
+                Ok(rep) => {
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        let mode = if rep.dry_run { " (dry-run)" } else { "" };
+                        println!(
+                            "import-events{mode}: scanned={} imported={} skipped={}",
+                            rep.scanned, rep.imported, rep.skipped
+                        );
+                        if !rep.skipped_reasons.is_empty() {
+                            println!("  skipped_reasons: {:?}", rep.skipped_reasons);
+                        }
+                        if !rep.by_agent.is_empty() {
+                            println!("  by_agent: {:?}", rep.by_agent);
+                        }
+                        if !rep.by_visibility.is_empty() {
+                            println!("  by_visibility: {:?}", rep.by_visibility);
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail_code(format!("ut kb decision import-events: {e}")),
             }
         }
         other => {

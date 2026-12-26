@@ -45,11 +45,11 @@ pub use ontology_l3::{
 pub use decisions::{
     CalibrationInput, CalibrationRecord, ContextGap, ContextPackCompleteness, ContextPackQuery,
     ContextPackResult, DecisionConflictWarning, DecisionError, DecisionInput, DecisionRecord,
-    DecisionWithCalibration, ImportRevisitsReport, LedgerEntry, RecallQuery, RecordOutcome,
-    SyncReport, append_inbox_proposal, apply_calibration, build_context_pack,
-    contains_high_risk_secret, decision_content_sha256, due_decisions, import_revisits_jsonl,
-    init_decisions_schema, list_decision_conflicts, rebuild_from_ledger, recall_decisions,
-    record_decision_direct, sync_decisions,
+    DecisionWithCalibration, ImportEventsReport, ImportRevisitsReport, LedgerEntry, RecallQuery,
+    RecordOutcome, SyncReport, append_inbox_proposal, apply_calibration, build_context_pack,
+    contains_high_risk_secret, decision_content_sha256, due_decisions, import_decision_events,
+    import_revisits_jsonl, init_decisions_schema, list_decision_conflicts, rebuild_from_ledger,
+    recall_decisions, record_decision_direct, sync_decisions,
 };
 pub use parity::{ParityCounts, ParityError, ParityReport, compare, compare_with_vault};
 pub use policy::{PolicyError, ScopeFilter, ScopePolicy, ScopeTable, WorkOnlyRules};
