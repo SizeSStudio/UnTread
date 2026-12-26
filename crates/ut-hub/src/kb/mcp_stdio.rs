@@ -25,8 +25,8 @@ use ut_kb::decisions::{DecisionInput, append_inbox_proposal};
 
 use super::{KbScope, NativeKbBridge};
 
-/// Canonical read-only KB + Personal Context MCP tools (13 original `kb_*` + 2 high-level primitives).
-pub const KB_MCP_TOOL_NAMES: [&str; 15] = [
+/// Canonical read-only KB + Personal Context MCP tools (13 original `kb_*` + 3 high-level primitives).
+pub const KB_MCP_TOOL_NAMES: [&str; 16] = [
     "kb_overview",
     "kb_recent",
     "kb_timeline",
@@ -42,6 +42,7 @@ pub const KB_MCP_TOOL_NAMES: [&str; 15] = [
     "kb_graph",
     "ut_context_pack",
     "ut_decision_recall",
+    "ut_pending_replies",
 ];
 
 /// Controlled inbox-append decision tool (exposed ONLY under `KbScope::Owner` + `--allow-decision-inbox`).
@@ -121,10 +122,13 @@ pub fn kb_tool_description(name: &str) -> &'static str {
             "One-shot deterministic Personal Context pack: anchor entity, related historical decisions & calibration lessons, active claims, time-decayed facts, and timeline within strict token budget."
         }
         "ut_decision_recall" => {
-            "Read-only recall of historical decisions and calibration lessons (prioritizing verified miss/partial pitfalls) under strict scope isolation."
+            "Read-only recall of historical decisions (including current optimistic-lock version) and calibration lessons (prioritizing verified miss/partial pitfalls) under strict scope isolation."
+        }
+        "ut_pending_replies" => {
+            "Deterministic 0-LLM pending-reply scanner over IM/chat conversations (feishu_dm, wechat_dm, and active key groups) whose latest effective message was not sent by the owner, strictly gated by ScopeFilter."
         }
         "ut_record_decision" => {
-            "Owner-only controlled proposal append to decisions inbox.ndjson (never opens SQLite for write; synced serially by ut kb decision sync)."
+            "Owner-only controlled proposal append to decisions inbox.ndjson with optional optimistic-lock expected_version pre-check (never opens SQLite for write; synced serially by ut kb decision sync)."
         }
         _ => "Read-only native Rust ut-kb query tool.",
     }
@@ -329,6 +333,24 @@ pub fn kb_tool_schema(name: &str) -> Value {
                 json!({"type":"integer","minimum":1,"maximum":30,"default":10}),
             );
         }
+        "ut_pending_replies" => {
+            props.insert(
+                "min_age_mins".into(),
+                json!({"type":"integer","minimum":0,"default":0,"description":"Only include conversations waiting at least this many minutes."}),
+            );
+            props.insert(
+                "limit".into(),
+                json!({"type":"integer","minimum":1,"maximum":100,"default":20}),
+            );
+            props.insert(
+                "lookback_days".into(),
+                json!({"type":"integer","minimum":1,"maximum":365,"default":30}),
+            );
+            props.insert(
+                "include_groups".into(),
+                json!({"type":"boolean","default":true,"description":"Include active/mentioned group chats at lower priority than 1:1 DMs."}),
+            );
+        }
         UT_RECORD_DECISION_TOOL => {
             props.insert(
                 "decision_key".into(),
@@ -384,6 +406,10 @@ pub fn kb_tool_schema(name: &str) -> Value {
             props.insert(
                 "supersedes_key".into(),
                 json!({"type":"string","maxLength":80}),
+            );
+            props.insert(
+                "expected_version".into(),
+                json!({"type":"integer","minimum":0,"description":"Optional optimistic-lock version from ut_decision_recall (0 = create-if-absent; N >= 1 = update existing decision_key at version N)."}),
             );
             required.extend(["topic", "decision_text", "visibility"]);
         }
@@ -849,6 +875,7 @@ mod tests {
                 source_artifact: Some("art:work_ok".into()),
                 source_ref: None,
                 supersedes_key: None,
+            expected_version: None,
             },
             true,
         )
@@ -875,6 +902,7 @@ mod tests {
                 source_artifact: None,
                 source_ref: None,
                 supersedes_key: None,
+            expected_version: None,
             },
             true,
         )
@@ -901,6 +929,7 @@ mod tests {
                 source_artifact: None,
                 source_ref: None,
                 supersedes_key: None,
+            expected_version: None,
             },
             false,
         )
@@ -919,11 +948,12 @@ mod tests {
         });
         let client = ().serve(client_stream).await.unwrap();
 
-        // 1. Only 15 read-only tools exposed; ut_record_decision physically hidden & rejected
+        // 1. Only 16 read-only tools exposed; ut_record_decision physically hidden & rejected
         let tools = client.list_all_tools().await.unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
-        assert_eq!(names.len(), 15);
+        assert_eq!(names.len(), 16);
         assert!(!names.contains(&UT_RECORD_DECISION_TOOL));
+        assert!(names.contains(&"ut_pending_replies"));
         let rec_attempt = client
             .call_tool(CallToolRequestParams::new(UT_RECORD_DECISION_TOOL).with_arguments(
                 json!({"topic":"Hack","decision_text":"Injected","visibility":"work"})
@@ -957,6 +987,7 @@ mod tests {
             ("kb_graph", json!({"entity_id": "ent:person:owner", "depth": 2})),
             ("ut_context_pack", json!({"topic": "Alpha"})),
             ("ut_decision_recall", json!({"query": "Alpha", "include_proposed": true})),
+            ("ut_pending_replies", json!({"limit": 50})),
         ] {
             let res = client
                 .call_tool(
@@ -999,16 +1030,18 @@ mod tests {
         let client = ().serve(client_stream).await.unwrap();
 
         let tools = client.list_all_tools().await.unwrap();
-        assert_eq!(tools.len(), 16);
+        assert_eq!(tools.len(), 17);
 
         let rec = client
             .call_tool(CallToolRequestParams::new(UT_RECORD_DECISION_TOOL).with_arguments(
                 json!({
+                    "decision_key": "dec:mcp:readonly-lock",
                     "topic": "MCP Inbox Test",
                     "decision_text": "Keep MCP SQLite handles strictly read-only",
                     "visibility": "work",
                     "domain": "work:demo",
-                    "revisit_at": "2026-12-30"
+                    "revisit_at": "2026-12-30",
+                    "expected_version": 0
                 })
                 .as_object()
                 .unwrap()
@@ -1021,6 +1054,28 @@ mod tests {
             serde_json::from_str(rec.content[0].as_text().unwrap().text.as_str()).unwrap();
         assert_eq!(rec_json["status"], "queued");
         assert_eq!(rec_json["trust"], "agent_proposed");
+        assert_eq!(rec_json["version"], 1);
+
+        // Stale expected_version on non-committed key fails pre-write check cleanly
+        let stale_rec = client
+            .call_tool(CallToolRequestParams::new(UT_RECORD_DECISION_TOOL).with_arguments(
+                json!({
+                    "decision_key": "dec:mcp:readonly-lock",
+                    "topic": "MCP Inbox Test",
+                    "decision_text": "Stale version must fail pre-write check",
+                    "visibility": "work",
+                    "domain": "work:demo",
+                    "expected_version": 99
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(stale_rec.is_error, Some(true));
+        let stale_msg = stale_rec.content[0].as_text().unwrap().text.as_str();
+        assert!(stale_msg.contains("version conflict"), "got={stale_msg}");
 
         let recalled = client
             .call_tool(CallToolRequestParams::new("ut_decision_recall").with_arguments(
@@ -1035,6 +1090,22 @@ mod tests {
         let txt = recalled.content[0].as_text().unwrap().text.as_str();
         assert!(txt.contains("MCP Inbox Test"));
         assert!(txt.contains("\"unconfirmed_proposal\":true"));
+        assert!(txt.contains("\"version\":1"));
+
+        // Read-only ut_pending_replies works via MCP under Owner scope
+        let pending_res = client
+            .call_tool(CallToolRequestParams::new("ut_pending_replies").with_arguments(
+                json!({"min_age_mins": 0, "limit": 10})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ))
+            .await
+            .unwrap();
+        assert_ne!(pending_res.is_error, Some(true));
+        let pending_json: Value =
+            serde_json::from_str(pending_res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(pending_json["data"]["scope"], "owner");
 
         let _ = client.cancel().await;
         server_task.abort();

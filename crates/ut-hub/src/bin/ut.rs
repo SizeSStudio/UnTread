@@ -19,8 +19,8 @@ use ut_hub::store::rusqlite::{Connection, OpenFlags};
 use ut_kb::importer::{ImportReport, Importer};
 use ut_kb::ingest::IngestReport;
 
-const UT_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|override|relation|people|staffing|context-pack|decision|mcp ... | ut sources status|sync [--only mail|git|plugins] | ut status | ut --version";
-const KB_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|override|relation|people|staffing|context-pack|decision|mcp ...";
+const UT_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|override|relation|people|staffing|pending|context-pack|decision|mcp ... | ut sources status|sync [--only mail|git|plugins] | ut status | ut --version";
+const KB_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|override|relation|people|staffing|pending|context-pack|decision|mcp ...";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -77,6 +77,7 @@ fn kb_command(args: &[String]) -> ExitCode {
         "relation" => kb_relation(&args[1..]),
         "people" => kb_people(&args[1..]),
         "staffing" => kb_staffing(&args[1..]),
+        "pending" => kb_pending(&args[1..]),
         "context-pack" => kb_context_pack(&args[1..]),
         "decision" => kb_decision(&args[1..]),
         "mcp" => kb_mcp(&args[1..]),
@@ -195,6 +196,132 @@ fn flag_str(args: &[String], flag: &str) -> Option<String> {
     flag_value(args, flag).map(|p| p.to_string_lossy().into_owned())
 }
 
+fn kb_pending(args: &[String]) -> ExitCode {
+    if has_flag(args, "--help") || has_flag(args, "-h") {
+        println!(
+            "usage: ut kb pending [--scope owner|owner_full|non_sensitive|work_only] \
+[--min-age-mins <N>] [--limit <N>] [--lookback-days <N>] [--dm-only] \
+[--home <dir> | --kb-db <path>] [--scope-policy <path>] [--json]"
+        );
+        return ExitCode::SUCCESS;
+    }
+    let scope_raw = flag_str(args, "--scope").unwrap_or_else(|| "owner".to_owned());
+    let scope = match ut_kb::policy::parse_scope(Some(&scope_raw)) {
+        Ok(s) => s,
+        Err(e) => return fail_code(format!("ut kb pending: {e}")),
+    };
+    let min_age_mins = match flag_str(args, "--min-age-mins") {
+        Some(v) => match v.trim().parse::<u64>() {
+            Ok(n) => n,
+            Err(_) => {
+                return fail_code(format!(
+                    "ut kb pending: invalid --min-age-mins {v:?} (expected non-negative integer)"
+                ));
+            }
+        },
+        None => 0,
+    };
+    let limit = match flag_str(args, "--limit") {
+        Some(v) => match v.trim().parse::<u32>() {
+            Ok(n) if (1..=100).contains(&n) => n,
+            _ => {
+                return fail_code(format!(
+                    "ut kb pending: invalid --limit {v:?} (expected 1..=100)"
+                ));
+            }
+        },
+        None => 20,
+    };
+    let lookback_days = match flag_str(args, "--lookback-days") {
+        Some(v) => match v.trim().parse::<u64>() {
+            Ok(n) if (1..=365).contains(&n) => n,
+            _ => {
+                return fail_code(format!(
+                    "ut kb pending: invalid --lookback-days {v:?} (expected 1..=365)"
+                ));
+            }
+        },
+        None => 30,
+    };
+    let include_groups = !has_flag(args, "--dm-only");
+    let json_out = has_flag(args, "--json");
+
+    let home = kb_home(args).ok();
+    let kb_db = if let Some(p) = flag_value(args, "--kb-db") {
+        p
+    } else if let Some(h) = &home {
+        h.root().join("ut-kb.sqlite")
+    } else {
+        return fail_code("ut kb pending: pass --home or --kb-db (or set UT_HOME)".into());
+    };
+    let pool = match ut_kb::ReadPool::open(&kb_db) {
+        Ok(p) => p,
+        Err(e) => return fail_code(format!("ut kb pending: {e}")),
+    };
+    let policy_path = resolve_scope_policy_path(args, home.as_ref());
+    let policy =
+        match ut_kb::ScopePolicy::resolve_for_startup(&pool, scope, policy_path.as_deref()) {
+            Ok(p) => p,
+            Err(e) => {
+                return fail_code(format!(
+                    "ut kb pending: fail-closed scope policy error: {e}"
+                ));
+            }
+        };
+
+    match ut_kb::pending_replies_with_policy(
+        &pool,
+        scope,
+        &policy,
+        &ut_kb::PendingRepliesQuery {
+            min_age_mins,
+            limit,
+            lookback_days,
+            include_groups,
+            ..Default::default()
+        },
+    ) {
+        Ok(res) => {
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into())
+                );
+            } else if res.items.is_empty() {
+                println!(
+                    "pending replies (scope={}, min_age={}m, lookback={}d): 0 pending (scanned {} conversations)",
+                    res.scope, res.min_age_mins, res.lookback_days, res.scanned_conversations
+                );
+            } else {
+                println!(
+                    "pending replies (scope={}, min_age={}m, lookback={}d): showing {}/{} (scanned {} conversations)",
+                    res.scope,
+                    res.min_age_mins,
+                    res.lookback_days,
+                    res.items.len(),
+                    res.total_pending,
+                    res.scanned_conversations
+                );
+                for (idx, item) in res.items.iter().enumerate() {
+                    println!(
+                        "{:>2}. [{}|{}] {} ({}) · wait {} · {} — {}",
+                        idx + 1,
+                        item.priority,
+                        item.source_kind,
+                        item.conversation_title,
+                        item.sender,
+                        item.waiting_human,
+                        item.last_message_summary,
+                        item.artifact_id,
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail_code(format!("ut kb pending: {e}")),
+    }
+}
+
 fn kb_context_pack(args: &[String]) -> ExitCode {
     if has_flag(args, "--help") || has_flag(args, "-h") {
         println!(
@@ -304,7 +431,7 @@ fn kb_decision_subcommand_usage(sub: &str) -> Option<&'static str> {
 [--domain <domain>] [--entity-id <id>] [--kind decision|commitment|counsel|forecast] [--key <key>] \
 [--context-summary <text>] [--rationale <text>] [--expected-outcome <text>] [--confidence <0..1>] \
 [--revisit-at YYYY-MM-DD] [--source-agent <name>] [--source-artifact <id>] [--source-ref <ref>] \
-[--supersedes-key <key>] [--confirm | --inbox] [--home <dir>] [--kb-db <path>] \
+[--supersedes-key <key>] [--expected-version <N>] [--confirm | --inbox] [--home <dir>] [--kb-db <path>] \
 [--scope-policy <path>] [--runtime-config <path>] [--json]",
         ),
         "sync" => Some(
@@ -441,6 +568,17 @@ fn kb_decision(args: &[String]) -> ExitCode {
             };
             let visibility = flag_str(rest, "--visibility").unwrap_or_else(|| "work".to_owned());
             let confidence = flag_str(rest, "--confidence").and_then(|v| v.parse::<f64>().ok());
+            let expected_version = match flag_str(rest, "--expected-version") {
+                Some(v) => match v.trim().parse::<u64>() {
+                    Ok(n) => Some(n),
+                    Err(_) => {
+                        return fail_code(format!(
+                            "ut kb decision record: invalid --expected-version {v:?} (expected non-negative integer)"
+                        ));
+                    }
+                },
+                None => None,
+            };
             let input = ut_kb::DecisionInput {
                 decision_key: flag_str(rest, "--decision-key").or_else(|| flag_str(rest, "--key")),
                 topic,
@@ -458,6 +596,7 @@ fn kb_decision(args: &[String]) -> ExitCode {
                 source_artifact: flag_str(rest, "--source-artifact"),
                 source_ref: flag_str(rest, "--source-ref"),
                 supersedes_key: flag_str(rest, "--supersedes-key"),
+                expected_version,
             };
             let res = if has_flag(rest, "--inbox") {
                 ut_kb::append_inbox_proposal(home.root(), kb_pool.as_ref(), &policy, &cfg, &input)

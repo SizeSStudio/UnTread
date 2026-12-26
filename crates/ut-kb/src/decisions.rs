@@ -38,6 +38,12 @@ pub enum DecisionError {
     InvalidInput(String),
     #[error("policy violation: {0}")]
     PolicyViolation(String),
+    #[error("version conflict for decision_key {decision_key:?}: expected_version={expected_version}, current_version={current_version}")]
+    VersionConflict {
+        decision_key: String,
+        expected_version: u64,
+        current_version: u64,
+    },
     #[error("rate limit exceeded: {count}/{limit} proposals in the last hour")]
     RateLimitExceeded { count: u32, limit: u32 },
     #[error("io error ({path}): {source}")]
@@ -53,7 +59,11 @@ pub enum DecisionError {
     Search(String),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+fn default_decision_version() -> u64 {
+    1
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct DecisionInput {
     pub decision_key: Option<String>,
     pub topic: String,
@@ -71,6 +81,10 @@ pub struct DecisionInput {
     pub source_artifact: Option<String>,
     pub source_ref: Option<String>,
     pub supersedes_key: Option<String>,
+    /// Optional optimistic-lock revision (`0` asserts create-if-absent; `N >= 1` asserts
+    /// updating existing `decision_key` whose current ledger version is `N`, bumping to `N + 1`).
+    #[serde(default)]
+    pub expected_version: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -96,6 +110,10 @@ pub struct DecisionRecord {
     pub source_artifact: Option<String>,
     pub source_ref: String,
     pub content_sha256: String,
+    #[serde(default = "default_decision_version")]
+    pub version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<u64>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -168,10 +186,25 @@ pub struct RecordOutcome {
     pub decision_key: String,
     pub trust: String,
     pub content_sha256: String,
+    #[serde(default = "default_decision_version")]
+    pub version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queued_to: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflict_warnings: Vec<DecisionConflictWarning>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RejectedProposal {
+    pub decision_key: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_version: Option<u64>,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -180,7 +213,11 @@ pub struct SyncReport {
     pub accepted: u64,
     pub deduped: u64,
     pub rejected: u64,
+    #[serde(default)]
+    pub version_conflicts: u64,
     pub ledger_total: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_proposals: Vec<RejectedProposal>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflict_warnings: Vec<DecisionConflictWarning>,
 }
@@ -797,9 +834,92 @@ fn validate_and_build_record_at(
         source_artifact,
         source_ref,
         content_sha256: sha,
+        version: default_decision_version(),
+        expected_version: input.expected_version,
         created_at: now.clone(),
         updated_at: now,
     })
+}
+
+/// Checks whether the derived `decisions` table has the `version` column (backward-compatible
+/// with pre-optimistic-lock read-only sidecar DBs).
+fn decisions_table_has_version_col(conn: &Connection) -> bool {
+    conn.prepare("PRAGMA table_info(decisions)")
+        .and_then(|mut st| {
+            let cols = st
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(cols.iter().any(|c| c == "version"))
+        })
+        .unwrap_or(false)
+}
+
+/// Returns the latest committed version for `decision_key` (`0` if absent) using strictly
+/// read-only SQLite + `ledger.jsonl` inspection (never opens SQLite for write).
+pub fn current_decision_version_readonly(
+    home: &Path,
+    cfg: &UtRuntimeConfig,
+    decision_key: &str,
+) -> Result<u64, DecisionError> {
+    let key = decision_key.trim();
+    if key.is_empty() {
+        return Ok(0);
+    }
+    let mut best: u64 = 0;
+
+    let db_path = cfg.decisions.resolve_db_path(home);
+    if let Some(conn) = open_decisions_ro(&db_path)? {
+        let ver_col = if decisions_table_has_version_col(&conn) {
+            "version"
+        } else {
+            "1"
+        };
+        let found: Option<i64> = conn
+            .query_row(
+                &format!("SELECT {ver_col} FROM decisions WHERE decision_key = ?"),
+                [key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(v) = found {
+            best = best.max(v.max(1) as u64);
+        }
+    }
+
+    let ledger_path = cfg.decisions.resolve_ledger_path(home);
+    if ledger_path.is_file()
+        && let Ok(f) = File::open(&ledger_path)
+    {
+        let mut ledger_ver: u64 = 0;
+        let mut ledger_status: Option<String> = None;
+        let mut ledger_trust: Option<String> = None;
+        for line in BufReader::new(f).lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(LedgerEntry::Decision(rec)) = serde_json::from_str::<LedgerEntry>(trimmed)
+                && rec.decision_key == key
+            {
+                if ledger_ver == 0 {
+                    ledger_ver = rec.version.max(1);
+                } else if rec.version > ledger_ver {
+                    ledger_ver = rec.version;
+                } else if rec.expected_version == Some(ledger_ver)
+                    || (rec.status == "dropped" && ledger_status.as_deref() != Some("dropped"))
+                    || (ledger_trust.as_deref() == Some("owner_confirmed")
+                        && rec.trust == "agent_proposed")
+                {
+                    ledger_ver = ledger_ver.saturating_add(1);
+                }
+                ledger_status = Some(rec.status);
+                ledger_trust = Some(rec.trust);
+            }
+        }
+        best = best.max(ledger_ver);
+    }
+
+    Ok(best)
 }
 
 /// Appends one validated proposal line to `inbox.ndjson` (`O_APPEND`, `0600`) without touching SQLite
@@ -832,13 +952,33 @@ pub fn append_inbox_proposal(
         });
     }
 
-    let record = validate_and_build_record(
+    let mut record = validate_and_build_record(
         input,
         kb_pool,
         policy,
         cfg.decisions.default_trust,
         None,
     )?;
+
+    // Pre-write read-only optimistic lock check (never opens SQLite for write).
+    let current_version = current_decision_version_readonly(home, cfg, &record.decision_key)?;
+    if let Some(exp) = input.expected_version {
+        if exp != current_version {
+            return Err(DecisionError::VersionConflict {
+                decision_key: record.decision_key,
+                expected_version: exp,
+                current_version,
+            });
+        }
+        record.expected_version = Some(exp);
+        record.version = current_version.saturating_add(1);
+    } else {
+        record.version = if current_version == 0 {
+            1
+        } else {
+            current_version
+        };
+    }
 
     let mut line = serde_json::to_string(&record)?;
     line.push('\n');
@@ -878,6 +1018,8 @@ pub fn append_inbox_proposal(
         decision_key: record.decision_key,
         trust: record.trust,
         content_sha256: record.content_sha256,
+        version: record.version,
+        expected_version: record.expected_version,
         queued_to: Some(inbox_path.display().to_string()),
         conflict_warnings,
     })
@@ -952,6 +1094,7 @@ pub fn init_decisions_schema(conn: &Connection) -> Result<(), DecisionError> {
              source_artifact   TEXT,
              source_ref        TEXT NOT NULL DEFAULT '',
              content_sha256    TEXT NOT NULL DEFAULT '',
+             version           INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
              created_at        TEXT NOT NULL,
              updated_at        TEXT NOT NULL
          );
@@ -974,9 +1117,18 @@ pub fn init_decisions_schema(conn: &Connection) -> Result<(), DecisionError> {
              owner_verified     INTEGER NOT NULL DEFAULT 0 CHECK (owner_verified IN (0, 1))
          );
          CREATE INDEX IF NOT EXISTS idx_cal_decision ON decision_calibrations(decision_id, owner_verified DESC, calibrated_at DESC);
-         INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '1');
+         INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '2');
          COMMIT;",
     )?;
+    // Idempotent in-place migration for pre-existing sidecar `ut-decisions.sqlite` files.
+    if !decisions_table_has_version_col(conn) {
+        conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             ALTER TABLE decisions ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
+             INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '2');
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -1036,30 +1188,112 @@ fn append_ledger_entry(ledger_path: &Path, entry: &LedgerEntry) -> Result<(), De
     Ok(())
 }
 
-fn upsert_decision_tx(tx: &rusqlite::Transaction<'_>, rec: &DecisionRecord) -> Result<bool, DecisionError> {
-    // Check explicit decision_key conflict / dedup / lifecycle & trust transitions
-    let existing: Option<(i64, String, String, String, String)> = tx
+fn upsert_decision_tx(
+    tx: &rusqlite::Transaction<'_>,
+    rec: &mut DecisionRecord,
+) -> Result<bool, DecisionError> {
+    // Check explicit decision_key conflict / optimistic lock / dedup / lifecycle & trust transitions
+    let existing: Option<(i64, String, String, String, String, i64)> = tx
         .query_row(
-            "SELECT id, content_sha256, status, trust, rationale FROM decisions WHERE decision_key = ?",
+            "SELECT id, content_sha256, status, trust, rationale, version FROM decisions WHERE decision_key = ?",
             [rec.decision_key.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .optional()?;
-    if let Some((old_id, old_sha, old_status, old_trust, old_rationale)) = existing {
+    if let Some((old_id, old_sha, old_status, old_trust, old_rationale, old_ver_i64)) = existing {
+        let old_version = old_ver_i64.max(1) as u64;
+
+        // Optimistic lock path: caller explicitly specified `expected_version`.
+        if let Some(exp) = rec.expected_version {
+            if exp != old_version {
+                return Err(DecisionError::VersionConflict {
+                    decision_key: rec.decision_key.clone(),
+                    expected_version: exp,
+                    current_version: old_version,
+                });
+            }
+            // Dropped is terminal: never resurrect a dropped decision even with a matching version.
+            if old_status == "dropped" {
+                return Err(DecisionError::InvalidInput(format!(
+                    "decision_key {:?} is dropped and cannot be modified",
+                    rec.decision_key
+                )));
+            }
+            if let Some(ref old_key) = rec.supersedes_key {
+                let updated = tx.execute(
+                    "UPDATE decisions SET status = 'superseded', superseded_by = ?, updated_at = ? WHERE decision_key = ?",
+                    params![rec.decision_key.as_str(), rec.updated_at.as_str(), old_key.as_str()],
+                )?;
+                if updated == 0 {
+                    return Err(DecisionError::InvalidInput(format!(
+                        "supersedes_key {old_key:?} does not exist"
+                    )));
+                }
+            }
+            let new_version = old_version.saturating_add(1);
+            tx.execute(
+                "UPDATE decisions SET
+                    topic = ?, domain = ?, entity_id = ?, visibility = ?, trust = ?, kind = ?,
+                    context_summary = ?, decision_text = ?, rationale = ?, expected_outcome = ?,
+                    confidence = ?, revisit_at = ?, status = ?,
+                    source_agent = ?, source_artifact = ?, source_ref = ?,
+                    content_sha256 = ?, version = ?, updated_at = ?
+                 WHERE id = ?",
+                params![
+                    rec.topic,
+                    rec.domain,
+                    rec.entity_id,
+                    rec.visibility,
+                    rec.trust,
+                    rec.kind,
+                    rec.context_summary,
+                    rec.decision_text,
+                    rec.rationale,
+                    rec.expected_outcome,
+                    rec.confidence,
+                    rec.revisit_at,
+                    rec.status,
+                    rec.source_agent,
+                    rec.source_artifact,
+                    rec.source_ref,
+                    rec.content_sha256,
+                    new_version as i64,
+                    rec.updated_at,
+                    old_id,
+                ],
+            )?;
+            tx.execute("DELETE FROM decisions_fts WHERE rowid = ?", [old_id])?;
+            let topic_tok = cjk_tokens(&rec.topic).join(" ");
+            let body_src = format!(
+                "{} {} {} {}",
+                rec.context_summary, rec.decision_text, rec.rationale, rec.expected_outcome
+            );
+            let body_tok = cjk_tokens(&body_src).join(" ");
+            tx.execute(
+                "INSERT INTO decisions_fts(rowid, topic_tok, body_tok) VALUES(?, ?, ?)",
+                params![old_id, topic_tok, body_tok],
+            )?;
+            rec.version = new_version;
+            return Ok(true);
+        }
+
+        // Backward-compatible path (no `expected_version` supplied).
         if old_sha != rec.content_sha256 {
             return Err(DecisionError::InvalidInput(format!(
-                "decision_key {:?} already exists with different content; pass supersedes_key with a new key",
+                "decision_key {:?} already exists (version {old_version}) with different content; pass expected_version={old_version} to update in place or supersedes_key with a new key",
                 rec.decision_key
             )));
         }
         // Dropped is terminal: never resurrect a dropped decision on replay or re-import.
         if old_status == "dropped" {
+            rec.version = old_version;
             return Ok(false);
         }
         let should_drop = rec.status == "dropped";
         let should_lower_trust =
             old_trust == "owner_confirmed" && rec.trust == "agent_proposed";
         if !should_drop && !should_lower_trust {
+            rec.version = old_version;
             return Ok(false); // idempotent dedup
         }
         let new_status = if should_drop {
@@ -1079,9 +1313,17 @@ fn upsert_decision_tx(tx: &rusqlite::Transaction<'_>, rec: &DecisionRecord) -> R
         } else {
             old_rationale.as_str()
         };
+        let new_version = old_version.saturating_add(1);
         tx.execute(
-            "UPDATE decisions SET status = ?, trust = ?, rationale = ?, updated_at = ? WHERE id = ?",
-            params![new_status, new_trust, new_rationale, rec.updated_at, old_id],
+            "UPDATE decisions SET status = ?, trust = ?, rationale = ?, version = ?, updated_at = ? WHERE id = ?",
+            params![
+                new_status,
+                new_trust,
+                new_rationale,
+                new_version as i64,
+                rec.updated_at,
+                old_id
+            ],
         )?;
         tx.execute("DELETE FROM decisions_fts WHERE rowid = ?", [old_id])?;
         let topic_tok = cjk_tokens(&rec.topic).join(" ");
@@ -1094,7 +1336,19 @@ fn upsert_decision_tx(tx: &rusqlite::Transaction<'_>, rec: &DecisionRecord) -> R
             "INSERT INTO decisions_fts(rowid, topic_tok, body_tok) VALUES(?, ?, ?)",
             params![old_id, topic_tok, body_tok],
         )?;
+        rec.version = new_version;
         return Ok(true);
+    }
+
+    // Record does not exist yet: reject non-zero `expected_version` immediately.
+    if let Some(exp) = rec.expected_version
+        && exp != 0
+    {
+        return Err(DecisionError::VersionConflict {
+            decision_key: rec.decision_key.clone(),
+            expected_version: exp,
+            current_version: 0,
+        });
     }
 
     // 24h semantic dedup by (entity_id, content_sha256)
@@ -1143,14 +1397,15 @@ fn upsert_decision_tx(tx: &rusqlite::Transaction<'_>, rec: &DecisionRecord) -> R
         }
     }
 
+    rec.version = 1;
     tx.execute(
         "INSERT INTO decisions(
             decision_key, topic, domain, entity_id, visibility, trust, kind,
             context_summary, decision_text, rationale, expected_outcome,
             confidence, revisit_at, status, superseded_by,
             source_agent, source_artifact, source_ref, content_sha256,
-            created_at, updated_at
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            version, created_at, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         params![
             rec.decision_key,
             rec.topic,
@@ -1171,6 +1426,7 @@ fn upsert_decision_tx(tx: &rusqlite::Transaction<'_>, rec: &DecisionRecord) -> R
             rec.source_artifact,
             rec.source_ref,
             rec.content_sha256,
+            rec.version as i64,
             rec.created_at,
             rec.updated_at,
         ],
@@ -1303,23 +1559,32 @@ pub fn record_decision_direct(
     } else {
         cfg.decisions.default_trust
     };
-    let rec = validate_and_build_record(input, kb_pool, policy, trust, None)?;
+    let mut rec = validate_and_build_record(input, kb_pool, policy, trust, None)?;
     let db_path = cfg.decisions.resolve_db_path(home);
     let ledger_path = cfg.decisions.resolve_ledger_path(home);
     let mut conn = open_decisions_rw(&db_path)?;
     let tx = conn.transaction()?;
-    let inserted = upsert_decision_tx(&tx, &rec)?;
+    let inserted = upsert_decision_tx(&tx, &mut rec)?;
     tx.commit()?;
     if inserted {
         append_ledger_entry(&ledger_path, &LedgerEntry::Decision(Box::new(rec.clone())))?;
     }
     let conflict_warnings =
         detect_conflicts_for_record(home, AccessScope::Owner, policy, cfg, &rec)?;
+    let status = if !inserted {
+        "deduped"
+    } else if rec.version > 1 {
+        "updated"
+    } else {
+        "recorded"
+    };
     Ok(RecordOutcome {
-        status: if inserted { "recorded" } else { "deduped" }.to_owned(),
+        status: status.to_owned(),
         decision_key: rec.decision_key,
         trust: rec.trust,
         content_sha256: rec.content_sha256,
+        version: rec.version,
+        expected_version: rec.expected_version,
         queued_to: None,
         conflict_warnings,
     })
@@ -1348,13 +1613,20 @@ pub fn sync_decisions(
         let mut accepted_entries = Vec::new();
         {
             let tx = conn.transaction()?;
-            for rec in proposals {
+            for mut rec in proposals {
                 // Re-validate visibility / policy invariants defensively
                 if rec.visibility == "work" && !policy.is_allowed_work_domain(&rec.domain) {
                     report.rejected += 1;
+                    report.rejected_proposals.push(RejectedProposal {
+                        decision_key: rec.decision_key,
+                        reason: "policy_violation".to_owned(),
+                        expected_version: rec.expected_version,
+                        current_version: None,
+                        detail: format!("domain {:?} is not allowed with visibility='work'", rec.domain),
+                    });
                     continue;
                 }
-                match upsert_decision_tx(&tx, &rec) {
+                match upsert_decision_tx(&tx, &mut rec) {
                     Ok(true) => {
                         report.accepted += 1;
                         accepted_entries.push(rec);
@@ -1362,8 +1634,32 @@ pub fn sync_decisions(
                     Ok(false) => {
                         report.deduped += 1;
                     }
-                    Err(_) => {
+                    Err(DecisionError::VersionConflict {
+                        decision_key,
+                        expected_version,
+                        current_version,
+                    }) => {
                         report.rejected += 1;
+                        report.version_conflicts += 1;
+                        report.rejected_proposals.push(RejectedProposal {
+                            decision_key: decision_key.clone(),
+                            reason: "version_conflict".to_owned(),
+                            expected_version: Some(expected_version),
+                            current_version: Some(current_version),
+                            detail: format!(
+                                "version conflict for {decision_key:?}: expected_version={expected_version}, current_version={current_version}"
+                            ),
+                        });
+                    }
+                    Err(e) => {
+                        report.rejected += 1;
+                        report.rejected_proposals.push(RejectedProposal {
+                            decision_key: rec.decision_key,
+                            reason: "rejected".to_owned(),
+                            expected_version: rec.expected_version,
+                            current_version: None,
+                            detail: e.to_string(),
+                        });
                     }
                 }
             }
@@ -1420,8 +1716,8 @@ pub fn rebuild_from_ledger(home: &Path, cfg: &UtRuntimeConfig) -> Result<u64, De
             continue;
         }
         match serde_json::from_str::<LedgerEntry>(trimmed)? {
-            LedgerEntry::Decision(rec) => {
-                if upsert_decision_tx(&tx, &rec)? {
+            LedgerEntry::Decision(mut rec) => {
+                if upsert_decision_tx(&tx, &mut rec)? {
                     replayed += 1;
                 }
             }
@@ -1606,7 +1902,7 @@ pub fn import_revisits_jsonl(
                 _ => "open",
             };
             let sha = decision_content_sha256(topic, core_verdict, &look_for);
-            let rec = DecisionRecord {
+            let mut rec = DecisionRecord {
                 decision_key: id.to_owned(),
                 topic: topic.chars().take(120).collect(),
                 domain: "personal:context".to_owned(),
@@ -1627,10 +1923,12 @@ pub fn import_revisits_jsonl(
                 source_artifact: None,
                 source_ref: case_ref.chars().take(200).collect(),
                 content_sha256: sha,
+                version: default_decision_version(),
+                expected_version: None,
                 created_at: created_at.clone(),
                 updated_at: created_at,
             };
-            if upsert_decision_tx(&tx, &rec)? {
+            if upsert_decision_tx(&tx, &mut rec)? {
                 report.imported += 1;
                 newly_imported.push(rec);
             } else {
@@ -1765,16 +2063,23 @@ pub fn drop_decisions(
     };
 
     let now = now_utc_iso();
+    let ver_col = if decisions_table_has_version_col(&ro_conn) {
+        "version"
+    } else {
+        "1"
+    };
     let mut to_drop: Vec<DecisionRecord> = Vec::new();
     let mut already_dropped: Vec<String> = Vec::new();
     for key in &unique_keys {
         let row: Option<(i64, DecisionRecord)> = ro_conn
             .query_row(
-                "SELECT id, decision_key, topic, domain, entity_id, visibility, trust, kind,
-                        context_summary, decision_text, rationale, expected_outcome, confidence,
-                        revisit_at, status, superseded_by, source_agent, source_artifact,
-                        source_ref, content_sha256, created_at, updated_at
-                 FROM decisions WHERE decision_key = ?",
+                &format!(
+                    "SELECT id, decision_key, topic, domain, entity_id, visibility, trust, kind,
+                            context_summary, decision_text, rationale, expected_outcome, confidence,
+                            revisit_at, status, superseded_by, source_agent, source_artifact,
+                            source_ref, content_sha256, created_at, updated_at, {ver_col}
+                     FROM decisions WHERE decision_key = ?"
+                ),
                 [key.as_str()],
                 row_to_decision_with_id,
             )
@@ -1791,6 +2096,7 @@ pub fn drop_decisions(
         rec.status = "dropped".to_owned();
         rec.updated_at = now.clone();
         rec.rationale = append_rationale_note(&rec.rationale, "dropped", &reason_str);
+        rec.expected_version = None;
         to_drop.push(rec);
     }
     drop(ro_conn);
@@ -1803,8 +2109,8 @@ pub fn drop_decisions(
         let mut transitioned = Vec::new();
         {
             let tx = conn.transaction()?;
-            for rec in to_drop {
-                if upsert_decision_tx(&tx, &rec)? {
+            for mut rec in to_drop {
+                if upsert_decision_tx(&tx, &mut rec)? {
                     dropped_keys.push(rec.decision_key.clone());
                     transitioned.push(rec);
                 } else {
@@ -1858,16 +2164,21 @@ pub fn prune_non_decision_entries(
         });
     };
 
+    let ver_col = if decisions_table_has_version_col(&ro_conn) {
+        "version"
+    } else {
+        "1"
+    };
     let rows: Vec<DecisionRecord> = {
-        let mut stmt = ro_conn.prepare(
+        let mut stmt = ro_conn.prepare(&format!(
             "SELECT id, decision_key, topic, domain, entity_id, visibility, trust, kind,
                     context_summary, decision_text, rationale, expected_outcome, confidence,
                     revisit_at, status, superseded_by, source_agent, source_artifact,
-                    source_ref, content_sha256, created_at, updated_at
+                    source_ref, content_sha256, created_at, updated_at, {ver_col}
              FROM decisions
              WHERE status != 'dropped'
-             ORDER BY id ASC",
-        )?;
+             ORDER BY id ASC"
+        ))?;
         stmt.query_map([], row_to_decision_with_id)?
             .map(|r| r.map(|(_, rec)| rec))
             .collect::<Result<Vec<_>, _>>()?
@@ -1883,6 +2194,7 @@ pub fn prune_non_decision_entries(
             rec.status = "dropped".to_owned();
             rec.updated_at = now.clone();
             rec.rationale = append_rationale_note(&rec.rationale, "dropped", &reason_str);
+            rec.expected_version = None;
             to_drop.push(rec);
             continue;
         }
@@ -1898,6 +2210,7 @@ pub fn prune_non_decision_entries(
             rec.updated_at = now.clone();
             rec.rationale =
                 append_rationale_note(&rec.rationale, "trust_lowered", "machine_collector_import");
+            rec.expected_version = None;
             to_lower.push(rec);
         }
     }
@@ -1912,14 +2225,14 @@ pub fn prune_non_decision_entries(
         let mut transitioned = Vec::new();
         {
             let tx = conn.transaction()?;
-            for rec in to_drop {
-                if upsert_decision_tx(&tx, &rec)? {
+            for mut rec in to_drop {
+                if upsert_decision_tx(&tx, &mut rec)? {
                     dropped_keys.push(rec.decision_key.clone());
                     transitioned.push(rec);
                 }
             }
-            for rec in to_lower {
-                if upsert_decision_tx(&tx, &rec)? {
+            for mut rec in to_lower {
+                if upsert_decision_tx(&tx, &mut rec)? {
                     lowered_keys.push(rec.decision_key.clone());
                     transitioned.push(rec);
                 }
@@ -2129,6 +2442,7 @@ pub fn import_decision_events(
             source_artifact,
             source_ref: Some(source_ref),
             supersedes_key: None,
+            expected_version: None,
         };
 
         let trust = classify_imported_event_trust(ev.event_key.as_deref(), &ev.agent);
@@ -2201,8 +2515,8 @@ pub fn import_decision_events(
     let mut newly_imported = Vec::new();
     {
         let tx = conn.transaction()?;
-        for (rec, agent_label) in prepared {
-            match upsert_decision_tx(&tx, &rec)? {
+        for (mut rec, agent_label) in prepared {
+            match upsert_decision_tx(&tx, &mut rec)? {
                 true => {
                     report.imported += 1;
                     *report.by_agent.entry(agent_label).or_insert(0) += 1;
@@ -2241,6 +2555,11 @@ pub fn due_decisions(
         return Ok(Vec::new());
     };
     let scope_f = policy.sql_filter(scope, ScopeTable::Decisions, "d");
+    let ver_col = if decisions_table_has_version_col(&conn) {
+        "d.version"
+    } else {
+        "1"
+    };
     let mut sql_params = scope_f.params;
     sql_params.push(SqlValue::Text(before_date.to_owned()));
     sql_params.push(SqlValue::Integer(i64::from(limit.clamp(1, 50))));
@@ -2248,7 +2567,7 @@ pub fn due_decisions(
         "SELECT d.id, d.decision_key, d.topic, d.domain, d.entity_id, d.visibility, d.trust, d.kind,
                 d.context_summary, d.decision_text, d.rationale, d.expected_outcome, d.confidence,
                 d.revisit_at, d.status, d.superseded_by, d.source_agent, d.source_artifact,
-                d.source_ref, d.content_sha256, d.created_at, d.updated_at
+                d.source_ref, d.content_sha256, d.created_at, d.updated_at, {ver_col}
          FROM decisions d
          WHERE ({})
            AND d.status = 'open'
@@ -2383,13 +2702,18 @@ fn load_active_decisions_for_conflict(
 
     if let Some(conn) = open_decisions_ro(&db_path)? {
         let scope_f = policy.sql_filter(scope, ScopeTable::Decisions, "d");
+        let ver_col = if decisions_table_has_version_col(&conn) {
+            "d.version"
+        } else {
+            "1"
+        };
         let mut params = scope_f.params;
         params.push(SqlValue::Text(cutoff_iso));
         let sql = format!(
             "SELECT d.id, d.decision_key, d.topic, d.domain, d.entity_id, d.visibility, d.trust, d.kind,
                     d.context_summary, d.decision_text, d.rationale, d.expected_outcome, d.confidence,
                     d.revisit_at, d.status, d.superseded_by, d.source_agent, d.source_artifact,
-                    d.source_ref, d.content_sha256, d.created_at, d.updated_at
+                    d.source_ref, d.content_sha256, d.created_at, d.updated_at, {ver_col}
              FROM decisions d
              WHERE ({})
                AND d.status IN ('open', 'proposed')
@@ -2632,6 +2956,11 @@ pub fn recall_decisions(
             })
             .filter(|s| !s.is_empty());
 
+        let ver_col = if decisions_table_has_version_col(&conn) {
+            "d.version"
+        } else {
+            "1"
+        };
         let (sql, final_params) = if let Some(expr) = query_expr {
             let mut p = Vec::with_capacity(sql_params.len() + 2);
             p.push(SqlValue::Text(expr));
@@ -2642,7 +2971,7 @@ pub fn recall_decisions(
                     "SELECT d.id, d.decision_key, d.topic, d.domain, d.entity_id, d.visibility, d.trust, d.kind,
                             d.context_summary, d.decision_text, d.rationale, d.expected_outcome, d.confidence,
                             d.revisit_at, d.status, d.superseded_by, d.source_agent, d.source_artifact,
-                            d.source_ref, d.content_sha256, d.created_at, d.updated_at, abs(bm25(decisions_fts))
+                            d.source_ref, d.content_sha256, d.created_at, d.updated_at, {ver_col}, abs(bm25(decisions_fts))
                      FROM decisions_fts
                      JOIN decisions d ON d.id = decisions_fts.rowid
                      WHERE decisions_fts MATCH ? AND {}
@@ -2665,7 +2994,7 @@ pub fn recall_decisions(
                     "SELECT d.id, d.decision_key, d.topic, d.domain, d.entity_id, d.visibility, d.trust, d.kind,
                             d.context_summary, d.decision_text, d.rationale, d.expected_outcome, d.confidence,
                             d.revisit_at, d.status, d.superseded_by, d.source_agent, d.source_artifact,
-                            d.source_ref, d.content_sha256, d.created_at, d.updated_at, 0.0
+                            d.source_ref, d.content_sha256, d.created_at, d.updated_at, {ver_col}, 0.0
                      FROM decisions d
                      WHERE {}
                      ORDER BY {order}
@@ -2680,7 +3009,7 @@ pub fn recall_decisions(
         let rows = stmt
             .query_map(params_from_iter(final_params), |r| {
                 let (id, rec) = row_to_decision_with_id(r)?;
-                let bm25: f64 = r.get(22)?;
+                let bm25: f64 = r.get(23)?;
                 Ok((id, rec, bm25))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -2796,6 +3125,7 @@ pub fn recall_decisions(
 }
 
 fn row_to_decision_with_id(r: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, DecisionRecord)> {
+    let version = r.get::<_, i64>(22)?.max(1) as u64;
     Ok((
         r.get(0)?,
         DecisionRecord {
@@ -2819,6 +3149,8 @@ fn row_to_decision_with_id(r: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, Deci
             source_artifact: r.get(17)?,
             source_ref: r.get(18)?,
             content_sha256: r.get(19)?,
+            version,
+            expected_version: None,
             created_at: r.get(20)?,
             updated_at: r.get(21)?,
         },
@@ -3626,6 +3958,7 @@ mod tests {
             source_artifact: None,
             source_ref: Some("memo-1".into()),
             supersedes_key: None,
+        expected_version: None,
         };
         let r1 = append_inbox_proposal(home, None, &policy, &cfg, &inp1).unwrap();
         assert_eq!(r1.status, "queued");
@@ -3930,6 +4263,7 @@ mod tests {
             source_artifact: None,
             source_ref: None,
             supersedes_key: None,
+        expected_version: None,
         };
         let r0 = record_decision_direct(home, None, &policy, &cfg, &base, true).unwrap();
         assert!(r0.conflict_warnings.is_empty());
@@ -4015,6 +4349,7 @@ mod tests {
             decision_text: "Updated quote to 350k CNY with integration scope".into(),
             entity_id: Some("ent:proj:alpha".into()),
             supersedes_key: Some("dec:conf-base".into()),
+            expected_version: None,
             ..base.clone()
         };
         let r3 = record_decision_direct(home, None, &policy, &cfg, &superseding, true).unwrap();
@@ -4123,6 +4458,7 @@ mod tests {
                 source_artifact: None,
                 source_ref: None,
                 supersedes_key: None,
+            expected_version: None,
             },
             true,
         )
@@ -4149,6 +4485,7 @@ mod tests {
                 source_artifact: None,
                 source_ref: None,
                 supersedes_key: None,
+            expected_version: None,
             },
             false,
         )
@@ -4562,6 +4899,7 @@ mod tests {
                     source_artifact: None,
                     source_ref: None,
                     supersedes_key: None,
+                expected_version: None,
                 },
                 true,
             )
@@ -4602,6 +4940,7 @@ mod tests {
                 source_artifact: None,
                 source_ref: None,
                 supersedes_key: None,
+            expected_version: None,
             },
             true,
         )
@@ -4660,6 +4999,7 @@ mod tests {
                     source_artifact: None,
                     source_ref: None,
                     supersedes_key: None,
+                expected_version: None,
                 },
                 true,
             )
@@ -4689,6 +5029,7 @@ mod tests {
                 source_artifact: None,
                 source_ref: None,
                 supersedes_key: None,
+            expected_version: None,
             },
             true,
         )
@@ -4804,6 +5145,7 @@ mod tests {
                     source_artifact: None,
                     source_ref: None,
                     supersedes_key: supersedes.map(str::to_owned),
+                expected_version: None,
                 },
                 true,
             )
@@ -4940,5 +5282,356 @@ mod tests {
         .unwrap();
         assert_eq!(d_again.dropped_count, 0);
         assert_eq!(d_again.already_dropped_count, 1);
+    }
+
+    #[test]
+    fn decision_optimistic_lock_hits_conflicts_inbox_sync_and_legacy_compat() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let policy = sample_policy();
+        let cfg = UtRuntimeConfig::default();
+
+        // 1. Create-if-absent with expected_version=1 on missing key -> VersionConflict (current=0)
+        let missing_err = record_decision_direct(
+            home,
+            None,
+            &policy,
+            &cfg,
+            &DecisionInput {
+                decision_key: Some("dec:lock:release".into()),
+                topic: "Release Cutover Cadence".into(),
+                decision_text: "Should fail because key does not exist yet".into(),
+                visibility: "work".into(),
+                domain: Some("work".into()),
+                expected_version: Some(1),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            missing_err,
+            DecisionError::VersionConflict {
+                expected_version: 1,
+                current_version: 0,
+                ..
+            }
+        ));
+
+        // 2. Create-if-absent with expected_version=0 -> recorded at version 1
+        let created = record_decision_direct(
+            home,
+            None,
+            &policy,
+            &cfg,
+            &DecisionInput {
+                decision_key: Some("dec:lock:release".into()),
+                topic: "Release Cutover Cadence".into(),
+                decision_text: "Cut over every Tuesday morning".into(),
+                visibility: "work".into(),
+                domain: Some("work".into()),
+                expected_version: Some(0),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(created.status, "recorded");
+        assert_eq!(created.version, 1);
+        assert_eq!(created.expected_version, Some(0));
+
+        // 3. Recall exposes current version == 1
+        let recalled_v1 = recall_decisions(
+            home,
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &RecallQuery {
+                query: Some("Cutover Cadence"),
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(recalled_v1.len(), 1);
+        assert_eq!(recalled_v1[0].decision.version, 1);
+
+        // 4. Direct update with matching expected_version=1 -> updated to version 2
+        let updated = record_decision_direct(
+            home,
+            None,
+            &policy,
+            &cfg,
+            &DecisionInput {
+                decision_key: Some("dec:lock:release".into()),
+                topic: "Release Cutover Cadence".into(),
+                decision_text: "Cut over every Wednesday morning after QA sign-off".into(),
+                visibility: "work".into(),
+                domain: Some("work".into()),
+                rationale: Some("Extra QA buffer".into()),
+                expected_version: Some(1),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(updated.status, "updated");
+        assert_eq!(updated.version, 2);
+
+        // 5. Stale direct update with expected_version=1 -> rejected without overwriting v2
+        let stale_err = record_decision_direct(
+            home,
+            None,
+            &policy,
+            &cfg,
+            &DecisionInput {
+                decision_key: Some("dec:lock:release".into()),
+                topic: "Release Cutover Cadence".into(),
+                decision_text: "Stale writer attempting silent overwrite".into(),
+                visibility: "work".into(),
+                domain: Some("work".into()),
+                expected_version: Some(1),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            stale_err,
+            DecisionError::VersionConflict {
+                expected_version: 1,
+                current_version: 2,
+                ..
+            }
+        ));
+
+        // 6. Read-only MCP inbox pre-check rejects stale expected_version=1 before writing inbox
+        let inbox_stale = append_inbox_proposal(
+            home,
+            None,
+            &policy,
+            &cfg,
+            &DecisionInput {
+                decision_key: Some("dec:lock:release".into()),
+                topic: "Release Cutover Cadence".into(),
+                decision_text: "Stale MCP proposal must not queue".into(),
+                visibility: "work".into(),
+                domain: Some("work".into()),
+                expected_version: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            inbox_stale,
+            DecisionError::VersionConflict {
+                expected_version: 1,
+                current_version: 2,
+                ..
+            }
+        ));
+
+        // 7. Concurrent inbox proposals: two agents both read v2 and queue with expected_version=2.
+        // Single-writer sync accepts the first (v2 -> v3) and rejects the second with version_conflict.
+        let q1 = append_inbox_proposal(
+            home,
+            None,
+            &policy,
+            &cfg,
+            &DecisionInput {
+                decision_key: Some("dec:lock:release".into()),
+                topic: "Release Cutover Cadence".into(),
+                decision_text: "Proposal A: Cut over Wednesday 10:00".into(),
+                visibility: "work".into(),
+                domain: Some("work".into()),
+                expected_version: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(q1.status, "queued");
+        assert_eq!(q1.version, 3);
+        let q2 = append_inbox_proposal(
+            home,
+            None,
+            &policy,
+            &cfg,
+            &DecisionInput {
+                decision_key: Some("dec:lock:release".into()),
+                topic: "Release Cutover Cadence".into(),
+                decision_text: "Proposal B: Cut over Thursday 14:00 (must conflict)".into(),
+                visibility: "work".into(),
+                domain: Some("work".into()),
+                expected_version: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(q2.status, "queued");
+
+        let sync_rep = sync_decisions(home, &policy, &cfg).unwrap();
+        assert_eq!(sync_rep.inbox_read, 2);
+        assert_eq!(sync_rep.accepted, 1);
+        assert_eq!(sync_rep.rejected, 1);
+        assert_eq!(sync_rep.version_conflicts, 1);
+        assert_eq!(sync_rep.rejected_proposals.len(), 1);
+        assert_eq!(sync_rep.rejected_proposals[0].reason, "version_conflict");
+        assert_eq!(sync_rep.rejected_proposals[0].expected_version, Some(2));
+        assert_eq!(sync_rep.rejected_proposals[0].current_version, Some(3));
+
+        // 8. Rebuild from ledger.jsonl restores exact version 3 and winning text (Proposal A)
+        rebuild_from_ledger(home, &cfg).unwrap();
+        let after_rebuild = recall_decisions(
+            home,
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &RecallQuery {
+                query: Some("Cutover Cadence"),
+                include_proposed: true,
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(after_rebuild.len(), 1);
+        assert_eq!(after_rebuild[0].decision.version, 3);
+        assert!(after_rebuild[0].decision.decision_text.contains("Proposal A"));
+        assert!(!after_rebuild[0].decision.decision_text.contains("Proposal B"));
+
+        // 9. Backward compatibility: without expected_version, new decision defaults to v1 and
+        // same-key different-content still refuses silent overwrite.
+        let compat = record_decision_direct(
+            home,
+            None,
+            &policy,
+            &cfg,
+            &DecisionInput {
+                decision_key: Some("dec:compat:legacy".into()),
+                topic: "Legacy No Lock".into(),
+                decision_text: "Initial legacy content without expected_version".into(),
+                visibility: "work".into(),
+                domain: Some("work".into()),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(compat.version, 1);
+        assert_eq!(compat.expected_version, None);
+
+        let compat_err = record_decision_direct(
+            home,
+            None,
+            &policy,
+            &cfg,
+            &DecisionInput {
+                decision_key: Some("dec:compat:legacy".into()),
+                topic: "Legacy No Lock".into(),
+                decision_text: "Attempt overwrite without expected_version".into(),
+                visibility: "work".into(),
+                domain: Some("work".into()),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(compat_err, DecisionError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn readonly_recall_and_schema_migration_handle_legacy_v1_decisions_db_without_version_col() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let policy = sample_policy();
+        let cfg = UtRuntimeConfig::default();
+        let db_path = cfg.decisions.resolve_db_path(home);
+        let ledger_path = cfg.decisions.resolve_ledger_path(home);
+        std::fs::create_dir_all(ledger_path.parent().unwrap()).unwrap();
+
+        // Create a legacy v1 SQLite file WITHOUT `version` column and a legacy ledger line without `version`.
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE decisions (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               decision_key TEXT NOT NULL UNIQUE,
+               topic TEXT NOT NULL,
+               domain TEXT NOT NULL DEFAULT 'work',
+               entity_id TEXT,
+               visibility TEXT NOT NULL DEFAULT 'work',
+               trust TEXT NOT NULL DEFAULT 'owner_confirmed',
+               kind TEXT NOT NULL DEFAULT 'decision',
+               context_summary TEXT NOT NULL DEFAULT '',
+               decision_text TEXT NOT NULL,
+               rationale TEXT NOT NULL DEFAULT '',
+               expected_outcome TEXT NOT NULL DEFAULT '',
+               confidence REAL NOT NULL DEFAULT 0.7,
+               revisit_at TEXT,
+               status TEXT NOT NULL DEFAULT 'open',
+               superseded_by TEXT,
+               source_agent TEXT NOT NULL DEFAULT '',
+               source_artifact TEXT,
+               source_ref TEXT NOT NULL DEFAULT '',
+               content_sha256 TEXT NOT NULL DEFAULT '',
+               created_at TEXT NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+             CREATE VIRTUAL TABLE decisions_fts USING fts5(topic_tok, body_tok);
+             CREATE TABLE decision_calibrations (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               calibration_key TEXT NOT NULL UNIQUE,
+               decision_id INTEGER NOT NULL,
+               calibrated_at TEXT NOT NULL,
+               run_kind TEXT NOT NULL,
+               verdict TEXT NOT NULL,
+               observed_facts TEXT NOT NULL,
+               lesson TEXT NOT NULL DEFAULT '',
+               evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+               model TEXT NOT NULL DEFAULT '',
+               owner_verified INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO meta(key, value) VALUES('schema_version', '1');
+             INSERT INTO decisions(decision_key, topic, domain, visibility, trust, kind, decision_text, content_sha256, created_at, updated_at)
+             VALUES('dec:legacy:v1', 'Legacy Schema Topic', 'work', 'work', 'owner_confirmed', 'decision', 'Legacy v1 decision text', 'sha-legacy-1', '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z');",
+        )
+        .unwrap();
+        drop(conn);
+
+        // Read-only recall on legacy v1 DB succeeds and reports version == 1 (never writes).
+        let recalled = recall_decisions(
+            home,
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &RecallQuery {
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(recalled.len(), 1);
+        assert_eq!(recalled[0].decision.decision_key, "dec:legacy:v1");
+        assert_eq!(recalled[0].decision.version, 1);
+
+        // Subsequent optimistic-lock update auto-migrates the sidecar table and bumps to v2.
+        let updated = record_decision_direct(
+            home,
+            None,
+            &policy,
+            &cfg,
+            &DecisionInput {
+                decision_key: Some("dec:legacy:v1".into()),
+                topic: "Legacy Schema Topic".into(),
+                decision_text: "Updated legacy decision text with lock".into(),
+                visibility: "work".into(),
+                domain: Some("work".into()),
+                expected_version: Some(1),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(updated.version, 2);
     }
 }

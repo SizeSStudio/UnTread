@@ -10,6 +10,7 @@ pub mod model;
 pub mod ontology;
 pub mod ontology_l3;
 pub mod parity;
+pub mod pending;
 pub mod policy;
 pub mod runtime_config;
 pub mod search;
@@ -57,7 +58,7 @@ pub use decisions::{
     CalibrationInput, CalibrationRecord, ContextGap, ContextPackCompleteness, ContextPackQuery,
     ContextPackResult, DecisionConflictWarning, DecisionError, DecisionInput, DecisionRecord,
     DecisionWithCalibration, DropDecisionsReport, ImportEventsReport, ImportRevisitsReport,
-    LedgerEntry, PruneDecisionsReport, RecallQuery, RecordOutcome, SyncReport,
+    LedgerEntry, PruneDecisionsReport, RecallQuery, RecordOutcome, RejectedProposal, SyncReport,
     append_inbox_proposal, apply_calibration, build_context_pack, contains_high_risk_secret,
     decision_content_sha256, drop_decisions, due_decisions, import_decision_events,
     import_revisits_jsonl, init_decisions_schema, list_decision_conflicts,
@@ -65,6 +66,10 @@ pub use decisions::{
     sync_decisions,
 };
 pub use parity::{ParityCounts, ParityError, ParityReport, compare, compare_with_vault};
+pub use pending::{
+    PendingError, PendingRepliesQuery, PendingRepliesResult, PendingReplyItem,
+    pending_replies_with_policy,
+};
 pub use policy::{PolicyError, ScopeFilter, ScopePolicy, ScopeTable, WorkOnlyRules};
 pub use runtime_config::{
     CalibrationConfig, CalibrationMode, ConflictDetectionConfig, ContextPackConfig, DecisionTrust,
