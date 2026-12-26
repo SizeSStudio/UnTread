@@ -237,8 +237,16 @@ fn work_only_has_no_private_hits(native: &ReadPool) -> Result<bool, ParityError>
 
 /// Verify a deterministic sample of actual legacy FTS matches against the same artifact, not just any hit.
 fn positive_probes(legacy: &Connection, native: &Connection) -> rusqlite::Result<(usize, usize)> {
-    let mut sample=legacy.prepare("SELECT c.cid,c.artifact_id,c.heading,c.raw_text FROM chunks c JOIN artifacts a ON c.artifact_id=a.id WHERE a.lifecycle_status='canonical' AND a.domain LIKE 'work:%' AND a.sensitivity!='private_self' ORDER BY c.cid LIMIT 64")?;
-    let mut rows = sample.query([])?;
+    let art_f = crate::policy::ScopePolicy::default().sql_filter(
+        crate::model::AccessScope::WorkOnly,
+        crate::policy::ScopeTable::Artifacts,
+        "a",
+    );
+    let mut sample = legacy.prepare(&format!(
+        "SELECT c.cid,c.artifact_id,c.heading,c.raw_text FROM chunks c JOIN artifacts a ON c.artifact_id=a.id WHERE a.lifecycle_status='canonical' AND {} ORDER BY c.cid LIMIT 64",
+        art_f.sql
+    ))?;
+    let mut rows = sample.query(rusqlite::params_from_iter(art_f.params))?;
     let mut old =
         legacy.prepare("SELECT 1 FROM chunks_fts WHERE rowid=? AND chunks_fts MATCH ?")?;
     let mut new=native.prepare("SELECT 1 FROM chunks_fts JOIN chunks c ON c.id=chunks_fts.rowid WHERE c.artifact_id=? AND chunks_fts MATCH ?")?;

@@ -11,10 +11,13 @@
 
 use crate::curation::{current_utc_rfc3339, entity_noise_sql, entity_summary_sql, noise_sql};
 use crate::model::{AccessScope, Entity, RelationConfidence, RelationKind};
-use crate::policy::{allows_relation, is_private_domain as policy_is_private_domain};
-use crate::search::{artifact_filter, claims, event_filter, version_sql};
+use crate::policy::{ScopePolicy, ScopeTable, is_private_domain as policy_is_private_domain};
+use crate::search::{
+    artifact_filter_with_policy, claims_with_policy, event_filter_with_policy, version_sql,
+};
 use crate::store::{ReadPool, Store, StoreError};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -2359,14 +2362,34 @@ pub fn entity_card(
     limit: u32,
     include_inferred: bool,
 ) -> Result<Option<EntityCard>, StoreError> {
+    entity_card_with_policy(
+        pool,
+        scope,
+        &ScopePolicy::default(),
+        id_or_query,
+        limit,
+        include_inferred,
+    )
+}
+
+/// Policy-aware single-entity card query.
+pub fn entity_card_with_policy(
+    pool: &ReadPool,
+    scope: AccessScope,
+    policy: &ScopePolicy,
+    id_or_query: &str,
+    limit: u32,
+    include_inferred: bool,
+) -> Result<Option<EntityCard>, StoreError> {
     let conn = pool.connection()?;
-    let Some(entity) = resolve_entity(&conn, scope, id_or_query)? else {
+    let Some(entity) = resolve_entity(&conn, scope, policy, id_or_query)? else {
         return Ok(None);
     };
     let cap = limit.clamp(1, 100) as usize;
     let all_edges = load_scoped_edges(
         &conn,
         scope,
+        policy,
         Some(&entity.id),
         None,
         include_inferred,
@@ -2384,25 +2407,40 @@ pub fn entity_card(
         }
     }
 
-    let doc_filter = artifact_filter(scope, "a");
-    let docs_sql = if entity.kind == "person" {
-        format!(
-            "SELECT DISTINCT a.id,a.title,a.kind,a.domain,a.uri,{} FROM artifacts a
-             JOIN relations r ON ((r.src=a.id AND r.dst=?1 AND r.rel='authored_by')
-                               OR (r.dst=a.id AND r.src=?1 AND r.rel='collaborates_on'))
-             WHERE {doc_filter} ORDER BY a.mtime DESC LIMIT 8",
-            version_sql("a")
+    let doc_f = artifact_filter_with_policy(policy, scope, "a");
+    let (docs_sql, docs_params) = if entity.kind == "person" {
+        let mut p = Vec::with_capacity(doc_f.params.len() + 2);
+        p.push(SqlValue::Text(entity.id.clone()));
+        p.push(SqlValue::Text(entity.id.clone()));
+        p.extend(doc_f.params);
+        (
+            format!(
+                "SELECT DISTINCT a.id,a.title,a.kind,a.domain,a.uri,{} FROM artifacts a
+                 JOIN relations r ON ((r.src=a.id AND r.dst=? AND r.rel='authored_by')
+                                   OR (r.dst=a.id AND r.src=? AND r.rel='collaborates_on'))
+                 WHERE {} ORDER BY a.mtime DESC LIMIT 8",
+                version_sql("a"),
+                doc_f.sql
+            ),
+            p,
         )
     } else {
-        format!(
-            "SELECT a.id,a.title,a.kind,a.domain,a.uri,{} FROM artifacts a
-             WHERE a.entity_id=?1 AND {doc_filter} ORDER BY a.mtime DESC LIMIT 8",
-            version_sql("a")
+        let mut p = Vec::with_capacity(doc_f.params.len() + 1);
+        p.push(SqlValue::Text(entity.id.clone()));
+        p.extend(doc_f.params);
+        (
+            format!(
+                "SELECT a.id,a.title,a.kind,a.domain,a.uri,{} FROM artifacts a
+                 WHERE a.entity_id=? AND {} ORDER BY a.mtime DESC LIMIT 8",
+                version_sql("a"),
+                doc_f.sql
+            ),
+            p,
         )
     };
     let docs = conn
         .prepare(&docs_sql)?
-        .query_map([&entity.id], |r| {
+        .query_map(params_from_iter(docs_params), |r| {
             Ok(serde_json::json!({
                 "artifact_id": r.get::<_, String>(0)?,
                 "title": r.get::<_, String>(1)?,
@@ -2414,7 +2452,7 @@ pub fn entity_card(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let claim_rows = claims(pool, scope, Some(&entity.id), None, 8)
+    let claim_rows = claims_with_policy(pool, scope, policy, Some(&entity.id), None, 8)
         .map_err(|e| StoreError::Invalid(e.to_string()))?;
     let claims_json = claim_rows
         .into_iter()
@@ -2431,14 +2469,18 @@ pub fn entity_card(
         })
         .collect();
 
-    let ev_filter = event_filter(scope, "ev", false);
+    let ev_f = event_filter_with_policy(policy, scope, "ev", false);
+    let mut ev_params = Vec::with_capacity(ev_f.params.len() + 1);
+    ev_params.push(SqlValue::Text(entity.id.clone()));
+    ev_params.extend(ev_f.params);
     let events = conn
         .prepare(&format!(
             "SELECT ev.id,ev.kind,ev.ts,ev.summary,ev.artifact_id,ev.source_version
-             FROM events ev WHERE ev.entity_id=?1 AND {ev_filter}
-             ORDER BY ev.ts DESC LIMIT 8"
+             FROM events ev WHERE ev.entity_id=? AND {}
+             ORDER BY ev.ts DESC LIMIT 8",
+            ev_f.sql
         ))?
-        .query_map([&entity.id], |r| {
+        .query_map(params_from_iter(ev_params), |r| {
             Ok(serde_json::json!({
                 "id": r.get::<_, i64>(0)?,
                 "kind": r.get::<_, String>(1)?,
@@ -2489,8 +2531,18 @@ pub fn graph_view(
     scope: AccessScope,
     query: &GraphQuery<'_>,
 ) -> Result<GraphView, StoreError> {
+    graph_view_with_policy(pool, scope, &ScopePolicy::default(), query)
+}
+
+/// Policy-aware ontology neighborhood / shortest-path query.
+pub fn graph_view_with_policy(
+    pool: &ReadPool,
+    scope: AccessScope,
+    policy: &ScopePolicy,
+    query: &GraphQuery<'_>,
+) -> Result<GraphView, StoreError> {
     let conn = pool.connection()?;
-    let Some(center_ent) = resolve_entity(&conn, scope, query.start)? else {
+    let Some(center_ent) = resolve_entity(&conn, scope, policy, query.start)? else {
         return Ok(GraphView {
             center: None,
             target: None,
@@ -2500,7 +2552,7 @@ pub fn graph_view(
         });
     };
     let target_ent = match query.target {
-        Some(t) if !t.trim().is_empty() => resolve_entity(&conn, scope, t)?,
+        Some(t) if !t.trim().is_empty() => resolve_entity(&conn, scope, policy, t)?,
         _ => None,
     };
 
@@ -2511,6 +2563,7 @@ pub fn graph_view(
     let all_edges = load_scoped_edges(
         &conn,
         scope,
+        policy,
         None,
         query.rel_filter,
         query.include_inferred,
@@ -2580,7 +2633,7 @@ pub fn graph_view(
         vec![]
     };
 
-    let nodes = load_graph_nodes(&conn, scope, &visited_nodes)?;
+    let nodes = load_graph_nodes(&conn, scope, policy, &visited_nodes)?;
     Ok(GraphView {
         center: Some(GraphNode {
             id: center_ent.id,
@@ -2610,22 +2663,34 @@ pub fn people_directory(
     query: Option<&str>,
     limit: u32,
 ) -> Result<Vec<PersonSummary>, StoreError> {
+    people_directory_with_policy(pool, scope, &ScopePolicy::default(), query, limit)
+}
+
+/// Policy-aware people directory query.
+pub fn people_directory_with_policy(
+    pool: &ReadPool,
+    scope: AccessScope,
+    policy: &ScopePolicy,
+    query: Option<&str>,
+    limit: u32,
+) -> Result<Vec<PersonSummary>, StoreError> {
     let conn = pool.connection()?;
-    let ent_scope = entity_scope_sql(scope, "e");
+    let ent_f = policy.sql_filter(scope, ScopeTable::Entities, "e");
     let ent_summary = entity_summary_sql("e");
     let ent_noise = entity_noise_sql("e");
     let mut stmt = conn.prepare(&format!(
         "SELECT e.id, e.domain, e.name, {ent_summary}, e.aliases_json
          FROM entities e
-         WHERE e.kind = 'person' AND {ent_scope} AND NOT {ent_noise}
-         ORDER BY e.name ASC"
+         WHERE e.kind = 'person' AND {} AND NOT {ent_noise}
+         ORDER BY e.name ASC",
+        ent_f.sql
     ))?;
     let q_lower = query
         .map(str::trim)
         .filter(|q| !q.is_empty())
         .map(str::to_lowercase);
     let people = stmt
-        .query_map([], |r| {
+        .query_map(params_from_iter(ent_f.params), |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -2637,7 +2702,7 @@ pub fn people_directory(
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
 
-    let edges = load_scoped_edges(&conn, scope, None, None, true, false)?;
+    let edges = load_scoped_edges(&conn, scope, policy, None, None, true, false)?;
     let mut out = Vec::new();
     for (id, domain, name, summary, aliases_json) in people {
         let aliases: Vec<String> = serde_json::from_str(&aliases_json).unwrap_or_default();
@@ -2689,15 +2754,20 @@ pub fn people_directory(
                 }
             }
         }
+        let doc_f = artifact_filter_with_policy(policy, scope, "a");
+        let mut doc_params = Vec::with_capacity(doc_f.params.len() + 2);
+        doc_params.push(SqlValue::Text(id.clone()));
+        doc_params.push(SqlValue::Text(id.clone()));
+        doc_params.extend(doc_f.params);
         let doc_count: i64 = conn.query_row(
             &format!(
                 "SELECT count(DISTINCT a.id) FROM artifacts a
-                 JOIN relations r ON ((r.src=a.id AND r.dst=?1 AND r.rel='authored_by')
-                                   OR (r.dst=a.id AND r.src=?1 AND r.rel='collaborates_on'))
+                 JOIN relations r ON ((r.src=a.id AND r.dst=? AND r.rel='authored_by')
+                                   OR (r.dst=a.id AND r.src=? AND r.rel='collaborates_on'))
                  WHERE {}",
-                artifact_filter(scope, "a")
+                doc_f.sql
             ),
-            [&id],
+            params_from_iter(doc_params),
             |r| r.get(0),
         )?;
         out.push(PersonSummary {
@@ -2794,37 +2864,32 @@ fn find_shortest_paths(
     results
 }
 
-fn entity_scope_sql(scope: AccessScope, alias: &str) -> String {
-    match scope {
-        AccessScope::Owner => "1=1".into(),
-        AccessScope::NonSensitive => format!(
-            "{alias}.domain NOT IN ('study:personal','self') AND {alias}.domain NOT LIKE 'personal:%' AND {alias}.domain NOT LIKE 'study:%'"
-        ),
-        AccessScope::WorkOnly => format!("{alias}.domain LIKE 'work:%'"),
-    }
-}
-
 fn resolve_entity(
     conn: &Connection,
     scope: AccessScope,
+    policy: &ScopePolicy,
     id_or_query: &str,
 ) -> Result<Option<Entity>, StoreError> {
     let q = id_or_query.trim();
     if q.is_empty() {
         return Ok(None);
     }
-    let scope_sql = entity_scope_sql(scope, "e");
+    let ent_f = policy.sql_filter(scope, ScopeTable::Entities, "e");
     let summary_sql = entity_summary_sql("e");
     // 1. Exact ID match (including merged alias IDs when entity_merges exists).
     let merges = load_entity_merges_map(conn)?;
     let target_id = follow_merge_map(&merges, q);
+    let mut exact_params = Vec::with_capacity(ent_f.params.len() + 1);
+    exact_params.push(SqlValue::Text(target_id.to_owned()));
+    exact_params.extend(ent_f.params.clone());
     if let Some(ent) = conn
         .query_row(
             &format!(
                 "SELECT e.id,e.kind,e.domain,e.name,{summary_sql},e.aliases_json
-                 FROM entities e WHERE e.id=?1 AND {scope_sql}"
+                 FROM entities e WHERE e.id=? AND {}",
+                ent_f.sql
             ),
-            [target_id],
+            params_from_iter(exact_params),
             row_to_entity,
         )
         .optional()?
@@ -2835,10 +2900,11 @@ fn resolve_entity(
     let ql = q.to_lowercase();
     let mut stmt = conn.prepare(&format!(
         "SELECT e.id,e.kind,e.domain,e.name,{summary_sql},e.aliases_json
-         FROM entities e WHERE {scope_sql}"
+         FROM entities e WHERE {}",
+        ent_f.sql
     ))?;
     let all = stmt
-        .query_map([], row_to_entity)?
+        .query_map(params_from_iter(ent_f.params), row_to_entity)?
         .collect::<Result<Vec<_>, _>>()?;
     let mut best: Option<(u8, Entity)> = None;
     for ent in all {
@@ -2883,30 +2949,29 @@ fn row_to_entity(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entity> {
 fn load_scoped_edges(
     conn: &Connection,
     scope: AccessScope,
+    policy: &ScopePolicy,
     center_id: Option<&str>,
     rel_filter: Option<&[String]>,
     include_inferred: bool,
     include_doc_housekeeping: bool,
 ) -> Result<Vec<EdgeView>, StoreError> {
-    let s_scope = entity_scope_sql(scope, "es");
-    let d_scope = entity_scope_sql(scope, "ed");
-    let art_scope = match scope {
-        AccessScope::Owner => "1=1".to_owned(),
-        AccessScope::NonSensitive => {
-            "a.sensitivity!='private_self' AND a.domain NOT IN ('study:personal','self') AND a.domain NOT LIKE 'personal:%'".to_owned()
-        }
-        AccessScope::WorkOnly => {
-            "a.domain LIKE 'work:%' AND a.sensitivity!='private_self'".to_owned()
-        }
-    };
+    let s_f = policy.sql_filter(scope, ScopeTable::Entities, "es");
+    let d_f = policy.sql_filter(scope, ScopeTable::Entities, "ed");
+    let art_f = policy.sql_filter(scope, ScopeTable::Artifacts, "a");
     let art_noise = noise_sql("a");
     let has_v3_cols: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('relations') WHERE name='confidence')",
         [],
         |r| r.get(0),
     )?;
+    let mut sql_params = Vec::with_capacity(
+        s_f.params.len() + d_f.params.len() + art_f.params.len() + 2,
+    );
+    sql_params.extend(s_f.params);
+    sql_params.extend(d_f.params);
     let (conf_expr, ev_art_expr, ev_quote_expr, last_seen_expr, meta_expr, ev_filter_sql) =
         if has_v3_cols {
+            sql_params.extend(art_f.params);
             (
                 "r.confidence",
                 "r.evidence_artifact",
@@ -2916,8 +2981,9 @@ fn load_scoped_edges(
                 format!(
                     "AND (
                        r.evidence_artifact IS NULL OR r.evidence_artifact = ''
-                       OR EXISTS(SELECT 1 FROM artifacts a WHERE a.id=r.evidence_artifact AND {art_scope} AND NOT {art_noise})
-                     )"
+                       OR EXISTS(SELECT 1 FROM artifacts a WHERE a.id=r.evidence_artifact AND {} AND NOT {art_noise})
+                     )",
+                    art_f.sql
                 ),
             )
         } else {
@@ -2949,20 +3015,23 @@ fn load_scoped_edges(
                 ed.name, ed.kind, ed.domain,
                 {meta_expr}
          FROM relations r
-         JOIN entities es ON es.id = r.src AND {s_scope}
-         JOIN entities ed ON ed.id = r.dst AND {d_scope}
+         JOIN entities es ON es.id = r.src AND {}
+         JOIN entities ed ON ed.id = r.dst AND {}
          WHERE NOT EXISTS(
            SELECT 1 FROM human_overrides h
            WHERE h.target_key='rel:'||r.src||'|'||r.rel||'|'||r.dst AND h.verdict='noise'
          )
          {private_rel_filter}
-         {ev_filter_sql}"
+         {ev_filter_sql}",
+        s_f.sql, d_f.sql
     );
     if !include_inferred {
         sql.push_str(" AND eff_conf IN ('observed','confirmed','curated')");
     }
-    if center_id.is_some() {
-        sql.push_str(" AND (r.src = ?1 OR r.dst = ?1)");
+    if let Some(cid) = center_id {
+        sql.push_str(" AND (r.src = ? OR r.dst = ?)");
+        sql_params.push(SqlValue::Text(cid.to_owned()));
+        sql_params.push(SqlValue::Text(cid.to_owned()));
     }
     sql.push_str(" ORDER BY CASE eff_conf WHEN 'curated' THEN 0 WHEN 'confirmed' THEN 1 WHEN 'observed' THEN 2 ELSE 3 END, r.weight DESC, 8 DESC");
 
@@ -3001,18 +3070,14 @@ fn load_scoped_edges(
         ))
     };
 
-    let rows: Vec<(EdgeView, String, String, String)> = if let Some(cid) = center_id {
-        stmt.query_map([cid], map_row)?
-            .collect::<Result<Vec<_>, _>>()?
-    } else {
-        stmt.query_map([], map_row)?
-            .collect::<Result<Vec<_>, _>>()?
-    };
+    let rows: Vec<(EdgeView, String, String, String)> = stmt
+        .query_map(params_from_iter(sql_params), map_row)?
+        .collect::<Result<Vec<_>, _>>()?;
 
     let filtered = rows
         .into_iter()
         .filter(|(e, meta_json, src_dom, dst_dom)| {
-            if !allows_relation(scope, &e.rel, meta_json, src_dom, dst_dom) {
+            if !policy.allows_relation(scope, &e.rel, meta_json, &e.src, &e.dst, src_dom, dst_dom) {
                 return false;
             }
             if let Some(allowed) = rel_filter {
@@ -3031,17 +3096,22 @@ fn load_scoped_edges(
 fn load_graph_nodes(
     conn: &Connection,
     scope: AccessScope,
+    policy: &ScopePolicy,
     ids: &BTreeSet<String>,
 ) -> Result<Vec<GraphNode>, StoreError> {
     let mut out = Vec::new();
-    let scope_sql = entity_scope_sql(scope, "e");
+    let ent_f = policy.sql_filter(scope, ScopeTable::Entities, "e");
     let summary_sql = entity_summary_sql("e");
     let mut stmt = conn.prepare(&format!(
-        "SELECT e.id,e.kind,e.domain,e.name,{summary_sql} FROM entities e WHERE e.id=?1 AND {scope_sql}"
+        "SELECT e.id,e.kind,e.domain,e.name,{summary_sql} FROM entities e WHERE e.id=? AND {}",
+        ent_f.sql
     ))?;
     for id in ids {
+        let mut p = Vec::with_capacity(ent_f.params.len() + 1);
+        p.push(SqlValue::Text(id.clone()));
+        p.extend(ent_f.params.clone());
         if let Some(node) = stmt
-            .query_row([id], |r| {
+            .query_row(params_from_iter(p), |r| {
                 Ok(GraphNode {
                     id: r.get(0)?,
                     kind: r.get(1)?,

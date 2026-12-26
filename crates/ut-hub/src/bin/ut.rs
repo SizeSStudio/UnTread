@@ -19,8 +19,8 @@ use ut_hub::store::rusqlite::{Connection, OpenFlags};
 use ut_kb::importer::{ImportReport, Importer};
 use ut_kb::ingest::IngestReport;
 
-const UT_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|override|relation|mcp ... | ut sources status|sync [--only mail|git|plugins] | ut status | ut --version";
-const KB_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|override|relation|mcp ...";
+const UT_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|override|relation|context-pack|decision|mcp ... | ut sources status|sync [--only mail|git|plugins] | ut status | ut --version";
+const KB_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|override|relation|context-pack|decision|mcp ...";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -75,6 +75,8 @@ fn kb_command(args: &[String]) -> ExitCode {
         "ontology" => kb_ontology(&args[1..]),
         "override" => kb_override(&args[1..]),
         "relation" => kb_relation(&args[1..]),
+        "context-pack" => kb_context_pack(&args[1..]),
+        "decision" => kb_decision(&args[1..]),
         "mcp" => kb_mcp(&args[1..]),
         other => {
             eprintln!("ut kb: unknown subcommand {other}\n{KB_USAGE}");
@@ -83,10 +85,36 @@ fn kb_command(args: &[String]) -> ExitCode {
     }
 }
 
+fn resolve_scope_policy_path(args: &[String], home: Option<&UtHome>) -> Option<PathBuf> {
+    if let Some(p) = flag_value(args, "--scope-policy") {
+        return Some(p);
+    }
+    if let Some(p) = std::env::var_os("UT_SCOPE_POLICY").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    home.map(|h| h.root().join("scope-policy.json"))
+}
+
+fn resolve_runtime_config(
+    args: &[String],
+    home: Option<&UtHome>,
+) -> Result<ut_kb::UtRuntimeConfig, String> {
+    let explicit = flag_value(args, "--runtime-config")
+        .or_else(|| {
+            std::env::var_os("UT_RUNTIME_CONFIG")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| home.map(|h| h.root().join("ut-runtime-config.json")));
+    ut_kb::UtRuntimeConfig::load_optional(explicit.as_deref()).map_err(|e| e.to_string())
+}
+
 fn kb_mcp(args: &[String]) -> ExitCode {
     if has_flag(args, "--help") || has_flag(args, "-h") {
         eprintln!(
-            "usage: ut kb mcp [--home <dir> | --kb-db <path>] [--vault-dir <path>] [--scope owner|non_sensitive|work_only]"
+            "usage: ut kb mcp [--home <dir> | --kb-db <path>] [--vault-dir <path>] \
+[--scope owner|owner_full|non_sensitive|work_only] [--scope-policy <path>] \
+[--runtime-config <path>] [--allow-decision-inbox]"
         );
         return ExitCode::SUCCESS;
     }
@@ -100,6 +128,13 @@ fn kb_mcp(args: &[String]) -> ExitCode {
         },
         None => KbScope::Owner,
     };
+    let allow_decision_inbox = has_flag(args, "--allow-decision-inbox");
+    if allow_decision_inbox && ceiling != KbScope::Owner {
+        return fail_code(
+            "ut kb mcp: --allow-decision-inbox is forbidden unless --scope is owner/owner_full"
+                .into(),
+        );
+    }
 
     let home = kb_home(args).ok();
     let mut bridge = if let Some(kb_db) = flag_value(args, "--kb-db") {
@@ -118,6 +153,25 @@ fn kb_mcp(args: &[String]) -> ExitCode {
         bridge = bridge.with_vault_dir(vault_dir);
     }
 
+    let policy_path = resolve_scope_policy_path(args, home.as_ref());
+    let pool = match bridge.read_pool() {
+        Ok(p) => p,
+        Err(e) => return fail_code(format!("ut kb mcp: {e}")),
+    };
+    let policy = match ut_kb::ScopePolicy::resolve_for_startup(
+        &pool,
+        ceiling.into(),
+        policy_path.as_deref(),
+    ) {
+        Ok(p) => p,
+        Err(e) => return fail_code(format!("ut kb mcp: fail-closed scope policy error: {e}")),
+    };
+    let runtime_cfg = match resolve_runtime_config(args, home.as_ref()) {
+        Ok(c) => c,
+        Err(e) => return fail_code(format!("ut kb mcp: {e}")),
+    };
+    bridge = bridge.with_policy(policy).with_runtime_config(runtime_cfg);
+
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -125,9 +179,390 @@ fn kb_mcp(args: &[String]) -> ExitCode {
         Ok(rt) => rt,
         Err(e) => return fail_code(format!("ut kb mcp: tokio runtime init failed: {e}")),
     };
-    match rt.block_on(ut_hub::kb::mcp_stdio::serve_stdio(bridge, ceiling)) {
+    match rt.block_on(ut_hub::kb::mcp_stdio::serve_stdio_with_options(
+        bridge,
+        ceiling,
+        allow_decision_inbox,
+    )) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => fail_code(e),
+    }
+}
+
+fn flag_str(args: &[String], flag: &str) -> Option<String> {
+    flag_value(args, flag).map(|p| p.to_string_lossy().into_owned())
+}
+
+fn kb_context_pack(args: &[String]) -> ExitCode {
+    if has_flag(args, "--help") || has_flag(args, "-h") {
+        println!(
+            "usage: ut kb context-pack --topic <topic> [--scope owner|owner_full|non_sensitive|work_only] \
+[--entity-id <id>] [--domain <domain>] [--lookback-days <N>] [--token-budget <N>] \
+[--include-decisions true|false] [--home <dir> | --kb-db <path>] \
+[--scope-policy <path>] [--runtime-config <path>] [--json]"
+        );
+        return ExitCode::SUCCESS;
+    }
+    let Some(topic) = flag_str(args, "--topic").filter(|s| !s.trim().is_empty()) else {
+        return fail_code("ut kb context-pack: --topic is required".into());
+    };
+    let scope_raw = flag_str(args, "--scope").unwrap_or_else(|| "owner".to_owned());
+    let scope = match ut_kb::policy::parse_scope(Some(&scope_raw)) {
+        Ok(s) => s,
+        Err(e) => return fail_code(format!("ut kb context-pack: {e}")),
+    };
+    let home = kb_home(args).ok();
+    let kb_db = if let Some(p) = flag_value(args, "--kb-db") {
+        p
+    } else if let Some(h) = &home {
+        h.root().join("ut-kb.sqlite")
+    } else {
+        return fail_code("ut kb context-pack: pass --home or --kb-db (or set UT_HOME)".into());
+    };
+    let pool = match ut_kb::ReadPool::open(&kb_db) {
+        Ok(p) => p,
+        Err(e) => return fail_code(format!("ut kb context-pack: {e}")),
+    };
+    let policy_path = resolve_scope_policy_path(args, home.as_ref());
+    let policy =
+        match ut_kb::ScopePolicy::resolve_for_startup(&pool, scope, policy_path.as_deref()) {
+            Ok(p) => p,
+            Err(e) => {
+                return fail_code(format!(
+                    "ut kb context-pack: fail-closed scope policy error: {e}"
+                ));
+            }
+        };
+    let cfg = match resolve_runtime_config(args, home.as_ref()) {
+        Ok(c) => c,
+        Err(e) => return fail_code(format!("ut kb context-pack: {e}")),
+    };
+    let lookback_days = flag_str(args, "--lookback-days")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(14);
+    let token_budget = match flag_str(args, "--token-budget") {
+        Some(v) => match v.parse::<i64>() {
+            Ok(n) => Some(n),
+            Err(_) => {
+                return fail_code(format!(
+                    "ut kb context-pack: invalid --token-budget {v:?}"
+                ));
+            }
+        },
+        None => None,
+    };
+    let include_decisions = flag_str(args, "--include-decisions")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+        .unwrap_or(true);
+    let entity_id = flag_str(args, "--entity-id");
+    let domain = flag_str(args, "--domain");
+    let home_dir = home
+        .as_ref()
+        .map(|h| h.root().to_path_buf())
+        .or_else(|| kb_db.parent().map(PathBuf::from));
+
+    match ut_kb::build_context_pack(
+        &pool,
+        home_dir.as_deref(),
+        scope,
+        &policy,
+        &cfg,
+        &ut_kb::ContextPackQuery {
+            topic: &topic,
+            entity_id: entity_id.as_deref(),
+            domain: domain.as_deref(),
+            lookback_days,
+            token_budget,
+            include_decisions,
+        },
+    ) {
+        Ok(pack) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&pack).unwrap_or_else(|_| "{}".into())
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail_code(format!("ut kb context-pack: {e}")),
+    }
+}
+
+const KB_DECISION_USAGE: &str = "usage: ut kb decision <record|sync|rebuild|due|recall|apply-calibration|verify|import-revisits> [options]";
+
+fn kb_decision(args: &[String]) -> ExitCode {
+    let Some(sub) = args.first().map(String::as_str) else {
+        eprintln!("{KB_DECISION_USAGE}");
+        return ExitCode::from(2);
+    };
+    if matches!(sub, "-h" | "--help") {
+        println!("{KB_DECISION_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let rest = &args[1..];
+    let home = match kb_home(rest) {
+        Ok(h) => h,
+        Err(e) => return fail_code(format!("ut kb decision: {e}")),
+    };
+    let cfg = match resolve_runtime_config(rest, Some(&home)) {
+        Ok(c) => c,
+        Err(e) => return fail_code(format!("ut kb decision: {e}")),
+    };
+    let policy_path = resolve_scope_policy_path(rest, Some(&home));
+    let policy = match policy_path.as_deref() {
+        Some(p) => match ut_kb::ScopePolicy::load_optional_strict(p) {
+            Ok(Some(pol)) => pol,
+            Ok(None) => ut_kb::ScopePolicy::default(),
+            Err(e) => return fail_code(format!("ut kb decision: scope policy error: {e}")),
+        },
+        None => ut_kb::ScopePolicy::default(),
+    };
+    let kb_db = flag_value(rest, "--kb-db").unwrap_or_else(|| home.root().join("ut-kb.sqlite"));
+    let kb_pool = ut_kb::ReadPool::open(&kb_db).ok();
+
+    match sub {
+        "record" => {
+            let Some(topic) = flag_str(rest, "--topic") else {
+                return fail_code("ut kb decision record: --topic is required".into());
+            };
+            let Some(decision_text) = flag_str(rest, "--decision-text").or_else(|| flag_str(rest, "--text")) else {
+                return fail_code("ut kb decision record: --decision-text (or --text) is required".into());
+            };
+            let visibility = flag_str(rest, "--visibility").unwrap_or_else(|| "work".to_owned());
+            let confidence = flag_str(rest, "--confidence").and_then(|v| v.parse::<f64>().ok());
+            let input = ut_kb::DecisionInput {
+                decision_key: flag_str(rest, "--decision-key").or_else(|| flag_str(rest, "--key")),
+                topic,
+                decision_text,
+                visibility,
+                domain: flag_str(rest, "--domain"),
+                entity_id: flag_str(rest, "--entity-id"),
+                kind: flag_str(rest, "--kind"),
+                context_summary: flag_str(rest, "--context-summary"),
+                rationale: flag_str(rest, "--rationale"),
+                expected_outcome: flag_str(rest, "--expected-outcome"),
+                confidence,
+                revisit_at: flag_str(rest, "--revisit-at"),
+                source_agent: flag_str(rest, "--source-agent").or_else(|| Some("owner_cli".into())),
+                source_artifact: flag_str(rest, "--source-artifact"),
+                source_ref: flag_str(rest, "--source-ref"),
+                supersedes_key: flag_str(rest, "--supersedes-key"),
+            };
+            let res = if has_flag(rest, "--inbox") {
+                ut_kb::append_inbox_proposal(home.root(), kb_pool.as_ref(), &policy, &cfg, &input)
+            } else {
+                let confirm = has_flag(rest, "--confirm")
+                    || cfg.decisions.default_trust == ut_kb::DecisionTrust::OwnerConfirmed;
+                ut_kb::record_decision_direct(
+                    home.root(),
+                    kb_pool.as_ref(),
+                    &policy,
+                    &cfg,
+                    &input,
+                    confirm,
+                )
+            };
+            match res {
+                Ok(out) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail_code(format!("ut kb decision record: {e}")),
+            }
+        }
+        "sync" => match ut_kb::sync_decisions(home.root(), &policy, &cfg) {
+            Ok(rep) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".into())
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail_code(format!("ut kb decision sync: {e}")),
+        },
+        "rebuild" => match ut_kb::rebuild_from_ledger(home.root(), &cfg) {
+            Ok(replayed) => {
+                println!("{}", json!({"ok": true, "replayed": replayed}));
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail_code(format!("ut kb decision rebuild: {e}")),
+        },
+        "due" => {
+            let scope_raw = flag_str(rest, "--scope").unwrap_or_else(|| "owner".to_owned());
+            let scope = match ut_kb::policy::parse_scope(Some(&scope_raw)) {
+                Ok(s) => s,
+                Err(e) => return fail_code(format!("ut kb decision due: {e}")),
+            };
+            let before = flag_str(rest, "--before").unwrap_or_else(|| "9999-12-31".to_owned());
+            let limit = flag_str(rest, "--limit")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(5);
+            match ut_kb::due_decisions(home.root(), scope, &policy, &cfg, &before, limit) {
+                Ok(items) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".into())
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail_code(format!("ut kb decision due: {e}")),
+            }
+        }
+        "recall" => {
+            let scope_raw = flag_str(rest, "--scope").unwrap_or_else(|| "owner".to_owned());
+            let scope = match ut_kb::policy::parse_scope(Some(&scope_raw)) {
+                Ok(s) => s,
+                Err(e) => return fail_code(format!("ut kb decision recall: {e}")),
+            };
+            let query = flag_str(rest, "--query");
+            let entity_id = flag_str(rest, "--entity-id");
+            let domain = flag_str(rest, "--domain");
+            let status = flag_str(rest, "--status");
+            let verdict = flag_str(rest, "--verdict");
+            let due_before = flag_str(rest, "--due-before");
+            let include_proposed = has_flag(rest, "--include-proposed");
+            let limit = flag_str(rest, "--limit")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(10);
+            match ut_kb::recall_decisions(
+                home.root(),
+                scope,
+                &policy,
+                &cfg,
+                &ut_kb::RecallQuery {
+                    query: query.as_deref(),
+                    entity_id: entity_id.as_deref(),
+                    domain: domain.as_deref(),
+                    status: status.as_deref(),
+                    verdict: verdict.as_deref(),
+                    due_before: due_before.as_deref(),
+                    include_proposed,
+                    limit,
+                },
+            ) {
+                Ok(items) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".into())
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail_code(format!("ut kb decision recall: {e}")),
+            }
+        }
+        "apply-calibration" => {
+            let input: ut_kb::CalibrationInput = if has_flag(rest, "--stdin-json") {
+                let mut raw = String::new();
+                if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut raw) {
+                    return fail_code(format!("ut kb decision apply-calibration: read stdin: {e}"));
+                }
+                match serde_json::from_str(&raw) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return fail_code(format!(
+                            "ut kb decision apply-calibration: invalid JSON: {e}"
+                        ));
+                    }
+                }
+            } else {
+                let Some(decision_key) = flag_str(rest, "--key") else {
+                    return fail_code(
+                        "ut kb decision apply-calibration: pass --stdin-json or --key".into(),
+                    );
+                };
+                ut_kb::CalibrationInput {
+                    decision_key,
+                    run_kind: flag_str(rest, "--run-kind")
+                        .unwrap_or_else(|| "auto_digest".to_owned()),
+                    verdict: flag_str(rest, "--verdict")
+                        .unwrap_or_else(|| "pending_owner".to_owned()),
+                    observed_facts: flag_str(rest, "--facts").unwrap_or_default(),
+                    lesson: flag_str(rest, "--lesson").unwrap_or_default(),
+                    evidence_refs: Vec::new(),
+                    model: flag_str(rest, "--model").unwrap_or_default(),
+                    confidence: flag_str(rest, "--confidence")
+                        .and_then(|v| v.parse::<f64>().ok()),
+                    owner_verified: has_flag(rest, "--owner-verified"),
+                    next_revisit_at: flag_str(rest, "--next-revisit-at"),
+                }
+            };
+            match ut_kb::apply_calibration(home.root(), &cfg, &input) {
+                Ok(cal) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&cal).unwrap_or_else(|_| "{}".into())
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail_code(format!("ut kb decision apply-calibration: {e}")),
+            }
+        }
+        "verify" => {
+            let key = flag_str(rest, "--key").or_else(|| {
+                rest.first()
+                    .filter(|a| !a.starts_with('-'))
+                    .cloned()
+            });
+            let Some(decision_key) = key else {
+                return fail_code("ut kb decision verify: pass <decision_key> or --key".into());
+            };
+            let Some(verdict) = flag_str(rest, "--verdict") else {
+                return fail_code(
+                    "ut kb decision verify: --verdict <hit|partial|miss|inconclusive> is required"
+                        .into(),
+                );
+            };
+            let input = ut_kb::CalibrationInput {
+                decision_key,
+                run_kind: "owner_manual".to_owned(),
+                verdict,
+                observed_facts: flag_str(rest, "--facts").unwrap_or_default(),
+                lesson: flag_str(rest, "--lesson").unwrap_or_default(),
+                evidence_refs: Vec::new(),
+                model: "owner".to_owned(),
+                confidence: Some(1.0),
+                owner_verified: true,
+                next_revisit_at: flag_str(rest, "--next-revisit-at"),
+            };
+            match ut_kb::apply_calibration(home.root(), &cfg, &input) {
+                Ok(cal) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&cal).unwrap_or_else(|_| "{}".into())
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail_code(format!("ut kb decision verify: {e}")),
+            }
+        }
+        "import-revisits" => {
+            let file = flag_value(rest, "--file").or_else(|| {
+                rest.first()
+                    .filter(|a| !a.starts_with('-'))
+                    .map(PathBuf::from)
+            });
+            let Some(path) = file else {
+                return fail_code(
+                    "ut kb decision import-revisits: pass <path> or --file <path>".into(),
+                );
+            };
+            match ut_kb::import_revisits_jsonl(home.root(), &path, &cfg) {
+                Ok(rep) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".into())
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail_code(format!("ut kb decision import-revisits: {e}")),
+            }
+        }
+        other => {
+            eprintln!("ut kb decision: unknown subcommand {other}\n{KB_DECISION_USAGE}");
+            ExitCode::from(2)
+        }
     }
 }
 

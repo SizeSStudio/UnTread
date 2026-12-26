@@ -1,0 +1,2542 @@
+//! Plain-text decision ledger (`ledger.jsonl`), read-only MCP proposal inbox (`inbox.ndjson`),
+//! derived sidecar SQLite index (`ut-decisions.sqlite`), and `ut_context_pack` builder.
+//!
+//! Design invariants:
+//! - Main `ut-kb.sqlite` stays Schema v5 untouched (zero impact on legacy `ut` or standby mirrors).
+//! - `ut kb mcp` stays 100% OS-level `SQLITE_OPEN_READ_ONLY`: `ut_record_decision` only performs
+//!   a bounded `O_APPEND` write to `inbox.ndjson` (tagged `trust = default_trust`, default `agent_proposed`).
+//! - Single-writer `sync_decisions` drains `inbox.ndjson`, appends to `ledger.jsonl` (SoT), and
+//!   updates `ut-decisions.sqlite` (standard non-contentless FTS5). Dropping `ut-decisions.sqlite`
+//!   and calling `rebuild_from_ledger` restores 100% of decisions & calibrations without loss.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use crate::model::AccessScope;
+use crate::policy::{ScopePolicy, ScopeTable};
+use crate::runtime_config::{CalibrationMode, DecisionTrust, UtRuntimeConfig};
+use crate::search::{
+    ClaimsQuery, cjk_tokens, claims_filtered_with_policy, estimate_tokens,
+    search_with_policy_and_decay,
+};
+use crate::store::ReadPool;
+
+const MAX_INBOX_LINE_BYTES: usize = 4096;
+const MAX_SNIPPET_CHARS: usize = 240;
+
+#[derive(Debug, Error)]
+pub enum DecisionError {
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+    #[error("policy violation: {0}")]
+    PolicyViolation(String),
+    #[error("rate limit exceeded: {count}/{limit} proposals in the last hour")]
+    RateLimitExceeded { count: u32, limit: u32 },
+    #[error("io error ({path}): {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("search error: {0}")]
+    Search(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DecisionInput {
+    pub decision_key: Option<String>,
+    pub topic: String,
+    pub decision_text: String,
+    pub visibility: String,
+    pub domain: Option<String>,
+    pub entity_id: Option<String>,
+    pub kind: Option<String>,
+    pub context_summary: Option<String>,
+    pub rationale: Option<String>,
+    pub expected_outcome: Option<String>,
+    pub confidence: Option<f64>,
+    pub revisit_at: Option<String>,
+    pub source_agent: Option<String>,
+    pub source_artifact: Option<String>,
+    pub source_ref: Option<String>,
+    pub supersedes_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DecisionRecord {
+    pub decision_key: String,
+    pub topic: String,
+    pub domain: String,
+    pub entity_id: Option<String>,
+    pub visibility: String,
+    pub trust: String,
+    pub kind: String,
+    pub context_summary: String,
+    pub decision_text: String,
+    pub rationale: String,
+    pub expected_outcome: String,
+    pub confidence: f64,
+    pub revisit_at: Option<String>,
+    pub status: String,
+    pub superseded_by: Option<String>,
+    #[serde(default)]
+    pub supersedes_key: Option<String>,
+    pub source_agent: String,
+    pub source_artifact: Option<String>,
+    pub source_ref: String,
+    pub content_sha256: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CalibrationRecord {
+    pub calibration_key: String,
+    pub decision_key: String,
+    pub calibrated_at: String,
+    pub run_kind: String,
+    pub verdict: String,
+    pub observed_facts: String,
+    pub lesson: String,
+    #[serde(default)]
+    pub evidence_refs: Vec<String>,
+    pub model: String,
+    pub owner_verified: bool,
+    #[serde(default)]
+    pub next_revisit_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "entry_type", rename_all = "snake_case")]
+pub enum LedgerEntry {
+    Decision(Box<DecisionRecord>),
+    Calibration(Box<CalibrationRecord>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DecisionWithCalibration {
+    #[serde(flatten)]
+    pub decision: DecisionRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_calibration: Option<CalibrationRecord>,
+    #[serde(default)]
+    pub unconfirmed_proposal: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RecallQuery<'a> {
+    pub query: Option<&'a str>,
+    pub entity_id: Option<&'a str>,
+    pub domain: Option<&'a str>,
+    pub status: Option<&'a str>,
+    pub verdict: Option<&'a str>,
+    pub due_before: Option<&'a str>,
+    pub include_proposed: bool,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecordOutcome {
+    pub status: String,
+    pub decision_key: String,
+    pub trust: String,
+    pub content_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queued_to: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    pub inbox_read: u64,
+    pub accepted: u64,
+    pub deduped: u64,
+    pub rejected: u64,
+    pub ledger_total: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CalibrationInput {
+    pub decision_key: String,
+    pub run_kind: String,
+    pub verdict: String,
+    pub observed_facts: String,
+    #[serde(default)]
+    pub lesson: String,
+    #[serde(default)]
+    pub evidence_refs: Vec<String>,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub confidence: Option<f64>,
+    #[serde(default)]
+    pub owner_verified: bool,
+    #[serde(default)]
+    pub next_revisit_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct ImportRevisitsReport {
+    pub read: u64,
+    pub imported: u64,
+    pub skipped_existing: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextPackQuery<'a> {
+    pub topic: &'a str,
+    pub entity_id: Option<&'a str>,
+    pub domain: Option<&'a str>,
+    pub lookback_days: u64,
+    pub token_budget: Option<i64>,
+    pub include_decisions: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextPackResult {
+    pub topic: String,
+    pub entities: Vec<serde_json::Value>,
+    pub claims: Vec<serde_json::Value>,
+    pub recent_facts: Vec<serde_json::Value>,
+    pub related_decisions: Vec<DecisionWithCalibration>,
+    pub timeline: Vec<serde_json::Value>,
+    pub completeness: ContextPackCompleteness,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextPackCompleteness {
+    pub status: String,
+    pub token_budget: i64,
+    pub used_tokens: i64,
+    pub half_life_days: f64,
+    pub dropped_sections: Vec<String>,
+    pub sentinel_redacted: u64,
+}
+
+/// Deterministic normalized SHA-256 content hash (`sha256(lower(trim(topic))|trim(decision_text)|trim(expected_outcome))`).
+pub fn decision_content_sha256(topic: &str, decision_text: &str, expected_outcome: &str) -> String {
+    let payload = format!(
+        "{}|{}|{}",
+        topic.trim().to_lowercase(),
+        decision_text.trim(),
+        expected_outcome.trim()
+    );
+    let mut h = Sha256::new();
+    h.update(payload.as_bytes());
+    hex::encode(h.finalize())
+}
+
+/// High-risk credential / private-key subset guard (mirrors `scripts/leak-guard.sh` secrets ONLY;
+/// intentionally does NOT block ordinary work emails or Feishu IDs).
+pub fn contains_high_risk_secret(text: &str) -> bool {
+    if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY") {
+        return true;
+    }
+    let low = text.to_ascii_lowercase();
+    if low.contains("magic-link#") || low.contains("bearer ") {
+        return true;
+    }
+    for prefix in [
+        "sk-ant-",
+        "github_pat_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "AKIA",
+    ] {
+        if let Some(pos) = text.find(prefix) {
+            let tail = &text[pos + prefix.len()..];
+            let alnum = tail
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .count();
+            if (prefix == "AKIA" && alnum >= 16)
+                || (prefix == "sk-ant-" && alnum >= 10)
+                || alnum >= 20
+            {
+                return true;
+            }
+        }
+    }
+    // Generic OpenAI-style `sk-<32+ alnum>`
+    let mut rest = text;
+    while let Some(idx) = rest.find("sk-") {
+        let after = &rest[idx + 3..];
+        let alnum = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .count();
+        if alnum >= 32 {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn valid_iso_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    let Ok(y) = s[0..4].parse::<u32>() else {
+        return false;
+    };
+    let Ok(m) = s[5..7].parse::<u32>() else {
+        return false;
+    };
+    let Ok(d) = s[8..10].parse::<u32>() else {
+        return false;
+    };
+    (2000..=2199).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d)
+}
+
+fn valid_decision_key(s: &str) -> bool {
+    let len = s.len();
+    (3..=80).contains(&len)
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '_' | '-'))
+}
+
+fn now_utc_iso() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    epoch_secs_to_utc_iso(secs)
+}
+
+fn today_utc_date() -> String {
+    now_utc_iso()[..10].to_owned()
+}
+
+fn add_days_to_iso_date(base_date: &str, days: u32) -> String {
+    if !valid_iso_date(base_date) {
+        return add_days_to_iso_date(&today_utc_date(), days);
+    }
+    let y: i64 = base_date[0..4].parse().unwrap_or(2026);
+    let m: i64 = base_date[5..7].parse().unwrap_or(1);
+    let d: i64 = base_date[8..10].parse().unwrap_or(1);
+    let mut jdn = civil_to_days(y, m, d) + i64::from(days);
+    if jdn < 0 {
+        jdn = 0;
+    }
+    let (ny, nm, nd) = days_to_civil(jdn);
+    format!("{ny:04}-{nm:02}-{nd:02}")
+}
+
+fn epoch_secs_to_utc_iso(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    let (y, m, d) = days_to_civil(days);
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+fn parse_utc_iso_to_secs(iso: &str) -> Option<i64> {
+    let s = iso.trim();
+    if s.len() < 10 || !valid_iso_date(&s[..10]) {
+        return None;
+    }
+    let y: i64 = s[0..4].parse().ok()?;
+    let m: i64 = s[5..7].parse().ok()?;
+    let d: i64 = s[8..10].parse().ok()?;
+    let days = civil_to_days(y, m, d);
+    if s.len() >= 19 && (s.as_bytes()[10] == b'T' || s.as_bytes()[10] == b' ') {
+        let hh: i64 = s[11..13].parse().ok()?;
+        let mm: i64 = s[14..16].parse().ok()?;
+        let ss: i64 = s[17..19].parse().ok()?;
+        Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
+    } else {
+        Some(days * 86_400)
+    }
+}
+
+// Howard Hinnant's civil calendar algorithms (no external chrono crate needed).
+fn civil_to_days(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn days_to_civil(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + i64::from(m <= 2), m, d)
+}
+
+fn validate_and_build_record(
+    input: &DecisionInput,
+    kb_pool: Option<&ReadPool>,
+    policy: &ScopePolicy,
+    trust: DecisionTrust,
+    status_override: Option<&str>,
+) -> Result<DecisionRecord, DecisionError> {
+    let topic = input.topic.trim();
+    let topic_len = topic.chars().count();
+    if !(2..=120).contains(&topic_len) {
+        return Err(DecisionError::InvalidInput(
+            "topic length must be between 2 and 120 chars".into(),
+        ));
+    }
+    let decision_text = input.decision_text.trim();
+    let dec_len = decision_text.chars().count();
+    if !(4..=800).contains(&dec_len) {
+        return Err(DecisionError::InvalidInput(
+            "decision_text length must be between 4 and 800 chars".into(),
+        ));
+    }
+    let visibility = input.visibility.trim();
+    if !matches!(visibility, "work" | "private") {
+        return Err(DecisionError::InvalidInput(format!(
+            "invalid visibility {visibility:?} (expected work or private)"
+        )));
+    }
+    let kind = input.kind.as_deref().unwrap_or("decision").trim();
+    if !matches!(kind, "decision" | "commitment" | "counsel" | "forecast") {
+        return Err(DecisionError::InvalidInput(format!(
+            "invalid kind {kind:?} (expected decision, commitment, counsel, or forecast)"
+        )));
+    }
+    let domain = input
+        .domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if visibility == "private" {
+            "personal:context"
+        } else {
+            "work"
+        });
+    let context_summary = input
+        .context_summary
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if context_summary.chars().count() > 600 {
+        return Err(DecisionError::InvalidInput(
+            "context_summary exceeds 600 chars".into(),
+        ));
+    }
+    let rationale = input.rationale.as_deref().unwrap_or("").trim().to_owned();
+    if rationale.chars().count() > 600 {
+        return Err(DecisionError::InvalidInput(
+            "rationale exceeds 600 chars".into(),
+        ));
+    }
+    let expected_outcome = input
+        .expected_outcome
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if expected_outcome.chars().count() > 500 {
+        return Err(DecisionError::InvalidInput(
+            "expected_outcome exceeds 500 chars".into(),
+        ));
+    }
+    let confidence = input.confidence.unwrap_or(0.7);
+    if !confidence.is_finite() || !(0.0..=1.0).contains(&confidence) {
+        return Err(DecisionError::InvalidInput(
+            "confidence must be in [0.0, 1.0]".into(),
+        ));
+    }
+    let revisit_at = match input
+        .revisit_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(d) => {
+            if !valid_iso_date(d) {
+                return Err(DecisionError::InvalidInput(format!(
+                    "revisit_at must be YYYY-MM-DD, got {d:?}"
+                )));
+            }
+            Some(d.to_owned())
+        }
+        None => None,
+    };
+
+    // High-risk secret check across all free-text fields.
+    for (field, val) in [
+        ("topic", topic),
+        ("decision_text", decision_text),
+        ("context_summary", &context_summary),
+        ("rationale", &rationale),
+        ("expected_outcome", &expected_outcome),
+    ] {
+        if contains_high_risk_secret(val) {
+            return Err(DecisionError::PolicyViolation(format!(
+                "{field} contains high-risk credential or private key material"
+            )));
+        }
+    }
+
+    let entity_id = input
+        .entity_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let source_artifact = input
+        .source_artifact
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let source_agent = input
+        .source_agent
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(64)
+        .collect::<String>();
+    let source_ref = input
+        .source_ref
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(200)
+        .collect::<String>();
+    let supersedes_key = input
+        .supersedes_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    // Anti-cross-domain & banned-domain/sentinel check for visibility == "work".
+    if visibility == "work" {
+        if !policy.is_allowed_work_domain(domain) {
+            return Err(DecisionError::PolicyViolation(format!(
+                "domain {domain:?} is not allowed with visibility='work'"
+            )));
+        }
+        if let Some(ref eid) = entity_id
+            && !policy.is_allowed_work_entity_id(eid)
+        {
+            return Err(DecisionError::PolicyViolation(format!(
+                "entity_id {eid:?} is banned under work_only policy"
+            )));
+        }
+        for val in [
+            topic,
+            decision_text,
+            &context_summary,
+            &rationale,
+            &expected_outcome,
+            &source_ref,
+        ] {
+            if policy.contains_sentinel(val) {
+                return Err(DecisionError::PolicyViolation(
+                    "work decision contains forbidden private sentinel term".into(),
+                ));
+            }
+        }
+    }
+
+    // Optional read-only ref existence verification against ut-kb.sqlite.
+    if let Some(pool) = kb_pool {
+        if let Some(ref eid) = entity_id {
+            let exists = pool
+                .with_connection(|c| {
+                    Ok(c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM entities WHERE id = ?)",
+                        [eid.as_str()],
+                        |r| r.get::<_, bool>(0),
+                    )?)
+                })
+                .map_err(|e| DecisionError::Search(e.to_string()))?;
+            if !exists {
+                return Err(DecisionError::InvalidInput(format!(
+                    "entity_id {eid:?} does not exist in ut-kb"
+                )));
+            }
+        }
+        if let Some(ref aid) = source_artifact {
+            let exists = pool
+                .with_connection(|c| {
+                    Ok(c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM artifacts WHERE id = ?)",
+                        [aid.as_str()],
+                        |r| r.get::<_, bool>(0),
+                    )?)
+                })
+                .map_err(|e| DecisionError::Search(e.to_string()))?;
+            if !exists {
+                return Err(DecisionError::InvalidInput(format!(
+                    "source_artifact {aid:?} does not exist in ut-kb"
+                )));
+            }
+        }
+    }
+
+    let sha = decision_content_sha256(topic, decision_text, &expected_outcome);
+    let now = now_utc_iso();
+    let date_prefix = &now[..10];
+    let decision_key = match input
+        .decision_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(k) => {
+            if !valid_decision_key(k) {
+                return Err(DecisionError::InvalidInput(format!(
+                    "invalid decision_key {k:?} (expected 3..=80 of [A-Za-z0-9:._-])"
+                )));
+            }
+            k.to_owned()
+        }
+        None => format!("dec:{date_prefix}:{}", &sha[..8]),
+    };
+
+    let status = status_override
+        .unwrap_or(match trust {
+            DecisionTrust::OwnerConfirmed => "open",
+            DecisionTrust::AgentProposed => "proposed",
+        })
+        .to_owned();
+
+    Ok(DecisionRecord {
+        decision_key,
+        topic: topic.to_owned(),
+        domain: domain.to_owned(),
+        entity_id,
+        visibility: visibility.to_owned(),
+        trust: trust.as_str().to_owned(),
+        kind: kind.to_owned(),
+        context_summary,
+        decision_text: decision_text.to_owned(),
+        rationale,
+        expected_outcome,
+        confidence,
+        revisit_at,
+        status,
+        superseded_by: None,
+        supersedes_key,
+        source_agent,
+        source_artifact,
+        source_ref,
+        content_sha256: sha,
+        created_at: now.clone(),
+        updated_at: now,
+    })
+}
+
+/// Appends one validated proposal line to `inbox.ndjson` (`O_APPEND`, `0600`) without touching SQLite
+/// write locks. Used exclusively by read-only `ut kb mcp --allow-decision-inbox`.
+pub fn append_inbox_proposal(
+    home: &Path,
+    kb_pool: Option<&ReadPool>,
+    policy: &ScopePolicy,
+    cfg: &UtRuntimeConfig,
+    input: &DecisionInput,
+) -> Result<RecordOutcome, DecisionError> {
+    let inbox_path = cfg.decisions.resolve_inbox_path(home);
+    if let Some(parent) = inbox_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| DecisionError::Io {
+            path: parent.to_path_buf(),
+            source: e,
+        })?;
+    }
+
+    // Persistent hourly rate limit check over inbox.ndjson (never kept in process memory).
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let recent_count = count_recent_inbox_proposals(&inbox_path, now_secs.saturating_sub(3600));
+    if recent_count >= cfg.decisions.rate_limit_per_hour {
+        return Err(DecisionError::RateLimitExceeded {
+            count: recent_count,
+            limit: cfg.decisions.rate_limit_per_hour,
+        });
+    }
+
+    let record = validate_and_build_record(
+        input,
+        kb_pool,
+        policy,
+        cfg.decisions.default_trust,
+        None,
+    )?;
+
+    let mut line = serde_json::to_string(&record)?;
+    line.push('\n');
+    if line.len() > MAX_INBOX_LINE_BYTES {
+        return Err(DecisionError::InvalidInput(format!(
+            "serialized proposal exceeds {} bytes ({} bytes)",
+            MAX_INBOX_LINE_BYTES,
+            line.len()
+        )));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&inbox_path).map_err(|e| DecisionError::Io {
+        path: inbox_path.clone(),
+        source: e,
+    })?;
+    f.write_all(line.as_bytes()).map_err(|e| DecisionError::Io {
+        path: inbox_path.clone(),
+        source: e,
+    })?;
+    f.flush().map_err(|e| DecisionError::Io {
+        path: inbox_path.clone(),
+        source: e,
+    })?;
+
+    Ok(RecordOutcome {
+        status: "queued".to_owned(),
+        decision_key: record.decision_key,
+        trust: record.trust,
+        content_sha256: record.content_sha256,
+        queued_to: Some(inbox_path.display().to_string()),
+    })
+}
+
+fn count_recent_inbox_proposals(inbox_path: &Path, cutoff_secs: i64) -> u32 {
+    let Ok(f) = File::open(inbox_path) else {
+        return 0;
+    };
+    let mut count = 0u32;
+    for line in BufReader::new(f).lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(rec) = serde_json::from_str::<DecisionRecord>(trimmed)
+            && parse_utc_iso_to_secs(&rec.created_at).is_some_and(|ts| ts >= cutoff_secs)
+        {
+            count = count.saturating_add(1);
+        }
+    }
+    count
+}
+
+fn read_inbox_proposals(inbox_path: &Path) -> Vec<DecisionRecord> {
+    let Ok(f) = File::open(inbox_path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in BufReader::new(f).lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(rec) = serde_json::from_str::<DecisionRecord>(trimmed) {
+            out.push(rec);
+        }
+    }
+    out
+}
+
+/// Initializes derived sidecar `ut-decisions.sqlite` schema (standard FTS5, no `content=''`).
+pub fn init_decisions_schema(conn: &Connection) -> Result<(), DecisionError> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA busy_timeout = 15000;
+         PRAGMA foreign_keys = ON;
+         BEGIN IMMEDIATE;
+         CREATE TABLE IF NOT EXISTS meta (
+             key   TEXT PRIMARY KEY,
+             value TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS decisions (
+             id                INTEGER PRIMARY KEY AUTOINCREMENT,
+             decision_key      TEXT NOT NULL UNIQUE,
+             topic             TEXT NOT NULL,
+             domain            TEXT NOT NULL DEFAULT 'work',
+             entity_id         TEXT,
+             visibility        TEXT NOT NULL DEFAULT 'work' CHECK (visibility IN ('work', 'private')),
+             trust             TEXT NOT NULL DEFAULT 'agent_proposed' CHECK (trust IN ('owner_confirmed', 'agent_proposed')),
+             kind              TEXT NOT NULL DEFAULT 'decision' CHECK (kind IN ('decision', 'commitment', 'counsel', 'forecast')),
+             context_summary   TEXT NOT NULL DEFAULT '',
+             decision_text     TEXT NOT NULL,
+             rationale         TEXT NOT NULL DEFAULT '',
+             expected_outcome  TEXT NOT NULL DEFAULT '',
+             confidence        REAL NOT NULL DEFAULT 0.7 CHECK (confidence >= 0.0 AND confidence <= 1.0),
+             revisit_at        TEXT,
+             status            TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('proposed', 'open', 'calibrated', 'superseded', 'dropped')),
+             superseded_by     TEXT,
+             source_agent      TEXT NOT NULL DEFAULT '',
+             source_artifact   TEXT,
+             source_ref        TEXT NOT NULL DEFAULT '',
+             content_sha256    TEXT NOT NULL DEFAULT '',
+             created_at        TEXT NOT NULL,
+             updated_at        TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_dec_status_revisit ON decisions(status, revisit_at);
+         CREATE INDEX IF NOT EXISTS idx_dec_entity         ON decisions(entity_id);
+         CREATE INDEX IF NOT EXISTS idx_dec_domain_vis     ON decisions(domain, visibility, trust);
+         CREATE INDEX IF NOT EXISTS idx_dec_sha            ON decisions(content_sha256);
+         CREATE VIRTUAL TABLE IF NOT EXISTS decisions_fts USING fts5(topic_tok, body_tok);
+         CREATE TABLE IF NOT EXISTS decision_calibrations (
+             id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+             calibration_key    TEXT NOT NULL UNIQUE,
+             decision_id        INTEGER NOT NULL REFERENCES decisions(id) ON DELETE CASCADE,
+             calibrated_at      TEXT NOT NULL,
+             run_kind           TEXT NOT NULL CHECK (run_kind IN ('auto_digest', 'owner_manual', 'weekly_review')),
+             verdict            TEXT NOT NULL CHECK (verdict IN ('pending_owner', 'hit', 'partial', 'miss', 'inconclusive')),
+             observed_facts     TEXT NOT NULL,
+             lesson             TEXT NOT NULL DEFAULT '',
+             evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+             model              TEXT NOT NULL DEFAULT '',
+             owner_verified     INTEGER NOT NULL DEFAULT 0 CHECK (owner_verified IN (0, 1))
+         );
+         CREATE INDEX IF NOT EXISTS idx_cal_decision ON decision_calibrations(decision_id, owner_verified DESC, calibrated_at DESC);
+         INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '1');
+         COMMIT;",
+    )?;
+    Ok(())
+}
+
+fn open_decisions_rw(db_path: &Path) -> Result<Connection, DecisionError> {
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| DecisionError::Io {
+            path: parent.to_path_buf(),
+            source: e,
+        })?;
+    }
+    let conn = Connection::open(db_path)?;
+    init_decisions_schema(&conn)?;
+    Ok(conn)
+}
+
+fn open_decisions_ro(db_path: &Path) -> Result<Option<Connection>, DecisionError> {
+    if !db_path.is_file() {
+        return Ok(None);
+    }
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    conn.execute_batch("PRAGMA query_only = ON;")?;
+    Ok(Some(conn))
+}
+
+fn append_ledger_entry(ledger_path: &Path, entry: &LedgerEntry) -> Result<(), DecisionError> {
+    if let Some(parent) = ledger_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| DecisionError::Io {
+            path: parent.to_path_buf(),
+            source: e,
+        })?;
+    }
+    let mut line = serde_json::to_string(entry)?;
+    line.push('\n');
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(ledger_path).map_err(|e| DecisionError::Io {
+        path: ledger_path.to_path_buf(),
+        source: e,
+    })?;
+    f.write_all(line.as_bytes()).map_err(|e| DecisionError::Io {
+        path: ledger_path.to_path_buf(),
+        source: e,
+    })?;
+    f.flush().map_err(|e| DecisionError::Io {
+        path: ledger_path.to_path_buf(),
+        source: e,
+    })?;
+    Ok(())
+}
+
+fn upsert_decision_tx(tx: &rusqlite::Transaction<'_>, rec: &DecisionRecord) -> Result<bool, DecisionError> {
+    // Check explicit decision_key conflict / dedup
+    let existing: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT id, content_sha256 FROM decisions WHERE decision_key = ?",
+            [rec.decision_key.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((_, old_sha)) = existing {
+        if old_sha == rec.content_sha256 {
+            return Ok(false); // idempotent dedup
+        }
+        return Err(DecisionError::InvalidInput(format!(
+            "decision_key {:?} already exists with different content; pass supersedes_key with a new key",
+            rec.decision_key
+        )));
+    }
+
+    // 24h semantic dedup by (entity_id, content_sha256)
+    let dup_24h: bool = if let Some(ref eid) = rec.entity_id {
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM decisions WHERE entity_id = ? AND content_sha256 = ? AND created_at >= ?)",
+            params![
+                eid.as_str(),
+                rec.content_sha256.as_str(),
+                epoch_secs_to_utc_iso(
+                    parse_utc_iso_to_secs(&rec.created_at)
+                        .unwrap_or(0)
+                        .saturating_sub(86_400)
+                )
+            ],
+            |r| r.get(0),
+        )?
+    } else {
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM decisions WHERE entity_id IS NULL AND content_sha256 = ? AND created_at >= ?)",
+            params![
+                rec.content_sha256.as_str(),
+                epoch_secs_to_utc_iso(
+                    parse_utc_iso_to_secs(&rec.created_at)
+                        .unwrap_or(0)
+                        .saturating_sub(86_400)
+                )
+            ],
+            |r| r.get(0),
+        )?
+    };
+    if dup_24h {
+        return Ok(false);
+    }
+
+    // Atomic supersedes_key validation & update
+    if let Some(ref old_key) = rec.supersedes_key {
+        let updated = tx.execute(
+            "UPDATE decisions SET status = 'superseded', superseded_by = ?, updated_at = ? WHERE decision_key = ?",
+            params![rec.decision_key.as_str(), rec.updated_at.as_str(), old_key.as_str()],
+        )?;
+        if updated == 0 {
+            return Err(DecisionError::InvalidInput(format!(
+                "supersedes_key {old_key:?} does not exist"
+            )));
+        }
+    }
+
+    tx.execute(
+        "INSERT INTO decisions(
+            decision_key, topic, domain, entity_id, visibility, trust, kind,
+            context_summary, decision_text, rationale, expected_outcome,
+            confidence, revisit_at, status, superseded_by,
+            source_agent, source_artifact, source_ref, content_sha256,
+            created_at, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        params![
+            rec.decision_key,
+            rec.topic,
+            rec.domain,
+            rec.entity_id,
+            rec.visibility,
+            rec.trust,
+            rec.kind,
+            rec.context_summary,
+            rec.decision_text,
+            rec.rationale,
+            rec.expected_outcome,
+            rec.confidence,
+            rec.revisit_at,
+            rec.status,
+            rec.superseded_by,
+            rec.source_agent,
+            rec.source_artifact,
+            rec.source_ref,
+            rec.content_sha256,
+            rec.created_at,
+            rec.updated_at,
+        ],
+    )?;
+    let row_id = tx.last_insert_rowid();
+    let topic_tok = cjk_tokens(&rec.topic).join(" ");
+    let body_src = format!(
+        "{} {} {} {}",
+        rec.context_summary, rec.decision_text, rec.rationale, rec.expected_outcome
+    );
+    let body_tok = cjk_tokens(&body_src).join(" ");
+    tx.execute(
+        "INSERT INTO decisions_fts(rowid, topic_tok, body_tok) VALUES(?, ?, ?)",
+        params![row_id, topic_tok, body_tok],
+    )?;
+    Ok(true)
+}
+
+fn apply_calibration_tx(
+    tx: &rusqlite::Transaction<'_>,
+    cal: &CalibrationRecord,
+    cfg: &UtRuntimeConfig,
+) -> Result<(), DecisionError> {
+    let row: Option<(i64, String, Option<String>)> = tx
+        .query_row(
+            "SELECT id, status, revisit_at FROM decisions WHERE decision_key = ?",
+            [cal.decision_key.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((decision_id, _status, existing_revisit)) = row else {
+        return Err(DecisionError::InvalidInput(format!(
+            "decision_key {:?} not found for calibration",
+            cal.decision_key
+        )));
+    };
+
+    // Never allow an unverified automatic run to override an already owner_verified=1 decision.
+    if !cal.owner_verified {
+        let already_verified: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM decision_calibrations WHERE decision_id = ? AND owner_verified = 1)",
+            [decision_id],
+            |r| r.get(0),
+        )?;
+        if already_verified {
+            return Ok(());
+        }
+    }
+
+    let refs_json = serde_json::to_string(&cal.evidence_refs)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO decision_calibrations(
+            calibration_key, decision_id, calibrated_at, run_kind, verdict,
+            observed_facts, lesson, evidence_refs_json, model, owner_verified
+        ) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        params![
+            cal.calibration_key,
+            decision_id,
+            cal.calibrated_at,
+            cal.run_kind,
+            cal.verdict,
+            cal.observed_facts,
+            cal.lesson,
+            refs_json,
+            cal.model,
+            i64::from(cal.owner_verified),
+        ],
+    )?;
+
+    // Status & revisit_at transitions
+    if cal.owner_verified {
+        // Owner verifying also promotes trust -> owner_confirmed.
+        match cal.verdict.as_str() {
+            "hit" | "miss" => {
+                tx.execute(
+                    "UPDATE decisions SET status = 'calibrated', trust = 'owner_confirmed', updated_at = ? WHERE id = ?",
+                    params![cal.calibrated_at, decision_id],
+                )?;
+            }
+            "partial" | "inconclusive" => {
+                let next_rev = cal.next_revisit_at.clone().unwrap_or_else(|| {
+                    let base = existing_revisit
+                        .as_deref()
+                        .unwrap_or(&cal.calibrated_at[..10]);
+                    add_days_to_iso_date(base, cfg.calibration.default_revisit_days)
+                });
+                tx.execute(
+                    "UPDATE decisions SET status = 'open', trust = 'owner_confirmed', revisit_at = ?, updated_at = ? WHERE id = ?",
+                    params![next_rev, cal.calibrated_at, decision_id],
+                )?;
+            }
+            _ => {}
+        }
+    } else if matches!(cal.verdict.as_str(), "hit" | "miss")
+        && matches!(
+            cfg.calibration.mode,
+            CalibrationMode::AutoLlm | CalibrationMode::Hybrid
+        )
+    {
+        tx.execute(
+            "UPDATE decisions SET status = 'calibrated', updated_at = ? WHERE id = ? AND status = 'open'",
+            params![cal.calibrated_at, decision_id],
+        )?;
+    } else if cal.verdict == "inconclusive" {
+        let next_rev = cal.next_revisit_at.clone().unwrap_or_else(|| {
+            let base = existing_revisit
+                .as_deref()
+                .unwrap_or(&cal.calibrated_at[..10]);
+            add_days_to_iso_date(base, cfg.calibration.default_revisit_days)
+        });
+        tx.execute(
+            "UPDATE decisions SET revisit_at = ?, updated_at = ? WHERE id = ? AND status = 'open'",
+            params![next_rev, cal.calibrated_at, decision_id],
+        )?;
+    }
+    Ok(())
+}
+
+/// Direct CLI record (`ut kb decision record`): appends to `ledger.jsonl` and indexes into `ut-decisions.sqlite`.
+pub fn record_decision_direct(
+    home: &Path,
+    kb_pool: Option<&ReadPool>,
+    policy: &ScopePolicy,
+    cfg: &UtRuntimeConfig,
+    input: &DecisionInput,
+    confirm: bool,
+) -> Result<RecordOutcome, DecisionError> {
+    let trust = if confirm {
+        DecisionTrust::OwnerConfirmed
+    } else {
+        cfg.decisions.default_trust
+    };
+    let rec = validate_and_build_record(input, kb_pool, policy, trust, None)?;
+    let db_path = cfg.decisions.resolve_db_path(home);
+    let ledger_path = cfg.decisions.resolve_ledger_path(home);
+    let mut conn = open_decisions_rw(&db_path)?;
+    let tx = conn.transaction()?;
+    let inserted = upsert_decision_tx(&tx, &rec)?;
+    tx.commit()?;
+    if inserted {
+        append_ledger_entry(&ledger_path, &LedgerEntry::Decision(Box::new(rec.clone())))?;
+    }
+    Ok(RecordOutcome {
+        status: if inserted { "recorded" } else { "deduped" }.to_owned(),
+        decision_key: rec.decision_key,
+        trust: rec.trust,
+        content_sha256: rec.content_sha256,
+        queued_to: None,
+    })
+}
+
+/// Drains `inbox.ndjson` into `ledger.jsonl` + `ut-decisions.sqlite` (single-writer serial path).
+pub fn sync_decisions(
+    home: &Path,
+    policy: &ScopePolicy,
+    cfg: &UtRuntimeConfig,
+) -> Result<SyncReport, DecisionError> {
+    let db_path = cfg.decisions.resolve_db_path(home);
+    let ledger_path = cfg.decisions.resolve_ledger_path(home);
+    let inbox_path = cfg.decisions.resolve_inbox_path(home);
+
+    // If derived DB is missing but ledger exists, rebuild it first.
+    if !db_path.is_file() && ledger_path.is_file() {
+        rebuild_from_ledger(home, cfg)?;
+    }
+    let mut conn = open_decisions_rw(&db_path)?;
+    let mut report = SyncReport::default();
+
+    if inbox_path.is_file() {
+        let proposals = read_inbox_proposals(&inbox_path);
+        report.inbox_read = proposals.len() as u64;
+        let mut accepted_entries = Vec::new();
+        {
+            let tx = conn.transaction()?;
+            for rec in proposals {
+                // Re-validate visibility / policy invariants defensively
+                if rec.visibility == "work" && !policy.is_allowed_work_domain(&rec.domain) {
+                    report.rejected += 1;
+                    continue;
+                }
+                match upsert_decision_tx(&tx, &rec) {
+                    Ok(true) => {
+                        report.accepted += 1;
+                        accepted_entries.push(rec);
+                    }
+                    Ok(false) => {
+                        report.deduped += 1;
+                    }
+                    Err(_) => {
+                        report.rejected += 1;
+                    }
+                }
+            }
+            tx.commit()?;
+        }
+        for rec in accepted_entries {
+            append_ledger_entry(&ledger_path, &LedgerEntry::Decision(Box::new(rec)))?;
+        }
+        // Truncate drained inbox cleanly (keep file with 0600)
+        std::fs::write(&inbox_path, b"").map_err(|e| DecisionError::Io {
+            path: inbox_path.clone(),
+            source: e,
+        })?;
+    }
+
+    report.ledger_total = conn.query_row("SELECT count(*) FROM decisions", [], |r| r.get::<_, i64>(0))? as u64;
+    Ok(report)
+}
+
+/// Rebuilds `ut-decisions.sqlite` completely from plain-text `ledger.jsonl` (100% lossless recovery).
+pub fn rebuild_from_ledger(home: &Path, cfg: &UtRuntimeConfig) -> Result<u64, DecisionError> {
+    let db_path = cfg.decisions.resolve_db_path(home);
+    let ledger_path = cfg.decisions.resolve_ledger_path(home);
+    if db_path.is_file() {
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("sqlite-shm"));
+    }
+    let mut conn = open_decisions_rw(&db_path)?;
+    if !ledger_path.is_file() {
+        return Ok(0);
+    }
+    let f = File::open(&ledger_path).map_err(|e| DecisionError::Io {
+        path: ledger_path.clone(),
+        source: e,
+    })?;
+    let mut replayed = 0u64;
+    let tx = conn.transaction()?;
+    for line in BufReader::new(f).lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<LedgerEntry>(trimmed)? {
+            LedgerEntry::Decision(rec) => {
+                if upsert_decision_tx(&tx, &rec)? {
+                    replayed += 1;
+                }
+            }
+            LedgerEntry::Calibration(cal) => {
+                apply_calibration_tx(&tx, &cal, cfg)?;
+                replayed += 1;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(replayed)
+}
+
+/// Applies an automated or manual calibration record (`ut kb decision apply-calibration` / `verify`).
+pub fn apply_calibration(
+    home: &Path,
+    cfg: &UtRuntimeConfig,
+    input: &CalibrationInput,
+) -> Result<CalibrationRecord, DecisionError> {
+    let run_kind = input.run_kind.trim();
+    if !matches!(run_kind, "auto_digest" | "owner_manual" | "weekly_review") {
+        return Err(DecisionError::InvalidInput(format!(
+            "invalid run_kind {run_kind:?}"
+        )));
+    }
+    let mut verdict = input.verdict.trim().to_owned();
+    if !matches!(
+        verdict.as_str(),
+        "pending_owner" | "hit" | "partial" | "miss" | "inconclusive"
+    ) {
+        return Err(DecisionError::InvalidInput(format!(
+            "invalid verdict {verdict:?}"
+        )));
+    }
+    let owner_verified = input.owner_verified || run_kind == "owner_manual";
+    // Enforce calibration.mode policy for automatic runs:
+    if !owner_verified {
+        match cfg.calibration.mode {
+            CalibrationMode::OwnerCard => {
+                if verdict != "inconclusive" {
+                    verdict = "pending_owner".to_owned();
+                }
+            }
+            CalibrationMode::Hybrid => {
+                let conf = input.confidence.unwrap_or(0.0);
+                if conf < cfg.calibration.auto_confidence_threshold && verdict != "inconclusive" {
+                    verdict = "pending_owner".to_owned();
+                }
+            }
+            CalibrationMode::AutoLlm => {}
+        }
+    }
+    let now = now_utc_iso();
+    let date_part = &now[..10];
+    let cal = CalibrationRecord {
+        calibration_key: format!("{}:{}:{}", input.decision_key.trim(), date_part, run_kind),
+        decision_key: input.decision_key.trim().to_owned(),
+        calibrated_at: now,
+        run_kind: run_kind.to_owned(),
+        verdict,
+        observed_facts: input
+            .observed_facts
+            .trim()
+            .chars()
+            .take(400)
+            .collect(),
+        lesson: input.lesson.trim().chars().take(240).collect(),
+        evidence_refs: input.evidence_refs.clone(),
+        model: input.model.trim().to_owned(),
+        owner_verified,
+        next_revisit_at: input.next_revisit_at.clone(),
+    };
+
+    let db_path = cfg.decisions.resolve_db_path(home);
+    let ledger_path = cfg.decisions.resolve_ledger_path(home);
+    let mut conn = open_decisions_rw(&db_path)?;
+    let tx = conn.transaction()?;
+    apply_calibration_tx(&tx, &cal, cfg)?;
+    tx.commit()?;
+    append_ledger_entry(&ledger_path, &LedgerEntry::Calibration(Box::new(cal.clone())))?;
+    Ok(cal)
+}
+
+/// One-shot idempotent migration from legacy `active-revisits.jsonl` with explicit field mapping.
+pub fn import_revisits_jsonl(
+    home: &Path,
+    revisits_path: &Path,
+    cfg: &UtRuntimeConfig,
+) -> Result<ImportRevisitsReport, DecisionError> {
+    let f = File::open(revisits_path).map_err(|e| DecisionError::Io {
+        path: revisits_path.to_path_buf(),
+        source: e,
+    })?;
+    let db_path = cfg.decisions.resolve_db_path(home);
+    let ledger_path = cfg.decisions.resolve_ledger_path(home);
+    let mut conn = open_decisions_rw(&db_path)?;
+    let mut report = ImportRevisitsReport::default();
+    let mut newly_imported = Vec::new();
+    {
+        let tx = conn.transaction()?;
+        for line in BufReader::new(f).lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            report.read += 1;
+            let raw: serde_json::Value = serde_json::from_str(trimmed)?;
+            let id = raw
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let topic = raw
+                .get("topic")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let core_verdict = raw
+                .get("core_verdict")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if id.is_empty() || topic.is_empty() || core_verdict.is_empty() {
+                continue;
+            }
+            let raw_kind = raw
+                .get("kind")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("counsel");
+            let mapped_kind = match raw_kind {
+                "event_counsel" | "counsel" => "counsel",
+                "event_divination" | "forecast" => "forecast",
+                "commitment" => "commitment",
+                _ => "decision",
+            };
+            let look_for = raw
+                .get("look_for")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let case_ref = raw
+                .get("case_ref")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let source = raw
+                .get("source")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("legacy_revisit")
+                .trim()
+                .chars()
+                .take(64)
+                .collect::<String>();
+            let revisit_at = raw
+                .get("revisit_at")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| valid_iso_date(s))
+                .map(str::to_owned);
+            let created_raw = raw
+                .get("created_at")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let created_at = if created_raw.len() == 10 && valid_iso_date(created_raw) {
+                format!("{created_raw}T00:00:00Z")
+            } else if !created_raw.is_empty() {
+                created_raw.to_owned()
+            } else {
+                now_utc_iso()
+            };
+            let raw_status = raw
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("open");
+            let status = match raw_status {
+                "open" => "open",
+                "closed" | "done" | "calibrated" => "calibrated",
+                "dropped" => "dropped",
+                _ => "open",
+            };
+            let sha = decision_content_sha256(topic, core_verdict, &look_for);
+            let rec = DecisionRecord {
+                decision_key: id.to_owned(),
+                topic: topic.chars().take(120).collect(),
+                domain: "personal:context".to_owned(),
+                entity_id: None,
+                visibility: "private".to_owned(),
+                trust: DecisionTrust::OwnerConfirmed.as_str().to_owned(),
+                kind: mapped_kind.to_owned(),
+                context_summary: String::new(),
+                decision_text: core_verdict.chars().take(800).collect(),
+                rationale: String::new(),
+                expected_outcome: look_for.chars().take(500).collect(),
+                confidence: 0.75,
+                revisit_at,
+                status: status.to_owned(),
+                superseded_by: None,
+                supersedes_key: None,
+                source_agent: source,
+                source_artifact: None,
+                source_ref: case_ref.chars().take(200).collect(),
+                content_sha256: sha,
+                created_at: created_at.clone(),
+                updated_at: created_at,
+            };
+            if upsert_decision_tx(&tx, &rec)? {
+                report.imported += 1;
+                newly_imported.push(rec);
+            } else {
+                report.skipped_existing += 1;
+            }
+        }
+        tx.commit()?;
+    }
+    for rec in newly_imported {
+        append_ledger_entry(&ledger_path, &LedgerEntry::Decision(Box::new(rec)))?;
+    }
+    Ok(report)
+}
+
+/// Lists open decisions whose `revisit_at <= before_date` (excluding already `owner_verified=1`).
+pub fn due_decisions(
+    home: &Path,
+    scope: AccessScope,
+    policy: &ScopePolicy,
+    cfg: &UtRuntimeConfig,
+    before_date: &str,
+    limit: u32,
+) -> Result<Vec<DecisionWithCalibration>, DecisionError> {
+    let db_path = cfg.decisions.resolve_db_path(home);
+    let Some(conn) = open_decisions_ro(&db_path)? else {
+        return Ok(Vec::new());
+    };
+    let scope_f = policy.sql_filter(scope, ScopeTable::Decisions, "d");
+    let mut sql_params = scope_f.params;
+    sql_params.push(SqlValue::Text(before_date.to_owned()));
+    sql_params.push(SqlValue::Integer(i64::from(limit.clamp(1, 50))));
+    let sql = format!(
+        "SELECT d.id, d.decision_key, d.topic, d.domain, d.entity_id, d.visibility, d.trust, d.kind,
+                d.context_summary, d.decision_text, d.rationale, d.expected_outcome, d.confidence,
+                d.revisit_at, d.status, d.superseded_by, d.source_agent, d.source_artifact,
+                d.source_ref, d.content_sha256, d.created_at, d.updated_at
+         FROM decisions d
+         WHERE ({})
+           AND d.status = 'open'
+           AND d.revisit_at IS NOT NULL
+           AND d.revisit_at <= ?
+           AND NOT EXISTS(
+             SELECT 1 FROM decision_calibrations dc
+             WHERE dc.decision_id = d.id AND dc.owner_verified = 1 AND dc.verdict IN ('hit','miss')
+           )
+         ORDER BY d.revisit_at ASC, d.id ASC
+         LIMIT ?",
+        scope_f.sql
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(sql_params), row_to_decision_with_id)?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (id, rec) in rows {
+        let latest = load_latest_calibration(&conn, id, &rec.decision_key)?;
+        out.push(DecisionWithCalibration {
+            unconfirmed_proposal: rec.trust != "owner_confirmed",
+            decision: rec,
+            latest_calibration: latest,
+            score: None,
+        });
+    }
+    Ok(out)
+}
+
+/// Read-only recall over `ut-decisions.sqlite` (plus optional in-memory inbox overlay for `Owner`).
+pub fn recall_decisions(
+    home: &Path,
+    scope: AccessScope,
+    policy: &ScopePolicy,
+    cfg: &UtRuntimeConfig,
+    q: &RecallQuery<'_>,
+) -> Result<Vec<DecisionWithCalibration>, DecisionError> {
+    let db_path = cfg.decisions.resolve_db_path(home);
+    let cap = if q.limit == 0 {
+        10
+    } else {
+        q.limit.clamp(1, 30)
+    } as usize;
+    let include_proposed = scope == AccessScope::Owner && q.include_proposed;
+
+    let mut results: Vec<DecisionWithCalibration> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+
+    if let Some(conn) = open_decisions_ro(&db_path)? {
+        let scope_f = policy.sql_filter(scope, ScopeTable::Decisions, "d");
+        let mut where_parts = vec![scope_f.sql];
+        let mut sql_params = scope_f.params;
+
+        if !include_proposed || scope != AccessScope::Owner {
+            where_parts.push("d.trust = 'owner_confirmed'".to_owned());
+        }
+        if let Some(eid) = q.entity_id.map(str::trim).filter(|s| !s.is_empty()) {
+            where_parts.push("d.entity_id = ?".to_owned());
+            sql_params.push(SqlValue::Text(eid.to_owned()));
+        }
+        if let Some(dom) = q.domain.map(str::trim).filter(|s| !s.is_empty()) {
+            where_parts.push("d.domain = ?".to_owned());
+            sql_params.push(SqlValue::Text(dom.to_owned()));
+        }
+        if let Some(st) = q
+            .status
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all")
+        {
+            where_parts.push("d.status = ?".to_owned());
+            sql_params.push(SqlValue::Text(st.to_owned()));
+        }
+        if let Some(due) = q.due_before.map(str::trim).filter(|s| !s.is_empty()) {
+            where_parts.push("d.revisit_at IS NOT NULL AND d.revisit_at <= ?".to_owned());
+            sql_params.push(SqlValue::Text(due.to_owned()));
+        }
+
+        let query_expr = q
+            .query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                cjk_tokens(s)
+                    .into_iter()
+                    .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+                    .collect::<Vec<_>>()
+                    .join(" OR ")
+            })
+            .filter(|s| !s.is_empty());
+
+        let (sql, final_params) = if let Some(expr) = query_expr {
+            let mut p = Vec::with_capacity(sql_params.len() + 2);
+            p.push(SqlValue::Text(expr));
+            p.extend(sql_params);
+            p.push(SqlValue::Integer((cap * 3).min(90) as i64));
+            (
+                format!(
+                    "SELECT d.id, d.decision_key, d.topic, d.domain, d.entity_id, d.visibility, d.trust, d.kind,
+                            d.context_summary, d.decision_text, d.rationale, d.expected_outcome, d.confidence,
+                            d.revisit_at, d.status, d.superseded_by, d.source_agent, d.source_artifact,
+                            d.source_ref, d.content_sha256, d.created_at, d.updated_at, abs(bm25(decisions_fts))
+                     FROM decisions_fts
+                     JOIN decisions d ON d.id = decisions_fts.rowid
+                     WHERE decisions_fts MATCH ? AND {}
+                     ORDER BY bm25(decisions_fts), d.updated_at DESC
+                     LIMIT ?",
+                    where_parts.join(" AND ")
+                ),
+                p,
+            )
+        } else {
+            let mut p = sql_params;
+            p.push(SqlValue::Integer((cap * 3).min(90) as i64));
+            let order = if q.due_before.is_some() {
+                "d.revisit_at ASC, d.updated_at DESC"
+            } else {
+                "d.updated_at DESC, d.id DESC"
+            };
+            (
+                format!(
+                    "SELECT d.id, d.decision_key, d.topic, d.domain, d.entity_id, d.visibility, d.trust, d.kind,
+                            d.context_summary, d.decision_text, d.rationale, d.expected_outcome, d.confidence,
+                            d.revisit_at, d.status, d.superseded_by, d.source_agent, d.source_artifact,
+                            d.source_ref, d.content_sha256, d.created_at, d.updated_at, 0.0
+                     FROM decisions d
+                     WHERE {}
+                     ORDER BY {order}
+                     LIMIT ?",
+                    where_parts.join(" AND ")
+                ),
+                p,
+            )
+        };
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params_from_iter(final_params), |r| {
+                let (id, rec) = row_to_decision_with_id(r)?;
+                let bm25: f64 = r.get(22)?;
+                Ok((id, rec, bm25))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let max_bm25 = rows
+            .iter()
+            .map(|(_, _, b)| *b)
+            .fold(0.0_f64, f64::max)
+            .max(1e-6);
+
+        for (id, rec, bm25) in rows {
+            let latest = load_latest_calibration(&conn, id, &rec.decision_key)?;
+            if let Some(want_verdict) = q.verdict.map(str::trim).filter(|s| !s.is_empty()) {
+                let matched = latest
+                    .as_ref()
+                    .is_some_and(|c| c.verdict.eq_ignore_ascii_case(want_verdict));
+                if !matched {
+                    continue;
+                }
+            }
+            let mut score = if bm25 > 0.0 { bm25 / max_bm25 } else { 0.5 };
+            if let Some(ref cal) = latest {
+                if cal.owner_verified {
+                    score += 0.15;
+                }
+                if matches!(cal.verdict.as_str(), "miss" | "partial") {
+                    score += 0.25;
+                }
+            }
+            if rec.status == "open" {
+                score += 0.05;
+            }
+            seen_keys.insert(rec.decision_key.clone());
+            results.push(DecisionWithCalibration {
+                unconfirmed_proposal: rec.trust != "owner_confirmed",
+                decision: rec,
+                latest_calibration: latest,
+                score: Some((score * 1000.0).round() / 1000.0),
+            });
+        }
+    }
+
+    // Owner read-your-own-writes overlay of un-drained inbox proposals (strictly owner-only).
+    if include_proposed {
+        let inbox_path = cfg.decisions.resolve_inbox_path(home);
+        let q_tokens: Vec<String> = q
+            .query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(cjk_tokens)
+            .unwrap_or_default();
+        for rec in read_inbox_proposals(&inbox_path).into_iter().rev() {
+            if seen_keys.contains(&rec.decision_key) {
+                continue;
+            }
+            if let Some(eid) = q.entity_id.map(str::trim).filter(|s| !s.is_empty())
+                && rec.entity_id.as_deref() != Some(eid)
+            {
+                continue;
+            }
+            if let Some(dom) = q.domain.map(str::trim).filter(|s| !s.is_empty())
+                && rec.domain != dom
+            {
+                continue;
+            }
+            if !q_tokens.is_empty() {
+                let hay = format!("{} {} {}", rec.topic, rec.decision_text, rec.expected_outcome)
+                    .to_lowercase();
+                if !q_tokens.iter().any(|t| hay.contains(t)) {
+                    continue;
+                }
+            }
+            seen_keys.insert(rec.decision_key.clone());
+            results.push(DecisionWithCalibration {
+                unconfirmed_proposal: true,
+                decision: rec,
+                latest_calibration: None,
+                score: Some(0.1),
+            });
+        }
+    }
+
+    if q.query.is_some_and(|s| !s.trim().is_empty()) {
+        results.sort_by(|a, b| {
+            b.score
+                .unwrap_or(0.0)
+                .partial_cmp(&a.score.unwrap_or(0.0))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.decision.updated_at.cmp(&a.decision.updated_at))
+        });
+    }
+    results.truncate(cap);
+    Ok(results)
+}
+
+fn row_to_decision_with_id(r: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, DecisionRecord)> {
+    Ok((
+        r.get(0)?,
+        DecisionRecord {
+            decision_key: r.get(1)?,
+            topic: r.get(2)?,
+            domain: r.get(3)?,
+            entity_id: r.get(4)?,
+            visibility: r.get(5)?,
+            trust: r.get(6)?,
+            kind: r.get(7)?,
+            context_summary: r.get(8)?,
+            decision_text: r.get(9)?,
+            rationale: r.get(10)?,
+            expected_outcome: r.get(11)?,
+            confidence: r.get(12)?,
+            revisit_at: r.get(13)?,
+            status: r.get(14)?,
+            superseded_by: r.get(15)?,
+            supersedes_key: None,
+            source_agent: r.get(16)?,
+            source_artifact: r.get(17)?,
+            source_ref: r.get(18)?,
+            content_sha256: r.get(19)?,
+            created_at: r.get(20)?,
+            updated_at: r.get(21)?,
+        },
+    ))
+}
+
+fn load_latest_calibration(
+    conn: &Connection,
+    decision_id: i64,
+    decision_key: &str,
+) -> Result<Option<CalibrationRecord>, DecisionError> {
+    let row = conn
+        .query_row(
+            "SELECT calibration_key, calibrated_at, run_kind, verdict, observed_facts, lesson,
+                    evidence_refs_json, model, owner_verified
+             FROM decision_calibrations
+             WHERE decision_id = ?
+             ORDER BY owner_verified DESC, calibrated_at DESC, id DESC
+             LIMIT 1",
+            [decision_id],
+            |r| {
+                let refs_raw: String = r.get(6)?;
+                let evidence_refs: Vec<String> =
+                    serde_json::from_str(&refs_raw).unwrap_or_default();
+                Ok(CalibrationRecord {
+                    calibration_key: r.get(0)?,
+                    decision_key: decision_key.to_owned(),
+                    calibrated_at: r.get(1)?,
+                    run_kind: r.get(2)?,
+                    verdict: r.get(3)?,
+                    observed_facts: r.get(4)?,
+                    lesson: r.get(5)?,
+                    evidence_refs,
+                    model: r.get(7)?,
+                    owner_verified: r.get::<_, i64>(8)? != 0,
+                    next_revisit_at: None,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+/// Deterministic 0-LLM `ut_context_pack` assembly honoring `ScopePolicy` & `UtRuntimeConfig`.
+pub fn build_context_pack(
+    kb_pool: &ReadPool,
+    home: Option<&Path>,
+    scope: AccessScope,
+    policy: &ScopePolicy,
+    cfg: &UtRuntimeConfig,
+    q: &ContextPackQuery<'_>,
+) -> Result<ContextPackResult, DecisionError> {
+    let topic = q.topic.trim();
+    if topic.is_empty() || topic.chars().count() > 240 {
+        return Err(DecisionError::InvalidInput(
+            "topic must be 1..=240 chars".into(),
+        ));
+    }
+    let total_budget = q
+        .token_budget
+        .unwrap_or(cfg.context_pack.default_token_budget)
+        .clamp(400, 6000);
+    let half_life_days = cfg.context_pack.half_life_days;
+    let (w_dec, w_ent, w_brief, w_chunk) = cfg.context_pack.section_weights.normalized();
+
+    let mut used_tokens = 0i64;
+    let mut dropped_sections = Vec::new();
+    let mut sentinel_redacted = 0u64;
+
+    // 1. Entities section (fast direct anchor lookup + indexed 1-hop outgoing relations)
+    let ent_budget = ((total_budget as f64) * w_ent).round() as i64;
+    let mut entities_out = Vec::new();
+    let anchor_target = q.entity_id.filter(|s| !s.trim().is_empty()).unwrap_or(topic);
+    let kb_conn = kb_pool
+        .connection()
+        .map_err(|e| DecisionError::Search(e.to_string()))?;
+    if let Some(entry) = load_anchor_entity_fast(&kb_conn, scope, policy, anchor_target)? {
+        if scope == AccessScope::WorkOnly && policy.contains_sentinel(&entry.to_string()) {
+            sentinel_redacted += 1;
+        } else {
+            let est = estimate_tokens(&entry.to_string());
+            if used_tokens + est <= total_budget {
+                used_tokens += est;
+                entities_out.push(entry);
+            } else {
+                dropped_sections.push("entities".to_owned());
+            }
+        }
+    }
+    let ent_leftover = (ent_budget - used_tokens).max(0);
+
+    // 2. Related decisions section (strictly honoring trust + scope)
+    let mut related_decisions = Vec::new();
+    let mut recalled_decision_keys: HashSet<String> = HashSet::new();
+    let dec_budget = if q.include_decisions {
+        ((total_budget as f64) * w_dec).round() as i64 + ent_leftover
+    } else {
+        0
+    };
+    let mut dec_used = 0i64;
+    if q.include_decisions
+        && let Some(h) = home
+    {
+        let max_d = cfg.context_pack.max_decisions;
+        // Confirmed decisions first
+        let mut candidates = recall_decisions(
+            h,
+            scope,
+            policy,
+            cfg,
+            &RecallQuery {
+                query: Some(topic),
+                entity_id: q.entity_id,
+                domain: q.domain,
+                status: None,
+                verdict: None,
+                due_before: None,
+                include_proposed: false,
+                limit: max_d,
+            },
+        )?;
+        // Under Owner scope, append up to 2 unconfirmed proposals clearly marked.
+        if scope == AccessScope::Owner {
+            let proposed = recall_decisions(
+                h,
+                scope,
+                policy,
+                cfg,
+                &RecallQuery {
+                    query: Some(topic),
+                    entity_id: q.entity_id,
+                    domain: q.domain,
+                    status: Some("proposed"),
+                    verdict: None,
+                    due_before: None,
+                    include_proposed: true,
+                    limit: 2,
+                },
+            )?;
+            let existing: HashSet<String> = candidates
+                .iter()
+                .map(|c| c.decision.decision_key.clone())
+                .collect();
+            for p in proposed {
+                if !existing.contains(&p.decision.decision_key) {
+                    candidates.push(p);
+                }
+            }
+        }
+
+        // WorkOnly cross-ref defense: ensure decision.source_artifact (if present) is also allowed.
+        let mut work_art_cache: HashMap<String, bool> = HashMap::new();
+        for mut item in candidates {
+            if scope == AccessScope::WorkOnly {
+                if let Some(ref sa) = item.decision.source_artifact {
+                    let allowed = *work_art_cache.entry(sa.clone()).or_insert_with(|| {
+                        let art_f = policy.sql_filter(scope, ScopeTable::Artifacts, "a");
+                        let mut p = Vec::with_capacity(art_f.params.len() + 1);
+                        p.push(SqlValue::Text(sa.clone()));
+                        p.extend(art_f.params);
+                        kb_pool
+                            .with_connection(|c| {
+                                Ok(c.query_row(
+                                    &format!("SELECT EXISTS(SELECT 1 FROM artifacts a WHERE a.id=? AND {})", art_f.sql),
+                                    params_from_iter(p),
+                                    |r| r.get::<_, bool>(0),
+                                )?)
+                            })
+                            .unwrap_or(false)
+                    });
+                    if !allowed {
+                        sentinel_redacted += 1;
+                        continue;
+                    }
+                }
+                let serialized = serde_json::to_string(&item).unwrap_or_default();
+                if policy.contains_sentinel(&serialized) {
+                    sentinel_redacted += 1;
+                    continue;
+                }
+            }
+            item.decision.context_summary =
+                truncate_chars(&item.decision.context_summary, MAX_SNIPPET_CHARS);
+            let est = estimate_tokens(&serde_json::to_string(&item).unwrap_or_default());
+            if dec_used + est <= dec_budget && used_tokens + est <= total_budget {
+                dec_used += est;
+                used_tokens += est;
+                recalled_decision_keys.insert(item.decision.decision_key.clone());
+                related_decisions.push(item);
+            } else if !dropped_sections.iter().any(|s| s == "related_decisions") {
+                dropped_sections.push("related_decisions".to_owned());
+            }
+        }
+    }
+    let dec_leftover = (dec_budget - dec_used).max(0);
+
+    // 3. Briefs / active claims section
+    let brief_budget = ((total_budget as f64) * w_brief).round() as i64 + dec_leftover;
+    let mut brief_used = 0i64;
+    let mut claims_out = Vec::new();
+    let claim_rows = claims_filtered_with_policy(
+        kb_pool,
+        scope,
+        policy,
+        &ClaimsQuery {
+            topic: Some(topic),
+            status: None,
+            include_rejected: false,
+            domain: q.domain,
+            entity_id: q.entity_id,
+            artifact_id: None,
+            include_legacy: false,
+            include_superseded: false,
+            include_drafts: false,
+            limit: 6,
+        },
+    )
+    .map_err(|e| DecisionError::Search(e.to_string()))?;
+    for c in claim_rows {
+        let entry = serde_json::json!({
+            "topic": truncate_chars(&c.topic, 120),
+            "text": truncate_chars(&c.text, MAX_SNIPPET_CHARS),
+            "status": c.status,
+            "doc_date": c.doc_date,
+            "source_artifact": c.source_artifact,
+        });
+        if scope == AccessScope::WorkOnly && policy.contains_sentinel(&entry.to_string()) {
+            sentinel_redacted += 1;
+            continue;
+        }
+        let est = estimate_tokens(&entry.to_string());
+        if brief_used + est <= brief_budget && used_tokens + est <= total_budget {
+            brief_used += est;
+            used_tokens += est;
+            claims_out.push(entry);
+        } else if !dropped_sections.iter().any(|s| s == "claims") {
+            dropped_sections.push("claims".to_owned());
+        }
+    }
+    let brief_leftover = (brief_budget - brief_used).max(0);
+
+    // 4. Time-decayed chunks + recent timeline
+    let chunk_budget = ((total_budget as f64) * w_chunk).round() as i64 + brief_leftover;
+    let search_res = search_with_policy_and_decay(
+        kb_pool,
+        scope,
+        policy,
+        topic,
+        q.domain,
+        q.entity_id,
+        8,
+        chunk_budget.max(200),
+        Some(half_life_days),
+    )
+    .map_err(|e| DecisionError::Search(e.to_string()))?;
+    let mut recent_facts = Vec::new();
+    for hit in search_res.hits {
+        let untrusted = is_untrusted_external_kind(&hit.kind);
+        let entry = serde_json::json!({
+            "artifact_id": hit.artifact_id,
+            "title": truncate_chars(&hit.title, 120),
+            "kind": hit.kind,
+            "domain": hit.domain,
+            "snippet": truncate_chars(&hit.snippet, MAX_SNIPPET_CHARS),
+            "score": (hit.score * 1000.0).round() / 1000.0,
+            "updated_at": hit.updated_at,
+            "untrusted_external": untrusted,
+        });
+        if scope == AccessScope::WorkOnly && policy.contains_sentinel(&entry.to_string()) {
+            sentinel_redacted += 1;
+            continue;
+        }
+        let est = estimate_tokens(&entry.to_string());
+        if used_tokens + est <= total_budget {
+            used_tokens += est;
+            recent_facts.push(entry);
+        } else if !dropped_sections.iter().any(|s| s == "recent_facts") {
+            dropped_sections.push("recent_facts".to_owned());
+        }
+    }
+
+    // Remaining budget -> fast recent timeline (no count(*) scan, single shared connection).
+    let mut timeline_out = Vec::new();
+    if used_tokens + 60 < total_budget {
+        let cutoff_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+            .saturating_sub((q.lookback_days.clamp(1, 90) as i64) * 86_400);
+        let cutoff_iso = epoch_secs_to_utc_iso(cutoff_secs);
+        let ev_f = policy.sql_filter(scope, ScopeTable::Events, "ev");
+        let mut ev_params = ev_f.params;
+        let mut where_parts = vec![ev_f.sql, "ev.ts >= ?".to_owned()];
+        ev_params.push(SqlValue::Text(cutoff_iso));
+        if let Some(dom) = q.domain.map(str::trim).filter(|s| !s.is_empty()) {
+            where_parts.push("ev.domain = ?".to_owned());
+            ev_params.push(SqlValue::Text(dom.to_owned()));
+        }
+        if let Some(eid) = q.entity_id.map(str::trim).filter(|s| !s.is_empty()) {
+            where_parts.push("ev.entity_id = ?".to_owned());
+            ev_params.push(SqlValue::Text(eid.to_owned()));
+        }
+        let like = format!("%{topic}%");
+        where_parts.push("ev.summary LIKE ?".to_owned());
+        ev_params.push(SqlValue::Text(like));
+        let tl_sql = format!(
+            "SELECT ev.id, ev.event_key, ev.kind, ev.ts, ev.summary, ev.artifact_id
+             FROM events ev
+             WHERE {}
+             ORDER BY ev.ts DESC, ev.id DESC
+             LIMIT 6",
+            where_parts.join(" AND ")
+        );
+        let mut stmt = kb_conn.prepare(&tl_sql)?;
+        let rows = stmt
+            .query_map(params_from_iter(ev_params), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (id, event_key, kind, ts, summary, artifact_id) in rows {
+            if let Some(ref ek) = event_key
+                && recalled_decision_keys.contains(ek)
+            {
+                continue;
+            }
+            let entry = serde_json::json!({
+                "id": id,
+                "kind": kind,
+                "ts": ts,
+                "summary": truncate_chars(&summary, MAX_SNIPPET_CHARS),
+                "artifact_id": artifact_id,
+                "untrusted_external": is_untrusted_external_kind(&kind),
+            });
+            if scope == AccessScope::WorkOnly && policy.contains_sentinel(&entry.to_string()) {
+                sentinel_redacted += 1;
+                continue;
+            }
+            let est = estimate_tokens(&entry.to_string());
+            if used_tokens + est <= total_budget {
+                used_tokens += est;
+                timeline_out.push(entry);
+            } else {
+                dropped_sections.push("timeline".to_owned());
+                break;
+            }
+        }
+    }
+
+    let status = if dropped_sections.is_empty() {
+        "complete"
+    } else {
+        "partial"
+    }
+    .to_owned();
+
+    Ok(ContextPackResult {
+        topic: topic.to_owned(),
+        entities: entities_out,
+        claims: claims_out,
+        recent_facts,
+        related_decisions,
+        timeline: timeline_out,
+        completeness: ContextPackCompleteness {
+            status,
+            token_budget: total_budget,
+            used_tokens,
+            half_life_days,
+            dropped_sections,
+            sentinel_redacted,
+        },
+    })
+}
+
+fn load_anchor_entity_fast(
+    conn: &Connection,
+    scope: AccessScope,
+    policy: &ScopePolicy,
+    target: &str,
+) -> Result<Option<serde_json::Value>, DecisionError> {
+    let q = target.trim();
+    if q.is_empty() {
+        return Ok(None);
+    }
+    let ent_f = policy.sql_filter(scope, ScopeTable::Entities, "e");
+    let ql = q.to_lowercase();
+    let mut p = Vec::with_capacity(ent_f.params.len() + 5);
+    p.push(SqlValue::Text(q.to_owned()));
+    p.push(SqlValue::Text(ql.clone()));
+    p.push(SqlValue::Text(ql.clone()));
+    p.extend(ent_f.params.clone());
+    p.push(SqlValue::Text(q.to_owned()));
+    p.push(SqlValue::Text(ql));
+    let found: Option<(String, String, String, String, String)> = conn
+        .query_row(
+            &format!(
+                "SELECT e.id, e.kind, e.domain, e.name, e.summary
+                 FROM entities e
+                 WHERE (e.id = ? OR lower(e.name) = ? OR instr(lower(e.name), ?) > 0) AND ({})
+                 ORDER BY CASE WHEN e.id = ? THEN 0 WHEN lower(e.name) = ? THEN 1 ELSE 2 END, length(e.name) ASC
+                 LIMIT 1",
+                ent_f.sql
+            ),
+            params_from_iter(p),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((id, kind, domain, name, summary)) = found else {
+        return Ok(None);
+    };
+
+    // Fast indexed lookup on PRIMARY KEY (src, dst, rel) for top-4 outgoing scoped relations.
+    let dst_f = policy.sql_filter(scope, ScopeTable::Entities, "ed");
+    let mut rp = Vec::with_capacity(dst_f.params.len() + 1);
+    rp.extend(dst_f.params);
+    rp.push(SqlValue::Text(id.clone()));
+    let priv_rel = if scope == AccessScope::Owner {
+        ""
+    } else {
+        "AND lower(r.rel) != 'family_of' AND instr(lower(r.meta_json), 'private_self') = 0"
+    };
+    let mut rel_stmt = conn.prepare(&format!(
+        "SELECT r.rel, r.dst, ed.name, ed.domain, r.confidence, r.meta_json
+         FROM relations r
+         JOIN entities ed ON ed.id = r.dst AND ({})
+         WHERE r.src = ? {priv_rel}
+         ORDER BY r.weight DESC
+         LIMIT 8",
+        dst_f.sql
+    ))?;
+    let mut rels = Vec::new();
+    let rows = rel_stmt.query_map(params_from_iter(rp), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+        ))
+    })?;
+    for row in rows {
+        let (rel, dst, peer_name, dst_domain, conf, meta_json) = row?;
+        if !policy.allows_relation(scope, &rel, &meta_json, &id, &dst, &domain, &dst_domain) {
+            continue;
+        }
+        rels.push(serde_json::json!({
+            "rel": rel,
+            "peer_id": dst,
+            "peer_name": peer_name,
+            "confidence": conf,
+        }));
+        if rels.len() >= 4 {
+            break;
+        }
+    }
+
+    Ok(Some(serde_json::json!({
+        "id": id,
+        "kind": kind,
+        "domain": domain,
+        "name": name,
+        "summary": truncate_chars(&summary, MAX_SNIPPET_CHARS),
+        "relations": rels,
+    })))
+}
+
+fn is_untrusted_external_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "feishu_chat"
+            | "feishu_dm"
+            | "feishu_mail"
+            | "wechat_dm"
+            | "wechat_group"
+            | "wechat_intel"
+            | "wechat_article"
+    )
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_owned()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::WorkOnlyRules;
+    use crate::store::Store;
+
+    fn sample_policy() -> ScopePolicy {
+        ScopePolicy {
+            version: 1,
+            work_only: WorkOnlyRules {
+                banned_domains: vec!["work:personal-dev".into(), "work:session_turn".into()],
+                banned_kinds: vec!["wechat_group".into()],
+                banned_mount_prefixes: vec!["silijian:private".into()],
+                banned_entity_ids: vec!["ent:proj:secret-side".into()],
+                banned_entity_prefixes: vec!["ent:person:life:".into()],
+                banned_id_substrings: vec!["private_notes".into()],
+                banned_uri_substrings: vec!["/personal/".into()],
+                offline_export_sentinels: vec!["top_secret_sentinel".into()],
+            },
+        }
+    }
+
+    #[test]
+    fn full_decision_lifecycle_inbox_sync_rebuild_due_verify_and_config() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let mut cfg = UtRuntimeConfig::default();
+        cfg.decisions.rate_limit_per_hour = 2;
+        cfg.calibration.default_revisit_days = 5;
+        let policy = sample_policy();
+
+        // 1. Propose via inbox (MCP read-only path, never touches SQLite)
+        let inp1 = DecisionInput {
+            decision_key: Some("dec:2026-12-26:api-freeze".into()),
+            topic: "API Freeze Policy".into(),
+            decision_text: "Freeze public schema before beta release".into(),
+            visibility: "work".into(),
+            domain: Some("work:project:alpha".into()),
+            entity_id: None,
+            kind: Some("decision".into()),
+            context_summary: Some("Beta partners require stability".into()),
+            rationale: Some("Avoid breaking downstream SDKs".into()),
+            expected_outcome: Some("Zero partner schema regressions in 2 weeks".into()),
+            confidence: Some(0.8),
+            revisit_at: Some("2026-12-25".into()),
+            source_agent: Some("zhongshuling".into()),
+            source_artifact: None,
+            source_ref: Some("memo-1".into()),
+            supersedes_key: None,
+        };
+        let r1 = append_inbox_proposal(home, None, &policy, &cfg, &inp1).unwrap();
+        assert_eq!(r1.status, "queued");
+        assert_eq!(r1.trust, "agent_proposed");
+
+        // Owner can immediately read un-drained inbox proposal via overlay
+        let overlay = recall_decisions(
+            home,
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &RecallQuery {
+                query: Some("Freeze"),
+                include_proposed: true,
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(overlay.len(), 1);
+        assert!(overlay[0].unconfirmed_proposal);
+
+        // WorkOnly sees ZERO proposals
+        let work_pre = recall_decisions(
+            home,
+            AccessScope::WorkOnly,
+            &policy,
+            &cfg,
+            &RecallQuery {
+                query: Some("Freeze"),
+                include_proposed: true,
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(work_pre.is_empty());
+
+        // Cross-domain & secret & rate-limit guards work
+        let bad_domain = DecisionInput {
+            domain: Some("work:personal-dev".into()),
+            ..inp1.clone()
+        };
+        assert!(matches!(
+            append_inbox_proposal(home, None, &policy, &cfg, &bad_domain),
+            Err(DecisionError::PolicyViolation(_))
+        ));
+        let fake_tok = format!("{}demo000000000000", "sk-ant-");
+        let bad_secret = DecisionInput {
+            decision_text: format!("Use token {fake_tok}"),
+            ..inp1.clone()
+        };
+        assert!(matches!(
+            append_inbox_proposal(home, None, &policy, &cfg, &bad_secret),
+            Err(DecisionError::PolicyViolation(_))
+        ));
+
+        // 2nd proposal ok, 3rd hits configurable rate_limit_per_hour=2
+        let inp2 = DecisionInput {
+            decision_key: Some("dec:2026-12-26:priv-note".into()),
+            topic: "Personal rest plan".into(),
+            decision_text: "Stop work by 21:00 on weekdays".into(),
+            visibility: "private".into(),
+            domain: Some("personal:context".into()),
+            revisit_at: Some("2026-12-25".into()),
+            ..inp1.clone()
+        };
+        append_inbox_proposal(home, None, &policy, &cfg, &inp2).unwrap();
+        let inp3 = DecisionInput {
+            decision_key: Some("dec:2026-12-26:third".into()),
+            topic: "Third proposal".into(),
+            decision_text: "Should hit rate limit".into(),
+            ..inp1.clone()
+        };
+        assert!(matches!(
+            append_inbox_proposal(home, None, &policy, &cfg, &inp3),
+            Err(DecisionError::RateLimitExceeded { count: 2, limit: 2 })
+        ));
+
+        // 2. Single-writer sync drains inbox -> ledger.jsonl + ut-decisions.sqlite
+        let rep = sync_decisions(home, &policy, &cfg).unwrap();
+        assert_eq!(rep.inbox_read, 2);
+        assert_eq!(rep.accepted, 2);
+        assert_eq!(rep.ledger_total, 2);
+
+        // 3. Direct confirmed decision + due + auto_digest + owner_manual verify (append-only)
+        let confirmed_inp = DecisionInput {
+            decision_key: Some("dec:2026-12-26:work-confirmed".into()),
+            topic: "Cache Layer Cutover".into(),
+            decision_text: "Ship read-through cache before peak traffic".into(),
+            visibility: "work".into(),
+            domain: Some("work:project:alpha".into()),
+            revisit_at: Some("2026-12-24".into()),
+            ..inp1.clone()
+        };
+        let rec_ok = record_decision_direct(home, None, &policy, &cfg, &confirmed_inp, true).unwrap();
+        assert_eq!(rec_ok.status, "recorded");
+        assert_eq!(rec_ok.trust, "owner_confirmed");
+
+        let due = due_decisions(home, AccessScope::WorkOnly, &policy, &cfg, "2026-12-26", 10).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].decision.decision_key, "dec:2026-12-26:work-confirmed");
+
+        // Under owner_card mode, auto_digest attempting 'hit' is downgraded to 'pending_owner'
+        let cal_auto = apply_calibration(
+            home,
+            &cfg,
+            &CalibrationInput {
+                decision_key: "dec:2026-12-26:work-confirmed".into(),
+                run_kind: "auto_digest".into(),
+                verdict: "hit".into(),
+                observed_facts: "P95 dropped 40%".into(),
+                lesson: "auto guess".into(),
+                evidence_refs: vec!["art:1".into()],
+                model: "qwen4-35b".into(),
+                confidence: Some(0.95),
+                owner_verified: false,
+                next_revisit_at: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(cal_auto.verdict, "pending_owner");
+        assert!(!cal_auto.owner_verified);
+
+        // Owner manual partial bumps revisit_at by default_revisit_days (5) & stays open
+        let cal_partial = apply_calibration(
+            home,
+            &cfg,
+            &CalibrationInput {
+                decision_key: "dec:2026-12-26:work-confirmed".into(),
+                run_kind: "owner_manual".into(),
+                verdict: "partial".into(),
+                observed_facts: "Cache live on 50% traffic".into(),
+                lesson: "Roll out canary metrics earlier".into(),
+                evidence_refs: vec!["art:1".into()],
+                model: "owner".into(),
+                confidence: None,
+                owner_verified: true,
+                next_revisit_at: None,
+            },
+        )
+        .unwrap();
+        assert!(cal_partial.owner_verified);
+
+        // 4. Drop ut-decisions.sqlite completely and rebuild from ledger.jsonl -> 100% parity!
+        let pre_recall = recall_decisions(
+            home,
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &RecallQuery {
+                include_proposed: true,
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let replayed = rebuild_from_ledger(home, &cfg).unwrap();
+        assert!(replayed >= 4);
+        let post_recall = recall_decisions(
+            home,
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &RecallQuery {
+                include_proposed: true,
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pre_recall.len(), post_recall.len());
+        let rebuilt_work = post_recall
+            .iter()
+            .find(|d| d.decision.decision_key == "dec:2026-12-26:work-confirmed")
+            .unwrap();
+        assert_eq!(rebuilt_work.decision.status, "open");
+        assert_eq!(rebuilt_work.decision.revisit_at.as_deref(), Some("2026-12-29"));
+        assert_eq!(
+            rebuilt_work.latest_calibration.as_ref().unwrap().verdict,
+            "partial"
+        );
+
+        // WorkOnly recalls ONLY work + owner_confirmed (never private, never agent_proposed)
+        let work_only = recall_decisions(
+            home,
+            AccessScope::WorkOnly,
+            &policy,
+            &cfg,
+            &RecallQuery {
+                include_proposed: true,
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(work_only.len(), 1);
+        assert_eq!(work_only[0].decision.decision_key, "dec:2026-12-26:work-confirmed");
+    }
+
+    #[test]
+    fn import_revisits_maps_fields_and_context_pack_enforces_scope_and_budget() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let db_path = home.join("ut-kb.sqlite");
+        let store = Store::create(&db_path).unwrap();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        store
+            .transaction(|tx| {
+                tx.execute_batch(&format!(
+                    "INSERT INTO entities(id,kind,domain,name,summary,aliases_json,updated_at) VALUES
+                       ('ent:proj:alpha','project','work:project:alpha','Alpha Launch','Core work project','[]','2026-12-26'),
+                       ('ent:proj:secret-side','project','work:personal-dev','Side Proj','Personal side repo','[]','2026-12-26');
+                     INSERT INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,doc_class,lifecycle,lifecycle_source,content_sha256) VALUES
+                       ('art:work1','markdown','repo_doc','work:project:alpha','ent:proj:alpha','repo:alpha','file:///work/alpha.md','Alpha Rollout Plan','Work summary',{now_secs},'public_work','spec','canonical','source','sha1'),
+                       ('art:side1','markdown','repo_doc','work:personal-dev','ent:proj:secret-side','repo:side','file:///personal/side.md','Alpha Side Hack','Personal side',{now_secs},'public_work','spec','canonical','source','sha2'),
+                       ('art:dm1','feishu_dm','external_source','work:project:alpha','ent:proj:alpha','source:feishu_dm','source://dm/1','Alpha Private DM','DM secret',{now_secs},'standard','note','canonical','source','sha3');
+                     INSERT INTO chunks(id,artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens) VALUES
+                       (1,'art:work1','work:project:alpha','ent:proj:alpha',0,'Rollout','Alpha rollout milestone ready for beta verification',12),
+                       (2,'art:side1','work:personal-dev','ent:proj:secret-side',0,'Side','Alpha rollout secret personal-dev notes',12),
+                       (3,'art:dm1','work:project:alpha','ent:proj:alpha',0,'DM','Alpha rollout secret dm message',12);"
+                ))?;
+                crate::store::rebuild_fts(tx)?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+
+        // Import legacy active-revisits.jsonl
+        let rev_path = home.join("active-revisits.jsonl");
+        std::fs::write(
+            &rev_path,
+            concat!(
+                r#"{"id":"rev_demo_1","kind":"event_counsel","topic":"Alpha Strategy","created_at":"2026-12-22","source":"counsel","core_verdict":"Keep option B flexible","look_for":"Stakeholder accepts pilot","revisit_at":"2026-12-28","status":"open","case_ref":"memo/alpha.md"}"#,
+                "\n",
+                r#"{"id":"rev_demo_2","kind":"event_divination","topic":"Beta Check","created_at":"2026-12-23","source":"divination","core_verdict":"Hold announcement","look_for":"Smooth sign-off","revisit_at":"2026-12-30","status":"open","case_ref":"memo/beta.md"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let cfg = UtRuntimeConfig::default();
+        let policy = sample_policy();
+        let imp = import_revisits_jsonl(home, &rev_path, &cfg).unwrap();
+        assert_eq!(imp.read, 2);
+        assert_eq!(imp.imported, 2);
+        // Re-running is 100% idempotent
+        let imp2 = import_revisits_jsonl(home, &rev_path, &cfg).unwrap();
+        assert_eq!(imp2.imported, 0);
+        assert_eq!(imp2.skipped_existing, 2);
+
+        let pool = ReadPool::open(&db_path).unwrap();
+        let work_pack = build_context_pack(
+            &pool,
+            Some(home),
+            AccessScope::WorkOnly,
+            &policy,
+            &cfg,
+            &ContextPackQuery {
+                topic: "Alpha",
+                entity_id: None,
+                domain: None,
+                lookback_days: 14,
+                token_budget: Some(1200),
+                include_decisions: true,
+            },
+        )
+        .unwrap();
+        let work_json = serde_json::to_string(&work_pack).unwrap();
+        assert!(work_json.contains("art:work1"));
+        assert!(!work_json.contains("art:side1"), "banned work:personal-dev leaked!");
+        assert!(!work_json.contains("art:dm1"), "feishu_dm leaked to work_only!");
+        assert!(!work_json.contains("rev_demo_1"), "private revisit leaked to work_only!");
+        assert!(work_pack.completeness.used_tokens <= 1200);
+    }
+}

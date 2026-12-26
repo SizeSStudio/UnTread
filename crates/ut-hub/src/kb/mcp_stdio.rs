@@ -1,8 +1,13 @@
-//! Standalone read-only stdio MCP server for native Rust `ut-kb` (`ut kb mcp`).
+//! Standalone OS-read-only stdio MCP server for native Rust `ut-kb` (`ut kb mcp`).
 //!
 //! Reuses the workspace's pinned `rmcp` SDK (`transport-async-rw`) and [`NativeKbBridge`] so
-//! desktop/CLI clients (Antigravity, Claude Code, Codex) query `ut-kb.sqlite` directly over stdio
-//! with short-lived read-only SQLite handles per call and strict scope narrowing.
+//! desktop/CLI clients (Antigravity, Claude Code, Codex, Alma/herdr) query `ut-kb.sqlite` and
+//! `ut-decisions.sqlite` strictly over OS-level read-only handles per call with fail-closed scope
+//! narrowing.
+//!
+//! When explicitly enabled (`--allow-decision-inbox`) under `KbScope::Owner`, `ut_record_decision`
+//! performs ONLY a bounded `O_APPEND` write to `$UT_HOME/decisions/inbox.ndjson` (never opening
+//! SQLite for write).
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -16,11 +21,12 @@ use rmcp::model::{
 };
 use rmcp::service::{RequestContext, RoleServer};
 use serde_json::{Value, json};
+use ut_kb::decisions::{DecisionInput, append_inbox_proposal};
 
 use super::{KbScope, NativeKbBridge};
 
-/// Canonical read-only KB MCP tools (all 11 legacy TS tools + 2 Rust ontology tools).
-pub const KB_MCP_TOOL_NAMES: [&str; 13] = [
+/// Canonical read-only KB + Personal Context MCP tools (13 original `kb_*` + 2 high-level primitives).
+pub const KB_MCP_TOOL_NAMES: [&str; 15] = [
     "kb_overview",
     "kb_recent",
     "kb_timeline",
@@ -34,16 +40,21 @@ pub const KB_MCP_TOOL_NAMES: [&str; 13] = [
     "kb_evidence_bundle",
     "kb_entity",
     "kb_graph",
+    "ut_context_pack",
+    "ut_decision_recall",
 ];
 
-/// Parses a scope string strictly (`owner | non_sensitive | work_only`).
+/// Controlled inbox-append decision tool (exposed ONLY under `KbScope::Owner` + `--allow-decision-inbox`).
+pub const UT_RECORD_DECISION_TOOL: &str = "ut_record_decision";
+
+/// Parses a scope string strictly (`owner | owner_full | non_sensitive | work_only`).
 pub fn parse_kb_scope(raw: &str) -> Result<KbScope, String> {
     match raw.trim() {
-        "owner" => Ok(KbScope::Owner),
+        "owner" | "owner_full" => Ok(KbScope::Owner),
         "non_sensitive" => Ok(KbScope::NonSensitive),
         "work_only" => Ok(KbScope::WorkOnly),
         other => Err(format!(
-            "invalid KB scope {other:?} (expected owner, non_sensitive, or work_only)"
+            "invalid KB scope {other:?} (expected owner, owner_full, non_sensitive, or work_only)"
         )),
     }
 }
@@ -106,16 +117,27 @@ pub fn kb_tool_description(name: &str) -> &'static str {
         "kb_graph" => {
             "Ontology neighborhood / shortest-path graph view starting from an entity_id or query."
         }
+        "ut_context_pack" => {
+            "One-shot deterministic Personal Context pack: anchor entity, related historical decisions & calibration lessons, active claims, time-decayed facts, and timeline within strict token budget."
+        }
+        "ut_decision_recall" => {
+            "Read-only recall of historical decisions and calibration lessons (prioritizing verified miss/partial pitfalls) under strict scope isolation."
+        }
+        "ut_record_decision" => {
+            "Owner-only controlled proposal append to decisions inbox.ndjson (never opens SQLite for write; synced serially by ut kb decision sync)."
+        }
         _ => "Read-only native Rust ut-kb query tool.",
     }
 }
 
 pub fn kb_tool_schema(name: &str) -> Value {
     let mut props = serde_json::Map::new();
-    props.insert(
-        "scope".into(),
-        json!({"type":"string","enum":["owner","non_sensitive","work_only"]}),
-    );
+    if name != UT_RECORD_DECISION_TOOL {
+        props.insert(
+            "scope".into(),
+            json!({"type":"string","enum":["owner","owner_full","non_sensitive","work_only"]}),
+        );
+    }
     let mut required: Vec<&str> = Vec::new();
     match name {
         "kb_overview" => {
@@ -254,6 +276,110 @@ pub fn kb_tool_schema(name: &str) -> Value {
                 json!({"type":"integer","minimum":1,"maximum":100}),
             );
         }
+        "ut_context_pack" => {
+            props.insert(
+                "topic".into(),
+                json!({"type":"string","minLength":1,"maxLength":240}),
+            );
+            props.insert("entity_id".into(), json!({"type":"string","maxLength":120}));
+            props.insert("domain".into(), json!({"type":"string","maxLength":120}));
+            props.insert(
+                "lookback_days".into(),
+                json!({"type":"integer","minimum":1,"maximum":90,"default":14}),
+            );
+            props.insert(
+                "token_budget".into(),
+                json!({"type":"integer","minimum":400,"maximum":6000}),
+            );
+            props.insert(
+                "include_decisions".into(),
+                json!({"type":"boolean","default":true}),
+            );
+            required.push("topic");
+        }
+        "ut_decision_recall" => {
+            props.insert("query".into(), json!({"type":"string","maxLength":200}));
+            props.insert("entity_id".into(), json!({"type":"string","maxLength":120}));
+            props.insert("domain".into(), json!({"type":"string","maxLength":120}));
+            props.insert(
+                "status".into(),
+                json!({"type":"string","enum":["proposed","open","calibrated","superseded","dropped","all"]}),
+            );
+            props.insert(
+                "verdict".into(),
+                json!({"type":"string","enum":["pending_owner","hit","partial","miss","inconclusive"]}),
+            );
+            props.insert(
+                "due_before".into(),
+                json!({"type":"string","pattern":"^\\d{4}-\\d{2}-\\d{2}$"}),
+            );
+            props.insert(
+                "include_proposed".into(),
+                json!({"type":"boolean","default":false}),
+            );
+            props.insert(
+                "limit".into(),
+                json!({"type":"integer","minimum":1,"maximum":30,"default":10}),
+            );
+        }
+        UT_RECORD_DECISION_TOOL => {
+            props.insert(
+                "decision_key".into(),
+                json!({"type":"string","pattern":"^[a-zA-Z0-9:._-]{3,80}$"}),
+            );
+            props.insert(
+                "topic".into(),
+                json!({"type":"string","minLength":2,"maxLength":120}),
+            );
+            props.insert(
+                "decision_text".into(),
+                json!({"type":"string","minLength":4,"maxLength":800}),
+            );
+            props.insert(
+                "visibility".into(),
+                json!({"type":"string","enum":["work","private"]}),
+            );
+            props.insert("domain".into(), json!({"type":"string","maxLength":120}));
+            props.insert("entity_id".into(), json!({"type":"string","maxLength":120}));
+            props.insert(
+                "kind".into(),
+                json!({"type":"string","enum":["decision","commitment","counsel","forecast"],"default":"decision"}),
+            );
+            props.insert(
+                "context_summary".into(),
+                json!({"type":"string","maxLength":600}),
+            );
+            props.insert("rationale".into(), json!({"type":"string","maxLength":600}));
+            props.insert(
+                "expected_outcome".into(),
+                json!({"type":"string","maxLength":500}),
+            );
+            props.insert(
+                "confidence".into(),
+                json!({"type":"number","minimum":0.0,"maximum":1.0,"default":0.7}),
+            );
+            props.insert(
+                "revisit_at".into(),
+                json!({"type":"string","pattern":"^\\d{4}-\\d{2}-\\d{2}$"}),
+            );
+            props.insert(
+                "source_agent".into(),
+                json!({"type":"string","maxLength":64}),
+            );
+            props.insert(
+                "source_artifact".into(),
+                json!({"type":"string","maxLength":128}),
+            );
+            props.insert(
+                "source_ref".into(),
+                json!({"type":"string","maxLength":200}),
+            );
+            props.insert(
+                "supersedes_key".into(),
+                json!({"type":"string","maxLength":80}),
+            );
+            required.extend(["topic", "decision_text", "visibility"]);
+        }
         _ => {}
     }
     let mut schema = json!({"type":"object","properties":props,"additionalProperties":false});
@@ -274,25 +400,43 @@ pub fn kb_tool_definition(name: &str) -> Tool {
             _ => Default::default(),
         }),
     );
+    let is_read_only = name != UT_RECORD_DECISION_TOOL;
     tool.annotations = Some(
         ToolAnnotations::new()
-            .read_only(true)
-            .idempotent(true)
+            .read_only(is_read_only)
+            .idempotent(is_read_only)
             .destructive(false),
     );
     tool
 }
 
-/// Standalone `rmcp::ServerHandler` exposing the 13 read-only native Rust `ut-kb` tools.
+/// Standalone `rmcp::ServerHandler` exposing the read-only native Rust `ut-kb` tools
+/// (plus optional owner-only inbox append `ut_record_decision`).
 #[derive(Debug, Clone)]
 pub struct KbMcpServer {
     bridge: NativeKbBridge,
     ceiling: KbScope,
+    allow_decision_inbox: bool,
 }
 
 impl KbMcpServer {
     pub fn new(bridge: NativeKbBridge, ceiling: KbScope) -> Self {
-        Self { bridge, ceiling }
+        Self {
+            bridge,
+            ceiling,
+            allow_decision_inbox: false,
+        }
+    }
+
+    /// Enables `ut_record_decision` inbox append ONLY when `ceiling == KbScope::Owner`.
+    /// Silently clamped to `false` for `NonSensitive` and `WorkOnly` ceilings.
+    pub fn with_decision_inbox(mut self, allow: bool) -> Self {
+        self.allow_decision_inbox = allow && self.ceiling == KbScope::Owner;
+        self
+    }
+
+    fn exposes_record_decision(&self) -> bool {
+        self.ceiling == KbScope::Owner && self.allow_decision_inbox
     }
 }
 
@@ -301,7 +445,7 @@ impl ServerHandler for KbMcpServer {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("untread-kb", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Read-only native Rust UnTread knowledge base (ut-kb.sqlite). Start with kb_overview or kb_recent, search with kb_search, and drill down via kb_outline + kb_read_chunk.",
+                "OS-read-only native Rust UnTread Personal Context & KB (ut-kb.sqlite + ut-decisions.sqlite). Start with ut_context_pack or kb_overview, recall decisions with ut_decision_recall, and drill down via kb_search / kb_outline / kb_read_chunk.",
             )
     }
 
@@ -310,10 +454,13 @@ impl ServerHandler for KbMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        let tools = KB_MCP_TOOL_NAMES
+        let mut tools: Vec<Tool> = KB_MCP_TOOL_NAMES
             .into_iter()
             .map(kb_tool_definition)
             .collect();
+        if self.exposes_record_decision() {
+            tools.push(kb_tool_definition(UT_RECORD_DECISION_TOOL));
+        }
         Ok(ListToolsResult {
             tools,
             ..Default::default()
@@ -327,6 +474,51 @@ impl ServerHandler for KbMcpServer {
     ) -> Result<CallToolResponse, McpError> {
         let raw_name = request.name.trim();
         let name = raw_name.strip_prefix("untread.").unwrap_or(raw_name);
+        let args = request
+            .arguments
+            .map(Value::Object)
+            .unwrap_or_else(|| json!({}));
+
+        if name == UT_RECORD_DECISION_TOOL {
+            if !self.exposes_record_decision() {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "ut_record_decision is disabled (requires --scope owner and --allow-decision-inbox)",
+                )])
+                .into());
+            }
+            let bridge = self.bridge.clone();
+            let outcome = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+                let home = bridge
+                    .home()
+                    .or_else(|| bridge.path().parent())
+                    .ok_or("ut_record_decision requires home directory")?;
+                let input: DecisionInput =
+                    serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+                let pool = bridge.read_pool().ok();
+                let res = append_inbox_proposal(
+                    home,
+                    pool.as_ref(),
+                    bridge.policy(),
+                    bridge.runtime_config(),
+                    &input,
+                )
+                .map_err(|e| e.to_string())?;
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            })
+            .await;
+            let result = match outcome {
+                Ok(Ok(val)) => {
+                    let text = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned());
+                    CallToolResult::success(vec![ContentBlock::text(text)])
+                }
+                Ok(Err(err)) => CallToolResult::error(vec![ContentBlock::text(err)]),
+                Err(join_err) => CallToolResult::error(vec![ContentBlock::text(format!(
+                    "decision inbox task failed: {join_err}"
+                ))]),
+            };
+            return Ok(result.into());
+        }
+
         if !KB_MCP_TOOL_NAMES.contains(&name) {
             return Ok(
                 CallToolResult::error(vec![ContentBlock::text(format!(
@@ -335,16 +527,13 @@ impl ServerHandler for KbMcpServer {
                 .into(),
             );
         }
-        let args = request
-            .arguments
-            .map(Value::Object)
-            .unwrap_or_else(|| json!({}));
+
         let requested_scope = match args.get("scope") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) => Some(s.as_str()),
             Some(_) => {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(
-                    "invalid KB scope: expected string (owner, non_sensitive, or work_only)",
+                    "invalid KB scope: expected string (owner, owner_full, non_sensitive, or work_only)",
                 )])
                 .into());
             }
@@ -365,9 +554,9 @@ impl ServerHandler for KbMcpServer {
                 CallToolResult::success(vec![ContentBlock::text(text)])
             }
             Ok(Err(err)) => CallToolResult::error(vec![ContentBlock::text(err)]),
-            Err(join_err) => {
-                CallToolResult::error(vec![ContentBlock::text(format!("kb task failed: {join_err}"))])
-            }
+            Err(join_err) => CallToolResult::error(vec![ContentBlock::text(format!(
+                "kb task failed: {join_err}"
+            ))]),
         };
         Ok(result.into())
     }
@@ -375,7 +564,16 @@ impl ServerHandler for KbMcpServer {
 
 /// Runs the read-only `untread-kb` MCP server over stdio until EOF.
 pub async fn serve_stdio(bridge: NativeKbBridge, ceiling: KbScope) -> Result<(), String> {
-    let server = KbMcpServer::new(bridge, ceiling);
+    serve_stdio_with_options(bridge, ceiling, false).await
+}
+
+/// Runs the `untread-kb` MCP server over stdio with explicit inbox option.
+pub async fn serve_stdio_with_options(
+    bridge: NativeKbBridge,
+    ceiling: KbScope,
+    allow_decision_inbox: bool,
+) -> Result<(), String> {
+    let server = KbMcpServer::new(bridge, ceiling).with_decision_inbox(allow_decision_inbox);
     let running = rmcp::serve_server(server, (tokio::io::stdin(), tokio::io::stdout()))
         .await
         .map_err(|e| format!("ut kb mcp: failed to start stdio server: {e}"))?;
@@ -392,6 +590,9 @@ mod tests {
     use rmcp::model::CallToolRequestParams;
     use rmcp::service::ServiceExt;
     use rusqlite::params;
+    use ut_kb::decisions::{DecisionInput, record_decision_direct};
+    use ut_kb::policy::{ScopePolicy, WorkOnlyRules};
+    use ut_kb::runtime_config::UtRuntimeConfig;
     use ut_kb::Store;
 
     fn seed_kb() -> (tempfile::TempDir, NativeKbBridge) {
@@ -416,7 +617,7 @@ mod tests {
                 )?;
                 tx.execute(
                     "INSERT INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,doc_class,lifecycle,lifecycle_source,content_sha256)
-                     VALUES('art:ms','session_digest','ai_output','work:demo','ent:demo','sessions:antigravity','conversation://1','Millis Timestamp Doc','Imported session doc',?,'public_work','note','canonical','legacy_import','sha-ms')",
+                     VALUES('art:ms','markdown','repo_doc','work:demo','ent:demo','repo:demo','file:///demo.md','Millis Timestamp Doc','Imported repo doc',?,'public_work','note','canonical','legacy_import','sha-ms')",
                     params![now_ms - 120_000],
                 )?;
                 tx.execute(
@@ -442,11 +643,12 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        (dir, NativeKbBridge::new(db_path))
+        let bridge = NativeKbBridge::new(db_path).with_home(dir.path());
+        (dir, bridge)
     }
 
     #[tokio::test]
-    async fn stdio_mcp_lists_all_13_tools_and_executes_recent_timeline_views() {
+    async fn stdio_mcp_lists_15_readonly_tools_and_executes_recent_timeline_views() {
         let (_dir, bridge) = seed_kb();
         let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
         let server = KbMcpServer::new(bridge, KbScope::Owner);
@@ -472,7 +674,6 @@ mod tests {
             serde_json::from_str(recent_res.content[0].as_text().unwrap().text.as_str()).unwrap();
         let items = recent_json["data"].as_array().unwrap();
         assert_eq!(items.len(), 3);
-        // Private (-30s) -> Seconds (-60s) -> Millis (-120s)
         assert_eq!(items[0]["id"], "art:priv");
         assert_eq!(items[1]["id"], "art:sec");
         assert_eq!(items[2]["id"], "art:ms");
@@ -549,96 +750,284 @@ mod tests {
     }
 
     #[test]
-    fn narrow_scope_rejects_escalation_and_unknown_values() {
+    fn narrow_scope_rejects_escalation_and_accepts_owner_full() {
         assert_eq!(narrow_scope(KbScope::Owner, None).unwrap(), KbScope::Owner);
+        assert_eq!(
+            narrow_scope(KbScope::Owner, Some("owner_full")).unwrap(),
+            KbScope::Owner
+        );
         assert_eq!(
             narrow_scope(KbScope::Owner, Some("work_only")).unwrap(),
             KbScope::WorkOnly
         );
         assert!(narrow_scope(KbScope::WorkOnly, Some("owner")).is_err());
+        assert!(narrow_scope(KbScope::WorkOnly, Some("owner_full")).is_err());
         assert!(narrow_scope(KbScope::Owner, Some("bogus")).is_err());
     }
 
     #[tokio::test]
-    async fn work_only_mcp_leaks_zero_family_or_private_self_macro_relations() {
+    async fn work_only_privacy_zero_leak_matrix_across_all_15_tools() {
         let dir = tempfile::TempDir::new().unwrap();
-        let db_path = dir.path().join("ut-kb.sqlite");
+        let home = dir.path();
+        let db_path = home.join("ut-kb.sqlite");
         let store = Store::create(&db_path).unwrap();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
         store
             .transaction(|tx| {
-                tx.execute_batch(
+                tx.execute_batch(&format!(
                     "INSERT INTO entities(id,kind,domain,name,summary,aliases_json,updated_at) VALUES
-                       ('ent:person:owner','person','work:main','Owner','Owner','[]','2026-12-21'),
-                       ('ent:person:colleague','person','work:main','Sam Lin','Principal Architect','[]','2026-12-21'),
-                       ('ent:person:advisor','person','work:main','Quiet Advisor','External coach','[]','2026-12-21'),
-                       ('ent:person:kin','person','personal:life','Jordan Lee','Family contact','[]','2026-12-21');
+                       ('ent:person:owner','person','work:main','Owner','Owner','[]','2026-12-26'),
+                       ('ent:person:colleague','person','work:main','Sam Lin','Architect','[]','2026-12-26'),
+                       ('ent:proj:alpha','project','work:project:alpha','Alpha Corp','Corp work','[]','2026-12-26'),
+                       ('ent:proj:side','project','work:personal-dev','Side Repo','Personal side hack','[]','2026-12-26'),
+                       ('ent:person:life:kin','person','personal:life','Jordan Lee','Family contact','[]','2026-12-26');
+                     INSERT INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,doc_class,lifecycle,lifecycle_source,content_sha256) VALUES
+                       ('art:work_ok','markdown','repo_doc','work','ent:proj:alpha','repo:alpha','file:///work/ok.md','Alpha Work Spec','Clean work spec',{now_secs},'public_work','spec','canonical','source','sha-ok'),
+                       ('art:banned_dom','markdown','repo_doc','work:personal-dev','ent:proj:side','repo:side','file:///personal/side.md','Alpha Side Hack','Side leak',{now_secs},'public_work','spec','canonical','source','sha-side'),
+                       ('art:dm_leak','feishu_dm','external_source','work:project:alpha','ent:proj:alpha','source:feishu_dm','source://dm/1','Alpha DM Secret','DM leak',{now_secs},'standard','note','canonical','source','sha-dm'),
+                       ('art:priv_self','markdown','wiki_note','study:personal',NULL,'personal-wiki','file:///priv.md','Alpha Private Secret','Private leak',{now_secs},'private_self','note','canonical','source','sha-priv');
+                     INSERT INTO chunks(id,artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens) VALUES
+                       (1,'art:work_ok','work','ent:proj:alpha',0,'Spec','Alpha work specification public ok',10),
+                       (2,'art:banned_dom','work:personal-dev','ent:proj:side',0,'Side','Alpha secret personal-dev leak',10),
+                       (3,'art:dm_leak','work:project:alpha','ent:proj:alpha',0,'DM','Alpha secret feishu_dm leak',10),
+                       (4,'art:priv_self','study:personal',NULL,0,'Priv','Alpha secret private_self leak',10);
                      INSERT INTO relations(src,dst,rel,weight,confidence,evidence_quote,meta_json,first_seen,last_seen) VALUES
-                       ('ent:person:owner','ent:person:colleague','collaborates_with',1.0,'curated','Work sync','{\"curated\":true,\"visibility\":\"standard\"}','2026-12-21','2026-12-21'),
-                       ('ent:person:owner','ent:person:advisor','advises',1.0,'curated','Private coaching','{\"curated\":true,\"visibility\":\"private_self\"}','2026-12-21','2026-12-21'),
-                       ('ent:person:owner','ent:person:kin','family_of',1.0,'curated','Family','{\"curated\":true,\"visibility\":\"private_self\"}','2026-12-21','2026-12-21');",
-                )?;
+                       ('ent:person:owner','ent:person:colleague','collaborates_with',1.0,'curated','Work sync','{{\"curated\":true,\"visibility\":\"standard\"}}','2026-12-26','2026-12-26'),
+                       ('ent:person:owner','ent:person:life:kin','family_of',1.0,'curated','Family','{{\"curated\":true,\"visibility\":\"private_self\"}}','2026-12-26','2026-12-26');"
+                ))?;
+                ut_kb::store::rebuild_fts(tx)?;
                 Ok(())
             })
             .unwrap();
         drop(store);
 
-        let bridge = NativeKbBridge::new(&db_path);
+        let policy = ScopePolicy {
+            version: 1,
+            work_only: WorkOnlyRules {
+                banned_domains: vec!["work:personal-dev".into()],
+                banned_kinds: vec![],
+                banned_mount_prefixes: vec!["repo:side".into()],
+                banned_entity_ids: vec!["ent:proj:side".into()],
+                banned_entity_prefixes: vec!["ent:person:life:".into()],
+                banned_id_substrings: vec![],
+                banned_uri_substrings: vec!["/personal/".into()],
+                offline_export_sentinels: vec!["side_sentinel_secret".into()],
+            },
+        };
+        let cfg = UtRuntimeConfig::default();
+
+        // Seed 3 decisions: 1 work confirmed, 1 private confirmed, 1 work agent_proposed
+        record_decision_direct(
+            home,
+            None,
+            &policy,
+            &cfg,
+            &DecisionInput {
+                decision_key: Some("dec:work-ok".into()),
+                topic: "Alpha Work Decision".into(),
+                decision_text: "Ship Alpha v1 on Friday".into(),
+                visibility: "work".into(),
+                domain: Some("work".into()),
+                entity_id: Some("ent:proj:alpha".into()),
+                kind: Some("decision".into()),
+                context_summary: None,
+                rationale: None,
+                expected_outcome: Some("Clean launch".into()),
+                confidence: Some(0.9),
+                revisit_at: Some("2026-12-30".into()),
+                source_agent: Some("owner".into()),
+                source_artifact: Some("art:work_ok".into()),
+                source_ref: None,
+                supersedes_key: None,
+            },
+            true,
+        )
+        .unwrap();
+        record_decision_direct(
+            home,
+            None,
+            &policy,
+            &cfg,
+            &DecisionInput {
+                decision_key: Some("dec:priv-secret".into()),
+                topic: "Alpha Private Decision".into(),
+                decision_text: "Private secret plan never for work_only".into(),
+                visibility: "private".into(),
+                domain: Some("personal:context".into()),
+                entity_id: None,
+                kind: Some("counsel".into()),
+                context_summary: None,
+                rationale: None,
+                expected_outcome: None,
+                confidence: Some(0.8),
+                revisit_at: None,
+                source_agent: Some("owner".into()),
+                source_artifact: None,
+                source_ref: None,
+                supersedes_key: None,
+            },
+            true,
+        )
+        .unwrap();
+        record_decision_direct(
+            home,
+            None,
+            &policy,
+            &cfg,
+            &DecisionInput {
+                decision_key: Some("dec:work-unconfirmed".into()),
+                topic: "Alpha Proposed Unconfirmed".into(),
+                decision_text: "Unconfirmed proposal must stay hidden in work_only".into(),
+                visibility: "work".into(),
+                domain: Some("work".into()),
+                entity_id: Some("ent:proj:alpha".into()),
+                kind: Some("decision".into()),
+                context_summary: None,
+                rationale: None,
+                expected_outcome: None,
+                confidence: Some(0.6),
+                revisit_at: None,
+                source_agent: Some("agent".into()),
+                source_artifact: None,
+                source_ref: None,
+                supersedes_key: None,
+            },
+            false,
+        )
+        .unwrap();
+
+        let bridge = NativeKbBridge::new(&db_path)
+            .with_home(home)
+            .with_policy(policy)
+            .with_runtime_config(cfg);
         let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
-        let server = KbMcpServer::new(bridge.clone(), KbScope::WorkOnly);
+        // Even if someone passes true to with_decision_inbox, WorkOnly clamps it to false!
+        let server = KbMcpServer::new(bridge, KbScope::WorkOnly).with_decision_inbox(true);
         let server_task = tokio::spawn(async move {
             let running = rmcp::serve_server(server, server_stream).await.unwrap();
             let _ = running.waiting().await;
         });
-
         let client = ().serve(client_stream).await.unwrap();
 
-        let ent_res = client
-            .call_tool(CallToolRequestParams::new("kb_entity").with_arguments(
-                json!({"entity_id": "ent:person:owner"}).as_object().unwrap().clone(),
-            ))
-            .await
-            .unwrap();
-        let ent_json: Value =
-            serde_json::from_str(ent_res.content[0].as_text().unwrap().text.as_str()).unwrap();
-        let outgoing = ent_json["data"]["outgoing"].as_array().unwrap();
-        assert_eq!(outgoing.len(), 1);
-        assert_eq!(outgoing[0]["rel"], "collaborates_with");
-        assert_eq!(outgoing[0]["peer_id"], "ent:person:colleague");
-
-        let graph_res = client
-            .call_tool(CallToolRequestParams::new("kb_graph").with_arguments(
-                json!({"entity_id": "ent:person:owner", "depth": 2})
+        // 1. Only 15 read-only tools exposed; ut_record_decision physically hidden & rejected
+        let tools = client.list_all_tools().await.unwrap();
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+        assert_eq!(names.len(), 15);
+        assert!(!names.contains(&UT_RECORD_DECISION_TOOL));
+        let rec_attempt = client
+            .call_tool(CallToolRequestParams::new(UT_RECORD_DECISION_TOOL).with_arguments(
+                json!({"topic":"Hack","decision_text":"Injected","visibility":"work"})
                     .as_object()
                     .unwrap()
                     .clone(),
             ))
             .await
             .unwrap();
-        let graph_text = graph_res.content[0].as_text().unwrap().text.as_str();
-        assert!(!graph_text.contains("family_of"));
-        assert!(!graph_text.contains("ent:person:kin"));
-        assert!(!graph_text.contains("ent:person:advisor"));
+        assert_eq!(rec_attempt.is_error, Some(true));
 
-        let people_res = client
-            .call_tool(CallToolRequestParams::new("kb_people").with_arguments(
-                json!({"limit": 50}).as_object().unwrap().clone(),
+        // 2. Check every read tool returns ZERO private / banned / unconfirmed items
+        let forbidden = [
+            "art:banned_dom",
+            "art:dm_leak",
+            "art:priv_self",
+            "ent:proj:side",
+            "ent:person:life:kin",
+            "Jordan Lee",
+            "family_of",
+            "dec:priv-secret",
+            "dec:work-unconfirmed",
+        ];
+        for (tool_name, args) in [
+            ("kb_overview", json!({})),
+            ("kb_recent", json!({"days": 7, "limit": 50})),
+            ("kb_search", json!({"query": "Alpha", "limit": 20})),
+            ("kb_browse", json!({"domain": "work", "limit": 20})),
+            ("kb_people", json!({"limit": 50})),
+            ("kb_entity", json!({"entity_id": "ent:person:owner"})),
+            ("kb_graph", json!({"entity_id": "ent:person:owner", "depth": 2})),
+            ("ut_context_pack", json!({"topic": "Alpha"})),
+            ("ut_decision_recall", json!({"query": "Alpha", "include_proposed": true})),
+        ] {
+            let res = client
+                .call_tool(
+                    CallToolRequestParams::new(tool_name)
+                        .with_arguments(args.as_object().unwrap().clone()),
+                )
+                .await
+                .unwrap();
+            assert_ne!(res.is_error, Some(true), "{tool_name} errored");
+            let txt = res.content[0].as_text().unwrap().text.as_str();
+            for bad in forbidden {
+                assert!(!txt.contains(bad), "{tool_name} leaked {bad} in: {txt}");
+            }
+        }
+
+        // Exact 'work' domain doc & work confirmed decision ARE visible!
+        let pack_res = client
+            .call_tool(CallToolRequestParams::new("ut_context_pack").with_arguments(
+                json!({"topic": "Alpha"}).as_object().unwrap().clone(),
             ))
             .await
             .unwrap();
-        let people_text = people_res.content[0].as_text().unwrap().text.as_str();
-        assert!(!people_text.contains("ent:person:kin"));
-        assert!(!people_text.contains("Jordan Lee"));
+        let pack_txt = pack_res.content[0].as_text().unwrap().text.as_str();
+        assert!(pack_txt.contains("art:work_ok"));
+        assert!(pack_txt.contains("dec:work-ok"));
 
-        // Direct lookup of personal:* entity returns null under work_only.
-        let kin_res = client
-            .call_tool(CallToolRequestParams::new("kb_entity").with_arguments(
-                json!({"entity_id": "ent:person:kin"}).as_object().unwrap().clone(),
+        let _ = client.cancel().await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn owner_mcp_with_decision_inbox_appends_and_recalls_overlay() {
+        let (_dir, bridge) = seed_kb();
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let server = KbMcpServer::new(bridge, KbScope::Owner).with_decision_inbox(true);
+        let server_task = tokio::spawn(async move {
+            let running = rmcp::serve_server(server, server_stream).await.unwrap();
+            let _ = running.waiting().await;
+        });
+        let client = ().serve(client_stream).await.unwrap();
+
+        let tools = client.list_all_tools().await.unwrap();
+        assert_eq!(tools.len(), 16);
+
+        let rec = client
+            .call_tool(CallToolRequestParams::new(UT_RECORD_DECISION_TOOL).with_arguments(
+                json!({
+                    "topic": "MCP Inbox Test",
+                    "decision_text": "Keep MCP SQLite handles strictly read-only",
+                    "visibility": "work",
+                    "domain": "work:demo",
+                    "revisit_at": "2026-12-30"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
             ))
             .await
             .unwrap();
-        let kin_json: Value =
-            serde_json::from_str(kin_res.content[0].as_text().unwrap().text.as_str()).unwrap();
-        assert!(kin_json["data"].is_null());
+        assert_ne!(rec.is_error, Some(true));
+        let rec_json: Value =
+            serde_json::from_str(rec.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(rec_json["status"], "queued");
+        assert_eq!(rec_json["trust"], "agent_proposed");
+
+        let recalled = client
+            .call_tool(CallToolRequestParams::new("ut_decision_recall").with_arguments(
+                json!({"query": "read-only", "include_proposed": true})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ))
+            .await
+            .unwrap();
+        assert_ne!(recalled.is_error, Some(true));
+        let txt = recalled.content[0].as_text().unwrap().text.as_str();
+        assert!(txt.contains("MCP Inbox Test"));
+        assert!(txt.contains("\"unconfirmed_proposal\":true"));
 
         let _ = client.cancel().await;
         server_task.abort();

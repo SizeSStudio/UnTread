@@ -17,8 +17,8 @@ pub enum KbScope {
 
 impl KbScope {
     pub fn parse(raw: Option<&str>) -> Result<Self, String> {
-        match raw.unwrap_or("owner") {
-            "owner" => Ok(Self::Owner),
+        match raw.unwrap_or("owner").trim() {
+            "owner" | "owner_full" => Ok(Self::Owner),
             "non_sensitive" => Ok(Self::NonSensitive),
             "work_only" => Ok(Self::WorkOnly),
             _ => Err("invalid KB scope".to_owned()),
@@ -331,19 +331,23 @@ impl LegacyKbBridge {
         match scope {
             KbScope::Owner => "1=1".to_owned(),
             KbScope::NonSensitive => format!(
-                "{alias}.sensitivity != 'private_self' AND {alias}.domain != 'study:personal'"
+                "{alias}.sensitivity != 'private_self' AND {alias}.domain NOT IN ('study:personal','self') AND {alias}.domain NOT LIKE 'personal:%' AND {alias}.domain NOT LIKE 'study:%'"
             ),
-            KbScope::WorkOnly => {
-                format!("{alias}.domain LIKE 'work:%' AND {alias}.sensitivity != 'private_self'")
-            }
+            KbScope::WorkOnly => format!(
+                "({alias}.domain = 'work' OR {alias}.domain LIKE 'work:%') AND {alias}.sensitivity IN ('standard','public_work')"
+            ),
         }
     }
 
     fn entity_scope_sql(scope: KbScope, alias: &str) -> String {
         match scope {
             KbScope::Owner => "1=1".to_owned(),
-            KbScope::NonSensitive => format!("{alias}.domain != 'study:personal'"),
-            KbScope::WorkOnly => format!("{alias}.domain LIKE 'work:%'"),
+            KbScope::NonSensitive => format!(
+                "{alias}.domain NOT IN ('study:personal','self') AND {alias}.domain NOT LIKE 'personal:%' AND {alias}.domain NOT LIKE 'study:%'"
+            ),
+            KbScope::WorkOnly => {
+                format!("({alias}.domain = 'work' OR {alias}.domain LIKE 'work:%')")
+            }
         }
     }
 

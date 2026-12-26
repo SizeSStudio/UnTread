@@ -3,13 +3,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params_from_iter};
 use serde_json::{Value, json};
 
 use super::{BridgeFreshness, KbCounts, KbScope, LegacyKbBridge, Provenance};
 use ut_kb::model::{AccessScope, Lifecycle};
+use ut_kb::policy::{ScopePolicy, ScopeTable};
+use ut_kb::runtime_config::UtRuntimeConfig;
 use ut_kb::store::ReadPool;
-use ut_kb::{ontology, search};
+use ut_kb::{decisions, ontology, search};
 
 #[derive(Debug, Clone)]
 pub struct NativeKbBridge {
@@ -18,6 +21,8 @@ pub struct NativeKbBridge {
     home: Option<PathBuf>,
     migration_epoch: String,
     capture_queue_pending: u64,
+    policy: ScopePolicy,
+    runtime_config: UtRuntimeConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +52,8 @@ impl NativeKbBridge {
             home: Some(home.to_path_buf()),
             migration_epoch: "rust-v030".into(),
             capture_queue_pending,
+            policy: ScopePolicy::default(),
+            runtime_config: UtRuntimeConfig::default(),
         }
     }
 
@@ -57,6 +64,8 @@ impl NativeKbBridge {
             home: None,
             migration_epoch: "rust-v030".into(),
             capture_queue_pending: 0,
+            policy: ScopePolicy::default(),
+            runtime_config: UtRuntimeConfig::default(),
         }
     }
 
@@ -75,8 +84,34 @@ impl NativeKbBridge {
         self
     }
 
+    pub fn with_policy(mut self, policy: ScopePolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    pub fn with_runtime_config(mut self, cfg: UtRuntimeConfig) -> Self {
+        self.runtime_config = cfg;
+        self
+    }
+
+    pub fn policy(&self) -> &ScopePolicy {
+        &self.policy
+    }
+
+    pub fn runtime_config(&self) -> &UtRuntimeConfig {
+        &self.runtime_config
+    }
+
+    pub fn home(&self) -> Option<&Path> {
+        self.home.as_deref()
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn read_pool(&self) -> Result<ReadPool, String> {
+        self.pool()
     }
 
     fn pool(&self) -> Result<ReadPool, String> {
@@ -84,31 +119,33 @@ impl NativeKbBridge {
     }
 
     fn source_state(&self, conn: &Connection, scope: KbScope) -> Result<Provenance, String> {
-        let visible = match scope {
-            KbScope::Owner => "1",
-            KbScope::NonSensitive => {
-                "a.sensitivity!='private_self' AND a.domain NOT IN ('study:personal','self') AND a.domain NOT LIKE 'personal:%' AND a.domain NOT LIKE 'study:%'"
-            }
-            KbScope::WorkOnly => "a.sensitivity!='private_self' AND a.domain LIKE 'work:%'",
-        };
-        let sql=format!("SELECT MAX(CAST(last_indexed_at AS INTEGER)),MAX(CASE WHEN NULLIF(stale_reason,'') IS NOT NULL THEN 'source_unhealthy' WHEN last_indexed_at IS NULL OR last_successful_sync_at IS NULL THEN 'sync_unknown' END),COUNT(*)
-            FROM freshness f WHERE EXISTS(SELECT 1 FROM artifacts a WHERE a.mount_id=f.id AND {visible})
-            OR NOT EXISTS(SELECT 1 FROM artifacts a WHERE a.mount_id=f.id)");
+        let art_f = self
+            .policy
+            .sql_filter(scope.into(), ScopeTable::Artifacts, "a");
+        let sql = format!(
+            "SELECT MAX(CAST(last_indexed_at AS INTEGER)),MAX(CASE WHEN NULLIF(stale_reason,'') IS NOT NULL THEN 'source_unhealthy' WHEN last_indexed_at IS NULL OR last_successful_sync_at IS NULL THEN 'sync_unknown' END),COUNT(*)
+             FROM freshness f WHERE EXISTS(SELECT 1 FROM artifacts a WHERE a.mount_id=f.id AND {})
+             OR NOT EXISTS(SELECT 1 FROM artifacts a WHERE a.mount_id=f.id)",
+            art_f.sql
+        );
         let (last, stale, count): (Option<i64>, Option<String>, i64) = conn
-            .query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .query_row(&sql, params_from_iter(art_f.params.clone()), |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
             .map_err(|e| e.to_string())?;
         let unknown: bool = conn
             .query_row(
                 &format!(
                     "SELECT EXISTS(
                         SELECT 1 FROM artifacts a
-                        WHERE {visible}
+                        WHERE {}
                           AND a.lifecycle != 'legacy'
                           AND a.lifecycle_source NOT IN ('legacy_import', 'migration_v5_worktree_cleanup')
                           AND NOT EXISTS(SELECT 1 FROM freshness f WHERE f.id=a.mount_id)
-                    )"
+                    )",
+                    art_f.sql
                 ),
-                [],
+                params_from_iter(art_f.params),
                 |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;
@@ -164,7 +201,8 @@ impl NativeKbBridge {
             )
             .map_err(|e| format!("native KB offline: {e}"))?;
             let provenance = self.source_state(&conn, scope)?;
-            let overview = search::overview(&pool, scope.into()).map_err(|e| e.to_string())?;
+            let overview = search::overview_with_policy(&pool, scope.into(), &self.policy)
+                .map_err(|e| e.to_string())?;
             Ok((overview, provenance))
         });
         match result {
@@ -202,13 +240,15 @@ impl NativeKbBridge {
             let mut revision = None;
             let mut data = match name {
                 "kb_overview" => serde_json::to_value(
-                    search::overview(pool, native_scope).map_err(|e| e.to_string())?,
+                    search::overview_with_policy(pool, native_scope, &self.policy)
+                        .map_err(|e| e.to_string())?,
                 )
                 .map_err(|e| e.to_string())?,
                 "kb_search" => serde_json::to_value(
-                    search::search(
+                    search::search_with_policy(
                         pool,
                         native_scope,
+                        &self.policy,
                         args.get("query")
                             .and_then(Value::as_str)
                             .ok_or("kb_search requires query")?,
@@ -222,9 +262,10 @@ impl NativeKbBridge {
                 )
                 .map_err(|e| e.to_string())?,
                 "kb_recent" => serde_json::to_value(
-                    search::recent(
+                    search::recent_with_policy(
                         pool,
                         native_scope,
+                        &self.policy,
                         &search::RecentQuery {
                             days: args.get("days").and_then(Value::as_u64).unwrap_or(7),
                             category: args.get("category").and_then(Value::as_str),
@@ -250,9 +291,10 @@ impl NativeKbBridge {
                 )
                 .map_err(|e| e.to_string())?,
                 "kb_timeline" => serde_json::to_value(
-                    search::timeline(
+                    search::timeline_with_policy(
                         pool,
                         native_scope,
+                        &self.policy,
                         &search::TimelineQuery {
                             kind: args.get("kind").and_then(Value::as_str),
                             agent: args.get("agent").and_then(Value::as_str),
@@ -285,9 +327,10 @@ impl NativeKbBridge {
                 )
                 .map_err(|e| e.to_string())?,
                 "kb_views" => serde_json::to_value(
-                    search::views(
+                    search::views_with_policy(
                         pool,
                         native_scope,
+                        &self.policy,
                         args.get("topic").and_then(Value::as_str),
                         args.get("observer").and_then(Value::as_str),
                         args.get("domain").and_then(Value::as_str),
@@ -313,40 +356,39 @@ impl NativeKbBridge {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                     {
-                        let art_scope = match scope {
-                            KbScope::Owner => "1=1",
-                            KbScope::NonSensitive => {
-                                "sensitivity != 'private_self' AND domain NOT IN ('study:personal','self') AND domain NOT LIKE 'personal:%' AND domain NOT LIKE 'study:%'"
-                            }
-                            KbScope::WorkOnly => {
-                                "domain LIKE 'work:%' AND sensitivity != 'private_self'"
-                            }
-                        };
+                        let art_f =
+                            self.policy
+                                .sql_filter(native_scope, ScopeTable::Artifacts, "a");
+                        let mut art_params = Vec::with_capacity(art_f.params.len() + 1);
+                        art_params.push(SqlValue::Text(target.to_owned()));
+                        art_params.extend(art_f.params);
                         let is_domain: bool = conn
                             .query_row(
                                 &format!(
-                                    "SELECT EXISTS(SELECT 1 FROM artifacts WHERE domain = ? AND {art_scope})"
+                                    "SELECT EXISTS(SELECT 1 FROM artifacts a WHERE a.domain = ? AND {})",
+                                    art_f.sql
                                 ),
-                                [target],
+                                params_from_iter(art_params),
                                 |r| r.get(0),
                             )
                             .map_err(|e| e.to_string())?;
                         if is_domain {
                             domain = Some(target.to_owned());
                         } else {
-                            let ent_scope = match scope {
-                                KbScope::Owner => "1=1",
-                                KbScope::NonSensitive => {
-                                    "domain NOT IN ('study:personal','self') AND domain NOT LIKE 'personal:%' AND domain NOT LIKE 'study:%'"
-                                }
-                                KbScope::WorkOnly => "domain LIKE 'work:%'",
-                            };
+                            let ent_f =
+                                self.policy
+                                    .sql_filter(native_scope, ScopeTable::Entities, "e");
+                            let mut ent_params = Vec::with_capacity(ent_f.params.len() + 2);
+                            ent_params.push(SqlValue::Text(target.to_owned()));
+                            ent_params.push(SqlValue::Text(target.to_owned()));
+                            ent_params.extend(ent_f.params);
                             let matched_entity: Option<String> = conn
                                 .query_row(
                                     &format!(
-                                        "SELECT id FROM entities WHERE (id = ? OR lower(name) = lower(?)) AND {ent_scope} LIMIT 1"
+                                        "SELECT e.id FROM entities e WHERE (e.id = ? OR lower(e.name) = lower(?)) AND {} LIMIT 1",
+                                        ent_f.sql
                                     ),
-                                    [target, target],
+                                    params_from_iter(ent_params),
                                     |r| r.get(0),
                                 )
                                 .optional()
@@ -355,9 +397,10 @@ impl NativeKbBridge {
                         }
                     }
                     serde_json::to_value(
-                        search::browse(
+                        search::browse_with_policy(
                             pool,
                             native_scope,
+                            &self.policy,
                             entity_id.as_deref(),
                             domain.as_deref(),
                             args.get("kind").and_then(Value::as_str),
@@ -371,9 +414,10 @@ impl NativeKbBridge {
                     .map_err(|e| e.to_string())?
                 }
                 "kb_outline" => serde_json::to_value(
-                    search::outline_version(
+                    search::outline_version_with_policy(
                         pool,
                         native_scope,
+                        &self.policy,
                         args.get("artifact_id")
                             .and_then(Value::as_str)
                             .ok_or("kb_outline requires artifact_id")?,
@@ -383,9 +427,10 @@ impl NativeKbBridge {
                 )
                 .map_err(|e| e.to_string())?,
                 "kb_read_chunk" => {
-                    let result = search::read_chunk_version(
+                    let result = search::read_chunk_version_with_policy(
                         pool,
                         native_scope,
+                        &self.policy,
                         args.get("artifact_id")
                             .and_then(Value::as_str)
                             .ok_or("kb_read_chunk requires artifact_id")?,
@@ -410,9 +455,10 @@ impl NativeKbBridge {
                         || args.get("include_drafts").is_some();
                     if has_extended {
                         serde_json::to_value(
-                            search::claims_filtered(
+                            search::claims_filtered_with_policy(
                                 pool,
                                 native_scope,
+                                &self.policy,
                                 &search::ClaimsQuery {
                                     topic: args.get("topic").and_then(Value::as_str),
                                     status: args.get("status").and_then(Value::as_str),
@@ -443,9 +489,10 @@ impl NativeKbBridge {
                         .map_err(|e| e.to_string())?
                     } else {
                         serde_json::to_value(
-                            search::claims(
+                            search::claims_with_policy(
                                 pool,
                                 native_scope,
+                                &self.policy,
                                 args.get("entity_id").and_then(Value::as_str),
                                 args.get("artifact_id").and_then(Value::as_str),
                                 u32_arg(args, "limit", 120),
@@ -455,9 +502,10 @@ impl NativeKbBridge {
                         .map_err(|e| e.to_string())?
                     }
                 }
-                "kb_evidence_bundle" => search::evidence_bundle(
+                "kb_evidence_bundle" => search::evidence_bundle_with_policy(
                     pool,
                     native_scope,
+                    &self.policy,
                     args.get("entity_id")
                         .and_then(Value::as_str)
                         .ok_or("kb_evidence_bundle requires entity_id")?,
@@ -475,9 +523,15 @@ impl NativeKbBridge {
                         .get("include_inferred")
                         .and_then(Value::as_bool)
                         .unwrap_or(true);
-                    let card =
-                        ontology::entity_card(pool, native_scope, target, limit, include_inferred)
-                            .map_err(|e| e.to_string())?;
+                    let card = ontology::entity_card_with_policy(
+                        pool,
+                        native_scope,
+                        &self.policy,
+                        target,
+                        limit,
+                        include_inferred,
+                    )
+                    .map_err(|e| e.to_string())?;
                     let mut val = serde_json::to_value(&card).map_err(|e| e.to_string())?;
                     // Owner-only private person profile (birth / Bazi / comm_style from self/people.yaml).
                     if scope == KbScope::Owner
@@ -525,9 +579,10 @@ impl NativeKbBridge {
                         })
                         .filter(|v: &Vec<String>| !v.is_empty());
                     serde_json::to_value(
-                        ontology::graph_view(
+                        ontology::graph_view_with_policy(
                             pool,
                             native_scope,
+                            &self.policy,
                             &ontology::GraphQuery {
                                 start,
                                 target,
@@ -542,9 +597,10 @@ impl NativeKbBridge {
                     .map_err(|e| e.to_string())?
                 }
                 "kb_people" => {
-                    let list = ontology::people_directory(
+                    let list = ontology::people_directory_with_policy(
                         pool,
                         native_scope,
+                        &self.policy,
                         args.get("query").and_then(Value::as_str),
                         u32_arg(args, "limit", 30),
                     )
@@ -573,6 +629,63 @@ impl NativeKbBridge {
                         }
                     }
                     val
+                }
+                "ut_context_pack" => {
+                    let topic = args
+                        .get("topic")
+                        .and_then(Value::as_str)
+                        .ok_or("ut_context_pack requires topic")?;
+                    let pack = decisions::build_context_pack(
+                        pool,
+                        self.home.as_deref().or_else(|| self.path.parent()),
+                        native_scope,
+                        &self.policy,
+                        &self.runtime_config,
+                        &decisions::ContextPackQuery {
+                            topic,
+                            entity_id: args.get("entity_id").and_then(Value::as_str),
+                            domain: args.get("domain").and_then(Value::as_str),
+                            lookback_days: args
+                                .get("lookback_days")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(14),
+                            token_budget: args.get("token_budget").and_then(Value::as_i64),
+                            include_decisions: args
+                                .get("include_decisions")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true),
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                    serde_json::to_value(pack).map_err(|e| e.to_string())?
+                }
+                "ut_decision_recall" => {
+                    let home_dir = self
+                        .home
+                        .as_deref()
+                        .or_else(|| self.path.parent())
+                        .ok_or("ut_decision_recall requires home directory")?;
+                    let items = decisions::recall_decisions(
+                        home_dir,
+                        native_scope,
+                        &self.policy,
+                        &self.runtime_config,
+                        &decisions::RecallQuery {
+                            query: args.get("query").and_then(Value::as_str),
+                            entity_id: args.get("entity_id").and_then(Value::as_str),
+                            domain: args.get("domain").and_then(Value::as_str),
+                            status: args.get("status").and_then(Value::as_str),
+                            verdict: args.get("verdict").and_then(Value::as_str),
+                            due_before: args.get("due_before").and_then(Value::as_str),
+                            include_proposed: args
+                                .get("include_proposed")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            limit: u32_arg(args, "limit", 10),
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                    serde_json::to_value(items).map_err(|e| e.to_string())?
                 }
                 _ => return Err(format!("unknown KB tool: {name}")),
             };
