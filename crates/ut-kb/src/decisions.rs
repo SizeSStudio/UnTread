@@ -124,7 +124,7 @@ pub enum LedgerEntry {
     Calibration(Box<CalibrationRecord>),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DecisionConflictWarning {
     pub decision_key: String,
     pub conflicting_key: String,
@@ -132,6 +132,8 @@ pub struct DecisionConflictWarning {
     pub conflicting_topic: String,
     pub conflicting_status: String,
     pub conflicting_text_preview: String,
+    #[serde(default)]
+    pub overlap_score: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -160,7 +162,7 @@ pub struct RecallQuery<'a> {
     pub limit: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RecordOutcome {
     pub status: String,
     pub decision_key: String,
@@ -172,7 +174,7 @@ pub struct RecordOutcome {
     pub conflict_warnings: Vec<DecisionConflictWarning>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct SyncReport {
     pub inbox_read: u64,
     pub accepted: u64,
@@ -219,6 +221,28 @@ pub struct ImportEventsReport {
     pub skipped_reasons: BTreeMap<String, u64>,
     pub by_agent: BTreeMap<String, u64>,
     pub by_visibility: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_trust: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct DropDecisionsReport {
+    pub dry_run: bool,
+    pub reason: String,
+    pub dropped: Vec<String>,
+    pub already_dropped: Vec<String>,
+    pub dropped_count: u64,
+    pub already_dropped_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct PruneDecisionsReport {
+    pub dry_run: bool,
+    pub reason: String,
+    pub dropped: Vec<String>,
+    pub lowered_trust: Vec<String>,
+    pub dropped_count: u64,
+    pub lowered_trust_count: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -1011,22 +1035,64 @@ fn append_ledger_entry(ledger_path: &Path, entry: &LedgerEntry) -> Result<(), De
 }
 
 fn upsert_decision_tx(tx: &rusqlite::Transaction<'_>, rec: &DecisionRecord) -> Result<bool, DecisionError> {
-    // Check explicit decision_key conflict / dedup
-    let existing: Option<(i64, String)> = tx
+    // Check explicit decision_key conflict / dedup / lifecycle & trust transitions
+    let existing: Option<(i64, String, String, String, String)> = tx
         .query_row(
-            "SELECT id, content_sha256 FROM decisions WHERE decision_key = ?",
+            "SELECT id, content_sha256, status, trust, rationale FROM decisions WHERE decision_key = ?",
             [rec.decision_key.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    if let Some((_, old_sha)) = existing {
-        if old_sha == rec.content_sha256 {
+    if let Some((old_id, old_sha, old_status, old_trust, old_rationale)) = existing {
+        if old_sha != rec.content_sha256 {
+            return Err(DecisionError::InvalidInput(format!(
+                "decision_key {:?} already exists with different content; pass supersedes_key with a new key",
+                rec.decision_key
+            )));
+        }
+        // Dropped is terminal: never resurrect a dropped decision on replay or re-import.
+        if old_status == "dropped" {
+            return Ok(false);
+        }
+        let should_drop = rec.status == "dropped";
+        let should_lower_trust =
+            old_trust == "owner_confirmed" && rec.trust == "agent_proposed";
+        if !should_drop && !should_lower_trust {
             return Ok(false); // idempotent dedup
         }
-        return Err(DecisionError::InvalidInput(format!(
-            "decision_key {:?} already exists with different content; pass supersedes_key with a new key",
-            rec.decision_key
-        )));
+        let new_status = if should_drop {
+            "dropped"
+        } else if should_lower_trust && old_status == "open" && rec.status == "proposed" {
+            "proposed"
+        } else {
+            old_status.as_str()
+        };
+        let new_trust = if should_lower_trust {
+            "agent_proposed"
+        } else {
+            old_trust.as_str()
+        };
+        let new_rationale = if !rec.rationale.trim().is_empty() {
+            rec.rationale.as_str()
+        } else {
+            old_rationale.as_str()
+        };
+        tx.execute(
+            "UPDATE decisions SET status = ?, trust = ?, rationale = ?, updated_at = ? WHERE id = ?",
+            params![new_status, new_trust, new_rationale, rec.updated_at, old_id],
+        )?;
+        tx.execute("DELETE FROM decisions_fts WHERE rowid = ?", [old_id])?;
+        let topic_tok = cjk_tokens(&rec.topic).join(" ");
+        let body_src = format!(
+            "{} {} {} {}",
+            rec.context_summary, rec.decision_text, new_rationale, rec.expected_outcome
+        );
+        let body_tok = cjk_tokens(&body_src).join(" ");
+        tx.execute(
+            "INSERT INTO decisions_fts(rowid, topic_tok, body_tok) VALUES(?, ?, ?)",
+            params![old_id, topic_tok, body_tok],
+        )?;
+        return Ok(true);
     }
 
     // 24h semantic dedup by (entity_id, content_sha256)
@@ -1599,6 +1665,282 @@ fn first_nonempty_line(s: &str) -> &str {
         .unwrap_or("")
 }
 
+/// Matches `^\[PR #\d+ MERGED\]` without adding a regex dependency.
+fn is_pr_merged_topic(topic: &str) -> bool {
+    let Some(rest) = topic.trim_start().strip_prefix("[PR #") else {
+        return false;
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && rest[digits..].starts_with(" MERGED]")
+}
+
+fn is_pr_merge_decision_event(event_key: Option<&str>, source_agent: &str, topic: &str) -> bool {
+    if event_key
+        .map(str::trim)
+        .is_some_and(|k| k.starts_with("online:gh:pr:"))
+    {
+        return true;
+    }
+    source_agent.trim().eq_ignore_ascii_case("git-remote") && is_pr_merged_topic(topic)
+}
+
+fn is_pr_merge_decision_record(rec: &DecisionRecord) -> bool {
+    let key = rec.decision_key.trim();
+    if key.starts_with("evt:online:gh:pr:") || key.starts_with("online:gh:pr:") {
+        return true;
+    }
+    rec.source_agent.trim().eq_ignore_ascii_case("git-remote") && is_pr_merged_topic(&rec.topic)
+}
+
+/// Trust rule for `import-events`:
+/// - Genuine project decision events (`hub:project_events:*`) and `bot:*` keep `owner_confirmed`.
+/// - Machine collectors (`source_agent` non-empty and not `bot:*`) or unknown sources get lowered
+///   to `agent_proposed` so unverified collector output is never promoted blindly.
+fn classify_imported_event_trust(event_key: Option<&str>, source_agent: &str) -> DecisionTrust {
+    let key = event_key.map(str::trim).unwrap_or("");
+    if key.starts_with("hub:project_events:") {
+        return DecisionTrust::OwnerConfirmed;
+    }
+    if source_agent.trim().starts_with("bot:") {
+        return DecisionTrust::OwnerConfirmed;
+    }
+    DecisionTrust::AgentProposed
+}
+
+fn append_rationale_note(existing: &str, tag: &str, note: &str) -> String {
+    let note = note.trim();
+    let suffix = if note.is_empty() {
+        format!("[{tag}]")
+    } else {
+        format!("[{tag}] {note}")
+    };
+    let existing = existing.trim();
+    let combined = if existing.is_empty() {
+        suffix
+    } else if existing.contains(&suffix) {
+        existing.to_owned()
+    } else {
+        format!("{existing}\n{suffix}")
+    };
+    truncate_chars(&combined, 600)
+}
+
+/// Drops one or more decisions by key through the source-of-truth path (`upsert_decision_tx` +
+/// `append_ledger_entry`), appending a `status="dropped"` entry to `ledger.jsonl` for traceability.
+pub fn drop_decisions(
+    home: &Path,
+    cfg: &UtRuntimeConfig,
+    keys: &[String],
+    reason: Option<&str>,
+    dry_run: bool,
+) -> Result<DropDecisionsReport, DecisionError> {
+    let mut unique_keys = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in keys {
+        let k = raw.trim();
+        if !k.is_empty() && seen.insert(k.to_owned()) {
+            unique_keys.push(k.to_owned());
+        }
+    }
+    if unique_keys.is_empty() {
+        return Err(DecisionError::InvalidInput(
+            "at least one decision_key is required".into(),
+        ));
+    }
+
+    let reason_str = reason.unwrap_or("").trim().to_owned();
+    let db_path = cfg.decisions.resolve_db_path(home);
+    let ledger_path = cfg.decisions.resolve_ledger_path(home);
+    if !dry_run && !db_path.is_file() && ledger_path.is_file() {
+        rebuild_from_ledger(home, cfg)?;
+    }
+
+    let Some(ro_conn) = open_decisions_ro(&db_path)? else {
+        return Err(DecisionError::InvalidInput(format!(
+            "decision_key {:?} not found (decisions database does not exist)",
+            unique_keys[0]
+        )));
+    };
+
+    let now = now_utc_iso();
+    let mut to_drop: Vec<DecisionRecord> = Vec::new();
+    let mut already_dropped: Vec<String> = Vec::new();
+    for key in &unique_keys {
+        let row: Option<(i64, DecisionRecord)> = ro_conn
+            .query_row(
+                "SELECT id, decision_key, topic, domain, entity_id, visibility, trust, kind,
+                        context_summary, decision_text, rationale, expected_outcome, confidence,
+                        revisit_at, status, superseded_by, source_agent, source_artifact,
+                        source_ref, content_sha256, created_at, updated_at
+                 FROM decisions WHERE decision_key = ?",
+                [key.as_str()],
+                row_to_decision_with_id,
+            )
+            .optional()?;
+        let Some((_, mut rec)) = row else {
+            return Err(DecisionError::InvalidInput(format!(
+                "decision_key {key:?} not found"
+            )));
+        };
+        if rec.status == "dropped" {
+            already_dropped.push(rec.decision_key);
+            continue;
+        }
+        rec.status = "dropped".to_owned();
+        rec.updated_at = now.clone();
+        rec.rationale = append_rationale_note(&rec.rationale, "dropped", &reason_str);
+        to_drop.push(rec);
+    }
+    drop(ro_conn);
+
+    let mut dropped_keys = Vec::new();
+    if dry_run {
+        dropped_keys = to_drop.into_iter().map(|r| r.decision_key).collect();
+    } else if !to_drop.is_empty() {
+        let mut conn = open_decisions_rw(&db_path)?;
+        let mut transitioned = Vec::new();
+        {
+            let tx = conn.transaction()?;
+            for rec in to_drop {
+                if upsert_decision_tx(&tx, &rec)? {
+                    dropped_keys.push(rec.decision_key.clone());
+                    transitioned.push(rec);
+                } else {
+                    already_dropped.push(rec.decision_key);
+                }
+            }
+            tx.commit()?;
+        }
+        for rec in transitioned {
+            append_ledger_entry(&ledger_path, &LedgerEntry::Decision(Box::new(rec)))?;
+        }
+    }
+
+    let dropped_count = dropped_keys.len() as u64;
+    let already_dropped_count = already_dropped.len() as u64;
+    Ok(DropDecisionsReport {
+        dry_run,
+        reason: reason_str,
+        dropped: dropped_keys,
+        already_dropped,
+        dropped_count,
+        already_dropped_count,
+    })
+}
+
+/// Cleans up previously imported non-decision PR merge entries (status -> `dropped`) and lowers
+/// remaining machine-imported `evt:*` entries from `owner_confirmed` to `agent_proposed` through
+/// the source-of-truth `upsert_decision_tx` + `append_ledger_entry` path.
+pub fn prune_non_decision_entries(
+    home: &Path,
+    cfg: &UtRuntimeConfig,
+    reason: Option<&str>,
+    dry_run: bool,
+) -> Result<PruneDecisionsReport, DecisionError> {
+    let reason_str = reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("not_a_decision:pr_merge")
+        .to_owned();
+    let db_path = cfg.decisions.resolve_db_path(home);
+    let ledger_path = cfg.decisions.resolve_ledger_path(home);
+    if !dry_run && !db_path.is_file() && ledger_path.is_file() {
+        rebuild_from_ledger(home, cfg)?;
+    }
+
+    let Some(ro_conn) = open_decisions_ro(&db_path)? else {
+        return Ok(PruneDecisionsReport {
+            dry_run,
+            reason: reason_str,
+            ..Default::default()
+        });
+    };
+
+    let rows: Vec<DecisionRecord> = {
+        let mut stmt = ro_conn.prepare(
+            "SELECT id, decision_key, topic, domain, entity_id, visibility, trust, kind,
+                    context_summary, decision_text, rationale, expected_outcome, confidence,
+                    revisit_at, status, superseded_by, source_agent, source_artifact,
+                    source_ref, content_sha256, created_at, updated_at
+             FROM decisions
+             WHERE status != 'dropped'
+             ORDER BY id ASC",
+        )?;
+        stmt.query_map([], row_to_decision_with_id)?
+            .map(|r| r.map(|(_, rec)| rec))
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    drop(ro_conn);
+
+    let now = now_utc_iso();
+    let mut to_drop: Vec<DecisionRecord> = Vec::new();
+    let mut to_lower: Vec<DecisionRecord> = Vec::new();
+
+    for mut rec in rows {
+        if is_pr_merge_decision_record(&rec) {
+            rec.status = "dropped".to_owned();
+            rec.updated_at = now.clone();
+            rec.rationale = append_rationale_note(&rec.rationale, "dropped", &reason_str);
+            to_drop.push(rec);
+            continue;
+        }
+        if let Some(raw_event_key) = rec.decision_key.strip_prefix("evt:")
+            && rec.trust == "owner_confirmed"
+            && classify_imported_event_trust(Some(raw_event_key), &rec.source_agent)
+                == DecisionTrust::AgentProposed
+        {
+            rec.trust = DecisionTrust::AgentProposed.as_str().to_owned();
+            if rec.status == "open" {
+                rec.status = "proposed".to_owned();
+            }
+            rec.updated_at = now.clone();
+            rec.rationale =
+                append_rationale_note(&rec.rationale, "trust_lowered", "machine_collector_import");
+            to_lower.push(rec);
+        }
+    }
+
+    let mut dropped_keys = Vec::new();
+    let mut lowered_keys = Vec::new();
+    if dry_run {
+        dropped_keys = to_drop.into_iter().map(|r| r.decision_key).collect();
+        lowered_keys = to_lower.into_iter().map(|r| r.decision_key).collect();
+    } else if !to_drop.is_empty() || !to_lower.is_empty() {
+        let mut conn = open_decisions_rw(&db_path)?;
+        let mut transitioned = Vec::new();
+        {
+            let tx = conn.transaction()?;
+            for rec in to_drop {
+                if upsert_decision_tx(&tx, &rec)? {
+                    dropped_keys.push(rec.decision_key.clone());
+                    transitioned.push(rec);
+                }
+            }
+            for rec in to_lower {
+                if upsert_decision_tx(&tx, &rec)? {
+                    lowered_keys.push(rec.decision_key.clone());
+                    transitioned.push(rec);
+                }
+            }
+            tx.commit()?;
+        }
+        for rec in transitioned {
+            append_ledger_entry(&ledger_path, &LedgerEntry::Decision(Box::new(rec)))?;
+        }
+    }
+
+    let dropped_count = dropped_keys.len() as u64;
+    let lowered_trust_count = lowered_keys.len() as u64;
+    Ok(PruneDecisionsReport {
+        dry_run,
+        reason: reason_str,
+        dropped: dropped_keys,
+        lowered_trust: lowered_keys,
+        dropped_count,
+        lowered_trust_count,
+    })
+}
+
 /// Idempotently backfills `events.kind='decision'` from read-only `ut-kb.sqlite` into
 /// `ledger.jsonl` + `ut-decisions.sqlite` using the exact same validation (`validate_and_build_record_at`)
 /// and write path (`upsert_decision_tx` + `append_ledger_entry`) as `record`/`sync`.
@@ -1697,6 +2039,17 @@ pub fn import_decision_events(
 
     let mut prepared: Vec<(DecisionRecord, String)> = Vec::new();
     for ev in &events {
+        let summary_trimmed = ev.summary.trim();
+        let topic = truncate_chars(first_nonempty_line(summary_trimmed), 120);
+        if is_pr_merge_decision_event(ev.event_key.as_deref(), &ev.agent, &topic) {
+            report.skipped += 1;
+            *report
+                .skipped_reasons
+                .entry("not_a_decision:pr_merge".to_owned())
+                .or_insert(0) += 1;
+            continue;
+        }
+
         let decision_key = normalize_event_decision_key(ev.id, ev.event_key.as_deref());
         if existing_keys.contains(&decision_key) {
             report.skipped += 1;
@@ -1707,8 +2060,6 @@ pub fn import_decision_events(
             continue;
         }
 
-        let summary_trimmed = ev.summary.trim();
-        let topic = truncate_chars(first_nonempty_line(summary_trimmed), 120);
         let decision_text = truncate_chars(summary_trimmed, 800);
         let domain_trimmed = ev.domain.trim();
         let entity_id = ev
@@ -1778,12 +2129,13 @@ pub fn import_decision_events(
             supersedes_key: None,
         };
 
+        let trust = classify_imported_event_trust(ev.event_key.as_deref(), &ev.agent);
         let rec = match validate_and_build_record_at(
             &input,
             Some(kb_pool),
             policy,
-            DecisionTrust::OwnerConfirmed,
-            Some("open"),
+            trust,
+            None,
             Some(&ts_iso),
         ) {
             Ok(r) => r,
@@ -1831,6 +2183,7 @@ pub fn import_decision_events(
                 report.imported += 1;
                 *report.by_agent.entry(agent_label).or_insert(0) += 1;
                 *report.by_visibility.entry(rec.visibility.clone()).or_insert(0) += 1;
+                *report.by_trust.entry(rec.trust.clone()).or_insert(0) += 1;
             }
         } else {
             existing_keys.insert(rec.decision_key.clone());
@@ -1852,6 +2205,7 @@ pub fn import_decision_events(
                     report.imported += 1;
                     *report.by_agent.entry(agent_label).or_insert(0) += 1;
                     *report.by_visibility.entry(rec.visibility.clone()).or_insert(0) += 1;
+                    *report.by_trust.entry(rec.trust.clone()).or_insert(0) += 1;
                     newly_imported.push(rec);
                 }
                 false => {
@@ -1957,31 +2311,40 @@ fn normalize_topic_for_conflict(s: &str) -> String {
         .collect()
 }
 
-fn longest_common_substring_chars(a: &str, b: &str) -> usize {
-    let ac: Vec<char> = a.chars().collect();
-    let bc: Vec<char> = b.chars().collect();
-    if ac.is_empty() || bc.is_empty() {
-        return 0;
+/// Term-level Jaccard overlap over `cjk_tokens(topic)`.
+/// Requires `jaccard >= min_jaccard` and at least 2 shared terms (or exact/contained normalized
+/// topic with `jaccard >= 0.5`) so sharing a single generic project/domain token does not trigger
+/// false conflicts.
+fn topic_overlap_score(
+    a: &str,
+    b: &str,
+    min_overlap_chars: usize,
+    min_jaccard: f64,
+) -> Option<f64> {
+    let ta: HashSet<String> = cjk_tokens(a).into_iter().collect();
+    let tb: HashSet<String> = cjk_tokens(b).into_iter().collect();
+    if ta.is_empty() || tb.is_empty() {
+        return None;
     }
-    let mut prev = vec![0usize; bc.len() + 1];
-    let mut cur = vec![0usize; bc.len() + 1];
-    let mut best = 0usize;
-    for &ca in &ac {
-        for (j, &cb) in bc.iter().enumerate() {
-            if ca == cb {
-                let v = prev[j] + 1;
-                cur[j + 1] = v;
-                if v > best {
-                    best = v;
-                }
-            } else {
-                cur[j + 1] = 0;
-            }
-        }
-        std::mem::swap(&mut prev, &mut cur);
-        cur.fill(0);
+    let shared = ta.intersection(&tb).count();
+    if shared == 0 {
+        return None;
     }
-    best
+    let union = ta.union(&tb).count();
+    let jaccard = (shared as f64) / (union as f64);
+    if jaccard < min_jaccard {
+        return None;
+    }
+    let norm_a = normalize_topic_for_conflict(a);
+    let norm_b = normalize_topic_for_conflict(b);
+    let min_len = norm_a.chars().count().min(norm_b.chars().count());
+    let exact_or_contained = min_len >= min_overlap_chars.max(2)
+        && (norm_a == norm_b || norm_a.contains(&norm_b) || norm_b.contains(&norm_a));
+    if shared >= 2 || (exact_or_contained && jaccard >= 0.5) {
+        Some((jaccard * 1000.0).round() / 1000.0)
+    } else {
+        None
+    }
 }
 
 fn is_active_conflict_status(status: &str) -> bool {
@@ -2082,9 +2445,7 @@ fn compute_conflicts_against(
         }
     }
 
-    let target_norm = normalize_topic_for_conflict(&target.topic);
-    let min_overlap = cd.min_topic_overlap_chars.max(1);
-    let mut warnings = Vec::new();
+    let mut scored: Vec<(f64, DecisionConflictWarning)> = Vec::new();
 
     for other in candidates {
         if other.decision_key == target.decision_key {
@@ -2097,44 +2458,60 @@ fn compute_conflicts_against(
         {
             continue;
         }
-        let reason = if cd.match_by_entity
-            && let (Some(e1), Some(e2)) = (
-                target.entity_id.as_deref().filter(|s| !s.is_empty()),
-                other.entity_id.as_deref().filter(|s| !s.is_empty()),
-            )
-            && e1 == e2
-        {
-            Some("same_entity")
-        } else if cd.match_by_topic {
-            let other_norm = normalize_topic_for_conflict(&other.topic);
-            let t_len = target_norm.chars().count();
-            let o_len = other_norm.chars().count();
-            if t_len >= min_overlap
-                && o_len >= min_overlap
-                && (target_norm.contains(&other_norm)
-                    || other_norm.contains(&target_norm)
-                    || longest_common_substring_chars(&target_norm, &other_norm) >= min_overlap)
-            {
-                Some("overlapping_topic")
-            } else {
-                None
-            }
-        } else {
-            None
+
+        // `same_entity` alone no longer triggers a conflict: topic/term overlap is always required.
+        let Some(score) = topic_overlap_score(
+            &target.topic,
+            &other.topic,
+            cd.min_topic_overlap_chars,
+            cd.min_topic_jaccard,
+        ) else {
+            continue;
         };
 
-        if let Some(r) = reason {
-            warnings.push(DecisionConflictWarning {
+        let same_entity = cd.match_by_entity
+            && matches!(
+                (
+                    target.entity_id.as_deref().filter(|s| !s.is_empty()),
+                    other.entity_id.as_deref().filter(|s| !s.is_empty()),
+                ),
+                (Some(e1), Some(e2)) if e1 == e2
+            );
+
+        let (reason, rank_score) = if same_entity {
+            ("same_entity_overlapping_topic", score + 0.1)
+        } else if cd.match_by_topic {
+            ("overlapping_topic", score)
+        } else {
+            continue;
+        };
+
+        scored.push((
+            rank_score,
+            DecisionConflictWarning {
                 decision_key: target.decision_key.clone(),
                 conflicting_key: other.decision_key.clone(),
-                reason: r.to_owned(),
+                reason: reason.to_owned(),
                 conflicting_topic: other.topic.clone(),
                 conflicting_status: other.status.clone(),
                 conflicting_text_preview: truncate_chars(&other.decision_text, 120),
-            });
-        }
+                overlap_score: score,
+            },
+        ));
     }
-    warnings
+
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                b.1.overlap_score
+                    .partial_cmp(&a.1.overlap_score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.1.conflicting_key.cmp(&b.1.conflicting_key))
+    });
+    scored.truncate(cd.max_conflicts_per_decision.max(1));
+    scored.into_iter().map(|(_, w)| w).collect()
 }
 
 fn detect_conflicts_for_record(
@@ -2180,6 +2557,13 @@ pub fn list_decision_conflicts(
             }
         }
     }
+    out.sort_by(|a, b| {
+        b.overlap_score
+            .partial_cmp(&a.overlap_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.decision_key.cmp(&b.decision_key))
+            .then_with(|| a.conflicting_key.cmp(&b.conflicting_key))
+    });
     Ok(out)
 }
 
@@ -2218,13 +2602,15 @@ pub fn recall_decisions(
             where_parts.push("d.domain = ?".to_owned());
             sql_params.push(SqlValue::Text(dom.to_owned()));
         }
-        if let Some(st) = q
-            .status
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "all")
-        {
-            where_parts.push("d.status = ?".to_owned());
-            sql_params.push(SqlValue::Text(st.to_owned()));
+        match q.status.map(str::trim).filter(|s| !s.is_empty()) {
+            Some("all") => {}
+            Some(st) => {
+                where_parts.push("d.status = ?".to_owned());
+                sql_params.push(SqlValue::Text(st.to_owned()));
+            }
+            None => {
+                where_parts.push("d.status NOT IN ('dropped', 'superseded')".to_owned());
+            }
         }
         if let Some(due) = q.due_before.map(str::trim).filter(|s| !s.is_empty()) {
             where_parts.push("d.revisit_at IS NOT NULL AND d.revisit_at <= ?".to_owned());
@@ -2348,6 +2734,13 @@ pub fn recall_decisions(
         for rec in read_inbox_proposals(&inbox_path).into_iter().rev() {
             if seen_keys.contains(&rec.decision_key) {
                 continue;
+            }
+            match q.status.map(str::trim).filter(|s| !s.is_empty()) {
+                Some("all") => {}
+                Some(st) if rec.status != st => continue,
+                Some(_) => {}
+                None if matches!(rec.status.as_str(), "dropped" | "superseded") => continue,
+                None => {}
             }
             if let Some(eid) = q.entity_id.map(str::trim).filter(|s| !s.is_empty())
                 && rec.entity_id.as_deref() != Some(eid)
@@ -3485,7 +3878,7 @@ mod tests {
         let r0 = record_decision_direct(home, None, &policy, &cfg, &base, true).unwrap();
         assert!(r0.conflict_warnings.is_empty());
 
-        // 2. Same entity -> non-blocking warning with reason=same_entity
+        // 2. Same entity with unrelated topic -> NO conflict warning (same_entity alone is not a conflict)
         let same_ent = DecisionInput {
             decision_key: Some("dec:conf-entity".into()),
             topic: "Unrelated Hardware Delivery Schedule".into(),
@@ -3495,9 +3888,26 @@ mod tests {
         };
         let r1 = record_decision_direct(home, None, &policy, &cfg, &same_ent, true).unwrap();
         assert_eq!(r1.status, "recorded");
-        assert_eq!(r1.conflict_warnings.len(), 1);
-        assert_eq!(r1.conflict_warnings[0].conflicting_key, "dec:conf-base");
-        assert_eq!(r1.conflict_warnings[0].reason, "same_entity");
+        assert!(
+            r1.conflict_warnings.is_empty(),
+            "same_entity without topic overlap must not warn: {:?}",
+            r1.conflict_warnings
+        );
+
+        // 2b. Same entity WITH contradicting/overlapping topic -> flagged as same_entity_overlapping_topic
+        let same_ent_overlap = DecisionInput {
+            decision_key: Some("dec:conf-entity-overlap".into()),
+            topic: "Alpha Airport 20-Vehicle Software Pricing Discount".into(),
+            decision_text: "Offer 50k discount on software R&D customization".into(),
+            entity_id: Some("ent:proj:alpha".into()),
+            ..base.clone()
+        };
+        let r1b = record_decision_direct(home, None, &policy, &cfg, &same_ent_overlap, true).unwrap();
+        assert_eq!(r1b.status, "recorded");
+        assert_eq!(r1b.conflict_warnings.len(), 1);
+        assert_eq!(r1b.conflict_warnings[0].conflicting_key, "dec:conf-base");
+        assert_eq!(r1b.conflict_warnings[0].reason, "same_entity_overlapping_topic");
+        assert!(r1b.conflict_warnings[0].overlap_score >= cfg.decisions.conflict_detection.min_topic_jaccard);
 
         // 3. Overlapping topic (no entity_id) via inbox -> warning surfaced immediately + on sync
         let overlap_topic = DecisionInput {
@@ -3852,19 +4262,31 @@ mod tests {
                        ('art:priv-ev1','markdown','wiki_note','personal:notes',NULL,'personal-wiki','file:///priv/ev1.md','Personal Note','Private summary',{now_secs},'private_self','note','canonical','source','sha-p1'),
                        ('art:side-ev1','markdown','repo_doc','work:personal-dev','ent:proj:secret-side','repo:side','file:///side/ev1.md','Side Note','Side summary',{now_secs},'public_work','note','canonical','source','sha-s1');"
                 ))?;
-                // 1. Standard work decision with event_key containing '/' and '#' (like PR keys)
+                // 1. PR merge event (online:gh:pr:*) -> MUST be skipped as not_a_decision:pr_merge
                 tx.execute(
                     "INSERT INTO events(id,event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity)
-                     VALUES(101,'online:gh:pr:demo-org/alpha-repo#42','decision','work:project:alpha','ent:proj:alpha','2026-11-30 09:47','git-remote',?,'art:work-ev1','standard')",
+                     VALUES(101,'online:gh:pr:demo-org/alpha-repo#42','decision','work:project:alpha','ent:proj:alpha','2026-11-30 09:47','git-remote','[PR #42 MERGED] chore: bump deps','art:work-ev1','standard')",
+                    [],
+                )?;
+                // 1b. PR merge event with non-PR event_key but git-remote + [PR #N MERGED] topic -> MUST be skipped
+                tx.execute(
+                    "INSERT INTO events(id,event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity)
+                     VALUES(106,'ev:custom:pr','decision','work:project:alpha','ent:proj:alpha','2026-11-30 10:00','git-remote','[PR #99 MERGED] fix typo in docs','art:work-ev1','standard')",
+                    [],
+                )?;
+                // 1c. Genuine project decision event (hub:project_events:*) -> owner_confirmed + open
+                tx.execute(
+                    "INSERT INTO events(id,event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity)
+                     VALUES(107,'hub:project_events:pe_alpha_dec-1','decision','work:project:alpha','ent:proj:alpha','2026-11-30 09:47','',?,'art:work-ev1','standard')",
                     params![multi_line_summary],
                 )?;
-                // 2. Private sensitivity event without event_key (fallback to numeric id)
+                // 2. Private sensitivity event from machine collector (non-bot, non-project_events) -> agent_proposed
                 tx.execute(
                     "INSERT INTO events(id,event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity)
                      VALUES(102,NULL,'decision','work:project:alpha',NULL,'2026-12-08T10:34:00Z','planner','Keep private personal diary isolated from enterprise views','art:priv-ev1','private_self')",
                     [],
                 )?;
-                // 3. Event in a scope-policy banned work domain -> must map to visibility='private'
+                // 3. Event in a scope-policy banned work domain with unknown empty agent -> visibility='private' & agent_proposed
                 tx.execute(
                     "INSERT INTO events(id,event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity)
                      VALUES(103,'ev:side:1','decision','work:personal-dev','ent:proj:secret-side','2026-12-10T11:00:00Z','','Side project roadmap stays local to owner','art:side-ev1','public_work')",
@@ -3876,10 +4298,10 @@ mod tests {
                      VALUES(104,'ev:note:1','note','work:project:alpha','ent:proj:alpha','2026-12-11T11:00:00Z','git-remote','Ordinary non-decision note','art:work-ev1','standard')",
                     [],
                 )?;
-                // 5. Event with dangling artifact_id (artifact deleted) -> still imports with source_ref preserved
+                // 5. Bot-authored work decision with dangling artifact_id -> owner_confirmed + source_ref preserved
                 tx.execute(
                     "INSERT INTO events(id,event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity)
-                     VALUES(105,'ev:dangling:1','decision','work:project:alpha','ent:proj:alpha','2026-12-12T08:00:00Z','git-remote','Retain historical milestone even if artifact pruned','art:missing-999','public_work')",
+                     VALUES(105,'ev:dangling:1','decision','work:project:alpha','ent:proj:alpha','2026-12-12T08:00:00Z','bot:advisor','Retain historical milestone even if artifact pruned','art:missing-999','public_work')",
                     [],
                 )?;
                 Ok(())
@@ -3891,43 +4313,49 @@ mod tests {
         let policy = sample_policy();
         let cfg = UtRuntimeConfig::default();
 
-        // Dry run: reports exact counts without creating ledger.jsonl or ut-decisions.sqlite
+        // Dry run: reports exact counts (2 PR merges skipped, 4 imported) without creating files
         let dry = import_decision_events(home, &pool, &policy, &cfg, true).unwrap();
         assert!(dry.dry_run);
-        assert_eq!(dry.scanned, 4);
+        assert_eq!(dry.scanned, 6);
         assert_eq!(dry.imported, 4);
-        assert_eq!(dry.skipped, 0);
-        assert_eq!(dry.by_agent.get("git-remote"), Some(&2));
+        assert_eq!(dry.skipped, 2);
+        assert_eq!(dry.skipped_reasons.get("not_a_decision:pr_merge"), Some(&2));
+        assert_eq!(dry.by_agent.get("bot:advisor"), Some(&1));
         assert_eq!(dry.by_agent.get("planner"), Some(&1));
-        assert_eq!(dry.by_agent.get("(empty)"), Some(&1));
+        assert_eq!(dry.by_agent.get("(empty)"), Some(&2));
         assert_eq!(dry.by_visibility.get("work"), Some(&2));
         assert_eq!(dry.by_visibility.get("private"), Some(&2));
+        assert_eq!(dry.by_trust.get("owner_confirmed"), Some(&2));
+        assert_eq!(dry.by_trust.get("agent_proposed"), Some(&2));
         assert!(!cfg.decisions.resolve_db_path(home).exists());
         assert!(!cfg.decisions.resolve_ledger_path(home).exists());
 
         // Real import
         let real = import_decision_events(home, &pool, &policy, &cfg, false).unwrap();
         assert!(!real.dry_run);
-        assert_eq!(real.scanned, 4);
+        assert_eq!(real.scanned, 6);
         assert_eq!(real.imported, 4);
-        assert_eq!(real.skipped, 0);
+        assert_eq!(real.skipped, 2);
         assert_eq!(real.by_agent, dry.by_agent);
         assert_eq!(real.by_visibility, dry.by_visibility);
+        assert_eq!(real.by_trust, dry.by_trust);
 
-        // Idempotent second run: 0 imported, all 4 skipped with existing_decision_key
+        // Idempotent second run: 0 imported, 2 PR merges skipped + 4 existing keys skipped
         let again = import_decision_events(home, &pool, &policy, &cfg, false).unwrap();
-        assert_eq!(again.scanned, 4);
+        assert_eq!(again.scanned, 6);
         assert_eq!(again.imported, 0);
-        assert_eq!(again.skipped, 4);
+        assert_eq!(again.skipped, 6);
+        assert_eq!(again.skipped_reasons.get("not_a_decision:pr_merge"), Some(&2));
         assert_eq!(again.skipped_reasons.get("existing_decision_key"), Some(&4));
 
-        // Verify field mappings under Owner scope
+        // Verify field mappings under Owner scope (include_proposed=true sees all 4)
         let owner_all = recall_decisions(
             home,
             AccessScope::Owner,
             &policy,
             &cfg,
             &RecallQuery {
+                include_proposed: true,
                 limit: 20,
                 ..Default::default()
             },
@@ -3935,27 +4363,29 @@ mod tests {
         .unwrap();
         assert_eq!(owner_all.len(), 4);
 
-        let pr_dec = owner_all
+        let proj_dec = owner_all
             .iter()
-            .find(|d| d.decision.decision_key == "evt:online:gh:pr:demo-org/alpha-repo#42")
+            .find(|d| d.decision.decision_key == "evt:hub:project_events:pe_alpha_dec-1")
             .unwrap();
-        assert!(pr_dec.decision.topic.chars().count() <= 120);
-        assert!(!pr_dec.decision.topic.contains('\n'));
-        assert_eq!(pr_dec.decision.domain, "work:project:alpha");
-        assert_eq!(pr_dec.decision.entity_id.as_deref(), Some("ent:proj:alpha"));
-        assert_eq!(pr_dec.decision.visibility, "work");
-        assert_eq!(pr_dec.decision.trust, "owner_confirmed");
-        assert_eq!(pr_dec.decision.created_at, "2026-11-30T09:47:00Z");
-        assert_eq!(pr_dec.decision.source_ref, "event:101|art:work-ev1");
-        assert_eq!(pr_dec.decision.source_artifact.as_deref(), Some("art:work-ev1"));
-        assert!(pr_dec.latest_calibration.is_none()); // owner_verified=0 (uncalibrated)
+        assert!(proj_dec.decision.topic.chars().count() <= 120);
+        assert!(!proj_dec.decision.topic.contains('\n'));
+        assert_eq!(proj_dec.decision.domain, "work:project:alpha");
+        assert_eq!(proj_dec.decision.entity_id.as_deref(), Some("ent:proj:alpha"));
+        assert_eq!(proj_dec.decision.visibility, "work");
+        assert_eq!(proj_dec.decision.trust, "owner_confirmed");
+        assert_eq!(proj_dec.decision.status, "open");
+        assert_eq!(proj_dec.decision.created_at, "2026-11-30T09:47:00Z");
+        assert_eq!(proj_dec.decision.source_ref, "event:107|art:work-ev1");
+        assert_eq!(proj_dec.decision.source_artifact.as_deref(), Some("art:work-ev1"));
+        assert!(proj_dec.latest_calibration.is_none());
 
         let priv_dec = owner_all
             .iter()
             .find(|d| d.decision.decision_key == "evt:102")
             .unwrap();
         assert_eq!(priv_dec.decision.visibility, "private");
-        assert_eq!(priv_dec.decision.trust, "owner_confirmed");
+        assert_eq!(priv_dec.decision.trust, "agent_proposed");
+        assert_eq!(priv_dec.decision.status, "proposed");
 
         let side_dec = owner_all
             .iter()
@@ -3963,6 +4393,8 @@ mod tests {
             .unwrap();
         assert_eq!(side_dec.decision.visibility, "private");
         assert_eq!(side_dec.decision.domain, "work:personal-dev");
+        assert_eq!(side_dec.decision.trust, "agent_proposed");
+        assert_eq!(side_dec.decision.status, "proposed");
 
         let dangling_dec = owner_all
             .iter()
@@ -3970,14 +4402,16 @@ mod tests {
             .unwrap();
         assert_eq!(dangling_dec.decision.source_artifact, None);
         assert_eq!(dangling_dec.decision.source_ref, "event:105|art:missing-999");
+        assert_eq!(dangling_dec.decision.trust, "owner_confirmed");
 
-        // WorkOnly scope MUST NOT see private_self or banned-domain imported items
+        // WorkOnly scope MUST NOT see private_self, banned-domain, or agent_proposed items
         let work_all = recall_decisions(
             home,
             AccessScope::WorkOnly,
             &policy,
             &cfg,
             &RecallQuery {
+                include_proposed: true,
                 limit: 20,
                 ..Default::default()
             },
@@ -3987,7 +4421,10 @@ mod tests {
         assert!(
             work_all
                 .iter()
-                .all(|d| d.decision.visibility == "work" && d.decision.decision_key != "evt:102" && d.decision.decision_key != "evt:ev:side:1")
+                .all(|d| d.decision.visibility == "work"
+                    && d.decision.trust == "owner_confirmed"
+                    && d.decision.decision_key != "evt:102"
+                    && d.decision.decision_key != "evt:ev:side:1")
         );
 
         // Querying specifically for private terms under WorkOnly returns 0 hits
@@ -4014,11 +4451,438 @@ mod tests {
             &policy,
             &cfg,
             &RecallQuery {
+                include_proposed: true,
                 limit: 20,
                 ..Default::default()
             },
         )
         .unwrap();
         assert_eq!(owner_after.len(), 4);
+    }
+
+    #[test]
+    fn nine_distinct_decisions_on_one_entity_yield_zero_conflicts_while_contradicting_pair_flags() {
+        // Why min_topic_jaccard = 0.25 with >= 2 shared cjk_tokens terms:
+        // Distinct project decisions under the same entity share at most 0-1 generic domain terms
+        // (Jaccard < 0.08), whereas two decisions contradicting/modifying the same sub-topic share
+        // the core subject terms (Jaccard >= 0.28..0.70).
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let policy = sample_policy();
+        let cfg = UtRuntimeConfig::default();
+
+        let distinct_topics = [
+            ("dec:proj:1", "[DEC-1] 本期交付系统清单（核心模块是否纳入）", "本期仅交付主控与调度核心模块"),
+            ("dec:proj:2", "[DEC-2] Type I / Type II 车型正式代号与差异归口", "统一采用标准代号区分两代车型"),
+            ("dec:proj:3", "[DEC-3] 生产 OS 版本（后台 VM vs 车端域控）", "后台用 LTS，车端锁定制版本"),
+            ("dec:proj:4", "[DEC-4] 自动充电（Auto Charging）交付范围", "首期不含自动充电对接"),
+            ("dec:proj:5", "[DEC-5] 未交付 VM 的文档兜底写法", "架构文档明确标注待客户环境就绪"),
+            ("dec:proj:6", "[DEC-6] 术语对齐（Business Console / 软硬 RMU）", "对外材料统一英文标准缩写"),
+            ("dec:proj:7", "[DEC-7] 测试环境网络隔离与白名单配置", "独立 VLAN 配合最小端口白名单"),
+            ("dec:proj:8", "[DEC-8] 沟通方式与角色边界（不单聊、不替售后扛进度主责）", "全部结论回落公开群并抄送 PM"),
+            ("dec:proj:9", "[DEC-9] 群内发言一律先给负责人审阅确认（绝对红线）", "关键口径先内部复核再对外发"),
+        ];
+
+        for (key, topic, text) in distinct_topics {
+            let res = record_decision_direct(
+                home,
+                None,
+                &policy,
+                &cfg,
+                &DecisionInput {
+                    decision_key: Some(key.into()),
+                    topic: topic.into(),
+                    decision_text: text.into(),
+                    visibility: "work".into(),
+                    domain: Some("work:project:alpha".into()),
+                    entity_id: Some("ent:proj:alpha".into()),
+                    kind: Some("decision".into()),
+                    context_summary: None,
+                    rationale: None,
+                    expected_outcome: None,
+                    confidence: Some(0.85),
+                    revisit_at: None,
+                    source_agent: Some("owner".into()),
+                    source_artifact: None,
+                    source_ref: None,
+                    supersedes_key: None,
+                },
+                true,
+            )
+            .unwrap();
+            assert!(
+                res.conflict_warnings.is_empty(),
+                "distinct decision {key} should not false-positive: {:?}",
+                res.conflict_warnings
+            );
+        }
+
+        let all_before = list_decision_conflicts(home, AccessScope::Owner, &policy, &cfg).unwrap();
+        assert!(
+            all_before.is_empty(),
+            "9 distinct decisions on one entity must produce 0 conflicts, got: {all_before:?}"
+        );
+
+        // Now add a contradicting decision on the SAME entity and SAME sub-topic (自动充电交付范围)
+        let contradicting = record_decision_direct(
+            home,
+            None,
+            &policy,
+            &cfg,
+            &DecisionInput {
+                decision_key: Some("dec:proj:4-contradict".into()),
+                topic: "自动充电（Auto Charging）交付范围扩大至首期".into(),
+                decision_text: "将自动充电接口提前纳入首期交付清单".into(),
+                visibility: "work".into(),
+                domain: Some("work:project:alpha".into()),
+                entity_id: Some("ent:proj:alpha".into()),
+                kind: Some("decision".into()),
+                context_summary: None,
+                rationale: None,
+                expected_outcome: None,
+                confidence: Some(0.8),
+                revisit_at: None,
+                source_agent: Some("owner".into()),
+                source_artifact: None,
+                source_ref: None,
+                supersedes_key: None,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(contradicting.conflict_warnings.len(), 1);
+        assert_eq!(contradicting.conflict_warnings[0].conflicting_key, "dec:proj:4");
+        assert_eq!(
+            contradicting.conflict_warnings[0].reason,
+            "same_entity_overlapping_topic"
+        );
+        assert!(contradicting.conflict_warnings[0].overlap_score >= 0.25);
+
+        let all_after = list_decision_conflicts(home, AccessScope::Owner, &policy, &cfg).unwrap();
+        assert_eq!(all_after.len(), 1);
+        assert_eq!(all_after[0].reason, "same_entity_overlapping_topic");
+    }
+
+    #[test]
+    fn conflicts_are_capped_per_decision_and_sorted_by_overlap_score() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let policy = sample_policy();
+        let cfg = UtRuntimeConfig::default();
+        assert_eq!(cfg.decisions.conflict_detection.max_conflicts_per_decision, 5);
+
+        // Seed 7 overlapping decisions on the same topic with varying overlap scores
+        let topics = [
+            ("dec:cap:1", "Alpha Gateway Rate Limit Policy"),
+            ("dec:cap:2", "Alpha Gateway Rate Limit Policy Strict"),
+            ("dec:cap:3", "Alpha Gateway Rate Limit Policy Burst Quota"),
+            ("dec:cap:4", "Alpha Gateway Rate Limit Policy Burst Quota Per Tenant"),
+            ("dec:cap:5", "Alpha Gateway Rate Limit Policy Burst Quota Per Tenant Edge"),
+            ("dec:cap:6", "Alpha Gateway Rate Limit Policy Burst Quota Per Tenant Edge Cache"),
+            ("dec:cap:7", "Alpha Gateway Rate Limit Policy Burst Quota Per Tenant Edge Cache Global"),
+        ];
+        for (k, topic) in topics {
+            record_decision_direct(
+                home,
+                None,
+                &policy,
+                &cfg,
+                &DecisionInput {
+                    decision_key: Some(k.into()),
+                    topic: topic.into(),
+                    decision_text: format!("Configure rule for {k}"),
+                    visibility: "work".into(),
+                    domain: Some("work:project:alpha".into()),
+                    entity_id: Some("ent:proj:alpha".into()),
+                    kind: Some("decision".into()),
+                    context_summary: None,
+                    rationale: None,
+                    expected_outcome: None,
+                    confidence: Some(0.8),
+                    revisit_at: None,
+                    source_agent: Some("owner".into()),
+                    source_artifact: None,
+                    source_ref: None,
+                    supersedes_key: None,
+                },
+                true,
+            )
+            .unwrap();
+        }
+
+        // Target matches all 7, must be capped at max_conflicts_per_decision=5 and sorted descending
+        let target = record_decision_direct(
+            home,
+            None,
+            &policy,
+            &cfg,
+            &DecisionInput {
+                decision_key: Some("dec:cap:target".into()),
+                topic: "Alpha Gateway Rate Limit Policy Override".into(),
+                decision_text: "Override gateway rate limit policy".into(),
+                visibility: "work".into(),
+                domain: Some("work:project:alpha".into()),
+                entity_id: Some("ent:proj:alpha".into()),
+                kind: Some("decision".into()),
+                context_summary: None,
+                rationale: None,
+                expected_outcome: None,
+                confidence: Some(0.8),
+                revisit_at: None,
+                source_agent: Some("owner".into()),
+                source_artifact: None,
+                source_ref: None,
+                supersedes_key: None,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(target.conflict_warnings.len(), 5);
+        for pair in target.conflict_warnings.windows(2) {
+            assert!(
+                pair[0].overlap_score >= pair[1].overlap_score,
+                "warnings must be sorted descending by overlap_score: {:?}",
+                target.conflict_warnings
+            );
+        }
+        assert_eq!(target.conflict_warnings[0].conflicting_key, "dec:cap:1");
+    }
+
+    #[test]
+    fn drop_and_prune_write_ledger_sot_survive_rebuild_and_are_excluded_from_queries() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let db_path = home.join("ut-kb.sqlite");
+        let store = Store::create(&db_path).unwrap();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        store
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO entities(id,kind,domain,name,summary,aliases_json,updated_at)
+                     VALUES('ent:proj:alpha','project','work:project:alpha','Alpha Core','Core','[]','2026-12-26')",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,doc_class,lifecycle,lifecycle_source,content_sha256)
+                     VALUES('art:a1','markdown','repo_doc','work:project:alpha','ent:proj:alpha','repo:alpha','file:///a.md','Alpha Spec','Spec',?,'public_work','spec','canonical','source','sha-a1')",
+                    params![now_secs],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+
+        let policy = sample_policy();
+        let cfg = UtRuntimeConfig::default();
+
+        // Simulate legacy backfill entries already in ledger + sqlite:
+        // 1. A PR merge wrongly imported as owner_confirmed/open
+        // 2. A machine-collector evt:* wrongly imported as owner_confirmed/open
+        // 3. A genuine project decision evt:hub:project_events:*
+        // 4. A superseded decision + its replacement
+        let seed = [
+            (
+                "evt:online:gh:pr:demo/repo#74",
+                "[PR #74 MERGED] Alpha Release Pipeline Tweaks",
+                "Merged PR #74 for pipeline tweaks",
+                "git-remote",
+                Some("2026-12-20"),
+                None,
+            ),
+            (
+                "evt:collector:auto-1",
+                "Alpha Release Pipeline Monitoring",
+                "Auto-collected monitoring note",
+                "ci-collector",
+                Some("2026-12-20"),
+                None,
+            ),
+            (
+                "evt:hub:project_events:pe_alpha_1",
+                "Alpha Release Pipeline Freeze",
+                "Keep release pipeline frozen during peak week",
+                "",
+                Some("2026-12-20"),
+                None,
+            ),
+            (
+                "dec:alpha-old",
+                "Alpha Release Pipeline Cadence",
+                "Ship weekly on Fridays",
+                "owner",
+                Some("2026-12-20"),
+                None,
+            ),
+            (
+                "dec:alpha-new",
+                "Alpha Release Pipeline Cadence v2",
+                "Ship biweekly on Tuesdays",
+                "owner",
+                Some("2026-12-20"),
+                Some("dec:alpha-old"),
+            ),
+        ];
+        for (key, topic, text, agent, revisit, supersedes) in seed {
+            record_decision_direct(
+                home,
+                None,
+                &policy,
+                &cfg,
+                &DecisionInput {
+                    decision_key: Some(key.into()),
+                    topic: topic.into(),
+                    decision_text: text.into(),
+                    visibility: "work".into(),
+                    domain: Some("work:project:alpha".into()),
+                    entity_id: Some("ent:proj:alpha".into()),
+                    kind: Some("decision".into()),
+                    context_summary: None,
+                    rationale: None,
+                    expected_outcome: None,
+                    confidence: Some(0.8),
+                    revisit_at: revisit.map(str::to_owned),
+                    source_agent: Some(agent.into()),
+                    source_artifact: None,
+                    source_ref: None,
+                    supersedes_key: supersedes.map(str::to_owned),
+                },
+                true,
+            )
+            .unwrap();
+        }
+
+        // Dry-run prune identifies 1 PR merge to drop and 1 machine-imported entry to lower
+        let dry_prune = prune_non_decision_entries(home, &cfg, Some("not_a_decision:pr_merge"), true).unwrap();
+        assert_eq!(dry_prune.dropped, vec!["evt:online:gh:pr:demo/repo#74"]);
+        assert_eq!(dry_prune.lowered_trust, vec!["evt:collector:auto-1"]);
+
+        // Real prune writes through upsert_decision_tx + append_ledger_entry
+        let ledger_path = cfg.decisions.resolve_ledger_path(home);
+        let lines_before = std::fs::read_to_string(&ledger_path).unwrap().lines().count();
+        let real_prune = prune_non_decision_entries(home, &cfg, Some("not_a_decision:pr_merge"), false).unwrap();
+        assert_eq!(real_prune.dropped_count, 1);
+        assert_eq!(real_prune.lowered_trust_count, 1);
+        let lines_after = std::fs::read_to_string(&ledger_path).unwrap().lines().count();
+        assert_eq!(lines_after, lines_before + 2, "prune must append to ledger.jsonl");
+
+        // Second prune is a no-op (idempotent)
+        let second_prune = prune_non_decision_entries(home, &cfg, Some("not_a_decision:pr_merge"), false).unwrap();
+        assert_eq!(second_prune.dropped_count, 0);
+        assert_eq!(second_prune.lowered_trust_count, 0);
+
+        // Rebuild from ledger.jsonl preserves dropped status, lowered trust, and superseded status!
+        let replayed = rebuild_from_ledger(home, &cfg).unwrap();
+        assert!(replayed >= 7);
+
+        // Default recall excludes dropped AND superseded (and unconfirmed agent_proposed)
+        let default_recall = recall_decisions(
+            home,
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &RecallQuery {
+                query: Some("Alpha Release Pipeline"),
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let keys: Vec<&str> = default_recall
+            .iter()
+            .map(|d| d.decision.decision_key.as_str())
+            .collect();
+        assert!(!keys.contains(&"evt:online:gh:pr:demo/repo#74"), "dropped leaked into recall: {keys:?}");
+        assert!(!keys.contains(&"dec:alpha-old"), "superseded leaked into recall: {keys:?}");
+        assert!(!keys.contains(&"evt:collector:auto-1"), "lowered agent_proposed leaked into default recall: {keys:?}");
+        assert!(keys.contains(&"evt:hub:project_events:pe_alpha_1"));
+        assert!(keys.contains(&"dec:alpha-new"));
+
+        // Explicit --status dropped shows the dropped PR merge with rationale preserved
+        let dropped_only = recall_decisions(
+            home,
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &RecallQuery {
+                status: Some("dropped"),
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(dropped_only.len(), 1);
+        assert_eq!(dropped_only[0].decision.decision_key, "evt:online:gh:pr:demo/repo#74");
+        assert!(dropped_only[0].decision.rationale.contains("not_a_decision:pr_merge"));
+
+        // due, conflicts, and context-pack related_decisions all exclude dropped & superseded
+        let due = due_decisions(home, AccessScope::Owner, &policy, &cfg, "2026-12-26", 20).unwrap();
+        assert!(due.iter().all(|d| !matches!(d.decision.status.as_str(), "dropped" | "superseded")));
+        assert!(due.iter().all(|d| d.decision.decision_key != "evt:online:gh:pr:demo/repo#74"));
+        assert!(due.iter().all(|d| d.decision.decision_key != "dec:alpha-old"));
+
+        let conflicts = list_decision_conflicts(home, AccessScope::Owner, &policy, &cfg).unwrap();
+        assert!(conflicts.iter().all(|c| {
+            c.decision_key != "evt:online:gh:pr:demo/repo#74"
+                && c.conflicting_key != "evt:online:gh:pr:demo/repo#74"
+                && c.decision_key != "dec:alpha-old"
+                && c.conflicting_key != "dec:alpha-old"
+        }));
+
+        let pool = ReadPool::open(&db_path).unwrap();
+        let pack = build_context_pack(
+            &pool,
+            Some(home),
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &ContextPackQuery {
+                topic: "Alpha Release Pipeline",
+                entity_id: None,
+                domain: None,
+                lookback_days: 14,
+                token_budget: Some(2000),
+                include_decisions: true,
+                capture_queue_pending: 0,
+            },
+        )
+        .unwrap();
+        assert!(pack.related_decisions.iter().all(|d| {
+            !matches!(d.decision.status.as_str(), "dropped" | "superseded")
+                && d.decision.decision_key != "evt:online:gh:pr:demo/repo#74"
+                && d.decision.decision_key != "dec:alpha-old"
+        }));
+
+        // Explicit drop_decisions on an active key works and is idempotent
+        let d_dry = drop_decisions(
+            home,
+            &cfg,
+            &["dec:alpha-new".into()],
+            Some("superseded_by_manual_review"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(d_dry.dropped_count, 1);
+        let d_real = drop_decisions(
+            home,
+            &cfg,
+            &["dec:alpha-new".into()],
+            Some("superseded_by_manual_review"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(d_real.dropped_count, 1);
+        let d_again = drop_decisions(
+            home,
+            &cfg,
+            &["dec:alpha-new".into()],
+            Some("superseded_by_manual_review"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(d_again.dropped_count, 0);
+        assert_eq!(d_again.already_dropped_count, 1);
     }
 }

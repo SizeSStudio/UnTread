@@ -79,7 +79,7 @@ impl CalibrationMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ConflictDetectionConfig {
     #[serde(default = "default_conflict_enabled")]
@@ -90,6 +90,10 @@ pub struct ConflictDetectionConfig {
     pub match_by_topic: bool,
     #[serde(default = "default_conflict_min_topic_overlap_chars")]
     pub min_topic_overlap_chars: usize,
+    #[serde(default = "default_conflict_min_topic_jaccard")]
+    pub min_topic_jaccard: f64,
+    #[serde(default = "default_conflict_max_per_decision")]
+    pub max_conflicts_per_decision: usize,
     #[serde(default = "default_conflict_max_age_days")]
     pub max_age_days: u32,
 }
@@ -106,6 +110,12 @@ fn default_conflict_match_by_topic() -> bool {
 fn default_conflict_min_topic_overlap_chars() -> usize {
     4
 }
+fn default_conflict_min_topic_jaccard() -> f64 {
+    0.25
+}
+fn default_conflict_max_per_decision() -> usize {
+    5
+}
 fn default_conflict_max_age_days() -> u32 {
     90
 }
@@ -117,12 +127,14 @@ impl Default for ConflictDetectionConfig {
             match_by_entity: default_conflict_match_by_entity(),
             match_by_topic: default_conflict_match_by_topic(),
             min_topic_overlap_chars: default_conflict_min_topic_overlap_chars(),
+            min_topic_jaccard: default_conflict_min_topic_jaccard(),
+            max_conflicts_per_decision: default_conflict_max_per_decision(),
             max_age_days: default_conflict_max_age_days(),
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionsConfig {
     #[serde(default = "default_ledger_path")]
@@ -486,6 +498,26 @@ impl UtRuntimeConfig {
                     ))
                 })?;
         }
+        if let Ok(v) = std::env::var("UT_DECISION_CONFLICT_MIN_TOPIC_JACCARD")
+            && !v.trim().is_empty()
+        {
+            self.decisions.conflict_detection.min_topic_jaccard =
+                v.trim().parse::<f64>().map_err(|_| {
+                    RuntimeConfigError::Invalid(format!(
+                        "UT_DECISION_CONFLICT_MIN_TOPIC_JACCARD must be float, got {v:?}"
+                    ))
+                })?;
+        }
+        if let Ok(v) = std::env::var("UT_DECISION_CONFLICT_MAX_PER_DECISION")
+            && !v.trim().is_empty()
+        {
+            self.decisions.conflict_detection.max_conflicts_per_decision =
+                v.trim().parse::<usize>().map_err(|_| {
+                    RuntimeConfigError::Invalid(format!(
+                        "UT_DECISION_CONFLICT_MAX_PER_DECISION must be integer, got {v:?}"
+                    ))
+                })?;
+        }
         if let Ok(v) = std::env::var("UT_DECISION_CONFLICT_MAX_AGE_DAYS")
             && !v.trim().is_empty()
         {
@@ -558,6 +590,18 @@ impl UtRuntimeConfig {
             return Err(RuntimeConfigError::Invalid(format!(
                 "decisions.conflict_detection.min_topic_overlap_chars={} out of range [1, 120]",
                 cd.min_topic_overlap_chars
+            )));
+        }
+        if !cd.min_topic_jaccard.is_finite() || cd.min_topic_jaccard <= 0.0 || cd.min_topic_jaccard > 1.0 {
+            return Err(RuntimeConfigError::Invalid(format!(
+                "decisions.conflict_detection.min_topic_jaccard={} out of range (0.0, 1.0]",
+                cd.min_topic_jaccard
+            )));
+        }
+        if !(1..=50).contains(&cd.max_conflicts_per_decision) {
+            return Err(RuntimeConfigError::Invalid(format!(
+                "decisions.conflict_detection.max_conflicts_per_decision={} out of range [1, 50]",
+                cd.max_conflicts_per_decision
             )));
         }
         if !(1..=3650).contains(&cd.max_age_days) {
@@ -774,6 +818,8 @@ mod tests {
         assert!(cfg.decisions.conflict_detection.match_by_entity);
         assert!(cfg.decisions.conflict_detection.match_by_topic);
         assert_eq!(cfg.decisions.conflict_detection.min_topic_overlap_chars, 4);
+        assert!((cfg.decisions.conflict_detection.min_topic_jaccard - 0.25).abs() < 1e-9);
+        assert_eq!(cfg.decisions.conflict_detection.max_conflicts_per_decision, 5);
         assert_eq!(cfg.decisions.conflict_detection.max_age_days, 90);
         assert!((cfg.context_pack.min_raw_relevance - 0.15).abs() < 1e-9);
         assert!(cfg.context_pack.noise_filter_enabled);
