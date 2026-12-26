@@ -19,8 +19,8 @@ use ut_hub::store::rusqlite::{Connection, OpenFlags};
 use ut_kb::importer::{ImportReport, Importer};
 use ut_kb::ingest::IngestReport;
 
-const UT_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|override|relation|people|staffing|pending|context-pack|decision|mcp ... | ut sources status|sync [--only mail|git|plugins] | ut status | ut --version";
-const KB_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|override|relation|people|staffing|pending|context-pack|decision|mcp ...";
+const UT_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|override|relation|people|staffing|view|pending|context-pack|decision|mcp ... | ut sources status|sync [--only mail|git|plugins] | ut status | ut --version";
+const KB_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|override|relation|people|staffing|view|pending|context-pack|decision|mcp ...";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -77,6 +77,7 @@ fn kb_command(args: &[String]) -> ExitCode {
         "relation" => kb_relation(&args[1..]),
         "people" => kb_people(&args[1..]),
         "staffing" => kb_staffing(&args[1..]),
+        "view" => kb_view(&args[1..]),
         "pending" => kb_pending(&args[1..]),
         "context-pack" => kb_context_pack(&args[1..]),
         "decision" => kb_decision(&args[1..]),
@@ -2476,6 +2477,169 @@ fn kb_staffing(args: &[String]) -> ExitCode {
             eprintln!("ut kb staffing: unknown subcommand {other}\n{KB_STAFFING_USAGE}");
             ExitCode::from(2)
         }
+    }
+}
+
+const KB_VIEW_USAGE: &str = "usage: ut kb view [--out <dir-or-file>] [--project <id|slug|name>] [--scope owner|work_only] [--max-projects N] [--open] [--home DIR] [--kb-db PATH] [--scope-policy PATH] [--runtime-config PATH] [--json]";
+
+fn kb_view(args: &[String]) -> ExitCode {
+    if has_flag(args, "--help") || has_flag(args, "-h") {
+        println!("{KB_VIEW_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let home = kb_home(args).ok();
+    let kb_db = if let Some(p) = flag_value(args, "--kb-db") {
+        p
+    } else if let Some(h) = &home {
+        h.root().join("ut-kb.sqlite")
+    } else {
+        return fail_code("ut kb view: set UT_HOME or pass --home/--kb-db".into());
+    };
+    let scope = match flag_value(args, "--scope").map(|p| p.to_string_lossy().into_owned()) {
+        Some(raw) => match ut_hub::kb::mcp_stdio::parse_kb_scope(&raw) {
+            Ok(s) => s,
+            Err(e) => return fail_code(format!("ut kb view: {e}")),
+        },
+        None => KbScope::Owner,
+    };
+    let access = match scope {
+        KbScope::Owner => ut_kb::AccessScope::Owner,
+        KbScope::NonSensitive => ut_kb::AccessScope::NonSensitive,
+        KbScope::WorkOnly => ut_kb::AccessScope::WorkOnly,
+    };
+    let pool = match ut_kb::ReadPool::open(&kb_db) {
+        Ok(p) => p,
+        Err(e) => return fail_code(format!("ut kb view: opening {}: {e}", kb_db.display())),
+    };
+    let policy_path = resolve_scope_policy_path(args, home.as_ref());
+    let policy = match ut_kb::ScopePolicy::resolve_for_startup(&pool, access, policy_path.as_deref())
+    {
+        Ok(p) => p,
+        Err(e) => return fail_code(format!("ut kb view: loading scope policy: {e}")),
+    };
+    let runtime_config = match resolve_runtime_config(args, home.as_ref()) {
+        Ok(c) => c,
+        Err(e) => return fail_code(format!("ut kb view: loading runtime config: {e}")),
+    };
+
+    if let Some(proj_arg) = flag_value(args, "--project") {
+        let query = proj_arg.to_string_lossy();
+        let (slug, html) = match ut_hub::kb::kb_view::render_single_project_view(
+            home.as_ref().map(|h| h.root()),
+            &kb_db,
+            &query,
+            scope,
+            &policy,
+        ) {
+            Ok(r) => r,
+            Err(e) => return fail_code(format!("ut kb view --project: {e}")),
+        };
+        let out_file = match flag_value(args, "--out") {
+            Some(p) if p.extension().and_then(|e| e.to_str()) == Some("html") => p,
+            Some(dir) => dir.join(format!("{slug}.html")),
+            None => home
+                .as_ref()
+                .map(|h| {
+                    h.root()
+                        .join("views")
+                        .join("projects")
+                        .join(format!("{slug}.html"))
+                })
+                .unwrap_or_else(|| PathBuf::from(format!("{slug}.html"))),
+        };
+        if let Some(parent) = out_file.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            return fail_code(format!("ut kb view: creating {}: {e}", parent.display()));
+        }
+        if let Err(e) = std::fs::write(&out_file, &html) {
+            return fail_code(format!("ut kb view: writing {}: {e}", out_file.display()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&out_file, std::fs::Permissions::from_mode(0o600));
+        }
+        if has_flag(args, "--open") {
+            let _ = open_in_browser(&out_file);
+        }
+        if has_flag(args, "--json") {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "project": query,
+                    "slug": slug,
+                    "scope": scope.as_str(),
+                    "html_path": out_file.display().to_string(),
+                }))
+                .unwrap_or_else(|_| "{}".into())
+            );
+        } else {
+            println!("rendered project ontology -> {}", out_file.display());
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let out_dir = flag_value(args, "--out")
+        .or_else(|| home.as_ref().map(|h| h.root().join("views")))
+        .unwrap_or_else(|| PathBuf::from("ut-views"));
+    let max_projects = flag_value(args, "--max-projects")
+        .and_then(|p| p.to_string_lossy().parse::<usize>().ok())
+        .unwrap_or(40)
+        .clamp(1, 200);
+
+    let report = match ut_hub::kb::kb_view::generate_kb_views(&ut_hub::kb::kb_view::KbViewOptions {
+        home: home.as_ref().map(|h| h.root()),
+        kb_db: &kb_db,
+        out_dir: &out_dir,
+        scope,
+        policy: &policy,
+        runtime_config: &runtime_config,
+        max_project_pages: max_projects,
+    }) {
+        Ok(r) => r,
+        Err(e) => return fail_code(format!("ut kb view: {e}")),
+    };
+    if has_flag(args, "--open") {
+        let _ = open_in_browser(std::path::Path::new(&report.index_html));
+    }
+    if has_flag(args, "--json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        println!(
+            "rendered ut-kb view ({}) -> {} (people={} projects={} ontology_pages={} decisions={})",
+            report.scope,
+            report.index_html,
+            report.people_count,
+            report.projects_count,
+            report.project_pages_rendered,
+            report.decisions_count
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn open_in_browser(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(path).spawn()?;
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open").arg(path).spawn()?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(path)
+            .spawn()?;
+        Ok(())
     }
 }
 

@@ -7,6 +7,7 @@ mod bridge;
 #[cfg(test)]
 mod bridge_tests;
 mod capture;
+pub mod kb_view;
 pub mod macro_relations;
 pub mod mcp_stdio;
 pub mod ontology_l3;
