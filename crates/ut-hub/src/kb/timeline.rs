@@ -232,9 +232,16 @@ fn column_exists(c: &Connection, table: &str, col: &str) -> rusqlite::Result<boo
 
 fn matching_entities(c: &Connection, keys: &ProjectKeys) -> rusqlite::Result<Vec<String>> {
     let mut entities: Vec<String> = Vec::new();
-    let mut stmt =
-        c.prepare("SELECT id, name, aliases_json FROM entities WHERE domain LIKE 'work:%'")?;
-    let rows = stmt.query_map([], |r| {
+    let ent_f = ut_kb::ScopePolicy::default().sql_filter(
+        ut_kb::AccessScope::WorkOnly,
+        ut_kb::ScopeTable::Entities,
+        "e",
+    );
+    let mut stmt = c.prepare(&format!(
+        "SELECT e.id, e.name, e.aliases_json FROM entities e WHERE {}",
+        ent_f.sql
+    ))?;
+    let rows = stmt.query_map(params_from_iter(ent_f.params), |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -333,43 +340,76 @@ fn read(kb_db: &Path, keys: &ProjectKeys, limit: u32) -> rusqlite::Result<Vec<Kb
         .iter()
         .map(|_| " OR instr(lower(e.summary), ?) > 0")
         .collect();
+    let policy = ut_kb::ScopePolicy::default();
+    let ev_f = policy.sql_filter(ut_kb::AccessScope::WorkOnly, ut_kb::ScopeTable::Events, "e");
+    let mut sql_params: Vec<rusqlite::types::Value> = Vec::new();
     let sql = if has_artifacts {
-        let current = if column_exists(&c, "events", "source_version")? {
-            ut_kb::search::event_filter(ut_kb::AccessScope::WorkOnly, "e", false)
-        } else {
-            let lifecycle = if column_exists(&c, "artifacts", "lifecycle")? {
-                " AND a.lifecycle='canonical'"
-            } else {
-                ""
-            };
-            format!(
-                "e.artifact_id IS NULL OR (a.domain LIKE 'work:%' AND a.sensitivity!='private_self'{lifecycle})"
+        let cur_f = if column_exists(&c, "events", "source_version")?
+            && column_exists(&c, "artifacts", "mount_id")?
+        {
+            ut_kb::search::event_filter_with_policy(
+                &policy,
+                ut_kb::AccessScope::WorkOnly,
+                "e",
+                false,
             )
+        } else if column_exists(&c, "artifacts", "mount_id")? {
+            let mut af = policy.sql_filter(
+                ut_kb::AccessScope::WorkOnly,
+                ut_kb::ScopeTable::Artifacts,
+                "a",
+            );
+            if column_exists(&c, "artifacts", "lifecycle")? {
+                af.push_and("a.lifecycle='canonical'");
+            }
+            ut_kb::ScopeFilter {
+                sql: format!("e.artifact_id IS NULL OR ({})", af.sql),
+                params: af.params,
+            }
+        } else {
+            let mut af = policy.sql_filter(
+                ut_kb::AccessScope::WorkOnly,
+                ut_kb::ScopeTable::Events,
+                "a",
+            );
+            if column_exists(&c, "artifacts", "lifecycle")? {
+                af.push_and("a.lifecycle='canonical'");
+            }
+            ut_kb::ScopeFilter {
+                sql: format!("e.artifact_id IS NULL OR ({})", af.sql),
+                params: af.params,
+            }
         };
+        sql_params.extend(cur_f.params);
+        sql_params.extend(ev_f.params);
         format!(
             "SELECT e.id, e.event_key, e.kind, e.ts, e.summary, e.entity_id, lower(e.domain),
                     a.id, a.kind, a.domain, a.title, a.summary, a.uri, a.mtime
              FROM events e
              LEFT JOIN artifacts a ON a.id = e.artifact_id
-             WHERE ({current}) AND e.domain LIKE 'work:%' AND e.sensitivity <> 'private_self'
+             WHERE ({}) AND ({})
                AND COALESCE(e.event_key, '') NOT LIKE '{HUB_SYNCED_PREFIX}%'
                AND COALESCE(e.artifact_id, '') NOT LIKE '{HUB_INGESTED_ARTIFACT_PREFIX}%'
                AND lower(e.kind) <> 'sdlc_item'
                AND lower(COALESCE(a.kind, '')) <> 'sdlc_item'
                AND (e.entity_id IN ({ent_marks}) OR lower(e.domain) IN ({dom_marks}){alias_clause})
              ORDER BY e.ts DESC, e.id DESC LIMIT {}",
+            cur_f.sql,
+            ev_f.sql,
             i64::from(limit.max(1)) * i64::from(SCAN_FACTOR)
         )
     } else {
+        sql_params.extend(ev_f.params);
         format!(
             "SELECT e.id, e.event_key, e.kind, e.ts, e.summary, e.entity_id, lower(e.domain),
                     NULL, NULL, NULL, NULL, NULL, NULL, NULL
              FROM events e
-             WHERE e.domain LIKE 'work:%' AND e.sensitivity <> 'private_self'
+             WHERE ({})
                AND COALESCE(e.event_key, '') NOT LIKE '{HUB_SYNCED_PREFIX}%'
                AND lower(e.kind) <> 'sdlc_item'
                AND (e.entity_id IN ({ent_marks}) OR lower(e.domain) IN ({dom_marks}){alias_clause})
              ORDER BY e.ts DESC, e.id DESC LIMIT {}",
+            ev_f.sql,
             i64::from(limit.max(1)) * i64::from(SCAN_FACTOR)
         )
     };
@@ -385,9 +425,10 @@ fn read(kb_db: &Path, keys: &ProjectKeys, limit: u32) -> rusqlite::Result<Vec<Kb
     }
     args.extend(doms);
     args.extend(keys.summary_aliases.iter().cloned());
+    sql_params.extend(args.into_iter().map(rusqlite::types::Value::Text));
 
     let mut stmt = c.prepare(&sql)?;
-    let rows = stmt.query_map(params_from_iter(args.iter()), |r| {
+    let rows = stmt.query_map(params_from_iter(sql_params), |r| {
         let art = r.get::<_, Option<String>>(7)?.map(|id| ArtifactJoin {
             id,
             kind: r
@@ -539,18 +580,23 @@ fn read_status_snapshots(
         .iter()
         .map(|_| " OR instr(lower(title), ?) > 0")
         .collect();
-    let current = if table_exists(&c, "human_overrides")? {
-        ut_kb::search::artifact_filter(ut_kb::AccessScope::WorkOnly, "a")
+    let policy = ut_kb::ScopePolicy::default();
+    let cur_f = if table_exists(&c, "human_overrides")? && column_exists(&c, "artifacts", "mount_id")?
+    {
+        ut_kb::search::artifact_filter_with_policy(&policy, ut_kb::AccessScope::WorkOnly, "a")
+    } else if column_exists(&c, "artifacts", "mount_id")? {
+        policy.sql_filter(ut_kb::AccessScope::WorkOnly, ut_kb::ScopeTable::Artifacts, "a")
     } else {
-        "1".into()
+        policy.sql_filter(ut_kb::AccessScope::WorkOnly, ut_kb::ScopeTable::Events, "a")
     };
     let sql = format!(
         "SELECT id, kind, domain, entity_id, title, summary, uri, mtime
          FROM artifacts a
-         WHERE ({current}) AND domain LIKE 'work:%' AND sensitivity <> 'private_self'
+         WHERE ({})
            AND lower(kind) = 'sdlc_item'
            AND (entity_id IN ({ent_marks}) OR lower(domain) IN ({dom_marks}){alias_clause})
          ORDER BY mtime DESC, id DESC LIMIT {}",
+        cur_f.sql,
         i64::from(limit.max(1)) * 4
     );
     let ent_set: HashSet<String> = entities.iter().cloned().collect();
@@ -565,9 +611,11 @@ fn read_status_snapshots(
     }
     args.extend(doms);
     args.extend(keys.summary_aliases.iter().cloned());
+    let mut sql_params: Vec<rusqlite::types::Value> = cur_f.params;
+    sql_params.extend(args.into_iter().map(rusqlite::types::Value::Text));
 
     let mut stmt = c.prepare(&sql)?;
-    let rows = stmt.query_map(params_from_iter(args.iter()), |r| {
+    let rows = stmt.query_map(params_from_iter(sql_params), |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,

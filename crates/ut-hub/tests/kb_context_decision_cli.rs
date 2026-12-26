@@ -1,0 +1,333 @@
+//! End-to-end CLI tests for `ut kb context-pack`, `ut kb decision ...`, and fail-closed
+//! `ut kb mcp --scope work_only` startup validation.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use serde_json::Value;
+use ut_kb::Store;
+
+fn ut_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_ut")
+}
+
+fn seed_full_kb(home: &std::path::Path) {
+    let db_path = home.join("ut-kb.sqlite");
+    let store = Store::create(&db_path).unwrap();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    store
+        .transaction(|tx| {
+            tx.execute_batch(&format!(
+                "INSERT INTO entities(id,kind,domain,name,summary,aliases_json,updated_at) VALUES
+                   ('ent:proj:beta','project','work:project:beta','Beta Platform','Enterprise platform','[]','2026-12-26'),
+                   ('ent:proj:side','project','work:personal-dev','Side Project','Personal side project','[]','2026-12-26');
+                 INSERT INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,doc_class,lifecycle,lifecycle_source,content_sha256) VALUES
+                   ('art:beta1','markdown','repo_doc','work:project:beta','ent:proj:beta','repo:beta','file:///work/beta.md','Beta Architecture','Enterprise spec',{now_secs},'public_work','spec','canonical','source','sha-b1'),
+                   ('art:side1','markdown','repo_doc','work:personal-dev','ent:proj:side','repo:side','file:///personal/side.md','Beta Side Notes','Personal side leak',{now_secs},'public_work','spec','canonical','source','sha-s1'),
+                   ('art:priv1','markdown','wiki_note','study:personal',NULL,'personal-wiki','file:///priv.md','Beta Private Journal','Private leak',{now_secs},'private_self','note','canonical','source','sha-p1');
+                 INSERT INTO chunks(id,artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens) VALUES
+                   (1,'art:beta1','work:project:beta','ent:proj:beta',0,'Arch','Beta enterprise platform deployment checklist',10),
+                   (2,'art:side1','work:personal-dev','ent:proj:side',0,'Side','Beta personal-dev secret notes',10),
+                   (3,'art:priv1','study:personal',NULL,0,'Priv','Beta private_self personal journal',10);"
+            ))?;
+            ut_kb::store::rebuild_fts(tx)?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn work_only_cli_and_mcp_fail_closed_without_0600_policy() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::TempDir::new().unwrap();
+    let home = dir.path();
+    seed_full_kb(home);
+
+    // 1. Missing scope-policy.json on full DB -> Fail-Closed exit non-zero
+    let out_missing = Command::new(ut_bin())
+        .args([
+            "kb",
+            "context-pack",
+            "--topic",
+            "Beta",
+            "--scope",
+            "work_only",
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_missing.status.success());
+    let stderr = String::from_utf8_lossy(&out_missing.stderr);
+    assert!(stderr.contains("fail-closed"), "stderr={stderr}");
+
+    // 2. Permissive 0644 scope-policy.json -> Fail-Closed exit non-zero
+    let pol_path = home.join("scope-policy.json");
+    std::fs::write(
+        &pol_path,
+        r#"{"version":1,"work_only":{"banned_domains":["work:personal-dev"],"banned_entity_ids":["ent:proj:side"]}}"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&pol_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let out_perm = Command::new(ut_bin())
+        .args([
+            "kb",
+            "mcp",
+            "--scope",
+            "work_only",
+            "--home",
+            home.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_perm.status.success());
+    assert!(String::from_utf8_lossy(&out_perm.stderr).contains("unsafe mode"));
+
+    // 3. --allow-decision-inbox with work_only -> rejected immediately
+    std::fs::set_permissions(&pol_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let out_write = Command::new(ut_bin())
+        .args([
+            "kb",
+            "mcp",
+            "--scope",
+            "work_only",
+            "--allow-decision-inbox",
+            "--home",
+            home.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_write.status.success());
+
+    // 4. Valid 0600 scope-policy.json + custom ut-runtime-config.json -> succeeds with zero leaks
+    let cfg_path = home.join("ut-runtime-config.json");
+    std::fs::write(
+        &cfg_path,
+        r#"{"version":1,"context_pack":{"default_token_budget":900,"half_life_days":21.0,"max_decisions":4}}"#,
+    )
+    .unwrap();
+    let out_ok = Command::new(ut_bin())
+        .args([
+            "kb",
+            "context-pack",
+            "--topic",
+            "Beta",
+            "--scope",
+            "work_only",
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_ok.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let txt = String::from_utf8_lossy(&out_ok.stdout);
+    assert!(txt.contains("art:beta1"));
+    assert!(!txt.contains("art:side1"));
+    assert!(!txt.contains("art:priv1"));
+    let parsed: Value = serde_json::from_str(&txt).unwrap();
+    assert_eq!(parsed["completeness"]["token_budget"], 900);
+    assert_eq!(parsed["completeness"]["half_life_days"], 21.0);
+}
+
+#[test]
+fn decision_cli_full_closed_loop_record_sync_rebuild_due_calibrate_verify() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let home = dir.path();
+    seed_full_kb(home);
+
+    // 1. Propose to inbox
+    let rec = Command::new(ut_bin())
+        .args([
+            "kb",
+            "decision",
+            "record",
+            "--inbox",
+            "--key",
+            "dec:cli-1",
+            "--topic",
+            "Beta Canary Rollout",
+            "--decision-text",
+            "Roll out Beta to 10% cluster first",
+            "--visibility",
+            "work",
+            "--domain",
+            "work:project:beta",
+            "--entity-id",
+            "ent:proj:beta",
+            "--expected-outcome",
+            "Error rate stays below 0.1%",
+            "--revisit-at",
+            "2026-12-25",
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rec.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&rec.stderr)
+    );
+    let rec_json: Value = serde_json::from_slice(&rec.stdout).unwrap();
+    assert_eq!(rec_json["status"], "queued");
+
+    // 2. Sync inbox -> ledger.jsonl + ut-decisions.sqlite
+    let sync = Command::new(ut_bin())
+        .args([
+            "kb",
+            "decision",
+            "sync",
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(sync.status.success());
+    let sync_json: Value = serde_json::from_slice(&sync.stdout).unwrap();
+    assert_eq!(sync_json["accepted"], 1);
+
+    // 3. Direct confirmed decision
+    let rec2 = Command::new(ut_bin())
+        .args([
+            "kb",
+            "decision",
+            "record",
+            "--confirm",
+            "--key",
+            "dec:cli-confirmed",
+            "--topic",
+            "Beta SLA Gate",
+            "--decision-text",
+            "Require P95 under 150ms before cutover",
+            "--visibility",
+            "work",
+            "--domain",
+            "work:project:beta",
+            "--revisit-at",
+            "2026-12-24",
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(rec2.status.success());
+
+    // 4. Due list
+    let due = Command::new(ut_bin())
+        .args([
+            "kb",
+            "decision",
+            "due",
+            "--before",
+            "2026-12-26",
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(due.status.success());
+    let due_json: Value = serde_json::from_slice(&due.stdout).unwrap();
+    assert_eq!(due_json.as_array().unwrap().len(), 1);
+    assert_eq!(due_json[0]["decision_key"], "dec:cli-confirmed");
+
+    // 5. apply-calibration via --stdin-json
+    let mut child = Command::new(ut_bin())
+        .args([
+            "kb",
+            "decision",
+            "apply-calibration",
+            "--stdin-json",
+            "--home",
+            home.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(
+            br#"{"decision_key":"dec:cli-confirmed","run_kind":"auto_digest","verdict":"hit","observed_facts":"P95 measured at 28ms","model":"qwen4-35b","confidence":0.92}"#,
+        )
+        .unwrap();
+    let cal_out = child.wait_with_output().unwrap();
+    assert!(
+        cal_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&cal_out.stderr)
+    );
+    let cal_json: Value = serde_json::from_slice(&cal_out.stdout).unwrap();
+    // Default calibration.mode = owner_card -> auto_digest downgraded to pending_owner
+    assert_eq!(cal_json["verdict"], "pending_owner");
+
+    // 6. Owner verify (append-only)
+    let ver = Command::new(ut_bin())
+        .args([
+            "kb",
+            "decision",
+            "verify",
+            "dec:cli-confirmed",
+            "--verdict",
+            "hit",
+            "--facts",
+            "Verified 28ms P95 on production copy",
+            "--lesson",
+            "FTS5 sidecar stays fast without bloating main DB",
+            "--home",
+            home.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(ver.status.success());
+
+    // 7. Rebuild sidecar DB from ledger.jsonl -> 100% intact
+    std::fs::remove_file(home.join("ut-decisions.sqlite")).unwrap();
+    let reb = Command::new(ut_bin())
+        .args([
+            "kb",
+            "decision",
+            "rebuild",
+            "--home",
+            home.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(reb.status.success());
+
+    let recalled = Command::new(ut_bin())
+        .args([
+            "kb",
+            "decision",
+            "recall",
+            "--query",
+            "SLA",
+            "--home",
+            home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(recalled.status.success());
+    let rec_arr: Value = serde_json::from_slice(&recalled.stdout).unwrap();
+    assert_eq!(rec_arr.as_array().unwrap().len(), 1);
+    assert_eq!(rec_arr[0]["status"], "calibrated");
+    assert_eq!(rec_arr[0]["latest_calibration"]["owner_verified"], true);
+    assert_eq!(rec_arr[0]["latest_calibration"]["verdict"], "hit");
+}

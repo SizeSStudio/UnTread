@@ -1,6 +1,6 @@
 # UnTread（`ut`）ADE 无关化 Personal Context + 决策进步系统架构规范（v2 终稿）
 
-> 状态：**v2 终稿（已完成 EGM 5 路独立对抗冷审与收敛闭环）** · 日期：2026-12-26 · 分支：`SizeSStudio/egm-design-audit-convergence`
+> 状态：**v2.1 终稿（已完成 EGM 5 路独立对抗冷审 + Item 56 全量可配置化补强）** · 日期：2026-12-26 · 分支：`SizeSStudio/egm-design-audit-convergence`
 > 适用范围：`SStudioBot`（`crates/ut-kb`、`crates/ut-hub`）及外部确定性管道（`feishu-orca-bridge`、`export-work-only-kb.py`、极薄 ADE 派单适配）。
 > 公共仓库合规声明：本文档遵循 `CLAUDE.md` 公开仓库底线与 `scripts/leak-guard.sh` 门禁，不含任何真实飞书 ID、内网 IP、邮箱、密钥或个人实体数据；实例私有隐私策略统一外置至 `$UT_HOME/scope-policy.json`（`0600` 本地文件，严禁入库）。
 
@@ -65,6 +65,7 @@
   "version": 1,
   "work_only": {
     "banned_domains": ["work:personal-dev", "work:session_turn", "work:project:<private-side-project>"],
+    "banned_kinds": ["wechat_group", "wechat_intel", "wechat_article"],
     "banned_mount_prefixes": ["silijian:private", "repo:<private-repo>"],
     "banned_entity_ids": ["ent:proj:<private-side-project>"],
     "banned_entity_prefixes": ["ent:person:life:"],
@@ -86,6 +87,44 @@
 3. **在线 vs 离线哨兵职责清晰分离**：
    - 在线 SQL 查询**不跑全表 `NOT LIKE` 文本哨兵**（保证 P95 < 150ms）；但在 `ut_context_pack` 组装完成后的最终 JSON 出口（仅 ≤6KB），执行 1 次 O(n) 内存哨兵熔断校验（<0.2ms），命中则剥离该条并在日志记 `sentinel_redacted`；
    - 离线 `export-work-only-kb.py` 直接读取同一份 `$UT_HOME/scope-policy.json`（将其写入导出库 `meta.policy_sha256`），继续执行“空白重建 SQLite + `VACUUM` + 全文件原始二进制哨兵扫描 `--self-test`”，且同步导出 `work` 决策侧库 `ut-decisions-work-only.sqlite`。
+
+### 2.3 运行时可配置化 Schema（`$UT_HOME/ut-runtime-config.json`，Item 56 拍板）
+
+遵循「不要写死，全部可调节可配置」原则，所有非隐私边界类策略与阈值统一外置到**可选**文件 `$UT_HOME/ut-runtime-config.json`（缺失时使用保守安全默认值；支持环境变量 `UT_RUNTIME_CONFIG` / `UT_DECISION_*` / `UT_CALIBRATION_*` / `UT_CONTEXT_PACK_*` 与 CLI flags 逐项覆盖；严格 `#[serde(deny_unknown_fields)]` 防拼写静默失效）：
+
+```json
+{
+  "version": 1,
+  "decisions": {
+    "ledger_path": "decisions/ledger.jsonl",
+    "db_path": "ut-decisions.sqlite",
+    "inbox_path": "decisions/inbox.ndjson",
+    "default_trust": "agent_proposed",
+    "rate_limit_per_hour": 30
+  },
+  "calibration": {
+    "mode": "owner_card",
+    "auto_confidence_threshold": 0.85,
+    "default_revisit_days": 7
+  },
+  "context_pack": {
+    "default_token_budget": 1400,
+    "half_life_days": 14.0,
+    "section_weights": {
+      "decisions": 0.25,
+      "entities": 0.15,
+      "briefs": 0.20,
+      "chunks": 0.40
+    },
+    "max_decisions": 8
+  }
+}
+```
+
+**边界与隔离铁律**：
+1. **严格物理分文件**：`$UT_HOME/scope-policy.json`（`0600` 强校验、Fail-Closed 隐私策略）与 `$UT_HOME/ut-runtime-config.json`（可选运行时调参）严禁合并，防止调整业务参数时误放宽隐私门禁；
+2. **相对路径锚定 `$UT_HOME`**：`decisions.{ledger_path,db_path,inbox_path}` 为相对路径时自动解析至 `$UT_HOME/<rel>`，为绝对路径时直接使用（方便指向独立个人 Vault）；
+3. **合法性硬校验**：`rate_limit_per_hour` ∈ `[1, 500]`、`calibration.mode` ∈ `{"owner_card","auto_llm","hybrid"}`、`auto_confidence_threshold` ∈ `[0.5, 1.0]`、`default_revisit_days` ∈ `[1, 365]`、`default_token_budget` ∈ `[400, 6000]`、`half_life_days` ∈ `[1.0, 365.0]`、`section_weights` 各分量 ≥ 0 且总和 > 0（自动归一化）、`max_decisions` ∈ `[1, 30]`；非法配置直接报错拒绝，绝不静默降级。
 
 ---
 
@@ -308,12 +347,13 @@ def health_check(target: str) -> tuple[bool, str]: ...
 
 - **改动文件**：
   1. `crates/ut-kb/src/policy.rs`：实现 `ScopePolicy`（加载必选 `0600` `$UT_HOME/scope-policy.json`，`deny_unknown_fields`）与参数化 `ScopeFilter`（修复精确 `domain='work'` + 禁用域/mount/kind/entity/uri）；`parse_scope` 兼容 `owner_full`。
-  2. `crates/ut-kb/src/search.rs`、`ontology.rs`、`crates/ut-hub/src/kb/router.rs`、`timeline.rs`、`bridge.rs`：全部 7 处硬编码 `LIKE 'work:%'` 替换为 `ScopeFilter`；`search.rs` 为 `ut_context_pack` 提供 14 天半衰期时间衰减排序。
-  3. `crates/ut-kb/src/decisions.rs`（新模块）：实现 `ledger.jsonl` + `inbox.ndjson` 提案校验（密钥子集、速率熔断 30/h、禁串域）+ `ut-decisions.sqlite`（普通 FTS5、`decisions`、`decision_calibrations`）+ `build_context_pack`（含出口内存哨兵校验）+ `import_revisits_jsonl`（含 `event_counsel->counsel` 等完整字段映射）。
-  4. `crates/ut-hub/src/kb/mcp_stdio.rs` & `crates/ut-hub/src/bin/ut.rs`：
-     - `ut kb mcp` 新增 `--allow-decision-inbox` 与 `--scope-policy <path>`，注册 `ut_context_pack`、`ut_record_decision`（仅 `owner` + 开启开关可见）、`ut_decision_recall`；`work_only` 模式支持启动校验 `meta.export_scope == 'work_only'`；
+  2. `crates/ut-kb/src/search.rs`、`ontology.rs`、`crates/ut-hub/src/kb/router.rs`、`timeline.rs`、`bridge.rs`：全部 7 处硬编码 `LIKE 'work:%'` 替换为 `ScopeFilter`；`search.rs` 为 `ut_context_pack` 提供可配置半衰期时间衰减排序。
+  3. `crates/ut-kb/src/runtime_config.rs`（新模块）：实现可调节 `UtRuntimeConfig`（`$UT_HOME/ut-runtime-config.json` + 环境变量/CLI 覆盖 + `deny_unknown_fields` + 边界校验）。
+  4. `crates/ut-kb/src/decisions.rs`（新模块）：实现 `ledger.jsonl` + `inbox.ndjson` 提案校验（密钥子集、可配置 `rate_limit_per_hour` 速率熔断、禁串域）+ `ut-decisions.sqlite`（普通 FTS5、`decisions`、`decision_calibrations`）+ `build_context_pack`（按可配置 `token_budget`/`half_life_days`/`section_weights`/`max_decisions` 组装 + 出口内存哨兵校验）+ `import_revisits_jsonl`（含 `event_counsel->counsel` 等完整字段映射）。
+  5. `crates/ut-hub/src/kb/mcp_stdio.rs` & `crates/ut-hub/src/bin/ut.rs`：
+     - `ut kb mcp` 新增 `--allow-decision-inbox`、`--scope-policy <path>` 与 `--runtime-config <path>`，注册 `ut_context_pack`、`ut_record_decision`（仅 `owner` + 开启开关可见）、`ut_decision_recall`；`work_only` 模式支持启动校验 `meta.export_scope == 'work_only'`；
      - 新增 0-LLM CLI：`ut kb context-pack --topic --scope --token-budget --json`、`ut kb decision record|sync|due|recall|apply-calibration|verify|import-revisits`。
-  5. 同步升级 `~/.local/share/ut-rs/home/plugins/export-work-only-kb.py`（Step 1 必同步，不延后）：读取同一份 `$UT_HOME/scope-policy.json`，写入 `meta.policy_sha256`，同步导出脱敏 `ut-decisions-work-only.sqlite` 并纳入 `--self-test` 零 `private` 与二进制哨兵校验；同步将 `kb-record-note.py` 的 `--kind decision|commitment` 透传至 `ut kb decision record`。
+  6. 同步升级 `~/.local/share/ut-rs/home/plugins/export-work-only-kb.py`（Step 1 必同步，不延后）：读取同一份 `$UT_HOME/scope-policy.json`，写入 `meta.policy_sha256`，同步导出脱敏 `ut-decisions-work-only.sqlite` 并纳入 `--self-test` 零 `private` 与二进制哨兵校验；同步将 `kb-record-note.py` 的 `--kind decision|commitment` 透传至 `ut kb decision record`。
 - **数据迁移**：
   - 主库 `ut-kb.sqlite` **零迁移（保持 Schema v5）**，仍先例行备份一份到 `~/.local/share/ut-rs/backups/`；
   - 创建 `$UT_HOME/scope-policy.json`（`chmod 0600`）；
