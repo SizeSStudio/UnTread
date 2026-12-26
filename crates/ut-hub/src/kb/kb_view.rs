@@ -1,17 +1,18 @@
-//! Zero-dependency, strictly read-only static HTML dashboard generator (`ut kb view`).
+//! Zero-dependency, strictly read-only static HTML browser for UnTread (`ut kb view`).
 //!
-//! Reads exclusively over OS read-only connections (`ReadPool` / `ut-decisions.sqlite`) and
-//! produces self-contained offline HTML under `$UT_HOME/views/` (or `--out`):
-//! - `index.html`: 4-tab read-only workbench (Staffing 9-week matrix, Projects & Ontology links,
-//!   Decisions & Calibration ledger, KB & Graph health).
-//! - `projects/<slug>.html`: per-project 4-swimlane ontology & artifacts view powered by
-//!   [`super::ontology_view::render_project_ontology_html`].
+//! Mental model (per @designer IA):
+//!   "Read-only memory & ontology browser" — Overview (constellation + decisions queue + 14d
+//!   timeline) -> Projects (UT-BENCH-v1 briefs + 4-swimlane ontology drilldown) -> Decisions
+//!   (active + due revisit + conflicts) -> Recent & Artifacts (pending replies + timeline +
+//!   recent artifacts + owner wechat digest). Staffing workload is kept as a secondary attribute
+//!   strip on projects/people and an on-demand drawer, never hijacking the landing screen.
 //!
 //! Privacy boundary:
-//! - Under `KbScope::WorkOnly`, `agent-home/self/people.yaml` is NEVER loaded, `private` decisions
-//!   are excluded, `macro-constellation.html` is NOT copied, and serialized payloads are checked
-//!   against `ScopePolicy::contains_sentinel`.
-//! - Generated HTML files are written with mode `0600` on Unix.
+//! - Strictly OS read-only (`ReadPool` / `ut-decisions.sqlite`).
+//! - Under `KbScope::WorkOnly`: NEVER loads `self/people.yaml`, excludes `private` decisions,
+//!   does NOT copy `macro-constellation.html` or `wechat-digest.json`, and checks serialized
+//!   payloads against `ScopePolicy::contains_sentinel`.
+//! - Generated HTML files use mode `0600` on Unix.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -21,9 +22,12 @@ use serde_json::{Value, json};
 use ut_kb::decisions::{RecallQuery, recall_decisions};
 use ut_kb::model::AccessScope;
 use ut_kb::ontology::people_directory_filtered_with_policy;
+use ut_kb::pending::{PendingRepliesQuery, pending_replies_with_policy};
 use ut_kb::policy::ScopePolicy;
 use ut_kb::runtime_config::UtRuntimeConfig;
-use ut_kb::search::overview_with_policy;
+use ut_kb::search::{
+    RecentQuery, TimelineQuery, overview_with_policy, recent_with_policy, timeline_with_policy,
+};
 use ut_kb::staffing::{
     PeopleDirectoryFilter, ProjectStaffingContext, StaffingStatusReport,
     list_project_staffing_contexts, staffing_status,
@@ -62,6 +66,18 @@ struct ProjectRowView {
     slug: String,
     entity_id: Option<String>,
     code: Option<String>,
+    status_level: String,
+    status_label: String,
+    stage: String,
+    one_liner: String,
+    bench_score: Option<f64>,
+    bench_grade: Option<String>,
+    blockers: Vec<Value>,
+    deadlines: Vec<Value>,
+    decisions_needed: Vec<Value>,
+    highlights: Vec<Value>,
+    key_people: Vec<Value>,
+    doc_count: usize,
     owner: Option<String>,
     architect: Option<String>,
     backup: Option<String>,
@@ -79,10 +95,18 @@ struct ProjectRowView {
 
 #[derive(Debug, Clone, Serialize)]
 struct HealthMetrics {
+    total_relations: usize,
     total_people_entities: usize,
     placeholder_people_entities: usize,
     mapped_staffing_projects: usize,
     total_staffing_projects: usize,
+}
+
+struct WorkProjectMeta {
+    name: String,
+    summary: String,
+    aliases: Vec<String>,
+    doc_count: usize,
 }
 
 fn scope_to_access(scope: KbScope) -> AccessScope {
@@ -144,7 +168,7 @@ fn escape_json_for_script_tag(val: &Value) -> String {
 
 fn inject_back_banner(html: &str, back_href: &str) -> String {
     let banner = format!(
-        r#"<div style="position:sticky;top:0;z-index:999;display:flex;justify-content:space-between;align-items:center;padding:7px 16px;background:var(--surface-2,#1b2028);border-bottom:1px solid var(--border,rgba(255,255,255,.1));font-size:12px;"><a href="{back_href}" style="color:var(--c-ws,#0d9488);font-weight:650;text-decoration:none;">← 返回 UnTread 只读总览</a><span style="color:var(--muted,#939eb0);">项目本体四泳道视图 · 只读快照</span></div>"#
+        r#"<div style="position:sticky;top:0;z-index:999;display:flex;justify-content:space-between;align-items:center;padding:8px 18px;background:var(--surface,#ffffff);border-bottom:1px solid var(--border,rgba(24,24,27,.10));font-size:12px;"><a href="{back_href}" style="color:var(--c-org,#1d4ed8);font-weight:600;text-decoration:none;">← 返回 UnTread 全景总览</a><span style="color:var(--muted,#71717a);">项目四泳道本体 · 只读视图</span></div>"#
     );
     if let Some(pos) = html.find("<body>") {
         let mut out = String::with_capacity(html.len() + banner.len());
@@ -160,12 +184,16 @@ fn inject_back_banner(html: &str, back_href: &str) -> String {
 fn query_health_metrics(pool: &ReadPool) -> HealthMetrics {
     let Ok(conn) = pool.connection() else {
         return HealthMetrics {
+            total_relations: 0,
             total_people_entities: 0,
             placeholder_people_entities: 0,
             mapped_staffing_projects: 0,
             total_staffing_projects: 0,
         };
     };
+    let total_relations: i64 = conn
+        .query_row("SELECT count(*) FROM relations", [], |r| r.get(0))
+        .unwrap_or(0);
     let (total_people, placeholder_people): (i64, i64) = conn
         .query_row(
             "SELECT count(*),
@@ -186,17 +214,12 @@ fn query_health_metrics(pool: &ReadPool) -> HealthMetrics {
         )
         .unwrap_or((0, 0));
     HealthMetrics {
+        total_relations: total_relations.max(0) as usize,
         total_people_entities: total_people.max(0) as usize,
         placeholder_people_entities: placeholder_people.max(0) as usize,
         mapped_staffing_projects: mapped_sp.max(0) as usize,
         total_staffing_projects: total_sp.max(0) as usize,
     }
-}
-
-struct WorkProjectMeta {
-    name: String,
-    summary: String,
-    aliases: Vec<String>,
 }
 
 fn load_work_project_entities(
@@ -210,10 +233,11 @@ fn load_work_project_entities(
     };
     let ent_f = policy.sql_filter(scope, ut_kb::ScopeTable::Entities, "e");
     let sql = format!(
-        "SELECT e.id, e.name, e.summary, e.aliases_json
+        "SELECT e.id, e.name, e.summary, e.aliases_json,
+                (SELECT count(*) FROM artifacts a WHERE a.entity_id = e.id AND a.lifecycle='canonical') AS doc_cnt
          FROM entities e
          WHERE e.kind='project' AND {}
-         ORDER BY e.name ASC",
+         ORDER BY doc_cnt DESC, e.name ASC",
         ent_f.sql
     );
     let Ok(mut stmt) = conn.prepare(&sql) else {
@@ -225,6 +249,7 @@ fn load_work_project_entities(
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
         ))
     }) else {
         return map;
@@ -237,10 +262,78 @@ fn load_work_project_entities(
                 name: row.1,
                 summary: row.2,
                 aliases,
+                doc_count: row.4.max(0) as usize,
             },
         );
     }
     map
+}
+
+/// Loads synthesized per-project brief JSON files from `$UT_HOME/briefs/*.json`
+/// (excluding `macro-graph.json` and `wechat-digest.json`).
+fn load_project_briefs(
+    home: Option<&Path>,
+    scope: KbScope,
+    policy: &ScopePolicy,
+) -> HashMap<String, Value> {
+    let mut by_entity: HashMap<String, Value> = HashMap::new();
+    let Some(h) = home else {
+        return by_entity;
+    };
+    let dir = h.join("briefs");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return by_entity;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if matches!(fname, "macro-graph.json" | "wechat-digest.json") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if scope == KbScope::WorkOnly && policy.contains_sentinel(&raw) {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if let Some(eid) = val.get("entityId").and_then(Value::as_str)
+            && !eid.trim().is_empty()
+        {
+            if scope == KbScope::WorkOnly
+                && (eid.contains("personal") || policy.contains_sentinel(eid))
+            {
+                continue;
+            }
+            by_entity.insert(eid.to_owned(), val);
+        }
+    }
+    by_entity
+}
+
+fn load_owner_wechat_digest(home: Option<&Path>, scope: KbScope) -> Option<Value> {
+    if scope != KbScope::Owner {
+        return None;
+    }
+    let path = home?.join("briefs").join("wechat-digest.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v = serde_json::from_str::<Value>(&raw).ok()?;
+    // Keep only compact distilled sections (never dump raw full articles).
+    Some(json!({
+        "generatedAt": v.get("generatedAt"),
+        "lookbackDays": v.get("lookbackDays"),
+        "filteredAdArticles": v.get("filteredAdArticles"),
+        "kennyWatch": v.get("kennyWatch").and_then(Value::as_array).map(|a| a.iter().take(6).cloned().collect::<Vec<_>>()).unwrap_or_default(),
+        "workGroups": v.get("workGroups").and_then(Value::as_array).map(|a| a.iter().take(8).cloned().collect::<Vec<_>>()).unwrap_or_default(),
+        "intelDigest": v.get("intelDigest").and_then(Value::as_array).map(|a| a.iter().take(8).cloned().collect::<Vec<_>>()).unwrap_or_default(),
+    }))
 }
 
 /// Renders a single project's 4-swimlane ontology HTML directly using `ontology_view`.
@@ -284,7 +377,6 @@ pub fn render_single_project_view(
         )
     };
 
-    // Privacy gate: ONLY pass `home` (which loads `self/people.yaml`) when `scope == KbScope::Owner`.
     let owner_home = if scope == KbScope::Owner { home } else { None };
     let html = render_project_ontology_html(
         owner_home,
@@ -300,19 +392,89 @@ pub fn render_single_project_view(
     Ok((safe_slug(&proj_id), html))
 }
 
-/// Generates the complete read-only static HTML workbench (`index.html` + per-project ontology pages).
+fn status_rank(level: &str) -> u8 {
+    match level {
+        "red" => 0,
+        "amber" => 1,
+        "green" => 2,
+        _ => 3,
+    }
+}
+
+/// Generates the complete read-only static HTML browser (`index.html` + per-project ontology pages).
 pub fn generate_kb_views(opts: &KbViewOptions<'_>) -> Result<KbViewReport, String> {
     let pool = ReadPool::open(opts.kb_db).map_err(|e| format!("opening KB: {e}"))?;
     let access = scope_to_access(opts.scope);
 
-    // 1. KB overview + staffing status + health metrics.
+    // 1. KB overview + health + staffing summary (attribute layer).
     let overview = overview_with_policy(&pool, access, opts.policy)
         .map_err(|e| format!("kb overview: {e}"))?;
     let st_status: StaffingStatusReport =
         staffing_status(&pool, None).map_err(|e| format!("staffing status: {e}"))?;
     let health = query_health_metrics(&pool);
 
-    // 2. Scoped people directory (up to 100 enriched people; prioritize roster/staffing members).
+    // 2. Recent timeline (14d / top 50) + recent artifacts (top 80) + pending replies (top 20).
+    let timeline_res = timeline_with_policy(
+        &pool,
+        access,
+        opts.policy,
+        &TimelineQuery {
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| format!("kb timeline: {e}"))?;
+    let mut timeline_json: Vec<Value> = Vec::new();
+    for ev in timeline_res.items {
+        let v = serde_json::to_value(&ev).map_err(|e| e.to_string())?;
+        if opts.scope == KbScope::WorkOnly && opts.policy.contains_sentinel(&v.to_string()) {
+            continue;
+        }
+        timeline_json.push(v);
+    }
+
+    let recent_items = recent_with_policy(
+        &pool,
+        access,
+        opts.policy,
+        &RecentQuery {
+            days: 14,
+            limit: 80,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| format!("kb recent: {e}"))?;
+    let mut recent_json: Vec<Value> = Vec::new();
+    for item in recent_items {
+        let v = serde_json::to_value(&item).map_err(|e| e.to_string())?;
+        if opts.scope == KbScope::WorkOnly && opts.policy.contains_sentinel(&v.to_string()) {
+            continue;
+        }
+        recent_json.push(v);
+    }
+
+    let pending_items: Vec<Value> = match pending_replies_with_policy(
+        &pool,
+        access,
+        opts.policy,
+        &PendingRepliesQuery {
+            limit: 20,
+            lookback_days: 14,
+            ..Default::default()
+        },
+    ) {
+        Ok(res) => res
+            .items
+            .into_iter()
+            .filter_map(|i| serde_json::to_value(&i).ok())
+            .filter(|v| {
+                opts.scope != KbScope::WorkOnly || !opts.policy.contains_sentinel(&v.to_string())
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+
+    // 3. People directory (knowledge entities + optional staffing attribute layer).
     let people_raw = people_directory_filtered_with_policy(
         &pool,
         access,
@@ -349,43 +511,103 @@ pub fn generate_kb_views(opts: &KbViewOptions<'_>) -> Result<KbViewReport, Strin
         people_json.push(item);
     }
 
-    // 3. Projects: combine staffing projects + work project entities, render per-project ontology HTML.
-    let staffing_projects: Vec<ProjectStaffingContext> =
-        list_project_staffing_contexts(&pool, None).map_err(|e| format!("staffing projects: {e}"))?;
+    // 4. Projects: fuse UT-BENCH-v1 briefs/*.json + work entities + staffing attributes, then
+    //    render per-project 4-swimlane ontology pages (prioritizing briefed & active projects).
+    let briefs_by_eid = load_project_briefs(opts.home, opts.scope, opts.policy);
     let work_entities = load_work_project_entities(&pool, access, opts.policy);
+    let staffing_list: Vec<ProjectStaffingContext> =
+        list_project_staffing_contexts(&pool, None).map_err(|e| format!("staffing projects: {e}"))?;
+
+    let mut staffing_by_eid: HashMap<String, ProjectStaffingContext> = HashMap::new();
+    let mut unmapped_staffing: Vec<ProjectStaffingContext> = Vec::new();
+    for sp in staffing_list {
+        if let Some(ref eid) = sp.project_entity_id {
+            staffing_by_eid.entry(eid.clone()).or_insert(sp);
+        } else {
+            unmapped_staffing.push(sp);
+        }
+    }
+
+    // Build unified project candidate list: briefed entities first, then staffed/doc-rich entities.
+    let mut ordered_eids: Vec<String> = Vec::new();
+    let mut seen_eids: HashSet<String> = HashSet::new();
+    let mut brief_eids: Vec<String> = briefs_by_eid.keys().cloned().collect();
+    brief_eids.sort_by(|a, b| {
+        let la = briefs_by_eid[a]
+            .get("statusLevel")
+            .and_then(Value::as_str)
+            .unwrap_or("gray");
+        let lb = briefs_by_eid[b]
+            .get("statusLevel")
+            .and_then(Value::as_str)
+            .unwrap_or("gray");
+        status_rank(la).cmp(&status_rank(lb)).then_with(|| a.cmp(b))
+    });
+    for eid in brief_eids {
+        if seen_eids.insert(eid.clone()) {
+            ordered_eids.push(eid);
+        }
+    }
+    let mut remaining: Vec<(String, usize, f64)> = work_entities
+        .iter()
+        .filter(|(eid, _)| !seen_eids.contains(*eid))
+        .map(|(eid, meta)| {
+            let fte = staffing_by_eid
+                .get(eid)
+                .map_or(0.0, |s| s.now_total_fte);
+            (eid.clone(), meta.doc_count, fte)
+        })
+        .collect();
+    remaining.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| {
+                b.2.partial_cmp(&a.2)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    for (eid, docs, fte) in remaining {
+        if docs == 0 && fte <= 0.0 && ordered_eids.len() >= 60 {
+            break;
+        }
+        if seen_eids.insert(eid.clone()) {
+            ordered_eids.push(eid);
+        }
+    }
 
     let owner_home = if opts.scope == KbScope::Owner {
         opts.home
     } else {
         None
     };
-
     let projects_dir = opts.out_dir.join("projects");
     let mut rendered_pages = 0usize;
     let mut used_slugs: HashSet<String> = HashSet::new();
-    let mut seen_eids: HashSet<String> = HashSet::new();
     let mut project_rows: Vec<ProjectRowView> = Vec::new();
 
-    for sp in staffing_projects {
-        let eid = sp.project_entity_id.clone();
-        let (ent_summary, aliases, canonical_slug_src) = if let Some(ref id) = eid {
-            seen_eids.insert(id.clone());
-            if let Some(meta) = work_entities.get(id) {
-                (
-                    meta.summary.clone(),
-                    meta.aliases.clone(),
-                    id.strip_prefix("ent:proj:")
-                        .unwrap_or(&meta.name)
-                        .to_owned(),
-                )
-            } else {
-                (String::new(), Vec::new(), sp.project_name.clone())
-            }
-        } else {
-            (String::new(), Vec::new(), sp.project_name.clone())
-        };
+    for eid in ordered_eids {
+        let brief = briefs_by_eid.get(&eid);
+        let meta = work_entities.get(&eid);
+        let sp = staffing_by_eid.remove(&eid);
 
-        let mut slug = safe_slug(&canonical_slug_src);
+        let name = brief
+            .and_then(|b| b.get("projectName").and_then(Value::as_str))
+            .map(str::to_owned)
+            .or_else(|| meta.map(|m| m.name.clone()))
+            .or_else(|| sp.as_ref().map(|s| s.project_name.clone()))
+            .unwrap_or_else(|| eid.clone());
+        let summary = meta.map(|m| m.summary.clone()).unwrap_or_default();
+        let aliases = meta.map(|m| m.aliases.clone()).unwrap_or_default();
+        let doc_count = meta.map(|m| m.doc_count).unwrap_or(0);
+        let slug_src = brief
+            .and_then(|b| b.get("slug").and_then(Value::as_str))
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                eid.strip_prefix("ent:proj:")
+                    .unwrap_or(&name)
+                    .to_owned()
+            });
+        let mut slug = safe_slug(&slug_src);
         if used_slugs.contains(&slug) {
             let mut idx = 2usize;
             while used_slugs.contains(&format!("{slug}-{idx}")) {
@@ -397,33 +619,152 @@ pub fn generate_kb_views(opts: &KbViewOptions<'_>) -> Result<KbViewReport, Strin
 
         let mut ontology_href = None;
         if rendered_pages < opts.max_project_pages
-            && eid.is_some()
             && let Ok(raw_html) = render_project_ontology_html(
                 owner_home,
                 opts.kb_db,
-                &canonical_slug_src,
-                &sp.project_name,
-                if ent_summary.is_empty() {
+                &slug_src,
+                &name,
+                if summary.is_empty() {
                     None
                 } else {
-                    Some(ent_summary.as_str())
+                    Some(summary.as_str())
                 },
                 &aliases,
             )
             && (opts.scope != KbScope::WorkOnly || !opts.policy.contains_sentinel(&raw_html))
         {
             let page_html = inject_back_banner(&raw_html, "../index.html");
-            let page_path = projects_dir.join(format!("{slug}.html"));
-            write_private_html(&page_path, &page_html)?;
+            write_private_html(&projects_dir.join(format!("{slug}.html")), &page_html)?;
             ontology_href = Some(format!("projects/{slug}.html"));
             rendered_pages += 1;
         }
 
+        let status_level = brief
+            .and_then(|b| b.get("statusLevel").and_then(Value::as_str))
+            .unwrap_or("none")
+            .to_owned();
+        let status_label = brief
+            .and_then(|b| b.get("statusLabel").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_owned();
+        let stage = brief
+            .and_then(|b| b.get("stage").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_owned();
+        let one_liner = brief
+            .and_then(|b| b.get("oneLiner").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_owned();
+        let bench_score = brief
+            .and_then(|b| b.get("benchmark"))
+            .and_then(|bm| bm.get("score"))
+            .and_then(Value::as_f64);
+        let bench_grade = brief
+            .and_then(|b| b.get("benchmark"))
+            .and_then(|bm| bm.get("grade"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let blockers = brief
+            .and_then(|b| b.get("blockers").and_then(Value::as_array))
+            .map(|a| a.iter().take(4).cloned().collect())
+            .unwrap_or_default();
+        let deadlines = brief
+            .and_then(|b| b.get("deadlines").and_then(Value::as_array))
+            .map(|a| a.iter().take(4).cloned().collect())
+            .unwrap_or_default();
+        let decisions_needed = brief
+            .and_then(|b| b.get("decisionsNeeded").and_then(Value::as_array))
+            .map(|a| a.iter().take(4).cloned().collect())
+            .unwrap_or_default();
+        let highlights = brief
+            .and_then(|b| b.get("highlights").and_then(Value::as_array))
+            .map(|a| a.iter().take(4).cloned().collect())
+            .unwrap_or_default();
+        let key_people = brief
+            .and_then(|b| b.get("keyPeople").and_then(Value::as_array))
+            .map(|a| a.iter().take(6).cloned().collect())
+            .unwrap_or_default();
+
+        let row = ProjectRowView {
+            name,
+            slug,
+            entity_id: Some(eid),
+            code: sp.as_ref().and_then(|s| s.project_code.clone()),
+            status_level,
+            status_label,
+            stage,
+            one_liner,
+            bench_score,
+            bench_grade,
+            blockers,
+            deadlines,
+            decisions_needed,
+            highlights,
+            key_people,
+            doc_count,
+            owner: sp.as_ref().and_then(|s| s.owner.clone()),
+            architect: sp.as_ref().and_then(|s| s.architect.clone()),
+            backup: sp.as_ref().and_then(|s| s.backup.clone()),
+            now_people: sp.as_ref().map_or(0, |s| s.now_people),
+            now_confirmed_fte: sp.as_ref().map_or(0.0, |s| s.now_confirmed_fte),
+            now_pending_fte: sp.as_ref().map_or(0.0, |s| s.now_pending_fte),
+            now_total_fte: sp.as_ref().map_or(0.0, |s| s.now_total_fte),
+            ahead_confirmed_pw: sp.as_ref().map_or(0.0, |s| s.ahead_confirmed_pw),
+            ahead_pending_pw: sp.as_ref().map_or(0.0, |s| s.ahead_pending_pw),
+            members_this_week: sp
+                .as_ref()
+                .map(|s| {
+                    s.members_this_week
+                        .iter()
+                        .filter_map(|m| serde_json::to_value(m).ok())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            alerts: sp
+                .as_ref()
+                .map(|s| {
+                    s.alerts
+                        .iter()
+                        .filter_map(|a| serde_json::to_value(a).ok())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            ontology_href,
+            summary,
+        };
+        if opts.scope == KbScope::WorkOnly
+            && opts
+                .policy
+                .contains_sentinel(&serde_json::to_string(&row).unwrap_or_default())
+        {
+            continue;
+        }
+        project_rows.push(row);
+    }
+
+    // Append active unmapped staffing-only projects at the tail so no staffing project is lost.
+    for sp in unmapped_staffing {
+        if sp.now_total_fte <= 0.0 && sp.ahead_confirmed_pw <= 0.0 {
+            continue;
+        }
+        let slug = safe_slug(&sp.project_name);
         let row = ProjectRowView {
             name: sp.project_name,
             slug,
-            entity_id: eid,
+            entity_id: None,
             code: sp.project_code,
+            status_level: "none".into(),
+            status_label: String::new(),
+            stage: String::new(),
+            one_liner: String::new(),
+            bench_score: None,
+            bench_grade: None,
+            blockers: Vec::new(),
+            deadlines: Vec::new(),
+            decisions_needed: Vec::new(),
+            highlights: Vec::new(),
+            key_people: Vec::new(),
+            doc_count: 0,
             owner: sp.owner,
             architect: sp.architect,
             backup: sp.backup,
@@ -443,8 +784,8 @@ pub fn generate_kb_views(opts: &KbViewOptions<'_>) -> Result<KbViewReport, Strin
                 .into_iter()
                 .filter_map(|a| serde_json::to_value(a).ok())
                 .collect(),
-            ontology_href,
-            summary: ent_summary,
+            ontology_href: None,
+            summary: String::new(),
         };
         if opts.scope == KbScope::WorkOnly
             && opts
@@ -456,67 +797,7 @@ pub fn generate_kb_views(opts: &KbViewOptions<'_>) -> Result<KbViewReport, Strin
         project_rows.push(row);
     }
 
-    // Add top non-staffing work projects that have ontology pages (up to cap).
-    let mut extra_projects: Vec<(&String, &WorkProjectMeta)> = work_entities
-        .iter()
-        .filter(|(id, _)| !seen_eids.contains(*id))
-        .collect();
-    extra_projects.sort_by(|a, b| a.1.name.cmp(&b.1.name));
-    for (id, meta) in extra_projects.into_iter().take(24) {
-        let name = &meta.name;
-        let summary = &meta.summary;
-        let aliases = &meta.aliases;
-        if rendered_pages >= opts.max_project_pages {
-            break;
-        }
-        let slug_src = id.strip_prefix("ent:proj:").unwrap_or(id);
-        let slug = safe_slug(slug_src);
-        if used_slugs.contains(&slug) {
-            continue;
-        }
-        let Ok(raw_html) = render_project_ontology_html(
-            owner_home,
-            opts.kb_db,
-            slug_src,
-            name,
-            if summary.trim().is_empty() {
-                None
-            } else {
-                Some(summary.as_str())
-            },
-            aliases,
-        ) else {
-            continue;
-        };
-        if opts.scope == KbScope::WorkOnly && opts.policy.contains_sentinel(&raw_html) {
-            continue;
-        }
-        used_slugs.insert(slug.clone());
-        let page_html = inject_back_banner(&raw_html, "../index.html");
-        write_private_html(&projects_dir.join(format!("{slug}.html")), &page_html)?;
-        rendered_pages += 1;
-        project_rows.push(ProjectRowView {
-            name: name.clone(),
-            slug: slug.clone(),
-            entity_id: Some(id.clone()),
-            code: None,
-            owner: None,
-            architect: None,
-            backup: None,
-            now_people: 0,
-            now_confirmed_fte: 0.0,
-            now_pending_fte: 0.0,
-            now_total_fte: 0.0,
-            ahead_confirmed_pw: 0.0,
-            ahead_pending_pw: 0.0,
-            members_this_week: Vec::new(),
-            alerts: Vec::new(),
-            ontology_href: Some(format!("projects/{slug}.html")),
-            summary: summary.clone(),
-        });
-    }
-
-    // 4. Decisions (open + proposed under Owner; WorkOnly strictly filtered).
+    // 5. Decisions (open + proposed under Owner; WorkOnly strictly filtered).
     let mut decisions_json: Vec<Value> = Vec::new();
     if let Some(h) = opts.home
         && let Ok(list) = recall_decisions(
@@ -538,16 +819,14 @@ pub fn generate_kb_views(opts: &KbViewOptions<'_>) -> Result<KbViewReport, Strin
     {
         for item in list {
             let val = serde_json::to_value(&item).map_err(|e| e.to_string())?;
-            if opts.scope == KbScope::WorkOnly
-                && opts.policy.contains_sentinel(&val.to_string())
-            {
+            if opts.scope == KbScope::WorkOnly && opts.policy.contains_sentinel(&val.to_string()) {
                 continue;
             }
             decisions_json.push(val);
         }
     }
 
-    // 5. Optional macro constellation link (Owner-only copy so relative link works offline).
+    // 6. Optional Owner-only macro constellation & wechat digest.
     let mut has_macro_constellation = false;
     if opts.scope == KbScope::Owner
         && let Some(h) = opts.home
@@ -556,11 +835,11 @@ pub fn generate_kb_views(opts: &KbViewOptions<'_>) -> Result<KbViewReport, Strin
         if macro_src.is_file()
             && let Ok(macro_html) = std::fs::read_to_string(&macro_src)
         {
-            let macro_dst = opts.out_dir.join("macro-constellation.html");
-            write_private_html(&macro_dst, &macro_html)?;
+            write_private_html(&opts.out_dir.join("macro-constellation.html"), &macro_html)?;
             has_macro_constellation = true;
         }
     }
+    let wechat_digest = load_owner_wechat_digest(opts.home, opts.scope);
 
     let weeks_header: Vec<String> = people_raw
         .iter()
@@ -592,6 +871,7 @@ pub fn generate_kb_views(opts: &KbViewOptions<'_>) -> Result<KbViewReport, Strin
             "artifacts": overview.artifacts,
             "chunks": overview.chunks,
             "entities": overview.entities,
+            "relations": health.total_relations,
             "events": overview.events,
             "claims": overview.claims,
         },
@@ -601,6 +881,10 @@ pub fn generate_kb_views(opts: &KbViewOptions<'_>) -> Result<KbViewReport, Strin
         "people": people_json,
         "projects": project_rows,
         "decisions": decisions_json,
+        "timeline": timeline_json,
+        "recent": recent_json,
+        "pending": pending_items,
+        "wechat_digest": wechat_digest,
         "has_macro_constellation": has_macro_constellation,
     });
 
@@ -634,203 +918,442 @@ const INDEX_TEMPLATE: &str = r##"<!DOCTYPE html>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <meta name="color-scheme" content="light dark" />
-<title>UnTread · 只读知识与排期工作台</title>
+<title>UnTread · 只读记忆与本体浏览器</title>
 <style>
+  /* Shared design tokens aligned with macro-constellation.html (warm paper / deep charcoal) */
   :root {
-    --bg:#f5f6f8; --surface:#ffffff; --surface-2:#eef1f5; --border:rgba(15,23,42,.10); --border-s:rgba(15,23,42,.22);
-    --text:#131822; --muted:#525d70; --subtle:#7a8599;
-    --accent:#0d9488; --blue:#2563eb; --amber:#b45309; --red:#dc2626; --ok:#0f766e;
-    --bg-red:rgba(220,38,38,.10); --bg-amber:rgba(180,83,9,.11); --bg-ok:rgba(15,118,110,.11); --bg-blue:rgba(37,99,235,.10);
+    --bg: #f4f4f2;
+    --surface: #ffffff;
+    --shell: #f9f9f7;
+    --well: #efefe9;
+    --border: rgba(24, 24, 27, 0.09);
+    --border-strong: rgba(24, 24, 27, 0.18);
+    --text: #18181b;
+    --text-2: #52525b;
+    --text-3: #71717a;
+    --accent: #1d4ed8;
+    --red: #dc2626;
+    --amber: #d97706;
+    --green: #16a34a;
+    --bg-red: rgba(220, 38, 38, 0.09);
+    --bg-amber: rgba(217, 119, 6, 0.10);
+    --bg-green: rgba(22, 163, 74, 0.10);
+    --bg-accent: rgba(29, 78, 216, 0.09);
+    --shadow-card: 0 1px 2px rgba(0,0,0,0.04), 0 6px 18px rgba(0,0,0,0.035);
   }
-  @media (prefers-color-scheme:dark) {
+  @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) {
-      --bg:#0e1013; --surface:#15181e; --surface-2:#1b2028; --border:rgba(255,255,255,.09); --border-s:rgba(255,255,255,.20);
-      --text:#e8ecf2; --muted:#939eb0; --subtle:#667085;
-      --accent:#3ec4a5; --blue:#689bf2; --amber:#e6ac4e; --red:#e56b6f; --ok:#3ec4a5;
-      --bg-red:rgba(229,107,111,.16); --bg-amber:rgba(230,172,78,.16); --bg-ok:rgba(62,196,165,.14); --bg-blue:rgba(104,155,242,.15);
+      --bg: #0c0d10;
+      --surface: #181b21;
+      --shell: #13151a;
+      --well: #0f1116;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.18);
+      --text: #f4f4f5;
+      --text-2: #a1a1aa;
+      --text-3: #71717a;
+      --accent: #6ea8fe;
+      --red: #f87171;
+      --amber: #fbbf24;
+      --green: #4ade80;
+      --bg-red: rgba(248, 113, 113, 0.14);
+      --bg-amber: rgba(251, 191, 36, 0.14);
+      --bg-green: rgba(74, 222, 128, 0.13);
+      --bg-accent: rgba(110, 168, 254, 0.14);
+      --shadow-card: 0 1px 2px rgba(0,0,0,0.35), 0 8px 24px rgba(0,0,0,0.30);
     }
   }
   :root[data-theme="dark"] {
-    --bg:#0e1013; --surface:#15181e; --surface-2:#1b2028; --border:rgba(255,255,255,.09); --border-s:rgba(255,255,255,.20);
-    --text:#e8ecf2; --muted:#939eb0; --subtle:#667085;
-    --accent:#3ec4a5; --blue:#689bf2; --amber:#e6ac4e; --red:#e56b6f; --ok:#3ec4a5;
-    --bg-red:rgba(229,107,111,.16); --bg-amber:rgba(230,172,78,.16); --bg-ok:rgba(62,196,165,.14); --bg-blue:rgba(104,155,242,.15);
+    --bg: #0c0d10; --surface: #181b21; --shell: #13151a; --well: #0f1116;
+    --border: rgba(255, 255, 255, 0.08); --border-strong: rgba(255, 255, 255, 0.18);
+    --text: #f4f4f5; --text-2: #a1a1aa; --text-3: #71717a;
+    --accent: #6ea8fe; --red: #f87171; --amber: #fbbf24; --green: #4ade80;
+    --bg-red: rgba(248, 113, 113, 0.14); --bg-amber: rgba(251, 191, 36, 0.14);
+    --bg-green: rgba(74, 222, 128, 0.13); --bg-accent: rgba(110, 168, 254, 0.14);
+    --shadow-card: 0 1px 2px rgba(0,0,0,0.35), 0 8px 24px rgba(0,0,0,0.30);
   }
-  *{box-sizing:border-box;margin:0;padding:0}
-  body{background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","SF Pro Text",sans-serif;font-size:13px;line-height:1.5}
-  .wrap{max-width:1540px;margin:0 auto;padding:16px 20px 44px}
-  .hd{display:flex;justify-content:space-between;align-items:flex-end;gap:14px;flex-wrap:wrap;padding-bottom:12px;border-bottom:1px solid var(--border)}
-  .eyebrow{font-size:10.5px;font-weight:700;letter-spacing:.08em;color:var(--accent);text-transform:uppercase}
-  h1{font-size:20px;font-weight:720;margin-top:2px;letter-spacing:-.01em}
-  .sub{font-size:12px;color:var(--muted);margin-top:3px}
-  .hd-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-  .pill{font-size:11.5px;color:var(--muted);background:var(--surface);border:1px solid var(--border);border-radius:7px;padding:4px 10px}
-  .pill strong{color:var(--text)}
-  .btn{border:1px solid var(--border);background:var(--surface);color:var(--text);border-radius:7px;padding:4px 10px;font:inherit;font-size:12px;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;gap:5px}
-  .btn:hover{border-color:var(--border-s)}
-  .btn.primary{border-color:var(--accent);color:var(--accent)}
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+    font-size: 13px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  .page {
+    max-width: 1640px;
+    margin: 0 auto;
+    padding: 12px 18px 28px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-height: 100vh;
+  }
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 9px 14px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    box-shadow: var(--shadow-card);
+    flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  .brand-title { font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
+  .brand-meta { font-size: 12px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+  .seg {
+    display: inline-flex;
+    padding: 3px;
+    border-radius: 10px;
+    background: var(--well);
+    border: 1px solid var(--border);
+    gap: 2px;
+  }
+  .seg button {
+    appearance: none;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-2);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 560;
+    padding: 5px 12px;
+    border-radius: 7px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .seg button.active {
+    background: var(--surface);
+    color: var(--text);
+    border-color: var(--border);
+    box-shadow: 0 1px 2px rgba(0,0,0,0.06);
+  }
+  .seg .cnt { font-size: 11px; color: var(--text-3); margin-left: 4px; font-variant-numeric: tabular-nums; }
+  .tools { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .btn {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text-2);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 540;
+    padding: 5px 10px;
+    border-radius: 8px;
+    cursor: pointer;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  .btn:hover { border-color: var(--border-strong); color: var(--text); }
+  .btn.active { background: var(--text); color: var(--surface); border-color: var(--text); }
+  .btn.accent { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 35%, transparent); }
 
-  .kpis{display:grid;grid-template-columns:repeat(5,minmax(140px,1fr));gap:10px;margin-top:14px}
-  @media(max-width:900px){.kpis{grid-template-columns:repeat(2,1fr)}}
-  .kpi{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:11px 14px;transition:border-color .15s,transform .1s}
-  .kpi.clickable{cursor:pointer}
-  .kpi.clickable:hover{border-color:var(--accent)}
-  .kpi .lbl{font-size:11.5px;color:var(--muted);font-weight:500}
-  .kpi .val{font-size:24px;font-weight:740;margin-top:2px;font-variant-numeric:tabular-nums}
-  .kpi .hint{font-size:11px;color:var(--subtle);margin-top:2px}
-  .kpi.danger .val{color:var(--red)}
-  .kpi.ok .val{color:var(--ok)}
-  .kpi.warn .val{color:var(--amber)}
+  .view { display: none; flex-direction: column; gap: 12px; flex: 1; }
+  .view.active { display: flex; }
 
-  .shell{margin-top:14px;background:var(--surface);border:1px solid var(--border);border-radius:12px;overflow:hidden}
-  .nav{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:0 16px;background:var(--surface-2);border-bottom:1px solid var(--border);flex-wrap:wrap}
-  .tabs{display:flex;gap:4px}
-  .tabs button{position:relative;border:0;background:none;color:var(--muted);font:inherit;font-size:13px;font-weight:620;padding:11px 14px;cursor:pointer}
-  .tabs button.active{color:var(--text)}
-  .tabs button.active::after{content:"";position:absolute;left:10px;right:10px;bottom:0;border-bottom:2.5px solid var(--accent)}
-  .tab-count{display:inline-block;margin-left:5px;padding:1px 6px;border-radius:99px;font-size:11px;background:var(--surface);border:1px solid var(--border);color:var(--muted);font-variant-numeric:tabular-nums}
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    box-shadow: var(--shadow-card);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .card-head {
+    padding: 10px 14px;
+    background: var(--shell);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .card-head h2 { font-size: 13px; font-weight: 650; }
+  .card-head .hint { font-size: 11.5px; color: var(--text-3); }
 
-  .toolbar{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 16px;border-bottom:1px solid var(--border);flex-wrap:wrap}
-  .chips{display:flex;gap:6px;flex-wrap:wrap}
-  .chip{border:1px solid var(--border);background:var(--bg);color:var(--muted);border-radius:99px;padding:4px 11px;font-size:12px;cursor:pointer;font-weight:550}
-  .chip.active{background:var(--accent);border-color:var(--accent);color:#fff}
-  .search{border:1px solid var(--border);background:var(--bg);color:var(--text);border-radius:8px;padding:5px 11px;font:inherit;font-size:12.5px;min-width:240px}
-  .search:focus{outline:none;border-color:var(--accent)}
+  /* Landing: Overview (left 2/3 constellation or status map, right 1/3 decisions/revisit queue, bottom 14d timeline) */
+  .ov-main {
+    display: grid;
+    grid-template-columns: minmax(0, 2fr) minmax(320px, 1fr);
+    gap: 12px;
+    min-height: 590px;
+  }
+  @media (max-width: 1080px) { .ov-main { grid-template-columns: 1fr; } }
+  .constellation-frame {
+    width: 100%;
+    height: 100%;
+    min-height: 550px;
+    border: 0;
+    display: block;
+    background: var(--bg);
+  }
+  .right-stack {
+    display: grid;
+    grid-template-rows: 1fr 1fr;
+    gap: 12px;
+    min-height: 590px;
+  }
+  .scroll-list {
+    flex: 1;
+    overflow-y: auto;
+    max-height: 260px;
+    padding: 6px 0;
+  }
+  .q-row {
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--border);
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .q-row:last-child { border-bottom: 0; }
+  .q-row:hover { background: var(--shell); }
+  .q-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .q-title { font-weight: 600; font-size: 12.5px; color: var(--text); }
+  .q-sub { font-size: 11.5px; color: var(--text-2); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 
-  .panel{display:none}
-  .panel.active{display:block}
-  .split{display:grid;grid-template-columns:1fr 340px;min-height:540px}
-  @media(max-width:1080px){.split{grid-template-columns:1fr}}
-  .table-wrap{overflow:auto;max-height:72vh}
-  table{width:100%;border-collapse:collapse;font-size:12.5px}
-  th{position:sticky;top:0;z-index:2;background:var(--surface-2);color:var(--muted);font-weight:650;font-size:11.5px;text-align:left;padding:8px 10px;border-bottom:1px solid var(--border);white-space:nowrap}
-  td{padding:8px 10px;border-bottom:1px solid var(--border);vertical-align:middle}
-  tr.row-click{cursor:pointer}
-  tr.row-click:hover td{background:var(--surface-2)}
-  tr.row-click.sel td{background:var(--bg-ok)}
-  .pname{font-weight:650;color:var(--text)}
-  .psub{font-size:11px;color:var(--muted);max-width:240px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .timeline-strip {
+    display: flex;
+    gap: 8px;
+    overflow-x: auto;
+    padding: 10px 14px;
+  }
+  .tl-chip {
+    flex: 0 0 250px;
+    background: var(--shell);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 8px 10px;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .tl-chip:hover { border-color: var(--border-strong); }
+  .tl-meta { display: flex; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--text-3); }
+  .tl-text { font-size: 12px; color: var(--text); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 
-  .badge{display:inline-flex;align-items:center;padding:2px 7px;border-radius:6px;font-size:11px;font-weight:620;white-space:nowrap}
-  .b-red{background:var(--bg-red);color:var(--red)}
-  .b-amber{background:var(--bg-amber);color:var(--amber)}
-  .b-ok{background:var(--bg-ok);color:var(--ok)}
-  .b-blue{background:var(--bg-blue);color:var(--blue)}
-  .b-muted{background:var(--surface-2);color:var(--muted)}
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    background: var(--well);
+    color: var(--text-2);
+    border: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  .b-red { background: var(--bg-red); color: var(--red); border-color: transparent; }
+  .b-amber { background: var(--bg-amber); color: var(--amber); border-color: transparent; }
+  .b-green { background: var(--bg-green); color: var(--green); border-color: transparent; }
+  .b-accent { background: var(--bg-accent); color: var(--accent); border-color: transparent; }
 
-  .wk-cell{text-align:center;font-variant-numeric:tabular-nums;border-radius:6px;padding:4px 6px;font-size:11.5px;font-weight:620;min-width:54px}
-  .wk-0{background:var(--surface-2);color:var(--subtle)}
-  .wk-mid{background:var(--bg-ok);color:var(--ok)}
-  .wk-full{background:var(--bg-blue);color:var(--blue)}
-  .wk-over{background:var(--bg-red);color:var(--red)}
-  .wk-pend{outline:1.5px dashed var(--amber)}
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+  .d-red { background: var(--red); }
+  .d-amber { background: var(--amber); }
+  .d-green { background: var(--green); }
+  .d-none { background: var(--text-3); opacity: 0.4; }
 
-  .drawer{border-left:1px solid var(--border);padding:14px 16px;background:var(--bg);overflow:auto;max-height:72vh}
-  .drawer h3{font-size:15px;font-weight:700}
-  .drawer .sec{margin-top:12px;padding-top:10px;border-top:1px solid var(--border)}
-  .drawer .sec-t{font-size:11px;font-weight:700;text-transform:uppercase;color:var(--muted);letter-spacing:.05em;margin-bottom:6px}
-  .tag-list{display:flex;gap:5px;flex-wrap:wrap;margin-top:6px}
-  .slot-row{display:flex;justify-content:space-between;gap:8px;padding:5px 8px;background:var(--surface);border:1px solid var(--border);border-radius:7px;margin-bottom:5px;font-size:12px}
+  .toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 14px;
+    background: var(--shell);
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; }
+  .chip {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text-2);
+    border-radius: 999px;
+    padding: 3px 10px;
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .chip.active { background: var(--text); color: var(--surface); border-color: var(--text); }
+  .search {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    border-radius: 8px;
+    padding: 5px 10px;
+    font: inherit;
+    font-size: 12.5px;
+    min-width: 240px;
+  }
+  .search:focus { outline: none; border-color: var(--accent); }
 
-  .card-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:12px;padding:16px}
-  .card{background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:13px 15px;display:flex;flex-direction:column;gap:8px}
-  .card-hd{display:flex;justify-content:space-between;align-items:flex-start;gap:10px}
-  .card-title{font-size:14px;font-weight:680;line-height:1.35}
-  .card-meta{font-size:11.5px;color:var(--muted);display:flex;gap:8px;flex-wrap:wrap}
-  .card-body{font-size:12.5px;color:var(--text);line-height:1.55}
-  .alerts{display:flex;flex-direction:column;gap:4px}
-  .alert-line{font-size:11.5px;padding:4px 8px;border-radius:6px;background:var(--bg-amber);color:var(--amber)}
-  .alert-line.warn{background:var(--bg-red);color:var(--red)}
+  /* Projects split: list + rich brief inspector */
+  .split { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(360px, 1fr); min-height: 620px; }
+  @media (max-width: 1020px) { .split { grid-template-columns: 1fr; } }
+  .list-col { overflow-y: auto; max-height: 76vh; border-right: 1px solid var(--border); }
+  .inspector { overflow-y: auto; max-height: 76vh; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; background: var(--shell); }
+  .p-row {
+    padding: 11px 14px;
+    border-bottom: 1px solid var(--border);
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .p-row:hover { background: var(--shell); }
+  .p-row.sel { background: var(--bg-accent); }
+  .p-row-hd { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .p-name { font-weight: 650; font-size: 13.5px; display: inline-flex; align-items: center; gap: 7px; }
+  .p-one { font-size: 12px; color: var(--text-2); }
+  .p-meta { display: flex; gap: 10px; flex-wrap: wrap; font-size: 11px; color: var(--text-3); }
 
-  .health-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;padding:16px}
-  .bar-track{height:8px;border-radius:99px;background:var(--surface-2);overflow:hidden;margin-top:6px}
-  .bar-fill{height:100%;background:var(--accent);border-radius:99px}
-  .empty{padding:36px 20px;text-align:center;color:var(--muted);font-size:13px}
+  .sec { border-top: 1px solid var(--border); padding-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+  .sec-t { font-size: 11px; font-weight: 700; color: var(--text-3); letter-spacing: 0.04em; text-transform: uppercase; }
+  .ins-box { background: var(--surface); border: 1px solid var(--border); border-radius: 9px; padding: 9px 11px; font-size: 12.5px; }
+  .load-strip {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 7px 10px;
+    background: var(--well);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-size: 11.5px;
+    color: var(--text-2);
+  }
+
+  /* Decisions grid */
+  .dec-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 12px; padding: 14px; }
+  .dec-card {
+    background: var(--shell);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 13px 15px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .dec-card.hl { box-shadow: 0 0 0 2px var(--accent); }
+
+  /* Recent & Artifacts */
+  .recent-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(320px, 1fr); gap: 12px; }
+  @media (max-width: 1020px) { .recent-grid { grid-template-columns: 1fr; } }
+  .art-row { padding: 10px 14px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 3px; }
+  .art-row:last-child { border-bottom: 0; }
+
+  /* Secondary People/Staffing modal-like view */
+  .table-wrap { overflow: auto; max-height: 70vh; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th { position: sticky; top: 0; background: var(--shell); color: var(--text-3); font-weight: 600; text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  td { padding: 7px 10px; border-bottom: 1px solid var(--border); }
+  .wk { text-align: center; border-radius: 5px; padding: 3px 5px; font-weight: 600; font-variant-numeric: tabular-nums; min-width: 48px; }
+  .wk-0 { background: var(--well); color: var(--text-3); }
+  .wk-mid { background: var(--bg-green); color: var(--green); }
+  .wk-full { background: var(--bg-accent); color: var(--accent); }
+  .wk-over { background: var(--bg-red); color: var(--red); }
+
+  .empty { padding: 32px 16px; text-align: center; color: var(--text-3); font-size: 12.5px; }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <header class="hd">
-    <div>
-      <div class="eyebrow">UnTread · Read-Only Knowledge &amp; Staffing View</div>
-      <h1>知识底座、排期负载与决策台账</h1>
-      <div class="sub" id="subLine">加载中…</div>
+<div class="page">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-title">UnTread</span>
+      <span class="brand-meta" id="statusLine">加载中…</span>
     </div>
-    <div class="hd-right">
-      <span class="pill" id="scopePill"></span>
-      <span class="pill" id="snapPill"></span>
-      <button class="btn" id="themeBtn" type="button">切换明暗</button>
+    <nav class="seg" id="primaryNav">
+      <button class="active" data-view="overview" type="button">全景</button>
+      <button data-view="projects" type="button">项目<span class="cnt" id="cntProj">0</span></button>
+      <button data-view="decisions" type="button">决策<span class="cnt" id="cntDec">0</span></button>
+      <button data-view="recent" type="button">近期与原件<span class="cnt" id="cntRec">0</span></button>
+    </nav>
+    <div class="tools">
+      <button class="btn" id="peopleViewBtn" type="button">人脉与排期（辅助）</button>
+      <span class="badge" id="scopeBadge"></span>
+      <button class="btn" id="themeBtn" type="button">明暗</button>
     </div>
   </header>
 
-  <section class="kpis" id="kpiBar"></section>
+  <!-- View 1: Overview (Default landing) -->
+  <section class="view active" id="view-overview">
+    <div class="ov-main">
+      <div class="card" id="constellationCard">
+        <div class="card-head">
+          <h2 id="ovLeftTitle">宏观全景星图 · 项目脉络与圈层人脉</h2>
+          <div class="tools">
+            <a class="btn accent" id="openMacroFull" href="macro-constellation.html" target="_blank" style="display:none">全屏星图 ↗</a>
+          </div>
+        </div>
+        <div id="ovLeftBody" style="flex:1;display:flex;flex-direction:column;"></div>
+      </div>
 
-  <main class="shell">
-    <div class="nav">
-      <div class="tabs" id="mainTabs">
-        <button class="active" data-tab="staffing" type="button">人员排期 <span class="tab-count" id="cntPeople">0</span></button>
-        <button data-tab="projects" type="button">项目态势与本体 <span class="tab-count" id="cntProjects">0</span></button>
-        <button data-tab="decisions" type="button">决策账本 <span class="tab-count" id="cntDecisions">0</span></button>
-        <button data-tab="health" type="button">底座健康与图谱</button>
+      <div class="right-stack">
+        <div class="card">
+          <div class="card-head">
+            <h2>待拍板与复查队列</h2>
+            <span class="hint" id="decQueueHint">按到期日排 · 只读</span>
+          </div>
+          <div class="scroll-list" id="ovDecisionsList"></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2>项目红黄灯与待定事项</h2>
+            <span class="hint" id="projAlertHint">来自 UT-BENCH-v1 简报</span>
+          </div>
+          <div class="scroll-list" id="ovProjectAlerts"></div>
+        </div>
       </div>
     </div>
 
-    <!-- Tab 1: Staffing -->
-    <section class="panel active" id="panel-staffing">
-      <div class="toolbar">
-        <div class="chips" id="peopleChips">
-          <button class="chip active" data-st="all" type="button">全部</button>
-          <button class="chip" data-st="overloaded" type="button">本周过载</button>
-          <button class="chip" data-st="idle" type="button">本周空闲</button>
-          <button class="chip" data-st="on_leave" type="button">休假</button>
-          <button class="chip" data-st="pool" type="button">仅排期池</button>
-        </div>
-        <input class="search" id="peopleSearch" type="search" placeholder="筛选姓名、组织、技能标签或项目…" />
+    <div class="card">
+      <div class="card-head">
+        <h2>近 14 天动态时间线</h2>
+        <span class="hint">点击任意事件跳至「近期与原件」</span>
       </div>
-      <div class="split">
-        <div class="table-wrap">
-          <table>
-            <thead id="peopleThead"></thead>
-            <tbody id="peopleTbody"></tbody>
-          </table>
-        </div>
-        <aside class="drawer" id="personDrawer">
-          <div class="empty">点击左侧人员查看详细排期、角色锚点与档案。</div>
-        </aside>
-      </div>
-    </section>
+      <div class="timeline-strip" id="ovTimelineStrip"></div>
+    </div>
+  </section>
 
-    <!-- Tab 2: Projects -->
-    <section class="panel" id="panel-projects">
+  <!-- View 2: Projects (Briefs + 4-Swimlane Ontology Drilldown + subtle staffing strip) -->
+  <section class="view" id="view-projects">
+    <div class="card">
       <div class="toolbar">
         <div class="chips" id="projChips">
-          <button class="chip active" data-pf="all" type="button">全部项目</button>
-          <button class="chip" data-pf="active" type="button">本周有投入</button>
-          <button class="chip" data-pf="alerts" type="button">含风险告警</button>
+          <button class="chip active" data-pf="all" type="button">全部</button>
+          <button class="chip" data-pf="briefed" type="button">重点简报</button>
+          <button class="chip" data-pf="risk" type="button">红/黄灯</button>
           <button class="chip" data-pf="ontology" type="button">含四泳道本体</button>
         </div>
-        <input class="search" id="projSearch" type="search" placeholder="筛选项目名、编号、负责人或架构师…" />
+        <input class="search" id="projSearch" type="search" placeholder="搜项目名、阶段、阻塞或负责人…" />
       </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>项目 / 编号</th>
-              <th>角色锚点</th>
-              <th>本周人数</th>
-              <th>本周 FTE（确认 / 审批中）</th>
-              <th>未来人周</th>
-              <th>告警与状态</th>
-              <th>本体拓扑</th>
-            </tr>
-          </thead>
-          <tbody id="projTbody"></tbody>
-        </table>
+      <div class="split">
+        <div class="list-col" id="projList"></div>
+        <aside class="inspector" id="projInspector">
+          <div class="empty">选择左侧项目查看 UT-BENCH-v1 简报、核心张力、待拍板事项与四泳道本体入口。</div>
+        </aside>
       </div>
-    </section>
+    </div>
+  </section>
 
-    <!-- Tab 3: Decisions -->
-    <section class="panel" id="panel-decisions">
+  <!-- View 3: Decisions -->
+  <section class="view" id="view-decisions">
+    <div class="card">
       <div class="toolbar">
         <div class="chips" id="decChips">
           <button class="chip active" data-df="all" type="button">全部活跃</button>
@@ -839,16 +1362,70 @@ const INDEX_TEMPLATE: &str = r##"<!DOCTYPE html>
           <button class="chip" data-df="proposed" type="button">待确认提案</button>
           <button class="chip" data-df="conflict" type="button">含冲突提醒</button>
         </div>
-        <input class="search" id="decSearch" type="search" placeholder="筛选决策主题、正文或实体…" />
+        <input class="search" id="decSearch" type="search" placeholder="筛选决策主题、正文或关联实体…" />
       </div>
-      <div class="card-grid" id="decGrid"></div>
-    </section>
+      <div class="dec-grid" id="decGrid"></div>
+    </div>
+  </section>
 
-    <!-- Tab 4: Health & Graph -->
-    <section class="panel" id="panel-health">
-      <div class="health-grid" id="healthGrid"></div>
-    </section>
-  </main>
+  <!-- View 4: Recent & Artifacts (+ pending replies + owner wechat digest) -->
+  <section class="view" id="view-recent">
+    <div class="recent-grid">
+      <div class="card">
+        <div class="toolbar">
+          <div class="chips" id="artChips">
+            <button class="chip active" data-ak="all" type="button">全部原件</button>
+            <button class="chip" data-ak="feishu_chat" type="button">飞书群/聊</button>
+            <button class="chip" data-ak="feishu_mail" type="button">邮件</button>
+            <button class="chip" data-ak="repo_doc" type="button">文档/代码</button>
+            <button class="chip" data-ak="local_session" type="button">AI会话</button>
+          </div>
+          <input class="search" id="artSearch" type="search" placeholder="筛选原件标题、摘要或关联项目…" />
+        </div>
+        <div class="list-col" style="border-right:0;max-height:74vh" id="artList"></div>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:12px;">
+        <div class="card">
+          <div class="card-head">
+            <h2>待回复线索</h2>
+            <span class="hint" id="pendingHint">ut kb pending</span>
+          </div>
+          <div class="scroll-list" style="max-height:280px" id="pendingList"></div>
+        </div>
+        <div class="card" id="wechatCard" style="display:none">
+          <div class="card-head">
+            <h2>微信提纯摘要（Owner）</h2>
+            <span class="hint" id="wechatHint"></span>
+          </div>
+          <div class="scroll-list" style="max-height:320px" id="wechatList"></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2>底座健康</h2>
+            <span class="hint" id="healthGeneratedAt"></span>
+          </div>
+          <div style="padding:12px 14px;display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--text-2)" id="healthSummary"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Secondary View: People Directory & Optional 8530 Staffing Attribute Layer -->
+  <section class="view" id="view-people">
+    <div class="card">
+      <div class="toolbar">
+        <div class="chips" id="peopleChips">
+          <button class="chip active" data-pm="directory" type="button">人物与人脉目录</button>
+          <button class="chip" data-pm="staffing" type="button">8530 排期负载矩阵（辅助）</button>
+          <button class="chip" data-pm="overloaded" type="button">本周过载</button>
+          <button class="chip" data-pm="idle" type="button">本周空闲</button>
+        </div>
+        <input class="search" id="peopleSearch" type="search" placeholder="筛选姓名、组织、关联项目或技能标签…" />
+      </div>
+      <div class="table-wrap" id="peopleTableWrap"></div>
+    </div>
+  </section>
 </div>
 
 <script id="ut-data" type="application/json">__UT_DATA_JSON__</script>
@@ -862,339 +1439,344 @@ const INDEX_TEMPLATE: &str = r##"<!DOCTYPE html>
     return n;
   };
   const clear = (node) => { while (node.firstChild) node.removeChild(node.firstChild); };
+  const todayMs = Date.parse(D.today + 'T00:00:00Z');
+  const dueDelta = (iso) => {
+    if (!iso) return null;
+    const ms = Date.parse(String(iso).slice(0, 10) + 'T00:00:00Z');
+    return Number.isNaN(ms) ? null : Math.round((ms - todayMs) / 86400000);
+  };
+  const fmtDate = (ms) => {
+    if (!ms) return '';
+    const d = new Date(ms > 1e11 ? ms : ms * 1000);
+    return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  };
 
-  // Theme toggle
+  // Theme toggle (syncs warm paper / deep charcoal with embedded constellation iframe if same-origin)
   document.getElementById('themeBtn').addEventListener('click', () => {
     const cur = document.documentElement.getAttribute('data-theme');
     const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
     const next = cur ? (cur === 'dark' ? 'light' : 'dark') : (prefersDark ? 'light' : 'dark');
     document.documentElement.setAttribute('data-theme', next);
+    const frame = document.querySelector('iframe.constellation-frame');
+    try {
+      if (frame && frame.contentDocument) {
+        frame.contentDocument.documentElement.classList.toggle('dark', next === 'dark');
+      }
+    } catch (_) {}
   });
 
-  // Header & KPIs
-  document.getElementById('subLine').textContent =
-    `生成于 ${D.generated_at} · 纯本地只读快照（OS 只读打开 SQLite，零外部网络请求）`;
-  const sp = document.getElementById('scopePill');
-  sp.appendChild(document.createTextNode('Scope: '));
-  sp.appendChild(el('strong', '', D.scope));
-  const snp = document.getElementById('snapPill');
-  const okRun = D.staffing_status && D.staffing_status.latest_ok_run;
-  snp.appendChild(document.createTextNode('排期基准: '));
-  snp.appendChild(el('strong', '', okRun ? `${okRun.week0} (${okRun.source})` : '未导入'));
+  // Top bar single-line status (no KPI card wall)
+  const briefed = D.projects.filter((p) => p.status_level && p.status_level !== 'none');
+  const nRed = briefed.filter((p) => p.status_level === 'red').length;
+  const nAmber = briefed.filter((p) => p.status_level === 'amber').length;
+  const nGreen = briefed.filter((p) => p.status_level === 'green').length;
+  const relK = D.overview.relations >= 1000 ? `${(D.overview.relations / 1000).toFixed(1)}k` : `${D.overview.relations}`;
+  document.getElementById('statusLine').textContent =
+    `${D.overview.artifacts} 原件 · ${D.overview.entities} 实体 · ${relK} 关系 · ${briefed.length} 重点项目（红${nRed} 黄${nAmber} 绿${nGreen}）· ${D.decisions.length} 活跃决策`;
+  document.getElementById('scopeBadge').textContent = `Scope: ${D.scope}`;
+  document.getElementById('cntProj').textContent = D.projects.length;
+  document.getElementById('cntDec').textContent = D.decisions.length;
+  document.getElementById('cntRec').textContent = D.recent.length;
 
-  document.getElementById('cntPeople').textContent = D.people.length;
-  document.getElementById('cntProjects').textContent = D.projects.length;
-  document.getElementById('cntDecisions').textContent = D.decisions.length;
-
-  const st = D.staffing_status || {};
-  const kpiItems = [
-    { lbl: '排期池 / 在册人员', val: `${st.pool_count || 0} / ${st.roster_count || 0}`, hint: `知识库人物实体 ${D.health.total_people_entities}`, cls: '', tab: 'staffing', st: 'pool' },
-    { lbl: '本周过载人员', val: st.overloaded_this_week || 0, hint: '>100% 或 >=3 项目并发锁', cls: (st.overloaded_this_week || 0) > 0 ? 'danger' : 'ok', tab: 'staffing', st: 'overloaded' },
-    { lbl: '本周空闲人员', val: st.idle_this_week || 0, hint: `休假 ${st.on_leave_count || 0} 人`, cls: 'ok', tab: 'staffing', st: 'idle' },
-    { lbl: '审批中排期预定', val: st.pending_bookings || 0, hint: `涉及项目 ${D.projects.length} 个`, cls: (st.pending_bookings || 0) > 0 ? 'warn' : '', tab: 'projects', pf: 'alerts' },
-    { lbl: '活跃决策 / 知识原件', val: `${D.decisions.length} / ${D.overview.artifacts}`, hint: `${D.overview.entities} 实体 · ${D.overview.events} 事件`, cls: '', tab: 'decisions', df: 'due' },
-  ];
-  function switchTab(tabName) {
-    document.querySelectorAll('#mainTabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tabName));
-    document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('active', p.id === `panel-${tabName}`));
+  function showView(name) {
+    document.querySelectorAll('#primaryNav button').forEach((b) => b.classList.toggle('active', b.dataset.view === name));
+    document.getElementById('peopleViewBtn').classList.toggle('active', name === 'people');
+    document.querySelectorAll('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${name}`));
   }
-  const kpiBar = document.getElementById('kpiBar');
-  kpiItems.forEach((k) => {
-    const c = el('div', `kpi clickable ${k.cls}`);
-    c.appendChild(el('div', 'lbl', k.lbl));
-    c.appendChild(el('div', 'val', k.val));
-    c.appendChild(el('div', 'hint', k.hint));
-    c.addEventListener('click', () => {
-      switchTab(k.tab);
-      if (k.st) {
-        peopleFilter = k.st;
-        document.querySelectorAll('#peopleChips .chip').forEach((x) => x.classList.toggle('active', x.dataset.st === k.st));
-        renderPeople();
-      }
-      if (k.pf) {
-        projFilter = k.pf;
-        document.querySelectorAll('#projChips .chip').forEach((x) => x.classList.toggle('active', x.dataset.pf === k.pf));
+  document.getElementById('primaryNav').addEventListener('click', (ev) => {
+    const b = ev.target.closest('button[data-view]');
+    if (b) showView(b.dataset.view);
+  });
+  document.getElementById('peopleViewBtn').addEventListener('click', () => {
+    showView('people');
+    renderPeople();
+  });
+
+  // ---- View 1: Overview ----
+  const ovLeftBody = document.getElementById('ovLeftBody');
+  if (D.has_macro_constellation) {
+    document.getElementById('openMacroFull').style.display = 'inline-flex';
+    const iframe = document.createElement('iframe');
+    iframe.className = 'constellation-frame';
+    iframe.src = 'macro-constellation.html';
+    iframe.title = 'UnTread 宏观全景星图';
+    ovLeftBody.appendChild(iframe);
+  } else {
+    document.getElementById('ovLeftTitle').textContent = '重点项目态势全景（点击下钻）';
+    const wrap = el('div', 'scroll-list');
+    wrap.style.maxHeight = '550px';
+    (briefed.length ? briefed : D.projects.slice(0, 16)).forEach((p) => {
+      const row = el('div', 'q-row');
+      row.addEventListener('click', () => {
+        selectedProjSlug = p.slug;
+        showView('projects');
         renderProjects();
-      }
-      if (k.df) {
-        decFilter = k.df;
-        document.querySelectorAll('#decChips .chip').forEach((x) => x.classList.toggle('active', x.dataset.df === k.df));
+      });
+      const top = el('div', 'q-top');
+      const left = el('span', 'p-name');
+      left.appendChild(el('span', `dot d-${p.status_level || 'none'}`));
+      left.appendChild(document.createTextNode(p.name));
+      top.appendChild(left);
+      if (p.status_label) top.appendChild(el('span', `badge ${p.status_level === 'red' ? 'b-red' : (p.status_level === 'amber' ? 'b-amber' : 'b-green')}`, p.status_label));
+      row.appendChild(top);
+      row.appendChild(el('div', 'q-sub', p.one_liner || p.summary || p.stage || ''));
+      wrap.appendChild(row);
+    });
+    ovLeftBody.appendChild(wrap);
+  }
+
+  // Right-top: Decisions queue sorted by revisit_at
+  const sortedDecisions = [...D.decisions].sort((a, b) => {
+    const da = dueDelta(a.decision && a.decision.revisit_at);
+    const db = dueDelta(b.decision && b.decision.revisit_at);
+    if (da !== null && db !== null) return da - db;
+    if (da !== null) return -1;
+    if (db !== null) return 1;
+    return 0;
+  });
+  const ovDecList = document.getElementById('ovDecisionsList');
+  if (!sortedDecisions.length) {
+    ovDecList.appendChild(el('div', 'empty', '暂无活跃决策'));
+  } else {
+    sortedDecisions.slice(0, 18).forEach((item) => {
+      const d = item.decision || {};
+      const row = el('div', 'q-row');
+      row.addEventListener('click', () => {
+        highlightedDecisionKey = d.decision_key;
+        showView('decisions');
         renderDecisions();
-      }
-    });
-    kpiBar.appendChild(c);
-  });
-
-  // Tab switching
-  document.getElementById('mainTabs').addEventListener('click', (ev) => {
-    const btn = ev.target.closest('button[data-tab]');
-    if (!btn) return;
-    switchTab(btn.dataset.tab);
-  });
-
-  // ---- Tab 1: Staffing ----
-  // Prioritize staffed/pool members (overloaded -> high FTE -> idle -> on_leave) so the first screen
-  // immediately surfaces the live 9-week load matrix instead of unstaffed contacts.
-  const sortedPeople = [...D.people].sort((a, b) => {
-    const sa = a.staffing, sb = b.staffing;
-    const ha = sa ? 1 : 0, hb = sb ? 1 : 0;
-    if (ha !== hb) return hb - ha;
-    if (sa && sb) {
-      const oa = sa.overloaded ? 1 : 0, ob = sb.overloaded ? 1 : 0;
-      if (oa !== ob) return ob - oa;
-      if (sa.this_week_pct !== sb.this_week_pct) return sb.this_week_pct - sa.this_week_pct;
-      if (sa.over_weeks_count !== sb.over_weeks_count) return sb.over_weeks_count - sa.over_weeks_count;
-      const ia = sa.idle ? 1 : 0, ib = sb.idle ? 1 : 0;
-      if (ia !== ib) return ib - ia;
-    }
-    return (b.doc_count || 0) - (a.doc_count || 0) || a.name.localeCompare(b.name);
-  });
-  let peopleFilter = 'all';
-  let peopleQuery = '';
-  let selectedPersonId = null;
-
-  const weeks = D.weeks || [];
-  const pHead = document.getElementById('peopleThead');
-  const htr = document.createElement('tr');
-  ['人员 / 组织', '本周状态', ...weeks.map((w) => w.slice(5))].forEach((t) => htr.appendChild(el('th', '', t)));
-  pHead.appendChild(htr);
-
-  function renderPersonDrawer(p) {
-    const box = document.getElementById('personDrawer');
-    clear(box);
-    if (!p) {
-      box.appendChild(el('div', 'empty', '点击左侧人员查看详细排期、角色锚点与档案。'));
-      return;
-    }
-    box.appendChild(el('h3', '', p.name));
-    box.appendChild(el('div', 'sub', `${p.id}${p.orgs && p.orgs.length ? ' · ' + p.orgs.join(' / ') : ''}`));
-    if (p.summary) box.appendChild(el('div', 'card-body', p.summary));
-
-    const wp = p.work_profile;
-    if (wp && wp.tags && wp.tags.length) {
-      const sec = el('div', 'sec');
-      sec.appendChild(el('div', 'sec-t', '技能与岗位标签'));
-      const tl = el('div', 'tag-list');
-      if (wp.role_title) tl.appendChild(el('span', 'badge b-blue', wp.role_title));
-      wp.tags.forEach((t) => tl.appendChild(el('span', 'badge b-muted', t)));
-      sec.appendChild(tl);
-      box.appendChild(sec);
-    }
-
-    if (wp && wp.project_roles && wp.project_roles.length) {
-      const sec = el('div', 'sec');
-      sec.appendChild(el('div', 'sec-t', '项目角色锚点'));
-      wp.project_roles.forEach((r) => {
-        const row = el('div', 'slot-row');
-        row.appendChild(el('span', '', r.project));
-        row.appendChild(el('span', 'badge b-blue', r.role));
-        sec.appendChild(row);
       });
-      box.appendChild(sec);
-    }
-
-    const s = p.staffing;
-    if (s) {
-      const sec = el('div', 'sec');
-      sec.appendChild(el('div', 'sec-t', `本周排期 (${s.week0}) · ${s.this_week_pct}% / ${s.concurrent_locks} 锁`));
-      if (s.active_projects && s.active_projects.length) {
-        s.active_projects.forEach((sl) => {
-          const row = el('div', 'slot-row');
-          row.appendChild(el('span', '', sl.project));
-          row.appendChild(el('span', sl.status === 'pending' ? 'badge b-amber' : 'badge b-ok', `${sl.pct}% ${sl.status === 'pending' ? '审批中' : '已确认'}`));
-          sec.appendChild(row);
-        });
-      } else {
-        sec.appendChild(el('div', 'sub', s.on_leave ? '本周休假中' : '本周无排期预定（空闲）'));
+      const top = el('div', 'q-top');
+      top.appendChild(el('span', 'q-title', d.topic || d.decision_key));
+      const dd = dueDelta(d.revisit_at);
+      if (dd !== null) {
+        const cls = dd < 0 ? 'b-red' : (dd <= 7 ? 'b-amber' : '');
+        top.appendChild(el('span', `badge ${cls}`, dd < 0 ? `超期${-dd}天` : d.revisit_at.slice(5, 10)));
+      } else if (d.status === 'proposed') {
+        top.appendChild(el('span', 'badge b-amber', '待确认'));
       }
-      box.appendChild(sec);
-    }
-
-    if (p.projects && p.projects.length) {
-      const sec = el('div', 'sec');
-      sec.appendChild(el('div', 'sec-t', `关联项目 (${p.projects.length}) · 文档 ${p.doc_count}`));
-      const tl = el('div', 'tag-list');
-      p.projects.slice(0, 12).forEach((pr) => tl.appendChild(el('span', 'badge b-muted', pr)));
-      sec.appendChild(tl);
-      box.appendChild(sec);
-    }
-
-    if (p.private_profile && D.scope === 'owner') {
-      const pp = p.private_profile;
-      const sec = el('div', 'sec');
-      sec.appendChild(el('div', 'sec-t', 'Owner 私有沟通备注 (self/people.yaml)'));
-      const lines = [
-        pp.personality ? `性格：${pp.personality}` : null,
-        pp.comm_style ? `沟通方式：${pp.comm_style}` : null,
-        pp.taboos ? `忌讳：${pp.taboos}` : null,
-        pp.notes ? `备注：${pp.notes}` : null,
-      ].filter(Boolean);
-      lines.forEach((ln) => sec.appendChild(el('div', 'sub', ln)));
-      box.appendChild(sec);
-    }
-  }
-
-  function renderPeople() {
-    const tbody = document.getElementById('peopleTbody');
-    clear(tbody);
-    const q = peopleQuery.trim().toLowerCase();
-    const list = sortedPeople.filter((p) => {
-      const s = p.staffing;
-      const wp = p.work_profile;
-      if (peopleFilter === 'overloaded' && !(s && (s.overloaded || s.overloaded_any_week))) return false;
-      if (peopleFilter === 'idle' && !(s && s.idle)) return false;
-      if (peopleFilter === 'on_leave' && !((s && s.on_leave) || (wp && wp.employment_status === 'on_leave'))) return false;
-      if (peopleFilter === 'pool' && !(wp && wp.in_pool)) return false;
-      if (q) {
-        const hay = [
-          p.name, p.id, p.summary,
-          ...(p.orgs || []), ...(p.projects || []), ...(p.aliases || []),
-          ...((wp && wp.tags) || []),
-        ].join(' ').toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-    if (!list.length) {
-      const tr = document.createElement('tr');
-      const td = el('td', 'empty', '没有符合条件的人员');
-      td.colSpan = 2 + weeks.length;
-      tr.appendChild(td);
-      tbody.appendChild(tr);
-      return;
-    }
-    list.forEach((p) => {
-      const tr = el('tr', `row-click${selectedPersonId === p.id ? ' sel' : ''}`);
-      tr.addEventListener('click', () => {
-        selectedPersonId = p.id;
-        renderPeople();
-        renderPersonDrawer(p);
-      });
-      const tdName = document.createElement('td');
-      tdName.appendChild(el('div', 'pname', p.name));
-      tdName.appendChild(el('div', 'psub', (p.orgs && p.orgs.length ? p.orgs.join('/') + ' · ' : '') + (p.summary || '')));
-      tr.appendChild(tdName);
-
-      const tdSt = document.createElement('td');
-      const s = p.staffing;
-      if (s && s.on_leave) tdSt.appendChild(el('span', 'badge b-amber', '休假'));
-      else if (s && s.overloaded) tdSt.appendChild(el('span', 'badge b-red', `过载 ${s.this_week_pct}% (${s.concurrent_locks}锁)`));
-      else if (s && s.idle) tdSt.appendChild(el('span', 'badge b-ok', '空闲 0%'));
-      else if (s) tdSt.appendChild(el('span', 'badge b-blue', `${s.this_week_pct}% (${s.this_week_fte.toFixed(2)} FTE)`));
-      else tdSt.appendChild(el('span', 'badge b-muted', '无排期'));
-      tr.appendChild(tdSt);
-
-      const wmap = new Map(((s && s.weeks) || []).map((w) => [w.week, w]));
-      weeks.forEach((wk) => {
-        const td = document.createElement('td');
-        const w = wmap.get(wk);
-        if (!w || w.total_pct === 0) {
-          td.appendChild(el('div', 'wk-cell wk-0', '—'));
-        } else {
-          const cls = w.overloaded ? 'wk-over' : (w.total_pct >= 100 ? 'wk-full' : 'wk-mid');
-          const cell = el('div', `wk-cell ${cls}${w.pending_pct > 0 ? ' wk-pend' : ''}`, `${w.total_pct}%`);
-          const tip = (w.slots || []).map((sl) => `${sl.project} ${sl.pct}% (${sl.status === 'pending' ? '审批中' : '已确认'})`).join('\n');
-          if (tip) cell.title = `${wk}\n${tip}`;
-          td.appendChild(cell);
-        }
-        tr.appendChild(td);
-      });
-      tbody.appendChild(tr);
+      row.appendChild(top);
+      row.appendChild(el('div', 'q-sub', d.decision_text || ''));
+      ovDecList.appendChild(row);
     });
   }
 
-  document.getElementById('peopleChips').addEventListener('click', (ev) => {
-    const c = ev.target.closest('.chip');
-    if (!c) return;
-    peopleFilter = c.dataset.st;
-    document.querySelectorAll('#peopleChips .chip').forEach((x) => x.classList.toggle('active', x === c));
-    renderPeople();
-  });
-  document.getElementById('peopleSearch').addEventListener('input', (ev) => {
-    peopleQuery = ev.target.value || '';
-    renderPeople();
-  });
+  // Right-bottom: Project red/amber alerts & decisionsNeeded
+  const ovProjAlerts = document.getElementById('ovProjectAlerts');
+  const attentionProjs = D.projects.filter((p) => p.status_level === 'red' || p.status_level === 'amber' || (p.decisions_needed && p.decisions_needed.length));
+  if (!attentionProjs.length) {
+    ovProjAlerts.appendChild(el('div', 'empty', '当前无红/黄灯项目告警'));
+  } else {
+    attentionProjs.slice(0, 16).forEach((p) => {
+      const row = el('div', 'q-row');
+      row.addEventListener('click', () => {
+        selectedProjSlug = p.slug;
+        showView('projects');
+        renderProjects();
+      });
+      const top = el('div', 'q-top');
+      const nm = el('span', 'q-title');
+      nm.style.display = 'inline-flex'; nm.style.alignItems = 'center'; nm.style.gap = '6px';
+      nm.appendChild(el('span', `dot d-${p.status_level || 'none'}`));
+      nm.appendChild(document.createTextNode(p.name));
+      top.appendChild(nm);
+      if (p.bench_score !== null && p.bench_score !== undefined) {
+        top.appendChild(el('span', `badge ${p.status_level === 'red' ? 'b-red' : 'b-amber'}`, `${p.bench_grade || ''} ${p.bench_score.toFixed(0)}`));
+      }
+      row.appendChild(top);
+      const nextDec = (p.decisions_needed && p.decisions_needed[0]) ? `待定：${p.decisions_needed[0].topic}` : (p.one_liner || p.summary);
+      row.appendChild(el('div', 'q-sub', nextDec));
+      ovProjAlerts.appendChild(row);
+    });
+  }
 
-  // ---- Tab 2: Projects ----
+  // Bottom strip: 14-day timeline events
+  const strip = document.getElementById('ovTimelineStrip');
+  if (!D.timeline.length) {
+    strip.appendChild(el('div', 'empty', '近 14 天暂无时间线事件'));
+  } else {
+    D.timeline.slice(0, 24).forEach((ev) => {
+      const chip = el('div', 'tl-chip');
+      chip.addEventListener('click', () => { showView('recent'); });
+      const m = el('div', 'tl-meta');
+      m.appendChild(el('span', '', ev.kind || 'event'));
+      m.appendChild(el('span', '', (ev.ts || '').slice(5, 16).replace('T', ' ')));
+      chip.appendChild(m);
+      chip.appendChild(el('div', 'tl-text', ev.summary || ''));
+      strip.appendChild(chip);
+    });
+  }
+
+  // ---- View 2: Projects ----
   let projFilter = 'all';
   let projQuery = '';
+  let selectedProjSlug = D.projects.length ? D.projects[0].slug : null;
+
+  function renderProjectInspector(p) {
+    const box = document.getElementById('projInspector');
+    clear(box);
+    if (!p) {
+      box.appendChild(el('div', 'empty', '选择左侧项目查看详情。'));
+      return;
+    }
+    const hd = el('div', 'p-row-hd');
+    const title = el('h2', '', p.name);
+    title.style.fontSize = '16px';
+    hd.appendChild(title);
+    if (p.ontology_href) {
+      const a = el('a', 'btn accent', '打开四泳道本体 →');
+      a.href = p.ontology_href;
+      hd.appendChild(a);
+    }
+    box.appendChild(hd);
+
+    const badges = el('div', 'chips');
+    if (p.status_label) badges.appendChild(el('span', `badge ${p.status_level === 'red' ? 'b-red' : (p.status_level === 'amber' ? 'b-amber' : 'b-green')}`, p.status_label));
+    if (p.bench_score !== null && p.bench_score !== undefined) badges.appendChild(el('span', 'badge', `UT-BENCH ${p.bench_grade || ''} (${p.bench_score.toFixed(1)})`));
+    if (p.stage) badges.appendChild(el('span', 'badge', p.stage));
+    if (p.doc_count) badges.appendChild(el('span', 'badge', `${p.doc_count} 原件`));
+    box.appendChild(badges);
+
+    if (p.one_liner || p.summary) {
+      box.appendChild(el('div', 'ins-box', p.one_liner || p.summary));
+    }
+
+    if (p.decisions_needed && p.decisions_needed.length) {
+      const sec = el('div', 'sec');
+      sec.appendChild(el('div', 'sec-t', `待拍板事项 (${p.decisions_needed.length})`));
+      p.decisions_needed.forEach((dn) => {
+        const b = el('div', 'ins-box');
+        b.appendChild(el('div', 'q-title', dn.topic || ''));
+        if (dn.context) b.appendChild(el('div', 'q-sub', dn.context));
+        sec.appendChild(b);
+      });
+      box.appendChild(sec);
+    }
+
+    if (p.blockers && p.blockers.length) {
+      const sec = el('div', 'sec');
+      sec.appendChild(el('div', 'sec-t', `核心阻塞 (${p.blockers.length})`));
+      p.blockers.forEach((bl) => {
+        const b = el('div', 'ins-box');
+        const t = el('div', 'q-top');
+        t.appendChild(el('span', 'q-title', bl.title || ''));
+        if (bl.severity) t.appendChild(el('span', 'badge b-red', bl.severity));
+        b.appendChild(t);
+        if (bl.impact) b.appendChild(el('div', 'q-sub', bl.impact));
+        sec.appendChild(b);
+      });
+      box.appendChild(sec);
+    }
+
+    if (p.deadlines && p.deadlines.length) {
+      const sec = el('div', 'sec');
+      sec.appendChild(el('div', 'sec-t', '关键死线'));
+      p.deadlines.forEach((dl) => {
+        const b = el('div', 'ins-box');
+        b.textContent = `${dl.date || ''} · ${dl.event || ''}${dl.status ? '（' + dl.status + '）' : ''}`;
+        sec.appendChild(b);
+      });
+      box.appendChild(sec);
+    }
+
+    if (p.key_people && p.key_people.length) {
+      const sec = el('div', 'sec');
+      sec.appendChild(el('div', 'sec-t', '关键干系人'));
+      p.key_people.forEach((kp) => {
+        const b = el('div', 'ins-box');
+        b.textContent = `${kp.name || ''}（${kp.role || ''}）${kp.focus ? ' — ' + kp.focus : ''}`;
+        sec.appendChild(b);
+      });
+      box.appendChild(sec);
+    }
+
+    // Related decisions from sidecar ledger
+    const relDecs = D.decisions.filter((x) => p.entity_id && x.decision && x.decision.entity_id === p.entity_id);
+    if (relDecs.length) {
+      const sec = el('div', 'sec');
+      sec.appendChild(el('div', 'sec-t', `决策账本关联 (${relDecs.length})`));
+      relDecs.forEach((item) => {
+        const d = item.decision;
+        const b = el('div', 'ins-box');
+        b.style.cursor = 'pointer';
+        b.addEventListener('click', () => {
+          highlightedDecisionKey = d.decision_key;
+          showView('decisions');
+          renderDecisions();
+        });
+        b.appendChild(el('div', 'q-title', d.topic));
+        b.appendChild(el('div', 'q-sub', d.decision_text));
+        sec.appendChild(b);
+      });
+      box.appendChild(sec);
+    }
+
+    // Subtle 1-row staffing attribute strip at bottom (never dominates the card)
+    if (p.now_people > 0 || p.ahead_confirmed_pw > 0 || p.owner || p.architect) {
+      const sec = el('div', 'sec');
+      sec.appendChild(el('div', 'sec-t', '8530 排期负载（辅助属性）'));
+      const strip = el('div', 'load-strip');
+      const parts = [
+        p.architect ? `Arch: ${p.architect}` : null,
+        p.owner ? `Owner: ${p.owner}` : null,
+        `本周 ${p.now_people} 人 · ${p.now_total_fte.toFixed(2)} FTE`,
+        p.ahead_confirmed_pw > 0 ? `未来 ${p.ahead_confirmed_pw.toFixed(1)} pw` : null,
+      ].filter(Boolean);
+      strip.appendChild(el('span', '', parts.join(' · ')));
+      if (p.alerts && p.alerts.length) {
+        strip.appendChild(el('span', 'badge b-amber', `${p.alerts.length} 条排期提示`));
+      }
+      sec.appendChild(strip);
+      box.appendChild(sec);
+    }
+  }
+
   function renderProjects() {
-    const tbody = document.getElementById('projTbody');
-    clear(tbody);
+    const listEl = document.getElementById('projList');
+    clear(listEl);
     const q = projQuery.trim().toLowerCase();
-    const list = D.projects.filter((pr) => {
-      if (projFilter === 'active' && pr.now_total_fte <= 0) return false;
-      if (projFilter === 'alerts' && !(pr.alerts && pr.alerts.length)) return false;
-      if (projFilter === 'ontology' && !pr.ontology_href) return false;
+    const list = D.projects.filter((p) => {
+      if (projFilter === 'briefed' && p.status_level === 'none') return false;
+      if (projFilter === 'risk' && !(p.status_level === 'red' || p.status_level === 'amber')) return false;
+      if (projFilter === 'ontology' && !p.ontology_href) return false;
       if (q) {
-        const hay = [pr.name, pr.code || '', pr.owner || '', pr.architect || '', pr.backup || '', pr.summary || ''].join(' ').toLowerCase();
+        const hay = [p.name, p.code || '', p.stage, p.one_liner, p.summary, p.architect || '', p.owner || ''].join(' ').toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
     if (!list.length) {
-      const tr = document.createElement('tr');
-      const td = el('td', 'empty', '没有符合条件的项目');
-      td.colSpan = 7;
-      tr.appendChild(td);
-      tbody.appendChild(tr);
+      listEl.appendChild(el('div', 'empty', '没有符合条件的项目'));
       return;
     }
-    list.forEach((pr) => {
-      const tr = document.createElement('tr');
-      const td1 = document.createElement('td');
-      td1.appendChild(el('div', 'pname', pr.name));
-      td1.appendChild(el('div', 'psub', [pr.code, pr.entity_id, pr.summary].filter(Boolean).join(' · ')));
-      tr.appendChild(td1);
-
-      const td2 = document.createElement('td');
-      const roles = [
-        pr.owner ? `Owner: ${pr.owner}` : null,
-        pr.architect ? `Arch: ${pr.architect}` : null,
-        pr.backup ? `Backup: ${pr.backup}` : null,
-      ].filter(Boolean);
-      td2.textContent = roles.join(' · ') || '—';
-      tr.appendChild(td2);
-
-      tr.appendChild(el('td', '', pr.now_people > 0 ? `${pr.now_people} 人` : '—'));
-
-      const tdFte = document.createElement('td');
-      if (pr.now_total_fte > 0) {
-        tdFte.appendChild(el('span', 'badge b-blue', `${pr.now_confirmed_fte.toFixed(2)}`));
-        if (pr.now_pending_fte > 0) {
-          tdFte.appendChild(document.createTextNode(' + '));
-          tdFte.appendChild(el('span', 'badge b-amber', `${pr.now_pending_fte.toFixed(2)} 审`));
-        }
-      } else {
-        tdFte.textContent = '—';
-      }
-      tr.appendChild(tdFte);
-
-      tr.appendChild(el('td', '', (pr.ahead_confirmed_pw > 0 || pr.ahead_pending_pw > 0)
-        ? `${pr.ahead_confirmed_pw.toFixed(1)} pw` + (pr.ahead_pending_pw > 0 ? ` (+${pr.ahead_pending_pw.toFixed(1)} 审)` : '')
-        : '—'));
-
-      const tdAl = document.createElement('td');
-      if (pr.alerts && pr.alerts.length) {
-        const wrap = el('div', 'alerts');
-        pr.alerts.forEach((a) => wrap.appendChild(el('div', `alert-line ${a.severity === 'warn' ? 'warn' : ''}`, a.detail)));
-        tdAl.appendChild(wrap);
-      } else {
-        tdAl.appendChild(el('span', 'badge b-ok', '正常'));
-      }
-      tr.appendChild(tdAl);
-
-      const tdLink = document.createElement('td');
-      if (pr.ontology_href) {
-        const a = el('a', 'btn primary', '四泳道本体 →');
-        a.href = pr.ontology_href;
-        tdLink.appendChild(a);
-      } else {
-        tdLink.appendChild(el('span', 'badge b-muted', '未映射本体'));
-      }
-      tr.appendChild(tdLink);
-      tbody.appendChild(tr);
+    let activeProj = list.find((p) => p.slug === selectedProjSlug) || list[0];
+    selectedProjSlug = activeProj.slug;
+    list.forEach((p) => {
+      const row = el('div', `p-row${p.slug === selectedProjSlug ? ' sel' : ''}`);
+      row.addEventListener('click', () => {
+        selectedProjSlug = p.slug;
+        renderProjects();
+      });
+      const hd = el('div', 'p-row-hd');
+      const nm = el('span', 'p-name');
+      nm.appendChild(el('span', `dot d-${p.status_level || 'none'}`));
+      nm.appendChild(document.createTextNode(p.name));
+      hd.appendChild(nm);
+      const right = el('span', 'chips');
+      if (p.status_label) right.appendChild(el('span', `badge ${p.status_level === 'red' ? 'b-red' : (p.status_level === 'amber' ? 'b-amber' : 'b-green')}`, p.status_label));
+      if (p.ontology_href) right.appendChild(el('span', 'badge b-accent', '四泳道'));
+      hd.appendChild(right);
+      row.appendChild(hd);
+      if (p.one_liner || p.summary) row.appendChild(el('div', 'p-one', p.one_liner || p.summary));
+      const meta = el('div', 'p-meta');
+      if (p.stage) meta.appendChild(el('span', '', p.stage));
+      if (p.doc_count) meta.appendChild(el('span', '', `${p.doc_count} 原件`));
+      if (p.blockers && p.blockers.length) meta.appendChild(el('span', '', `${p.blockers.length} 阻塞`));
+      if (p.now_total_fte > 0) meta.appendChild(el('span', '', `本周 ${p.now_total_fte.toFixed(2)} FTE`));
+      row.appendChild(meta);
+      listEl.appendChild(row);
     });
+    renderProjectInspector(activeProj);
   }
   document.getElementById('projChips').addEventListener('click', (ev) => {
     const c = ev.target.closest('.chip');
@@ -1208,23 +1790,18 @@ const INDEX_TEMPLATE: &str = r##"<!DOCTYPE html>
     renderProjects();
   });
 
-  // ---- Tab 3: Decisions ----
+  // ---- View 3: Decisions ----
   let decFilter = 'all';
   let decQuery = '';
-  const todayMs = Date.parse(D.today + 'T00:00:00Z');
-  function dueDeltaDays(revisitAt) {
-    if (!revisitAt) return null;
-    const ms = Date.parse(revisitAt.slice(0, 10) + 'T00:00:00Z');
-    if (Number.isNaN(ms)) return null;
-    return Math.round((ms - todayMs) / 86400000);
-  }
+  let highlightedDecisionKey = null;
+
   function renderDecisions() {
     const grid = document.getElementById('decGrid');
     clear(grid);
     const q = decQuery.trim().toLowerCase();
-    const list = D.decisions.filter((item) => {
+    const list = sortedDecisions.filter((item) => {
       const d = item.decision || {};
-      const dd = dueDeltaDays(d.revisit_at);
+      const dd = dueDelta(d.revisit_at);
       if (decFilter === 'due' && !(dd !== null && dd <= 7)) return false;
       if (decFilter === 'confirmed' && d.trust !== 'owner_confirmed') return false;
       if (decFilter === 'proposed' && d.status !== 'proposed') return false;
@@ -1241,35 +1818,42 @@ const INDEX_TEMPLATE: &str = r##"<!DOCTYPE html>
     }
     list.forEach((item) => {
       const d = item.decision || {};
-      const card = el('article', 'card');
-      const hd = el('div', 'card-hd');
-      hd.appendChild(el('div', 'card-title', d.topic || d.decision_key));
+      const card = el('article', `dec-card${highlightedDecisionKey === d.decision_key ? ' hl' : ''}`);
+      const hd = el('div', 'q-top');
+      hd.appendChild(el('div', 'q-title', d.topic || d.decision_key));
       const bwrap = el('div', 'chips');
-      bwrap.appendChild(el('span', d.trust === 'owner_confirmed' ? 'badge b-ok' : 'badge b-amber',
-        d.trust === 'owner_confirmed' ? 'Owner确认' : '待确认'));
-      const dd = dueDeltaDays(d.revisit_at);
+      bwrap.appendChild(el('span', `badge ${d.trust === 'owner_confirmed' ? 'b-green' : 'b-amber'}`, d.trust === 'owner_confirmed' ? 'Owner确认' : '待确认'));
+      const dd = dueDelta(d.revisit_at);
       if (dd !== null) {
-        const cls = dd < 0 ? 'b-red' : (dd <= 7 ? 'b-amber' : 'b-muted');
-        const label = dd < 0 ? `超期 ${-dd} 天 (${d.revisit_at.slice(0,10)})` : `复查 ${d.revisit_at.slice(0,10)}`;
-        bwrap.appendChild(el('span', `badge ${cls}`, label));
+        const cls = dd < 0 ? 'b-red' : (dd <= 7 ? 'b-amber' : '');
+        bwrap.appendChild(el('span', `badge ${cls}`, dd < 0 ? `超期 ${-dd} 天` : `复查 ${d.revisit_at.slice(0, 10)}`));
       }
       hd.appendChild(bwrap);
       card.appendChild(hd);
-
-      card.appendChild(el('div', 'card-body', d.decision_text || ''));
-      if (d.expected_outcome) {
-        card.appendChild(el('div', 'sub', `预期验证：${d.expected_outcome}`));
+      card.appendChild(el('div', '', d.decision_text || ''));
+      if (d.expected_outcome) card.appendChild(el('div', 'q-sub', `预期验证：${d.expected_outcome}`));
+      const meta = el('div', 'p-meta');
+      meta.appendChild(el('span', '', d.decision_key));
+      if (d.entity_id) {
+        const linked = D.projects.find((p) => p.entity_id === d.entity_id);
+        if (linked) {
+          const btn = el('button', 'chip', `项目：${linked.name} →`);
+          btn.type = 'button';
+          btn.addEventListener('click', () => {
+            selectedProjSlug = linked.slug;
+            showView('projects');
+            renderProjects();
+          });
+          meta.appendChild(btn);
+        } else {
+          meta.appendChild(el('span', '', d.entity_id));
+        }
       }
-      const meta = el('div', 'card-meta');
-      meta.appendChild(el('span', '', `Key: ${d.decision_key}`));
-      if (d.entity_id) meta.appendChild(el('span', '', `实体: ${d.entity_id}`));
-      meta.appendChild(el('span', '', `状态: ${d.status}`));
       card.appendChild(meta);
-
       if (item.conflict_warnings && item.conflict_warnings.length) {
-        const al = el('div', 'alerts');
-        item.conflict_warnings.forEach((w) => al.appendChild(el('div', 'alert-line warn', `冲突提醒：与 ${w.conflicting_topic} (${w.reason})`)));
-        card.appendChild(al);
+        item.conflict_warnings.forEach((w) => {
+          card.appendChild(el('div', 'badge b-red', `冲突提醒：与 ${w.conflicting_topic}`));
+        });
       }
       grid.appendChild(card);
     });
@@ -1286,58 +1870,199 @@ const INDEX_TEMPLATE: &str = r##"<!DOCTYPE html>
     renderDecisions();
   });
 
-  // ---- Tab 4: Health & Graph ----
-  const hg = document.getElementById('healthGrid');
-  const h1 = el('div', 'card');
-  h1.appendChild(el('div', 'card-title', '知识库体量（OS 只读统计）'));
-  [
-    `规范原件（Artifacts）：${D.overview.artifacts}`,
-    `检索分片（Chunks）：${D.overview.chunks}`,
-    `本体实体（Entities）：${D.overview.entities}`,
-    `事件账本（Events）：${D.overview.events}`,
-    `语义主张（Claims）：${D.overview.claims}`,
-  ].forEach((t) => h1.appendChild(el('div', 'card-body', t)));
-  hg.appendChild(h1);
-
-  const h2 = el('div', 'card');
-  const enrichedPct = D.health.total_people_entities > 0
-    ? Math.round((1 - D.health.placeholder_people_entities / D.health.total_people_entities) * 100)
-    : 0;
-  const mappedPct = D.health.total_staffing_projects > 0
-    ? Math.round((D.health.mapped_staffing_projects / D.health.total_staffing_projects) * 100)
-    : 0;
-  h2.appendChild(el('div', 'card-title', 'People 与 Staffing 质量指标'));
-  h2.appendChild(el('div', 'card-body', `非空壳人物实体占比：${enrichedPct}%（空壳 ${D.health.placeholder_people_entities} / ${D.health.total_people_entities}）`));
-  const t1 = el('div', 'bar-track');
-  const f1 = el('div', 'bar-fill'); f1.style.width = `${enrichedPct}%`; t1.appendChild(f1); h2.appendChild(t1);
-  h2.appendChild(el('div', 'card-body', `排期项目精确映射率：${mappedPct}%（${D.health.mapped_staffing_projects} / ${D.health.total_staffing_projects}）`));
-  const t2 = el('div', 'bar-track');
-  const f2 = el('div', 'bar-fill'); f2.style.width = `${mappedPct}%`; t2.appendChild(f2); h2.appendChild(t2);
-  if (st.latest_error_run) {
-    h2.appendChild(el('div', 'alert-line warn', `最近一次 fail-closed 拒绝：${st.latest_error_run.error} (${st.latest_error_run.created_at})`));
+  // ---- View 4: Recent & Artifacts ----
+  let artKind = 'all';
+  let artQuery = '';
+  function renderArtifacts() {
+    const box = document.getElementById('artList');
+    clear(box);
+    const q = artQuery.trim().toLowerCase();
+    const list = D.recent.filter((a) => {
+      if (artKind !== 'all' && a.kind !== artKind) return false;
+      if (q) {
+        const hay = [a.title, a.summary, a.entity_name || '', a.domain, a.kind].join(' ').toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    if (!list.length) {
+      box.appendChild(el('div', 'empty', '近 14 天没有匹配的原件'));
+      return;
+    }
+    list.forEach((a) => {
+      const row = el('div', 'art-row');
+      const top = el('div', 'q-top');
+      top.appendChild(el('span', 'q-title', a.title));
+      top.appendChild(el('span', 'badge', `${a.kind} · ${fmtDate(a.mtime_ms)}`));
+      row.appendChild(top);
+      if (a.summary) row.appendChild(el('div', 'q-sub', a.summary));
+      const meta = el('div', 'p-meta');
+      if (a.entity_name) meta.appendChild(el('span', '', a.entity_name));
+      meta.appendChild(el('span', '', a.domain));
+      row.appendChild(meta);
+      box.appendChild(row);
+    });
   }
-  hg.appendChild(h2);
+  document.getElementById('artChips').addEventListener('click', (ev) => {
+    const c = ev.target.closest('.chip');
+    if (!c) return;
+    artKind = c.dataset.ak;
+    document.querySelectorAll('#artChips .chip').forEach((x) => x.classList.toggle('active', x === c));
+    renderArtifacts();
+  });
+  document.getElementById('artSearch').addEventListener('input', (ev) => {
+    artQuery = ev.target.value || '';
+    renderArtifacts();
+  });
 
-  const h3 = el('div', 'card');
-  h3.appendChild(el('div', 'card-title', '全局宏观图谱与单项目钻取'));
-  h3.appendChild(el('div', 'card-body', `本轮已同时生成 ${D.projects.filter((p) => p.ontology_href).length} 份单项目四泳道本体拓扑页（可在「项目态势与本体」Tab 中直接下钻）。`));
-  if (D.has_macro_constellation) {
-    const a = el('a', 'btn primary', '打开宏观关系星图 (macro-constellation.html) →');
-    a.href = 'macro-constellation.html';
-    h3.appendChild(a);
+  // Pending replies
+  const pendBox = document.getElementById('pendingList');
+  if (!D.pending.length) {
+    pendBox.appendChild(el('div', 'empty', '暂无待回复线索'));
   } else {
-    h3.appendChild(el('div', 'sub', D.scope === 'owner' ? '未检测到 briefs/macro-constellation.html。' : 'WorkOnly 隔离模式下不附带全局宏观星图。'));
+    document.getElementById('pendingHint').textContent = `${D.pending.length} 条`;
+    D.pending.forEach((item) => {
+      const row = el('div', 'q-row');
+      const top = el('div', 'q-top');
+      top.appendChild(el('span', 'q-title', item.conversation_title || item.sender));
+      top.appendChild(el('span', `badge ${item.priority === 'high' ? 'b-red' : 'b-amber'}`, item.waiting_human));
+      row.appendChild(top);
+      row.appendChild(el('div', 'q-sub', `${item.sender}: ${item.last_message_summary}`));
+      pendBox.appendChild(row);
+    });
   }
-  hg.appendChild(h3);
 
-  renderPeople();
+  // Owner Wechat digest
+  if (D.wechat_digest) {
+    document.getElementById('wechatCard').style.display = 'flex';
+    document.getElementById('wechatHint').textContent = `近 ${D.wechat_digest.lookbackDays || 7} 天 · 已滤广告 ${D.wechat_digest.filteredAdArticles || 0}`;
+    const wl = document.getElementById('wechatList');
+    const items = [
+      ...(D.wechat_digest.kennyWatch || []).map((x) => ({ tag: 'Kenny信号', title: x.chat || x.sender || '微信', body: x.summary || x.text || '' })),
+      ...(D.wechat_digest.workGroups || []).map((x) => ({ tag: '工作群', title: x.chat || x.name || '', body: x.summary || (x.topics || []).join('；') })),
+      ...(D.wechat_digest.intelDigest || []).map((x) => ({ tag: '情报', title: x.chat || x.topic || '', body: x.summary || '' })),
+    ];
+    if (!items.length) wl.appendChild(el('div', 'empty', '暂无提纯条目'));
+    items.slice(0, 14).forEach((it) => {
+      const row = el('div', 'q-row');
+      const top = el('div', 'q-top');
+      top.appendChild(el('span', 'q-title', it.title));
+      top.appendChild(el('span', 'badge', it.tag));
+      row.appendChild(top);
+      row.appendChild(el('div', 'q-sub', it.body));
+      wl.appendChild(row);
+    });
+  }
+
+  // Health summary
+  document.getElementById('healthGeneratedAt').textContent = D.generated_at;
+  const hs = document.getElementById('healthSummary');
+  const enrichedPct = D.health.total_people_entities > 0
+    ? Math.round((1 - D.health.placeholder_people_entities / D.health.total_people_entities) * 100) : 0;
+  const mappedPct = D.health.total_staffing_projects > 0
+    ? Math.round((D.health.mapped_staffing_projects / D.health.total_staffing_projects) * 100) : 0;
+  [
+    `检索分片：${D.overview.chunks} · 语义主张：${D.overview.claims}`,
+    `非空壳人物实体：${enrichedPct}%（空壳 ${D.health.placeholder_people_entities} / ${D.health.total_people_entities}）`,
+    `8530 排期映射：${mappedPct}%（${D.health.mapped_staffing_projects} / ${D.health.total_staffing_projects}）`,
+    `排期池概况：在册 ${D.staffing_status.roster_count || 0} · 过载 ${D.staffing_status.overloaded_this_week || 0} · 空闲 ${D.staffing_status.idle_this_week || 0}`,
+  ].forEach((t) => hs.appendChild(el('div', '', t)));
+
+  // ---- Secondary View: People Directory & Optional Staffing Matrix ----
+  let peopleMode = 'directory';
+  let peopleQuery = '';
+  const weeks = D.weeks || [];
+
+  function renderPeople() {
+    const wrap = document.getElementById('peopleTableWrap');
+    clear(wrap);
+    const q = peopleQuery.trim().toLowerCase();
+    let list = [...D.people];
+    if (peopleMode === 'staffing') {
+      list = list.filter((p) => p.staffing).sort((a, b) => (b.staffing.this_week_pct - a.staffing.this_week_pct));
+    } else if (peopleMode === 'overloaded') {
+      list = list.filter((p) => p.staffing && (p.staffing.overloaded || p.staffing.overloaded_any_week));
+    } else if (peopleMode === 'idle') {
+      list = list.filter((p) => p.staffing && p.staffing.idle);
+    }
+    if (q) {
+      list = list.filter((p) => {
+        const wp = p.work_profile;
+        const hay = [p.name, p.id, p.summary, ...(p.orgs || []), ...(p.projects || []), ...((wp && wp.tags) || [])].join(' ').toLowerCase();
+        return hay.includes(q);
+      });
+    }
+    if (!list.length) {
+      wrap.appendChild(el('div', 'empty', '没有符合条件的人物'));
+      return;
+    }
+    const tbl = document.createElement('table');
+    const thead = document.createElement('thead');
+    const htr = document.createElement('tr');
+    const showMatrix = peopleMode !== 'directory';
+    const cols = showMatrix ? ['姓名 / 组织', '本周负载', ...weeks.map((w) => w.slice(5))] : ['姓名 / 组织', '摘要', '关联项目', '文档', '排期属性'];
+    cols.forEach((c) => htr.appendChild(el('th', '', c)));
+    thead.appendChild(htr);
+    tbl.appendChild(thead);
+    const tbody = document.createElement('tbody');
+    list.forEach((p) => {
+      const tr = document.createElement('tr');
+      const td1 = document.createElement('td');
+      td1.appendChild(el('div', 'q-title', p.name));
+      td1.appendChild(el('div', 'q-sub', (p.orgs || []).join(' / ')));
+      tr.appendChild(td1);
+      const s = p.staffing;
+      if (showMatrix) {
+        const tdSt = document.createElement('td');
+        if (s && s.overloaded) tdSt.appendChild(el('span', 'badge b-red', `${s.this_week_pct}% (${s.concurrent_locks}锁)`));
+        else if (s && s.idle) tdSt.appendChild(el('span', 'badge b-green', '空闲'));
+        else if (s) tdSt.appendChild(el('span', 'badge b-accent', `${s.this_week_pct}%`));
+        else tdSt.textContent = '—';
+        tr.appendChild(tdSt);
+        const wmap = new Map(((s && s.weeks) || []).map((w) => [w.week, w]));
+        weeks.forEach((wk) => {
+          const td = document.createElement('td');
+          const w = wmap.get(wk);
+          if (!w || w.total_pct === 0) td.appendChild(el('div', 'wk wk-0', '—'));
+          else {
+            const cls = w.overloaded ? 'wk-over' : (w.total_pct >= 100 ? 'wk-full' : 'wk-mid');
+            const c = el('div', `wk ${cls}`, `${w.total_pct}%`);
+            c.title = (w.slots || []).map((sl) => `${sl.project} ${sl.pct}%`).join('\n');
+            td.appendChild(c);
+          }
+          tr.appendChild(td);
+        });
+      } else {
+        tr.appendChild(el('td', '', p.summary || '—'));
+        tr.appendChild(el('td', '', (p.projects || []).slice(0, 4).join(' · ') || '—'));
+        tr.appendChild(el('td', '', p.doc_count || 0));
+        const tdS = document.createElement('td');
+        if (s && s.overloaded) tdS.appendChild(el('span', 'badge b-red', `过载 ${s.this_week_pct}%`));
+        else if (s && s.idle) tdS.appendChild(el('span', 'badge b-green', '空闲'));
+        else if (s) tdS.appendChild(el('span', 'badge', `${s.this_week_pct}%`));
+        else tdS.textContent = '—';
+        tr.appendChild(tdS);
+      }
+      tbody.appendChild(tr);
+    });
+    tbl.appendChild(tbody);
+    wrap.appendChild(tbl);
+  }
+  document.getElementById('peopleChips').addEventListener('click', (ev) => {
+    const c = ev.target.closest('.chip');
+    if (!c) return;
+    peopleMode = c.dataset.pm;
+    document.querySelectorAll('#peopleChips .chip').forEach((x) => x.classList.toggle('active', x === c));
+    renderPeople();
+  });
+  document.getElementById('peopleSearch').addEventListener('input', (ev) => {
+    peopleQuery = ev.target.value || '';
+    renderPeople();
+  });
+
   renderProjects();
   renderDecisions();
-  if (sortedPeople.length) {
-    selectedPersonId = sortedPeople[0].id;
-    renderPeople();
-    renderPersonDrawer(sortedPeople[0]);
-  }
+  renderArtifacts();
 })();
 </script>
 </body>

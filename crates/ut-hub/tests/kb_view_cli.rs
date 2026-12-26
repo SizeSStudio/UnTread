@@ -204,7 +204,7 @@ people:
     assert!(owner_index.contains("projects/harbor.html"));
     assert!(owner_index.contains("OWNER_SECRET_NOTE_VIEW"));
     let proj_html = std::fs::read_to_string(owner_out.join("projects/harbor.html")).unwrap();
-    assert!(proj_html.contains("返回 UnTread 只读总览"));
+    assert!(proj_html.contains("返回 UnTread 全景总览"));
 
     // 3. WorkOnly without 0600 scope-policy.json fails closed.
     let work_out = home.join("views-work");
