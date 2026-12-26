@@ -7,7 +7,7 @@
 //! [`COMMIT_EVENTS_PER_REPO`] `git_commit` events (event-only), all on the project's KB domain, so the
 //! project timeline shows them without flooding it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -377,6 +377,33 @@ fn cli_env(spec: CmdSpec) -> CmdSpec {
     .env("GIT_TERMINAL_PROMPT", "0")
 }
 
+/// Attempts per GitLab project when the failure looks like a flaky network (intranet DNS/VPN).
+const GLAB_ATTEMPTS: u32 = 3;
+#[cfg(not(test))]
+const GLAB_BACKOFF: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const GLAB_BACKOFF: Duration = Duration::from_millis(10);
+
+/// Go-net style transient failures `glab` prints when an intranet host's DNS/route blips. A real
+/// 4xx/auth error or a missing project is not retried.
+fn is_transient_net_error(e: &CmdError) -> bool {
+    let CmdError::Failed { stderr, .. } = e else {
+        return false;
+    };
+    let s = stderr.to_ascii_lowercase();
+    [
+        "i/o timeout",
+        "tls handshake timeout",
+        "connection reset by peer",
+        "temporary failure in name resolution",
+        "server misbehaving",
+        "no route to host",
+        "network is unreachable",
+    ]
+    .iter()
+    .any(|m| s.contains(m))
+}
+
 fn err_text(what: &str, e: &CmdError) -> String {
     match e {
         CmdError::Failed { code, stderr } => format!(
@@ -454,10 +481,26 @@ pub async fn run(ctx: &SourcesContext, cfg: &GitSourcesConfig) -> SyncLine {
             }
         }
     }
+    // Hosts that stayed unreachable after retries this run: later projects on them are skipped so
+    // one dead VPN route costs one project's retries, not every project's.
+    let mut dead_hosts: HashSet<String> = HashSet::new();
     let mut glab_missing = false;
     for t in &gl {
         if glab_missing {
             break;
+        }
+        let host_key = t.host.as_deref().map(str::trim).unwrap_or("").to_owned();
+        if dead_hosts.contains(&host_key) {
+            errors.push(format!(
+                "glab {}: skipped, host {} unreachable this run",
+                t.project,
+                if host_key.is_empty() {
+                    "(default)"
+                } else {
+                    &host_key
+                }
+            ));
+            continue;
         }
         let enc: String = url::form_urlencoded::byte_serialize(t.project.as_bytes()).collect();
         let args = vec![
@@ -470,7 +513,18 @@ pub async fn run(ctx: &SourcesContext, cfg: &GitSourcesConfig) -> SyncLine {
         if let Some(h) = &t.host {
             spec = spec.env("GITLAB_HOST", h.trim());
         }
-        match run_cmd(&spec).await {
+        let mut attempt = 1;
+        let result = loop {
+            let r = run_cmd(&spec).await;
+            match &r {
+                Err(e) if attempt < GLAB_ATTEMPTS && is_transient_net_error(e) => {
+                    tokio::time::sleep(GLAB_BACKOFF * attempt).await;
+                    attempt += 1;
+                }
+                _ => break r,
+            }
+        };
+        match result {
             Ok(o) => match parse_glab(
                 &t.project,
                 &String::from_utf8_lossy(&o.stdout),
@@ -481,7 +535,14 @@ pub async fn run(ctx: &SourcesContext, cfg: &GitSourcesConfig) -> SyncLine {
             },
             Err(e) => {
                 glab_missing = matches!(e, CmdError::NotFound(_));
-                errors.push(err_text(&format!("glab {}", t.project), &e));
+                if is_transient_net_error(&e) {
+                    dead_hosts.insert(host_key);
+                }
+                let mut msg = err_text(&format!("glab {}", t.project), &e);
+                if attempt > 1 {
+                    msg.push_str(&format!(" (after {attempt} attempts)"));
+                }
+                errors.push(msg);
             }
         }
     }
@@ -718,6 +779,66 @@ mod tests {
             (0, 0, 5)
         );
     }
+    #[tokio::test]
+    async fn glab_retries_transient_dns_then_skips_the_dead_host() {
+        let (dir, hub) = hub_with_projects().await;
+        let d = dir.path().display();
+        // First call per project fails like an intranet DNS blip, the retry succeeds.
+        let flaky = script(
+            dir.path(),
+            "glab",
+            &format!(
+                "n=$(cat {d}/n 2>/dev/null || echo 0); n=$((n+1)); echo $n > {d}/n\n\
+                 if [ $n -eq 1 ]; then echo 'ERROR Get \"https://git.example.test/api\": dial tcp: lookup git.example.test: i/o timeout' >&2; exit 1; fi\n\
+                 echo '{GLAB_MRS}'"
+            ),
+        );
+        let cfg = SourcesConfig::parse(&format!(
+            "git:\n  enabled: true\n  scan_local_projects: false\n  gh_bin: /nonexistent/gh\n  glab_bin: {flaky}\n"
+        ))
+        .unwrap()
+        .unwrap()
+        .git;
+        let ctx = SourcesContext {
+            hub: Some(hub.clone()),
+            ..SourcesContext::for_cli(dir.path(), dir.path().join("lark"))
+        };
+        let line = run(&ctx, &cfg).await;
+        let err = line.status.error.unwrap_or_default();
+        assert!(!err.contains("glab harbor/dock-board"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("n"))
+                .unwrap()
+                .trim(),
+            "2"
+        );
+
+        // A host that never answers: retried GLAB_ATTEMPTS times, then reported once with the count.
+        let dead = script(
+            dir.path(),
+            "glab-dead",
+            &format!(
+                "echo x >> {d}/dead.log\necho 'ERROR dial tcp 10.0.0.1:443: i/o timeout' >&2; exit 1"
+            ),
+        );
+        let cfg = SourcesConfig::parse(&format!(
+            "git:\n  enabled: true\n  scan_local_projects: false\n  gh_bin: /nonexistent/gh\n  glab_bin: {dead}\n"
+        ))
+        .unwrap()
+        .unwrap()
+        .git;
+        let line = run(&ctx, &cfg).await;
+        let err = line.status.error.unwrap();
+        assert!(err.contains("(after 3 attempts)"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("dead.log"))
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
+    }
+
 
     #[tokio::test]
     async fn missing_clis_and_hanging_hosts_are_errors_not_stalls() {

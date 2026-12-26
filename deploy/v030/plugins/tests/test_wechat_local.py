@@ -497,6 +497,26 @@ articles:
         self.assertEqual(proc_no_wx.stdout.strip(), "")
         self.assertIn("wx_unavailable", proc_no_wx.stderr)
 
+    def test_installed_wx_that_fails_exits_nonzero_without_traceback(self) -> None:
+        fake_wx = _write_fake_wx(self.root, "import sys\nsys.stderr.write('daemon lost permission\\n')\nsys.exit(3)\n")
+        cfg_dir = self.root / "config"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "wechat-sources.yaml").write_text(
+            f'version: 1\nwx_bin: "{fake_wx}"\nwork_groups:\n  - match: "Demo"\narticles:\n  enabled: false\n',
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [sys.executable, str(PLUGIN_PATH), "--dry-run"],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "UT_HOME": str(self.root)},
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout.strip(), "")
+        self.assertIn("wx_unavailable", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
     def test_history_backward_pagination_walks_multiple_pages(self) -> None:
         # Generate 135 messages (exceeds HISTORY_PAGE_SIZE=100) so pagination must invoke --after.
         fake_wx = _write_fake_wx(

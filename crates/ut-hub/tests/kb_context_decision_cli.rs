@@ -412,3 +412,20 @@ fn decision_cli_full_closed_loop_record_sync_rebuild_due_calibrate_verify() {
         "expected conflict pair in `ut kb decision conflicts`: {conf_arr}"
     );
 }
+
+#[test]
+fn decision_subcommand_help_prints_usage_without_touching_data() {
+    let dir = tempfile::TempDir::new().unwrap();
+    for sub in ["recall", "due", "conflicts"] {
+        let out = Command::new(ut_bin())
+            .args(["kb", "decision", sub, "--help", "--home"])
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{sub}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.starts_with("usage: ut kb decision"), "{sub}: {stdout}");
+    }
+    // Nothing was created in the home by a help request.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}

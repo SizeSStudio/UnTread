@@ -1,5 +1,11 @@
 # SStudioBot 设计变更记录
 
+### v0.30 本机运维收口（2026-12-26）
+- EGM v2.1 规范（`design/ut-ade-agnostic-context-decision-spec.md`，#533 已入库）补进索引，作为架构真源。
+- 新增 `scripts/install-local-ut.sh`：原子替换本机 `ut` 二进制，并对引用它的 LaunchAgents 做 `bootout` + `bootstrap`，避免重编后 launchd 按旧 cdhash 拒跑（exit 78）；保留最近 3 份旧二进制，`--rollback` 一键回退。
+- 未设 `UT_HOME` 且默认 home 没有 `ut-kb.sqlite` 时，`ut` 在 stderr 提示一次实际用的 home，避免误读空库。
+- 采集：`local-sessions.py` 接入 Alma 会话（只读、按线程游标，丢弃隐身/定时线程和 cron/dispatch/recovery 回声）；`glab` 遇内网 DNS/TLS 抖动退避重试，整轮不通的主机后续项目直接跳过；wechat-digest 的 LLM 外层超时高于 runner 内层超时，超时后缩小切片重试一次，并设整轮预算；本体构建不再把实体自身名字里的通用词（如 `Compliance`）当别名污染告警。
+
 ### v0.30 消息归项更正（2026-12-20）
 - 工作域飞书事件可在活页确认更正，过期归属拒绝覆盖，保留原文和来源。
 

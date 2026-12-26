@@ -30,6 +30,8 @@ class LocalSessionsTests(unittest.TestCase):
             "LOCAL_SESSIONS_CODEX_DIR": str(self.root / "codex"),
             "LOCAL_SESSIONS_ORCA_AGY_DIR": str(self.root / "orca-agy"),
             "LOCAL_SESSIONS_ANTIGRAVITY_DIR": str(self.root / "antigravity"),
+            # Never fall through to the real Alma store on the dev machine.
+            "LOCAL_SESSIONS_ALMA_DB": str(self.root / "alma" / "chat_threads.db"),
         }
 
     def test_scans_all_four_tools_infers_project_respects_privacy_and_cursor_incrementally(self) -> None:
@@ -423,6 +425,75 @@ class LocalSessionsTests(unittest.TestCase):
         recs = [json.loads(l) for l in proc.stdout.splitlines() if l.strip()]
         ids = {r["id"] for r in recs}
         self.assertEqual(ids, {"orca:human-orca-1", "claude:human-claude-1"})
+
+
+    def test_alma_threads_follow_active_path_and_drop_automation_and_incognito(self) -> None:
+        import sqlite3
+
+        db = self.root / "alma" / "chat_threads.db"
+        db.parent.mkdir(parents=True)
+        conn = sqlite3.connect(db)
+        conn.executescript(
+            """
+            CREATE TABLE workspaces (id TEXT PRIMARY KEY, path TEXT);
+            CREATE TABLE chat_threads (id TEXT PRIMARY KEY, title TEXT, metadata TEXT, created_at TEXT,
+              updated_at TEXT, is_incognito INTEGER DEFAULT 0, workspace_id TEXT);
+            CREATE TABLE chat_messages (id TEXT PRIMARY KEY, thread_id TEXT, message TEXT, metadata TEXT,
+              timestamp TEXT);
+            INSERT INTO workspaces VALUES
+              ('w-scratch', '/Users/dev/Documents/Alma/2026-12-26/chat-abc'),
+              ('w-repo', '/Users/dev/workspaces/HarborOps/main');
+            """
+        )
+
+        def thread(tid: str, ws: str, meta: dict, incognito: int = 0) -> None:
+            conn.execute(
+                "INSERT INTO chat_threads VALUES (?,?,?,?,?,?,?)",
+                (tid, f"title {tid}", json.dumps(meta), "2026-12-26T01:00:00Z", "2026-12-26T02:00:00Z", incognito, ws),
+            )
+
+        def msg(mid: str, tid: str, role: str, text: str, source: str | None, ts: str) -> None:
+            meta = {"source": source} if source else {}
+            conn.execute(
+                "INSERT INTO chat_messages VALUES (?,?,?,?,?)",
+                (mid, tid, json.dumps({"id": mid, "role": role, "parts": [{"type": "step-start"}, {"type": "text", "text": text}]}), json.dumps(meta), ts),
+            )
+
+        thread("t-human", "w-repo", {"activePath": ["m1", "m2b"]})
+        msg("m1", "t-human", "user", "梳理码头排班的风险", "app", "2026-12-26T01:00:00Z")
+        msg("m2a", "t-human", "assistant", "旧回答（被重新生成）", None, "2026-12-26T01:01:00Z")
+        msg("m2b", "t-human", "assistant", "列出 3 项风险", None, "2026-12-26T01:02:00Z")
+        thread("t-scratch", "w-scratch", {})
+        msg("s1", "t-scratch", "user", "随手问一句", "app", "2026-12-26T01:00:00Z")
+        msg("s2", "t-scratch", "assistant", "好的", None, "2026-12-26T01:00:30Z")
+        thread("t-cron", "w-repo", {"isCron": True})
+        msg("c1", "t-cron", "user", "定时巡检", "cron", "2026-12-26T01:00:00Z")
+        thread("t-dispatch", "w-repo", {})
+        msg("d1", "t-dispatch", "user", "派单回声", "dispatch", "2026-12-26T01:00:00Z")
+        msg("d2", "t-dispatch", "assistant", "已执行", None, "2026-12-26T01:00:10Z")
+        thread("t-incognito", "w-repo", {}, incognito=1)
+        msg("i1", "t-incognito", "user", "隐身对话", "app", "2026-12-26T01:00:00Z")
+        conn.commit()
+        conn.close()
+
+        env = self._base_env()
+        env["LOCAL_SESSIONS_MAX_AGE_DAYS"] = "365"
+
+        def run() -> list[dict[str, object]]:
+            proc = subprocess.run([sys.executable, str(PLUGIN_PATH)], env=env, capture_output=True, text=True, check=True)
+            return [json.loads(l) for l in proc.stdout.splitlines() if l.strip()]
+
+        recs = {r["id"]: r for r in run()}
+        self.assertEqual(set(recs), {"alma:t-human", "alma:t-scratch"})
+        human = recs["alma:t-human"]
+        self.assertEqual(human["sensitivity"], "private_self")
+        self.assertIn("列出 3 项风险", human["body"])
+        self.assertNotIn("旧回答", human["body"])
+        self.assertEqual(human.get("project_hint"), "HarborOps")
+        self.assertNotIn("project_hint", recs["alma:t-scratch"])
+        self.assertNotIn("Workspace:", recs["alma:t-scratch"]["body"])
+        # Unchanged threads are skipped by the per-thread cursor.
+        self.assertEqual(run(), [])
 
 
 if __name__ == "__main__":

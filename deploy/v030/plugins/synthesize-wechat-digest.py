@@ -29,6 +29,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
 from typing import Any
 
 EPOCH_MS_THRESHOLD = 100_000_000_000
@@ -1479,6 +1480,38 @@ def resolve_l3_runner(home: Path, override: str | None = None) -> Path | None:
     return None
 
 
+# Outer subprocess limit. Kept above the runner's own HTTP timeout (UT_KB_L3_TIMEOUT_SECS, set
+# to this minus a margin) so a slow model fails cleanly inside the runner instead of being killed
+# mid-request; the old fixed 120 s sat *below* the runner's 150 s default and lost every slow call.
+DEFAULT_LLM_TIMEOUT_SECS = 200
+RUNNER_TIMEOUT_MARGIN_SECS = 20
+# Whole `--llm` pass must finish well inside the 30-min launchd interval.
+DEFAULT_LLM_BUDGET_SECS = 600
+INTEL_CHARS_PER_ARTIFACT = 2500
+INTEL_RETRY_CHARS_PER_ARTIFACT = 1200
+
+
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    try:
+        return max(lo, min(hi, int(os.environ.get(name, "").strip() or default)))
+    except ValueError:
+        return default
+
+
+def _run_l3(runner: Path, prompt: str, timeout_secs: int) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env["UT_KB_L3_TIMEOUT_SECS"] = str(max(30, timeout_secs - RUNNER_TIMEOUT_MARGIN_SECS))
+    return subprocess.run(
+        [sys.executable, str(runner)],
+        input=prompt,
+        text=True,
+        capture_output=True,
+        timeout=timeout_secs,
+        check=False,
+        env=env,
+    )
+
+
 def refine_with_llm(
     home: Path,
     intel_digest: list[dict[str, Any]],
@@ -1487,10 +1520,19 @@ def refine_with_llm(
     article_records: list[dict[str, Any]],
     *,
     l3_runner_override: str | None = None,
-    timeout_secs: int = 120,
+    timeout_secs: int | None = None,
+    budget_secs: int | None = None,
 ) -> dict[str, int]:
     """Refines high-noise intel groups & long articles via `l3-runner.py`, keeping real IDs/URLs."""
     stats = {"intelGroupsRefined": 0, "articlesRefined": 0}
+    if timeout_secs is None:
+        timeout_secs = _env_int("WECHAT_DIGEST_LLM_TIMEOUT_SECS", DEFAULT_LLM_TIMEOUT_SECS, 30, 900)
+    if budget_secs is None:
+        budget_secs = _env_int("WECHAT_DIGEST_LLM_BUDGET_SECS", DEFAULT_LLM_BUDGET_SECS, 60, 1500)
+    deadline = time.monotonic() + budget_secs
+
+    def remaining() -> int:
+        return int(deadline - time.monotonic())
     runner = resolve_l3_runner(home, l3_runner_override)
     if runner is None:
         _log("warn", "llm_runner_missing", "l3-runner.py not found; keeping deterministic digest")
@@ -1509,26 +1551,37 @@ def refine_with_llm(
             continue
         valid_aids = {r["id"] for r in recs}
         fallback_aid = recs[0]["id"]
-        transcript_parts = []
-        for r in recs:
-            transcript_parts.append(f"### ARTIFACT `{r['id']}` ({r['parsed']['date']})\n{r['raw_text'][:4000]}")
-        prompt = (
-            f"You are distilling a high-noise Chinese tech/industry WeChat group `{gname}`.\n"
-            "Strip all water/chatter/greetings/memes and extract 3-6 high-signal topics with real links.\n"
-            "Each topic MUST cite an exact `artifactId` from the artifacts below and NEVER invent URLs.\n"
-            'Return ONLY JSON: {"topics":[{"title":"...","takeaway":"...","links":[{"title":"...","url":"https://..."}],"artifactId":"..."}]}\n\n'
-            + "\n\n".join(transcript_parts)
-        )
-        try:
-            proc = subprocess.run(
-                [sys.executable, str(runner)],
-                input=prompt,
-                text=True,
-                capture_output=True,
-                timeout=timeout_secs,
-                check=False,
+
+        def intel_prompt(sel: list[dict[str, Any]], chars: int) -> str:
+            parts = [f"### ARTIFACT `{r['id']}` ({r['parsed']['date']})\n{r['raw_text'][:chars]}" for r in sel]
+            return (
+                f"You are distilling a high-noise Chinese tech/industry WeChat group `{gname}`.\n"
+                "Strip all water/chatter/greetings/memes and extract 3-6 high-signal topics with real links.\n"
+                "Each topic MUST cite an exact `artifactId` from the artifacts below and NEVER invent URLs.\n"
+                'Return ONLY JSON: {"topics":[{"title":"...","takeaway":"...","links":[{"title":"...","url":"https://..."}],"artifactId":"..."}]}\n\n'
+                + "\n\n".join(parts)
             )
-            if proc.returncode != 0:
+
+        try:
+            proc = None
+            # First try the full slice; on timeout/failure retry once with a smaller one, since the
+            # long-context groups are exactly the ones that run past the model's latency.
+            for sel, chars in ((recs, INTEL_CHARS_PER_ARTIFACT), (recs[:2], INTEL_RETRY_CHARS_PER_ARTIFACT)):
+                left = remaining()
+                if left < 30:
+                    _log("warn", "llm_budget_exhausted", f"skipping {gname}: LLM budget used up")
+                    break
+                try:
+                    proc = _run_l3(runner, intel_prompt(sel, chars), min(timeout_secs, left))
+                except subprocess.TimeoutExpired:
+                    _log("warn", "llm_intel_retry", f"{gname}: timed out with {len(sel)}x{chars} chars")
+                    proc = None
+                    continue
+                if proc.returncode == 0:
+                    break
+                _log("warn", "llm_intel_retry", f"{gname}: runner exit {proc.returncode}: {proc.stderr.strip()[-200:]}")
+                proc = None
+            if proc is None:
                 continue
             obj = json.loads(proc.stdout)
             raw_topics = obj.get("topics") if isinstance(obj, dict) else None
@@ -1573,14 +1626,10 @@ def refine_with_llm(
             + "\n\n".join(blocks)
         )
         try:
-            proc = subprocess.run(
-                [sys.executable, str(runner)],
-                input=prompt,
-                text=True,
-                capture_output=True,
-                timeout=timeout_secs,
-                check=False,
-            )
+            left = remaining()
+            if left < 30:
+                raise RuntimeError("LLM budget used up before article pass")
+            proc = _run_l3(runner, prompt, min(timeout_secs, left))
             if proc.returncode == 0:
                 obj = json.loads(proc.stdout)
                 updates = {

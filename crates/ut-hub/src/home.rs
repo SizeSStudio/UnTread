@@ -17,9 +17,27 @@ impl UtHome {
         if let Some(p) = std::env::var_os("UT_HOME").filter(|v| !v.is_empty()) {
             return Some(Self::new(p));
         }
-        std::env::var_os("HOME")
+        let home = std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
-            .map(|h| Self::new(Path::new(&h).join(".config").join("ut")))
+            .map(|h| Self::new(Path::new(&h).join(".config").join("ut")))?;
+        // A bare `ut` on a machine whose real home lives elsewhere used to read an empty default
+        // silently ("offline"); say which home was picked so nobody mistakes it for the real KB.
+        if let Some(hint) = home.implicit_default_hint() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| eprintln!("{hint}"));
+        }
+        Some(home)
+    }
+
+    /// Hint for an implicit (no `UT_HOME`, no `--home`) default home that holds no KB.
+    pub fn implicit_default_hint(&self) -> Option<String> {
+        (!self.root.join("ut-kb.sqlite").exists()).then(|| {
+            format!(
+                "ut: UT_HOME is not set; using default home {} (no ut-kb.sqlite there). \
+                 Set UT_HOME or pass --home to use your real home.",
+                self.root.display()
+            )
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -99,5 +117,21 @@ impl UtHome {
     /// The memory git repo (`agent-home`: memory pages, `self/`, `rules.md`), created on first start.
     pub fn agent_home(&self) -> PathBuf {
         self.root.join("agent-home")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn implicit_default_hint_only_when_kb_missing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = super::UtHome::new(dir.path());
+        assert!(
+            home.implicit_default_hint()
+                .unwrap()
+                .contains("UT_HOME is not set")
+        );
+        std::fs::write(dir.path().join("ut-kb.sqlite"), b"").unwrap();
+        assert!(home.implicit_default_hint().is_none());
     }
 }

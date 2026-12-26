@@ -291,6 +291,40 @@ class SynthesizeWechatDigestTests(unittest.TestCase):
             self.assertEqual(len(ln["recentDms"]), 1)
             self.assertEqual(ln["recentDms"][0]["contact"], "Friend One")
 
+    def test_llm_intel_retries_smaller_slice_after_timeout_and_passes_runner_timeout(self) -> None:
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            calls = home / "calls.log"
+            stub = home / "stub-l3.py"
+            stub.write_text(
+                f"""#!/usr/bin/env python3
+import json, os, sys, time
+prompt = sys.stdin.read()
+with open({str(calls)!r}, "a") as fh:
+    fh.write(f"{{len(prompt)}} {{os.environ.get('UT_KB_L3_TIMEOUT_SECS')}}\\n")
+if len(prompt) > 4000:
+    time.sleep(5)
+print(json.dumps({{"topics": [{{"title": "T", "takeaway": "K", "links": [], "artifactId": "a1"}}]}}))
+""",
+                encoding="utf-8",
+            )
+            digest = [{"groupName": "G", "messageCount": 30, "topics": []}]
+            recs = [
+                {"id": f"a{i}", "mtime": i, "raw_text": "信" * 5000, "parsed": {"groupName": "G", "date": "2026-12-26"}}
+                for i in range(1, 4)
+            ]
+            stats = mod.refine_with_llm(
+                home, digest, recs, [], [], l3_runner_override=str(stub), timeout_secs=2, budget_secs=60
+            )
+            self.assertEqual(stats["intelGroupsRefined"], 1)
+            lines = calls.read_text().splitlines()
+            self.assertEqual(len(lines), 2)
+            first, second = (int(x.split()[0]) for x in lines)
+            self.assertGreater(first, second)
+            # Runner always gets an inner timeout so it can fail cleanly before the outer kill.
+            self.assertTrue(all(x.split()[1] == "30" for x in lines))
+
     def test_llm_refinement_and_dry_run(self) -> None:
         mod = load_module()
         now_secs = 1797920000
