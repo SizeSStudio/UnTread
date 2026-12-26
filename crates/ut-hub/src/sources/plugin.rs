@@ -70,6 +70,10 @@ struct Line {
     sender_name: Option<String>,
     #[serde(default)]
     message_id: Option<String>,
+    /// Optional structured staffing snapshot payload (processed only when `kind == "staffing_snapshot"`
+    /// in `work` domain; fail-closed on invalid schema).
+    #[serde(default)]
+    staffing_payload: Option<Value>,
 }
 
 fn parse_sensitivity(raw: Option<&str>) -> Option<Sensitivity> {
@@ -127,6 +131,7 @@ fn non_empty_trimmed(raw: Option<String>) -> Option<String> {
 #[derive(Debug, Default, PartialEq)]
 pub struct Parsed {
     pub items: Vec<SourceItem>,
+    pub staffing_snapshots: Vec<Value>,
     pub cursor: Option<String>,
     pub skipped: u64,
     /// 1-based numbers of the first few malformed lines (never their content).
@@ -239,6 +244,13 @@ pub fn parse_output(plugin: &ExternalPluginConfig, stdout: &str) -> Parsed {
         } else {
             line.project_hint
         };
+        if !narrowed_private
+            && effective_domain == super::SourceDomain::Work
+            && kind == "staffing_snapshot"
+            && let Some(payload) = line.staffing_payload
+        {
+            out.staffing_snapshots.push(payload);
+        }
         out.items.push(SourceItem {
             id: format!("plugin:{}:{id}", plugin.id),
             kind,
@@ -311,16 +323,61 @@ pub async fn run(ctx: &SourcesContext, plugin: &ExternalPluginConfig) -> SyncLin
                     "more than {MAX_ITEMS} items; the rest were dropped"
                 ));
             }
-            match ctx.apply(parsed.items).await {
-                Ok(r) => {
-                    status.written(&r);
-                    if let Some(c) = parsed.cursor
-                        && let Ok(v) = serde_json::to_string(&c)
-                    {
-                        ctx.kv_set(&plugin_cursor_key(&plugin.id), v).await;
+            let mut staffing_failed = false;
+            if !parsed.staffing_snapshots.is_empty() {
+                let kb_path = ctx.kb_db.clone();
+                let map_path = ctx.home.join("config").join("staffing-project-map.yaml");
+                let snapshots = std::mem::take(&mut parsed.staffing_snapshots);
+                let apply_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                    let map_cfg: Option<ut_kb::StaffingProjectMapConfig> = if map_path.is_file() {
+                        let raw = std::fs::read_to_string(&map_path).map_err(|e| {
+                            format!("reading {}: {e}", map_path.display())
+                        })?;
+                        if raw.trim().is_empty() {
+                            None
+                        } else {
+                            Some(serde_yaml_ng::from_str(&raw).map_err(|e| {
+                                format!("parsing {}: {e}", map_path.display())
+                            })?)
+                        }
+                    } else {
+                        None
+                    };
+                    let store = ut_kb::Store::create(&kb_path)
+                        .map_err(|e| format!("opening {}: {e}", kb_path.display()))?;
+                    for val in snapshots {
+                        let payload: ut_kb::StaffingSnapshotPayload = serde_json::from_value(val)
+                            .map_err(|e| format!("invalid staffing_payload JSON: {e}"))?;
+                        ut_kb::apply_staffing_snapshot(&store, &payload, map_cfg.as_ref())
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Ok(())
+                })
+                .await;
+                match apply_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        staffing_failed = true;
+                        errors.push(format!("staffing: {e}"));
+                    }
+                    Err(e) => {
+                        staffing_failed = true;
+                        errors.push(format!("staffing task: {e}"));
                     }
                 }
-                Err(e) => errors.push(format!("write: {e}")),
+            }
+            if !staffing_failed {
+                match ctx.apply(parsed.items).await {
+                    Ok(r) => {
+                        status.written(&r);
+                        if let Some(c) = parsed.cursor
+                            && let Ok(v) = serde_json::to_string(&c)
+                        {
+                            ctx.kv_set(&plugin_cursor_key(&plugin.id), v).await;
+                        }
+                    }
+                    Err(e) => errors.push(format!("write: {e}")),
+                }
             }
         }
         Err(CmdError::Failed { code, stderr }) => {

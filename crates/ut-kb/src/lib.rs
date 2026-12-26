@@ -13,6 +13,7 @@ pub mod parity;
 pub mod policy;
 pub mod runtime_config;
 pub mod search;
+pub mod staffing;
 pub mod store;
 pub mod vault;
 
@@ -34,8 +35,18 @@ pub use ontology::{
     RelationInput, RelationKindFilter, RelationListFilter, RelationListItem, RelationSetInput,
     apply_macro_relations, backfill_legacy_graph_edges, clean_generic_aliases, delete_relation,
     detect_generic_aliases, entity_card, graph_view, list_relations, materialize_skeleton,
-    merge_entity, merge_entity_detailed, people_directory, preview_merge_entity, set_relation,
-    upsert_relation,
+    merge_entity, merge_entity_detailed, people_directory, people_directory_filtered_with_policy,
+    preview_merge_entity, set_relation, upsert_relation,
+};
+pub use staffing::{
+    MergeCandidate, PeopleDirectoryFilter, PersonProjectRole, PersonProjectSlot,
+    PersonStaffingSummary, PersonWorkProfile, ProjectStaffingAlert, ProjectStaffingContext,
+    ProjectStaffingMember, RosterSyncReport, StaffingBookingInput, StaffingImportReport,
+    StaffingPersonInput, StaffingPostInput, StaffingProjectInput, StaffingProjectMapConfig,
+    StaffingRunMeta, StaffingSnapshotPayload, StaffingStatusReport, WeekLoadSummary,
+    WorkRosterEntry, WorkRosterFile, apply_staffing_snapshot, apply_work_roster,
+    is_placeholder_person_summary, load_project_staffing_context, staffing_status,
+    validate_staffing_snapshot,
 };
 pub use ontology_l3::{
     CanonicalEntityHint, L3_PROMPT_VERSION, L3ApplyReport, L3EntityProposal, L3ExtractionPayload,

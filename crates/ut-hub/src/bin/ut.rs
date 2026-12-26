@@ -19,8 +19,8 @@ use ut_hub::store::rusqlite::{Connection, OpenFlags};
 use ut_kb::importer::{ImportReport, Importer};
 use ut_kb::ingest::IngestReport;
 
-const UT_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|override|relation|context-pack|decision|mcp ... | ut sources status|sync [--only mail|git|plugins] | ut status | ut --version";
-const KB_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|override|relation|context-pack|decision|mcp ...";
+const UT_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|override|relation|people|staffing|context-pack|decision|mcp ... | ut sources status|sync [--only mail|git|plugins] | ut status | ut --version";
+const KB_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|override|relation|people|staffing|context-pack|decision|mcp ...";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -75,6 +75,8 @@ fn kb_command(args: &[String]) -> ExitCode {
         "ontology" => kb_ontology(&args[1..]),
         "override" => kb_override(&args[1..]),
         "relation" => kb_relation(&args[1..]),
+        "people" => kb_people(&args[1..]),
+        "staffing" => kb_staffing(&args[1..]),
         "context-pack" => kb_context_pack(&args[1..]),
         "decision" => kb_decision(&args[1..]),
         "mcp" => kb_mcp(&args[1..]),
@@ -2066,6 +2068,276 @@ fn kb_ontology(args: &[String]) -> ExitCode {
         .unwrap_or_else(|_| "{}".into())
     );
     ExitCode::SUCCESS
+}
+
+const KB_PEOPLE_USAGE: &str = "usage: ut kb people [query] [--status idle|overloaded|on_leave|active|offboarded] [--tag TAG] [--project PROJ] [--org ORG] [--limit N] [--scope owner|work_only] [--home DIR] [--kb-db PATH] [--json]";
+const KB_STAFFING_USAGE: &str = "usage: ut kb staffing <status|import|sync-roster> [options] [--help]";
+
+fn kb_people(args: &[String]) -> ExitCode {
+    if has_flag(args, "--help") || has_flag(args, "-h") {
+        println!("{KB_PEOPLE_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let home = kb_home(args).ok();
+    let kb_db = if let Some(p) = flag_value(args, "--kb-db") {
+        p
+    } else if let Some(h) = &home {
+        h.root().join("ut-kb.sqlite")
+    } else {
+        return fail_code("ut kb people: set UT_HOME or pass --home/--kb-db".into());
+    };
+    let scope = match flag_value(args, "--scope").map(|p| p.to_string_lossy().into_owned()) {
+        Some(raw) => match ut_hub::kb::mcp_stdio::parse_kb_scope(&raw) {
+            Ok(KbScope::Owner) => ut_kb::AccessScope::Owner,
+            Ok(KbScope::NonSensitive) => ut_kb::AccessScope::NonSensitive,
+            Ok(KbScope::WorkOnly) => ut_kb::AccessScope::WorkOnly,
+            Err(e) => return fail_code(format!("ut kb people: {e}")),
+        },
+        None => ut_kb::AccessScope::Owner,
+    };
+    let pool = match ut_kb::ReadPool::open(&kb_db) {
+        Ok(p) => p,
+        Err(e) => return fail_code(format!("ut kb people: opening {}: {e}", kb_db.display())),
+    };
+    let policy_path = resolve_scope_policy_path(args, home.as_ref());
+    let policy = match ut_kb::ScopePolicy::resolve_for_startup(&pool, scope, policy_path.as_deref())
+    {
+        Ok(p) => p,
+        Err(e) => return fail_code(format!("ut kb people: loading scope policy: {e}")),
+    };
+    let mut query = flag_value(args, "--query").map(|p| p.to_string_lossy().into_owned());
+    if query.is_none()
+        && let Some(first) = args.first()
+        && !first.starts_with('-')
+    {
+        query = Some(first.clone());
+    }
+    let status = flag_value(args, "--status").map(|p| p.to_string_lossy().into_owned());
+    let tag = flag_value(args, "--tag").map(|p| p.to_string_lossy().into_owned());
+    let project = flag_value(args, "--project").map(|p| p.to_string_lossy().into_owned());
+    let org = flag_value(args, "--org").map(|p| p.to_string_lossy().into_owned());
+    let limit = flag_value(args, "--limit")
+        .and_then(|p| p.to_string_lossy().parse::<u32>().ok())
+        .unwrap_or(30);
+    let people = match ut_kb::people_directory_filtered_with_policy(
+        &pool,
+        scope,
+        &policy,
+        &ut_kb::PeopleDirectoryFilter {
+            query: query.as_deref(),
+            status: status.as_deref(),
+            tag: tag.as_deref(),
+            project: project.as_deref(),
+            org: org.as_deref(),
+            limit,
+            today: None,
+        },
+    ) {
+        Ok(p) => p,
+        Err(e) => return fail_code(format!("ut kb people: {e}")),
+    };
+    if has_flag(args, "--json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&people).unwrap_or_else(|_| "[]".into())
+        );
+    } else if people.is_empty() {
+        println!("(no matching people)");
+    } else {
+        for p in &people {
+            let st_desc = match &p.staffing {
+                Some(s) if s.on_leave => "on_leave".to_owned(),
+                Some(s) if s.overloaded => format!("OVERLOADED {}% ({} locks)", s.this_week_pct, s.concurrent_locks),
+                Some(s) if s.idle => "idle 0%".to_owned(),
+                Some(s) => format!("{}% ({:.2} FTE)", s.this_week_pct, s.this_week_fte),
+                None => "-".to_owned(),
+            };
+            let orgs = if p.orgs.is_empty() {
+                "-".to_owned()
+            } else {
+                p.orgs.join(",")
+            };
+            println!("{} ({})  org={}  load={}  {}", p.name, p.id, orgs, st_desc, p.summary);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn kb_staffing(args: &[String]) -> ExitCode {
+    let Some(sub) = args.first().map(String::as_str) else {
+        eprintln!("{KB_STAFFING_USAGE}");
+        return ExitCode::from(2);
+    };
+    if matches!(sub, "-h" | "--help") {
+        println!("{KB_STAFFING_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let rest = &args[1..];
+    match sub {
+        "status" => {
+            if has_flag(rest, "--help") || has_flag(rest, "-h") {
+                println!("usage: ut kb staffing status [--home DIR] [--kb-db PATH] [--json]");
+                return ExitCode::SUCCESS;
+            }
+            let home = kb_home(rest).ok();
+            let kb_db = if let Some(p) = flag_value(rest, "--kb-db") {
+                p
+            } else if let Some(h) = &home {
+                h.root().join("ut-kb.sqlite")
+            } else {
+                return fail_code("ut kb staffing status: set UT_HOME or pass --home/--kb-db".into());
+            };
+            let pool = match ut_kb::ReadPool::open(&kb_db) {
+                Ok(p) => p,
+                Err(e) => return fail_code(format!("ut kb staffing status: {e}")),
+            };
+            let st = match ut_kb::staffing_status(&pool, None) {
+                Ok(s) => s,
+                Err(e) => return fail_code(format!("ut kb staffing status: {e}")),
+            };
+            if has_flag(rest, "--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!(
+                    "roster={} (pool={} active={} on_leave={} offboarded={})",
+                    st.roster_count, st.pool_count, st.active_count, st.on_leave_count, st.offboarded_count
+                );
+                println!(
+                    "this_week: idle={} overloaded={} pending_bookings={}",
+                    st.idle_this_week, st.overloaded_this_week, st.pending_bookings
+                );
+                if let Some(ok) = &st.latest_ok_run {
+                    println!(
+                        "latest_ok: run#{} source={} snapshot_at={} week0={} people={} bookings={} projects={}",
+                        ok.id, ok.source, ok.snapshot_at, ok.week0, ok.people_count, ok.booking_count, ok.project_count
+                    );
+                } else {
+                    println!("latest_ok: (none)");
+                }
+                if let Some(err) = &st.latest_error_run {
+                    println!(
+                        "latest_error: run#{} at={} error={}",
+                        err.id, err.created_at, err.error
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        "import" => {
+            if has_flag(rest, "--help") || has_flag(rest, "-h") {
+                println!("usage: ut kb staffing import <payload.json> [--map <staffing-project-map.yaml>] [--home DIR] [--kb-db PATH] [--json]");
+                return ExitCode::SUCCESS;
+            }
+            let Some(file_arg) = rest.first().filter(|a| !a.starts_with('-')) else {
+                return fail_code("ut kb staffing import: missing <payload.json>".into());
+            };
+            let home = kb_home(rest).ok();
+            let kb_db = if let Some(p) = flag_value(rest, "--kb-db") {
+                p
+            } else if let Some(h) = &home {
+                h.root().join("ut-kb.sqlite")
+            } else {
+                return fail_code("ut kb staffing import: set UT_HOME or pass --home/--kb-db".into());
+            };
+            let raw = match std::fs::read_to_string(file_arg) {
+                Ok(s) => s,
+                Err(e) => return fail_code(format!("ut kb staffing import: reading {file_arg}: {e}")),
+            };
+            let payload: ut_kb::StaffingSnapshotPayload = match serde_json::from_str(&raw) {
+                Ok(p) => p,
+                Err(e) => return fail_code(format!("ut kb staffing import: parsing JSON: {e}")),
+            };
+            let map_path = flag_value(rest, "--map")
+                .or_else(|| home.as_ref().map(|h| h.root().join("config").join("staffing-project-map.yaml")));
+            let map_cfg: Option<ut_kb::StaffingProjectMapConfig> = match map_path {
+                Some(ref p) if p.is_file() => match std::fs::read_to_string(p)
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| serde_yaml_ng::from_str(&s).map_err(|e| e.to_string()))
+                {
+                    Ok(cfg) => Some(cfg),
+                    Err(e) => return fail_code(format!("ut kb staffing import: map {}: {e}", p.display())),
+                },
+                _ => None,
+            };
+            let store = match ut_kb::Store::create(&kb_db) {
+                Ok(s) => s,
+                Err(e) => return fail_code(format!("ut kb staffing import: opening {}: {e}", kb_db.display())),
+            };
+            let rep = match ut_kb::apply_staffing_snapshot(&store, &payload, map_cfg.as_ref()) {
+                Ok(r) => r,
+                Err(e) => return fail_code(format!("ut kb staffing import: {e}")),
+            };
+            if has_flag(rest, "--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!(
+                    "imported run#{} ({}) people={} bookings={} projects={} mapped={} enriched={} role_edges={} merge_candidates={}",
+                    rep.run_id, rep.week0, rep.people_upserted, rep.bookings_written,
+                    rep.projects_written, rep.mapped_projects, rep.entities_enriched,
+                    rep.role_edges_written, rep.merge_candidates.len()
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        "sync-roster" => {
+            if has_flag(rest, "--help") || has_flag(rest, "-h") {
+                println!("usage: ut kb staffing sync-roster [--file <work-roster.yaml>] [--home DIR] [--kb-db PATH] [--json]");
+                return ExitCode::SUCCESS;
+            }
+            let home = kb_home(rest).ok();
+            let kb_db = if let Some(p) = flag_value(rest, "--kb-db") {
+                p
+            } else if let Some(h) = &home {
+                h.root().join("ut-kb.sqlite")
+            } else {
+                return fail_code("ut kb staffing sync-roster: set UT_HOME or pass --home/--kb-db".into());
+            };
+            let roster_path = flag_value(rest, "--file")
+                .or_else(|| home.as_ref().map(|h| h.root().join("config").join("work-roster.yaml")));
+            let Some(path) = roster_path else {
+                return fail_code("ut kb staffing sync-roster: pass --file or set UT_HOME".into());
+            };
+            let raw = match std::fs::read_to_string(&path) {
+                Ok(s) => s,
+                Err(e) => return fail_code(format!("ut kb staffing sync-roster: reading {}: {e}", path.display())),
+            };
+            let roster: ut_kb::WorkRosterFile = match serde_yaml_ng::from_str(&raw) {
+                Ok(r) => r,
+                Err(e) => return fail_code(format!("ut kb staffing sync-roster: parsing {}: {e}", path.display())),
+            };
+            let store = match ut_kb::Store::create(&kb_db) {
+                Ok(s) => s,
+                Err(e) => return fail_code(format!("ut kb staffing sync-roster: opening {}: {e}", kb_db.display())),
+            };
+            let rep = match ut_kb::apply_work_roster(&store, &roster, "work-roster.yaml") {
+                Ok(r) => r,
+                Err(e) => return fail_code(format!("ut kb staffing sync-roster: {e}")),
+            };
+            if has_flag(rest, "--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!(
+                    "synced roster people={} created={} enriched={} org_edges={} merge_candidates={}",
+                    rep.people_upserted, rep.entities_created, rep.entities_enriched,
+                    rep.org_edges_written, rep.merge_candidates.len()
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        other => {
+            eprintln!("ut kb staffing: unknown subcommand {other}\n{KB_STAFFING_USAGE}");
+            ExitCode::from(2)
+        }
+    }
 }
 
 fn flag_value(args: &[String], name: &str) -> Option<PathBuf> {

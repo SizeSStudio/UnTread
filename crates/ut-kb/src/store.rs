@@ -230,7 +230,72 @@ pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
                evidence_artifact TEXT,
                updated_at TEXT NOT NULL DEFAULT ''
              );
-             CREATE INDEX IF NOT EXISTS idx_entity_merges_canonical ON entity_merges(canonical_id);",
+             CREATE INDEX IF NOT EXISTS idx_entity_merges_canonical ON entity_merges(canonical_id);
+             CREATE TABLE IF NOT EXISTS work_people_roster(
+               person_key TEXT PRIMARY KEY,
+               entity_id TEXT NOT NULL DEFAULT '',
+               name TEXT NOT NULL,
+               aliases_json TEXT NOT NULL DEFAULT '[]',
+               org TEXT NOT NULL DEFAULT '',
+               dept TEXT NOT NULL DEFAULT '',
+               role_title TEXT NOT NULL DEFAULT '',
+               employment_status TEXT NOT NULL DEFAULT 'active',
+               leave_note TEXT NOT NULL DEFAULT '',
+               tags_json TEXT NOT NULL DEFAULT '[]',
+               in_pool INTEGER NOT NULL DEFAULT 0,
+               source TEXT NOT NULL DEFAULT '',
+               updated_at TEXT NOT NULL DEFAULT ''
+             );
+             CREATE INDEX IF NOT EXISTS idx_work_roster_entity ON work_people_roster(entity_id);
+             CREATE INDEX IF NOT EXISTS idx_work_roster_status ON work_people_roster(employment_status);
+             CREATE TABLE IF NOT EXISTS work_staffing_runs(
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               source TEXT NOT NULL DEFAULT 'staffing',
+               snapshot_at TEXT NOT NULL DEFAULT '',
+               week0 TEXT NOT NULL DEFAULT '',
+               status TEXT NOT NULL CHECK (status IN ('ok', 'error')),
+               error TEXT NOT NULL DEFAULT '',
+               people_count INTEGER NOT NULL DEFAULT 0,
+               booking_count INTEGER NOT NULL DEFAULT 0,
+               project_count INTEGER NOT NULL DEFAULT 0,
+               warnings_json TEXT NOT NULL DEFAULT '[]',
+               raw_snapshot_sha256 TEXT NOT NULL DEFAULT '',
+               created_at TEXT NOT NULL DEFAULT ''
+             );
+             CREATE INDEX IF NOT EXISTS idx_work_staffing_runs_status ON work_staffing_runs(status, id DESC);
+             CREATE TABLE IF NOT EXISTS work_staffing_bookings(
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               run_id INTEGER NOT NULL,
+               person_key TEXT NOT NULL,
+               person_name TEXT NOT NULL,
+               project_name TEXT NOT NULL,
+               project_code TEXT NOT NULL DEFAULT '',
+               project_entity_id TEXT NOT NULL DEFAULT '',
+               start_date TEXT NOT NULL,
+               end_date TEXT NOT NULL,
+               weeks INTEGER NOT NULL DEFAULT 1,
+               pct INTEGER NOT NULL DEFAULT 0,
+               status TEXT NOT NULL DEFAULT 'confirmed',
+               booker TEXT NOT NULL DEFAULT ''
+             );
+             CREATE INDEX IF NOT EXISTS idx_work_bookings_run_person ON work_staffing_bookings(run_id, person_key);
+             CREATE INDEX IF NOT EXISTS idx_work_bookings_run_proj ON work_staffing_bookings(run_id, project_entity_id, project_name);
+             CREATE TABLE IF NOT EXISTS work_staffing_projects(
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               run_id INTEGER NOT NULL,
+               project_name TEXT NOT NULL,
+               project_code TEXT NOT NULL DEFAULT '',
+               project_entity_id TEXT NOT NULL DEFAULT '',
+               owner TEXT NOT NULL DEFAULT '',
+               architect TEXT NOT NULL DEFAULT '',
+               backup TEXT NOT NULL DEFAULT '',
+               people_now INTEGER,
+               effort_now REAL,
+               pw_ahead REAL,
+               pw_past REAL,
+               posts_json TEXT NOT NULL DEFAULT '{}'
+             );
+             CREATE INDEX IF NOT EXISTS idx_work_sproj_run_entity ON work_staffing_projects(run_id, project_entity_id, project_name);",
         )?;
         let rel_version = "COALESCE(NULLIF(content_sha256,''),NULLIF(blob_sha256,''),'mtime:'||mtime||':'||version_label)";
         conn.execute_batch(&format!(
