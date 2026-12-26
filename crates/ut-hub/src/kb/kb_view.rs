@@ -672,7 +672,9 @@ const INDEX_TEMPLATE: &str = r##"<!DOCTYPE html>
 
   .kpis{display:grid;grid-template-columns:repeat(5,minmax(140px,1fr));gap:10px;margin-top:14px}
   @media(max-width:900px){.kpis{grid-template-columns:repeat(2,1fr)}}
-  .kpi{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:11px 14px}
+  .kpi{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:11px 14px;transition:border-color .15s,transform .1s}
+  .kpi.clickable{cursor:pointer}
+  .kpi.clickable:hover{border-color:var(--accent)}
   .kpi .lbl{font-size:11.5px;color:var(--muted);font-weight:500}
   .kpi .val{font-size:24px;font-weight:740;margin-top:2px;font-variant-numeric:tabular-nums}
   .kpi .hint{font-size:11px;color:var(--subtle);margin-top:2px}
@@ -886,18 +888,40 @@ const INDEX_TEMPLATE: &str = r##"<!DOCTYPE html>
 
   const st = D.staffing_status || {};
   const kpiItems = [
-    { lbl: '排期池 / 在册人员', val: `${st.pool_count || 0} / ${st.roster_count || 0}`, hint: `知识库人物实体 ${D.health.total_people_entities}`, cls: '' },
-    { lbl: '本周过载人员', val: st.overloaded_this_week || 0, hint: '>100% 或 >=3 项目并发锁', cls: (st.overloaded_this_week || 0) > 0 ? 'danger' : 'ok' },
-    { lbl: '本周空闲人员', val: st.idle_this_week || 0, hint: `休假 ${st.on_leave_count || 0} 人`, cls: 'ok' },
-    { lbl: '审批中排期预定', val: st.pending_bookings || 0, hint: `涉及项目 ${D.projects.length} 个`, cls: (st.pending_bookings || 0) > 0 ? 'warn' : '' },
-    { lbl: '活跃决策 / 知识原件', val: `${D.decisions.length} / ${D.overview.artifacts}`, hint: `${D.overview.entities} 实体 · ${D.overview.events} 事件`, cls: '' },
+    { lbl: '排期池 / 在册人员', val: `${st.pool_count || 0} / ${st.roster_count || 0}`, hint: `知识库人物实体 ${D.health.total_people_entities}`, cls: '', tab: 'staffing', st: 'pool' },
+    { lbl: '本周过载人员', val: st.overloaded_this_week || 0, hint: '>100% 或 >=3 项目并发锁', cls: (st.overloaded_this_week || 0) > 0 ? 'danger' : 'ok', tab: 'staffing', st: 'overloaded' },
+    { lbl: '本周空闲人员', val: st.idle_this_week || 0, hint: `休假 ${st.on_leave_count || 0} 人`, cls: 'ok', tab: 'staffing', st: 'idle' },
+    { lbl: '审批中排期预定', val: st.pending_bookings || 0, hint: `涉及项目 ${D.projects.length} 个`, cls: (st.pending_bookings || 0) > 0 ? 'warn' : '', tab: 'projects', pf: 'alerts' },
+    { lbl: '活跃决策 / 知识原件', val: `${D.decisions.length} / ${D.overview.artifacts}`, hint: `${D.overview.entities} 实体 · ${D.overview.events} 事件`, cls: '', tab: 'decisions', df: 'due' },
   ];
+  function switchTab(tabName) {
+    document.querySelectorAll('#mainTabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tabName));
+    document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('active', p.id === `panel-${tabName}`));
+  }
   const kpiBar = document.getElementById('kpiBar');
   kpiItems.forEach((k) => {
-    const c = el('div', `kpi ${k.cls}`);
+    const c = el('div', `kpi clickable ${k.cls}`);
     c.appendChild(el('div', 'lbl', k.lbl));
     c.appendChild(el('div', 'val', k.val));
     c.appendChild(el('div', 'hint', k.hint));
+    c.addEventListener('click', () => {
+      switchTab(k.tab);
+      if (k.st) {
+        peopleFilter = k.st;
+        document.querySelectorAll('#peopleChips .chip').forEach((x) => x.classList.toggle('active', x.dataset.st === k.st));
+        renderPeople();
+      }
+      if (k.pf) {
+        projFilter = k.pf;
+        document.querySelectorAll('#projChips .chip').forEach((x) => x.classList.toggle('active', x.dataset.pf === k.pf));
+        renderProjects();
+      }
+      if (k.df) {
+        decFilter = k.df;
+        document.querySelectorAll('#decChips .chip').forEach((x) => x.classList.toggle('active', x.dataset.df === k.df));
+        renderDecisions();
+      }
+    });
     kpiBar.appendChild(c);
   });
 
@@ -905,11 +929,26 @@ const INDEX_TEMPLATE: &str = r##"<!DOCTYPE html>
   document.getElementById('mainTabs').addEventListener('click', (ev) => {
     const btn = ev.target.closest('button[data-tab]');
     if (!btn) return;
-    document.querySelectorAll('#mainTabs button').forEach((b) => b.classList.toggle('active', b === btn));
-    document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('active', p.id === `panel-${btn.dataset.tab}`));
+    switchTab(btn.dataset.tab);
   });
 
   // ---- Tab 1: Staffing ----
+  // Prioritize staffed/pool members (overloaded -> high FTE -> idle -> on_leave) so the first screen
+  // immediately surfaces the live 9-week load matrix instead of unstaffed contacts.
+  const sortedPeople = [...D.people].sort((a, b) => {
+    const sa = a.staffing, sb = b.staffing;
+    const ha = sa ? 1 : 0, hb = sb ? 1 : 0;
+    if (ha !== hb) return hb - ha;
+    if (sa && sb) {
+      const oa = sa.overloaded ? 1 : 0, ob = sb.overloaded ? 1 : 0;
+      if (oa !== ob) return ob - oa;
+      if (sa.this_week_pct !== sb.this_week_pct) return sb.this_week_pct - sa.this_week_pct;
+      if (sa.over_weeks_count !== sb.over_weeks_count) return sb.over_weeks_count - sa.over_weeks_count;
+      const ia = sa.idle ? 1 : 0, ib = sb.idle ? 1 : 0;
+      if (ia !== ib) return ib - ia;
+    }
+    return (b.doc_count || 0) - (a.doc_count || 0) || a.name.localeCompare(b.name);
+  });
   let peopleFilter = 'all';
   let peopleQuery = '';
   let selectedPersonId = null;
@@ -999,7 +1038,7 @@ const INDEX_TEMPLATE: &str = r##"<!DOCTYPE html>
     const tbody = document.getElementById('peopleTbody');
     clear(tbody);
     const q = peopleQuery.trim().toLowerCase();
-    const list = D.people.filter((p) => {
+    const list = sortedPeople.filter((p) => {
       const s = p.staffing;
       const wp = p.work_profile;
       if (peopleFilter === 'overloaded' && !(s && (s.overloaded || s.overloaded_any_week))) return false;
@@ -1294,10 +1333,10 @@ const INDEX_TEMPLATE: &str = r##"<!DOCTYPE html>
   renderPeople();
   renderProjects();
   renderDecisions();
-  if (D.people.length) {
-    selectedPersonId = D.people[0].id;
+  if (sortedPeople.length) {
+    selectedPersonId = sortedPeople[0].id;
     renderPeople();
-    renderPersonDrawer(D.people[0]);
+    renderPersonDrawer(sortedPeople[0]);
   }
 })();
 </script>
