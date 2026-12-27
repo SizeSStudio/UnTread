@@ -353,6 +353,38 @@ pub struct DecisionWithCalibration {
     pub conflict_warnings: Vec<DecisionConflictWarning>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct ContextDecisionCalibration {
+    pub verdict: String,
+    pub owner_verified: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct ContextDecision {
+    pub decision_key: String,
+    pub topic: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub decision_text: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub rationale: String,
+    pub status: String,
+    pub trust: String,
+    pub unconfirmed_proposal: bool,
+    pub version: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revisit_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_calibration: Option<ContextDecisionCalibration>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RecallQuery<'a> {
     pub query: Option<&'a str>,
@@ -542,7 +574,7 @@ pub struct ContextPackResult {
     pub entities: Vec<serde_json::Value>,
     pub claims: Vec<serde_json::Value>,
     pub recent_facts: Vec<serde_json::Value>,
-    pub related_decisions: Vec<DecisionWithCalibration>,
+    pub related_decisions: Vec<ContextDecision>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflict_warnings: Vec<DecisionConflictWarning>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4030,6 +4062,248 @@ pub fn list_decision_conflicts(
     Ok(out)
 }
 
+#[derive(Debug, Default, Clone)]
+struct DecisionRelevanceStats {
+    total_docs: usize,
+    document_frequency: HashMap<String, usize>,
+}
+
+fn decision_query_terms(query: &str) -> Vec<String> {
+    const GENERIC_TERMS: &[&str] = &[
+        "the", "and", "for", "with", "from", "work", "project", "ent", "proj", "status",
+        "state", "progress", "update", "report", "项目", "工作", "方案", "文档", "记录",
+        "系统", "问题", "推进", "确认", "相关", "目前", "最新", "进展", "管理", "架构",
+        "合作", "沟通", "日报", "周报", "状态",
+    ];
+    let mut cleaned = query.to_lowercase();
+    for term in GENERIC_TERMS.iter().filter(|term| !term.is_ascii()) {
+        cleaned = cleaned.replace(term, " ");
+    }
+    cjk_tokens(&cleaned)
+        .into_iter()
+        .filter(|term| !GENERIC_TERMS.contains(&term.as_str()))
+        .collect()
+}
+
+fn decision_relevance_haystacks(rec: &DecisionRecord) -> (String, String, String) {
+    (
+        rec.topic.to_lowercase(),
+        format!(
+            "{} {} {} {}",
+            rec.context_summary, rec.decision_text, rec.rationale, rec.expected_outcome
+        )
+        .to_lowercase(),
+        format!(
+            "{} {}",
+            rec.entity_id.as_deref().unwrap_or_default(),
+            rec.domain
+        )
+        .to_lowercase(),
+    )
+}
+
+fn contains_decision_term(haystack: &str, term: &str) -> bool {
+    if term.chars().count() == 1 && !term.is_ascii() {
+        return haystack.contains(term);
+    }
+    contains_term_with_boundary(haystack, term)
+}
+
+fn add_decision_relevance_record(
+    stats: &mut DecisionRelevanceStats,
+    terms: &[String],
+    rec: &DecisionRecord,
+) {
+    let (topic, body, identity) = decision_relevance_haystacks(rec);
+    stats.total_docs += 1;
+    for term in terms {
+        if contains_decision_term(&topic, term)
+            || contains_decision_term(&body, term)
+            || contains_decision_term(&identity, term)
+        {
+            *stats
+                .document_frequency
+                .entry(term.clone())
+                .or_insert(0) += 1;
+        }
+    }
+}
+
+fn load_decision_relevance_stats(
+    conn: &Connection,
+    where_sql: &str,
+    params: &[SqlValue],
+    terms: &[String],
+) -> Result<DecisionRelevanceStats, DecisionError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT d.topic, d.context_summary, d.decision_text, d.rationale, d.expected_outcome,
+                d.entity_id, d.domain
+         FROM decisions d
+         WHERE {where_sql}"
+    ))?;
+    let rows = stmt.query_map(params_from_iter(params.iter().cloned()), |r| {
+        Ok(DecisionRecord {
+            decision_key: String::new(),
+            topic: r.get(0)?,
+            domain: r.get(6)?,
+            entity_id: r.get(5)?,
+            visibility: String::new(),
+            trust: String::new(),
+            kind: String::new(),
+            context_summary: r.get(1)?,
+            decision_text: r.get(2)?,
+            rationale: r.get(3)?,
+            expected_outcome: r.get(4)?,
+            confidence: 0.0,
+            revisit_at: None,
+            status: String::new(),
+            superseded_by: None,
+            supersedes_key: None,
+            source_agent: String::new(),
+            source_artifact: None,
+            source_ref: String::new(),
+            content_sha256: String::new(),
+            version: 1,
+            expected_version: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        })
+    })?;
+    let mut stats = DecisionRelevanceStats::default();
+    for row in rows {
+        let rec = row?;
+        add_decision_relevance_record(&mut stats, terms, &rec);
+    }
+    Ok(stats)
+}
+
+fn query_has_question_marker(query: &str) -> bool {
+    query.contains(['?', '？'])
+        || ["谁", "哪", "吗", "什么", "是否", "如何", "怎么", "为何", "何时", "多少", "要不要", "能不能"]
+            .iter()
+            .any(|marker| query.contains(marker))
+}
+
+fn query_term_is_identifier(query: &str, term: &str) -> bool {
+    if !term.is_ascii() {
+        return false;
+    }
+    if term
+        .chars()
+        .any(|c| c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
+    {
+        return true;
+    }
+    query.split_whitespace().any(|raw| {
+        let word = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        word.eq_ignore_ascii_case(term)
+            && word.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+    })
+}
+
+/// Relevance for decisions that have no other tie to the query: `None` unless the match is
+/// distinctive enough to stand on its own.
+fn decision_relevance_score(
+    query: &str,
+    rec: &DecisionRecord,
+    stats: Option<&DecisionRelevanceStats>,
+) -> Option<f64> {
+    rank_decision_relevance(query, rec, stats)
+        .filter(|(_, passes_gate)| *passes_gate)
+        .map(|(score, _)| score)
+}
+
+/// Raw score plus whether it clears the standalone gate. Decisions already tied to the anchor
+/// project rank by the raw score, otherwise weak matches would all tie and fall back to recency.
+fn rank_decision_relevance(
+    query: &str,
+    rec: &DecisionRecord,
+    stats: Option<&DecisionRelevanceStats>,
+) -> Option<(f64, bool)> {
+    let terms = decision_query_terms(query);
+    if terms.is_empty() {
+        return None;
+    }
+    let (topic, body, identity) = decision_relevance_haystacks(rec);
+    let doc_count = stats.map_or(1, |s| s.total_docs.max(1));
+    let query_lower = query.trim().to_lowercase();
+    let mut matched = 0usize;
+    let mut matched_idf = 0.0_f64;
+    let mut total_idf = 0.0_f64;
+    let mut strength = 0.0_f64;
+    let mut topic_hits = 0usize;
+    let mut high_topic_hits = 0usize;
+    let mut high_body_hits = 0usize;
+    let mut identifier_hit = false;
+    let mut identity_hits = 0usize;
+    for term in &terms {
+        let in_topic = contains_decision_term(&topic, term);
+        let in_body = contains_decision_term(&body, term);
+        let in_identity = contains_decision_term(&identity, term);
+        let df = stats
+            .and_then(|s| s.document_frequency.get(term).copied())
+            .unwrap_or(0);
+        let idf = (((doc_count + 1) as f64) / ((df + 1) as f64)).ln() + 1.0;
+        total_idf += idf;
+        if !(in_topic || in_body || in_identity) {
+            continue;
+        }
+        matched += 1;
+        matched_idf += idf;
+        let highly_distinctive = df <= 1 || (doc_count >= 10 && df * 5 <= doc_count);
+        if in_topic {
+            topic_hits += 1;
+            strength += idf * 3.0;
+            if highly_distinctive {
+                high_topic_hits += 1;
+            }
+        } else if in_identity {
+            identity_hits += 1;
+            strength += idf * 2.0;
+        } else {
+            strength += idf;
+            if highly_distinctive {
+                high_body_hits += 1;
+            }
+        }
+        if highly_distinctive && (in_topic || in_identity) && query_term_is_identifier(query, term) {
+            identifier_hit = true;
+        }
+    }
+    if matched == 0 {
+        return None;
+    }
+
+    let coverage = matched as f64 / terms.len() as f64;
+    let idf_coverage = matched_idf / total_idf.max(f64::EPSILON);
+    let passes_absolute_gate = if terms.len() == 1 {
+        identity_hits > 0
+            || topic_hits > 0
+            || high_body_hits >= 1
+            || high_topic_hits >= 1
+            || identifier_hit
+            || (query_has_question_marker(query) && high_topic_hits >= 1)
+    } else {
+        coverage > 0.5
+            || high_topic_hits >= 2
+            || identifier_hit
+            || (query_has_question_marker(query) && high_topic_hits >= 1)
+    };
+    let strength = (strength / (total_idf * 3.0)).min(1.0);
+    let phrase_bonus = if query_lower.chars().count() >= 2
+        && [topic.as_str(), body.as_str(), identity.as_str()]
+            .iter()
+            .any(|hay| hay.contains(&query_lower))
+    {
+        0.15
+    } else {
+        0.0
+    };
+    let topic_bonus = if topic_hits > 0 { 0.05 } else { 0.0 };
+    let score = 0.3 * coverage + 0.35 * idf_coverage + 0.35 * strength + phrase_bonus + topic_bonus;
+    Some((score.min(0.99), passes_absolute_gate))
+}
+
 /// Read-only recall over `ut-decisions.sqlite` (plus optional in-memory inbox overlay for `Owner`).
 pub fn recall_decisions(
     home: &Path,
@@ -4038,16 +4312,38 @@ pub fn recall_decisions(
     cfg: &UtRuntimeConfig,
     q: &RecallQuery<'_>,
 ) -> Result<Vec<DecisionWithCalibration>, DecisionError> {
-    let db_path = cfg.decisions.resolve_db_path(home);
     let cap = if q.limit == 0 {
         10
     } else {
         q.limit.clamp(1, 30)
     } as usize;
+    recall_decisions_with_cap(home, scope, policy, cfg, q, cap)
+}
+
+fn recall_decisions_with_cap(
+    home: &Path,
+    scope: AccessScope,
+    policy: &ScopePolicy,
+    cfg: &UtRuntimeConfig,
+    q: &RecallQuery<'_>,
+    cap: usize,
+) -> Result<Vec<DecisionWithCalibration>, DecisionError> {
+    let db_path = cfg.decisions.resolve_db_path(home);
     let include_proposed = scope == AccessScope::Owner && q.include_proposed;
+    let query_text = q
+        .query
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref query) = query_text
+        && decision_query_terms(query).is_empty()
+    {
+        return Ok(Vec::new());
+    }
 
     let mut results: Vec<DecisionWithCalibration> = Vec::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut relevance_stats: Option<DecisionRelevanceStats> = None;
 
     if let Some(conn) = open_decisions_ro(&db_path)? {
         let scope_f = policy.sql_filter(scope, ScopeTable::Decisions, "d");
@@ -4080,19 +4376,6 @@ pub fn recall_decisions(
             sql_params.push(SqlValue::Text(due.to_owned()));
         }
 
-        let query_expr = q
-            .query
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| {
-                cjk_tokens(s)
-                    .into_iter()
-                    .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-                    .collect::<Vec<_>>()
-                    .join(" OR ")
-            })
-            .filter(|s| !s.is_empty());
-
         let ver_col = if decisions_table_has_version_col(&conn) {
             "d.version"
         } else {
@@ -4103,29 +4386,64 @@ pub fn recall_decisions(
         } else {
             "NULL"
         };
-        let (sql, final_params) = if let Some(expr) = query_expr {
-            let mut p = Vec::with_capacity(sql_params.len() + 2);
-            p.push(SqlValue::Text(expr));
-            p.extend(sql_params);
-            p.push(SqlValue::Integer((cap * 3).min(90) as i64));
+        relevance_stats = if let Some(query) = query_text.as_deref() {
+            let terms = decision_query_terms(query);
+            Some(load_decision_relevance_stats(
+                &conn,
+                &where_parts.join(" AND "),
+                &sql_params,
+                &terms,
+            )?)
+        } else {
+            None
+        };
+        let (sql, final_params) = if let Some(query) = query_text.as_deref() {
+            let fts_expr = cjk_tokens(query)
+                .into_iter()
+                .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            let query_terms = decision_query_terms(query);
+            let mut query_parts = Vec::new();
+            let mut p = sql_params;
+            if !fts_expr.is_empty() {
+                query_parts.push(
+                    "d.id IN (SELECT rowid FROM decisions_fts WHERE decisions_fts MATCH ?)"
+                        .to_owned(),
+                );
+                p.push(SqlValue::Text(fts_expr));
+            }
+            let query_lower = query.to_lowercase();
+            query_parts.push(
+                "lower(COALESCE(d.entity_id, '')) = ? OR lower(d.domain) = ?".to_owned(),
+            );
+            p.push(SqlValue::Text(query_lower.clone()));
+            p.push(SqlValue::Text(query_lower));
+            for term in query_terms {
+                let pattern = format!("%{term}%");
+                query_parts.push(
+                    "lower(COALESCE(d.entity_id, '')) LIKE ? OR lower(d.domain) LIKE ?"
+                        .to_owned(),
+                );
+                p.push(SqlValue::Text(pattern.clone()));
+                p.push(SqlValue::Text(pattern));
+            }
+            where_parts.push(format!("({})", query_parts.join(" OR ")));
             (
                 format!(
                     "SELECT d.id, d.decision_key, d.topic, d.domain, d.entity_id, d.visibility, d.trust, d.kind,
                             d.context_summary, d.decision_text, d.rationale, d.expected_outcome, d.confidence,
                             d.revisit_at, d.status, d.superseded_by, d.source_agent, d.source_artifact,
-                            d.source_ref, d.content_sha256, d.created_at, d.updated_at, {ver_col}, {sup_col}, abs(bm25(decisions_fts))
-                     FROM decisions_fts
-                     JOIN decisions d ON d.id = decisions_fts.rowid
-                     WHERE decisions_fts MATCH ? AND {}
-                     ORDER BY bm25(decisions_fts), d.updated_at DESC
-                     LIMIT ?",
+                            d.source_ref, d.content_sha256, d.created_at, d.updated_at, {ver_col}, {sup_col}
+                     FROM decisions d
+                     WHERE {}
+                     ORDER BY d.updated_at DESC, d.id DESC",
                     where_parts.join(" AND ")
                 ),
                 p,
             )
         } else {
-            let mut p = sql_params;
-            p.push(SqlValue::Integer((cap * 3).min(90) as i64));
+            let p = sql_params;
             let order = if q.due_before.is_some() {
                 "d.revisit_at ASC, d.updated_at DESC"
             } else {
@@ -4136,11 +4454,10 @@ pub fn recall_decisions(
                     "SELECT d.id, d.decision_key, d.topic, d.domain, d.entity_id, d.visibility, d.trust, d.kind,
                             d.context_summary, d.decision_text, d.rationale, d.expected_outcome, d.confidence,
                             d.revisit_at, d.status, d.superseded_by, d.source_agent, d.source_artifact,
-                            d.source_ref, d.content_sha256, d.created_at, d.updated_at, {ver_col}, {sup_col}, 0.0
+                            d.source_ref, d.content_sha256, d.created_at, d.updated_at, {ver_col}, {sup_col}
                      FROM decisions d
                      WHERE {}
-                     ORDER BY {order}
-                     LIMIT ?",
+                     ORDER BY {order}",
                     where_parts.join(" AND ")
                 ),
                 p,
@@ -4149,20 +4466,10 @@ pub fn recall_decisions(
 
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
-            .query_map(params_from_iter(final_params), |r| {
-                let (id, rec) = row_to_decision_with_id(r)?;
-                let bm25: f64 = r.get(24)?;
-                Ok((id, rec, bm25))
-            })?
+            .query_map(params_from_iter(final_params), row_to_decision_with_id)?
             .collect::<Result<Vec<_>, _>>()?;
 
-        let max_bm25 = rows
-            .iter()
-            .map(|(_, _, b)| *b)
-            .fold(0.0_f64, f64::max)
-            .max(1e-6);
-
-        for (id, rec, bm25) in rows {
+        for (id, rec) in rows {
             let latest = load_latest_calibration(&conn, id, &rec.decision_key)?;
             if let Some(want_verdict) = q.verdict.map(str::trim).filter(|s| !s.is_empty()) {
                 let matched = latest
@@ -4172,7 +4479,16 @@ pub fn recall_decisions(
                     continue;
                 }
             }
-            let mut score = if bm25 > 0.0 { bm25 / max_bm25 } else { 0.5 };
+            let mut score = if let Some(query) = query_text.as_deref() {
+                let Some(relevance) =
+                    decision_relevance_score(query, &rec, relevance_stats.as_ref())
+                else {
+                    continue;
+                };
+                relevance
+            } else {
+                0.5
+            };
             if let Some(ref cal) = latest {
                 if cal.owner_verified {
                     score += 0.15;
@@ -4189,7 +4505,7 @@ pub fn recall_decisions(
                 unconfirmed_proposal: rec.trust != "owner_confirmed",
                 decision: rec,
                 latest_calibration: latest,
-                score: Some((score * 1000.0).round() / 1000.0),
+                score: Some((score.min(0.99) * 1000.0).round() / 1000.0),
                 conflict_warnings: Vec::new(),
             });
         }
@@ -4198,12 +4514,6 @@ pub fn recall_decisions(
     // Owner read-your-own-writes overlay of un-drained inbox proposals (strictly owner-only).
     if include_proposed {
         let inbox_path = cfg.decisions.resolve_inbox_path(home);
-        let q_tokens: Vec<String> = q
-            .query
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(cjk_tokens)
-            .unwrap_or_default();
         for rec in read_inbox_proposals(&inbox_path).into_iter().rev() {
             if seen_keys.contains(&rec.decision_key) {
                 continue;
@@ -4225,19 +4535,20 @@ pub fn recall_decisions(
             {
                 continue;
             }
-            if !q_tokens.is_empty() {
-                let hay = format!("{} {} {}", rec.topic, rec.decision_text, rec.expected_outcome)
-                    .to_lowercase();
-                if !q_tokens.iter().any(|t| hay.contains(t)) {
+            let query_score = if let Some(query) = query_text.as_deref() {
+                let Some(score) = decision_relevance_score(query, &rec, relevance_stats.as_ref()) else {
                     continue;
-                }
-            }
+                };
+                Some(score)
+            } else {
+                None
+            };
             seen_keys.insert(rec.decision_key.clone());
             results.push(DecisionWithCalibration {
                 unconfirmed_proposal: true,
                 decision: rec,
                 latest_calibration: None,
-                score: Some(0.1),
+                score: Some(query_score.unwrap_or(0.1)),
                 conflict_warnings: Vec::new(),
             });
         }
@@ -4335,6 +4646,32 @@ fn load_latest_calibration(
         )
         .optional()?;
     Ok(row)
+}
+
+fn compact_context_decision(item: &DecisionWithCalibration) -> ContextDecision {
+    let decision = &item.decision;
+    ContextDecision {
+        decision_key: decision.decision_key.clone(),
+        topic: decision.topic.clone(),
+        decision_text: if decision.decision_text != decision.topic {
+            decision.decision_text.clone()
+        } else {
+            String::new()
+        },
+        rationale: decision.rationale.clone(),
+        status: decision.status.clone(),
+        trust: decision.trust.clone(),
+        unconfirmed_proposal: item.unconfirmed_proposal,
+        version: decision.version,
+        revisit_at: decision.revisit_at.clone(),
+        entity_id: decision.entity_id.clone(),
+        domain: (!decision.domain.is_empty()).then(|| decision.domain.clone()),
+        score: item.score,
+        latest_calibration: item.latest_calibration.as_ref().map(|cal| ContextDecisionCalibration {
+            verdict: cal.verdict.clone(),
+            owner_verified: cal.owner_verified,
+        }),
+    }
 }
 
 /// Deterministic 0-LLM `ut_context_pack` assembly honoring `ScopePolicy` & `UtRuntimeConfig`.
@@ -4488,7 +4825,8 @@ pub fn build_context_pack(
     let brief_leftover = (brief_budget - brief_used).max(0);
 
     // 3. Related decisions section (strictly honoring trust + scope)
-    let mut related_decisions = Vec::new();
+    let mut related_decisions: Vec<ContextDecision> = Vec::new();
+    let mut related_decision_records: Vec<DecisionWithCalibration> = Vec::new();
     let mut recalled_decision_keys: HashSet<String> = HashSet::new();
     let dec_budget = if q.include_decisions {
         ((total_budget as f64) * w_dec).round() as i64 + ent_leftover + brief_leftover
@@ -4500,51 +4838,143 @@ pub fn build_context_pack(
         && let Some(h) = home
     {
         let max_d = cfg.context_pack.max_decisions;
-        // Confirmed decisions first
-        let mut candidates = recall_decisions(
-            h,
-            scope,
-            policy,
-            cfg,
-            &RecallQuery {
-                query: Some(topic),
-                entity_id: q.entity_id,
-                domain: q.domain,
-                status: None,
-                verdict: None,
-                due_before: None,
-                include_proposed: false,
-                limit: max_d,
-            },
-        )?;
-        // Under Owner scope, append up to 2 unconfirmed proposals clearly marked.
-        if scope == AccessScope::Owner {
-            let proposed = recall_decisions(
+        let direct_entity_id = anchor_entity_id
+            .as_deref()
+            .filter(|eid| !eid.trim().is_empty());
+        let mut candidates = if let Some(eid) = direct_entity_id {
+            recall_decisions_with_cap(
+                h,
+                scope,
+                policy,
+                cfg,
+                &RecallQuery {
+                    query: None,
+                    entity_id: Some(eid),
+                    domain: q.domain,
+                    status: None,
+                    verdict: None,
+                    due_before: None,
+                    include_proposed: false,
+                    limit: 0,
+                },
+                usize::MAX,
+            )?
+        } else {
+            Vec::new()
+        };
+        // Decisions outside the anchor are only eligible through absolute lexical relevance.
+        if q.entity_id.is_none() {
+            let topical = recall_decisions(
                 h,
                 scope,
                 policy,
                 cfg,
                 &RecallQuery {
                     query: Some(topic),
-                    entity_id: q.entity_id,
+                    entity_id: None,
                     domain: q.domain,
-                    status: Some("proposed"),
+                    status: None,
                     verdict: None,
                     due_before: None,
-                    include_proposed: true,
-                    limit: 2,
+                    include_proposed: false,
+                    limit: max_d,
                 },
             )?;
+            let existing: HashSet<String> = candidates
+                .iter()
+                .map(|item| item.decision.decision_key.clone())
+                .collect();
+            candidates.extend(
+                topical
+                    .into_iter()
+                    .filter(|item| !existing.contains(&item.decision.decision_key)),
+            );
+        }
+        // Under Owner scope, append up to 2 unconfirmed proposals clearly marked.
+        let mut proposed_candidates = Vec::new();
+        if scope == AccessScope::Owner {
+            let mut proposed = if let Some(eid) = direct_entity_id {
+                recall_decisions(
+                    h,
+                    scope,
+                    policy,
+                    cfg,
+                    &RecallQuery {
+                        query: None,
+                        entity_id: Some(eid),
+                        domain: q.domain,
+                        status: Some("proposed"),
+                        verdict: None,
+                        due_before: None,
+                        include_proposed: true,
+                        limit: 2,
+                    },
+                )?
+            } else {
+                Vec::new()
+            };
+            if q.entity_id.is_none() {
+                proposed.extend(recall_decisions(
+                    h,
+                    scope,
+                    policy,
+                    cfg,
+                    &RecallQuery {
+                        query: Some(topic),
+                        entity_id: None,
+                        domain: q.domain,
+                        status: Some("proposed"),
+                        verdict: None,
+                        due_before: None,
+                        include_proposed: true,
+                        limit: 2,
+                    },
+                )?);
+            }
             let existing: HashSet<String> = candidates
                 .iter()
                 .map(|c| c.decision.decision_key.clone())
                 .collect();
             for p in proposed {
                 if !existing.contains(&p.decision.decision_key) {
-                    candidates.push(p);
+                    proposed_candidates.push(p);
                 }
             }
+            proposed_candidates.sort_by(|a, b| {
+                b.score
+                    .unwrap_or(0.0)
+                    .partial_cmp(&a.score.unwrap_or(0.0))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.decision.updated_at.cmp(&a.decision.updated_at))
+            });
+            proposed_candidates.truncate(2);
         }
+
+        let anchor_id_for_sort = direct_entity_id;
+        let topic_terms = decision_query_terms(topic);
+        let mut pack_stats = DecisionRelevanceStats::default();
+        for item in &candidates {
+            add_decision_relevance_record(&mut pack_stats, &topic_terms, &item.decision);
+        }
+        let pack_relevance = |rec: &DecisionRecord| {
+            rank_decision_relevance(topic, rec, Some(&pack_stats)).map_or(0.0, |(score, _)| score)
+        };
+        candidates.sort_by(|a, b| {
+            let a_anchor = anchor_id_for_sort.is_some_and(|eid| {
+                a.decision.entity_id.as_deref() == Some(eid)
+            });
+            let b_anchor = anchor_id_for_sort.is_some_and(|eid| {
+                b.decision.entity_id.as_deref() == Some(eid)
+            });
+            b_anchor
+                .cmp(&a_anchor)
+                .then_with(|| {
+                    pack_relevance(&b.decision).total_cmp(&pack_relevance(&a.decision))
+                })
+                .then_with(|| b.decision.updated_at.cmp(&a.decision.updated_at))
+        });
+        candidates.truncate(max_d as usize);
+        candidates.extend(proposed_candidates);
 
         // WorkOnly cross-ref defense: ensure decision.source_artifact (if present) is also allowed.
         let mut work_art_cache: HashMap<String, bool> = HashMap::new();
@@ -4577,14 +5007,23 @@ pub fn build_context_pack(
                     continue;
                 }
             }
+            let is_anchor = direct_entity_id.is_some_and(|eid| {
+                item.decision.entity_id.as_deref() == Some(eid)
+            });
+            let relevance = pack_relevance(&item.decision);
+            // Belonging to the project is a floor, scaled so relevance still separates the rest.
+            let score = if is_anchor { 0.35 + 0.64 * relevance } else { relevance };
+            item.score = Some((score.min(0.99) * 1000.0).round() / 1000.0);
             item.decision.context_summary =
                 truncate_chars(&item.decision.context_summary, MAX_SNIPPET_CHARS);
-            let est = estimate_tokens(&serde_json::to_string(&item).unwrap_or_default());
+            let compact = compact_context_decision(&item);
+            let est = estimate_tokens(&serde_json::to_string(&compact).unwrap_or_default());
             if dec_used + est <= dec_budget && used_tokens + est <= total_budget {
                 dec_used += est;
                 used_tokens += est;
                 recalled_decision_keys.insert(item.decision.decision_key.clone());
-                related_decisions.push(item);
+                related_decision_records.push(item);
+                related_decisions.push(compact);
             } else if !dropped_sections.iter().any(|s| s == "related_decisions") {
                 dropped_sections.push("related_decisions".to_owned());
             }
@@ -4669,6 +5108,8 @@ pub fn build_context_pack(
 
     // Fallback anchor resolution: if direct name/alias/token lookup found no entity, infer the
     // dominant scoped entity from the top matched facts so entity & timeline sections still bind.
+    // This late, evidence-derived anchor is not reused for decisions because it is less reliable
+    // than a topic-resolved entity and could pull an unrelated project's decisions.
     if entities_out.is_empty()
         && q.entity_id.map(str::trim).is_none_or(str::is_empty)
         && !matched_artifact_ids.is_empty()
@@ -4812,7 +5253,7 @@ pub fn build_context_pack(
     // Collect deduplicated decision conflict warnings from recalled decisions.
     let mut pack_conflicts: Vec<DecisionConflictWarning> = Vec::new();
     let mut seen_conflict_pairs: HashSet<(String, String)> = HashSet::new();
-    for item in &related_decisions {
+    for item in &related_decision_records {
         for w in &item.conflict_warnings {
             let pair = if w.decision_key <= w.conflicting_key {
                 (w.decision_key.clone(), w.conflicting_key.clone())
@@ -5132,7 +5573,16 @@ fn entity_kind_anchor_bonus(kind: &str) -> i32 {
     }
 }
 
-type AnchorEntityRow = (String, String, String, String, String);
+type AnchorEntityRow = (String, String, String, String, String, String);
+
+fn alias_anchor_bonus(kind: &str) -> i32 {
+    match kind {
+        "project" | "program" => 300,
+        "workstream" => 60,
+        "deliverable" => 10,
+        _ => 0,
+    }
+}
 
 fn load_anchor_entity_fast(
     conn: &Connection,
@@ -5147,42 +5597,71 @@ fn load_anchor_entity_fast(
     let ent_f = policy.sql_filter(scope, ScopeTable::Entities, "e");
     let ql = q.to_lowercase();
 
-    // Stage A: fast direct match (exact id/name, query substring of name, or entity name contained
-    // inside a multi-word query such as "<ProjectName> <Keyword>").
-    let mut p = Vec::with_capacity(ent_f.params.len() + 6);
+    // Stage A ranks exact id/name before aliases, then name substrings. Alias terms are included
+    // here so a broad name match cannot hide a more authoritative project/program alias.
+    let terms = tokenize_anchor_terms(q);
+    let alias_exact_pattern = format!(
+        "%\"{}\"%",
+        ql.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    let alias_term_clauses: Vec<String> = terms
+        .iter()
+        .take(6)
+        .map(|_| "lower(e.aliases_json) LIKE ?".to_owned())
+        .collect();
+    let alias_term_sql = if alias_term_clauses.is_empty() {
+        "0".to_owned()
+    } else {
+        alias_term_clauses.join(" OR ")
+    };
+    let alias_term_order = alias_term_sql.clone();
+    let mut p = Vec::with_capacity(ent_f.params.len() + terms.len() * 2 + 8);
     p.push(SqlValue::Text(q.to_owned()));
     p.push(SqlValue::Text(ql.clone()));
     p.push(SqlValue::Text(ql.clone()));
     p.push(SqlValue::Text(ql.clone()));
+    for term in terms.iter().take(6) {
+        p.push(SqlValue::Text(format!("%{term}%")));
+    }
     p.extend(ent_f.params.clone());
     p.push(SqlValue::Text(q.to_owned()));
     p.push(SqlValue::Text(ql.clone()));
+    p.push(SqlValue::Text(alias_exact_pattern));
+    for term in terms.iter().take(6) {
+        p.push(SqlValue::Text(format!("%{term}%")));
+    }
     p.push(SqlValue::Text(ql.clone()));
     let mut stmt = conn.prepare(&format!(
-        "SELECT e.id, e.kind, e.domain, e.name, e.summary
+        "SELECT e.id, e.kind, e.domain, e.name, e.summary, e.aliases_json
          FROM entities e
          WHERE (
            e.id = ?
            OR lower(e.name) = ?
            OR instr(lower(e.name), ?) > 0
            OR (length(trim(e.name)) >= 2 AND instr(?, lower(e.name)) > 0)
+           OR ({alias_term_sql})
          ) AND ({})
          ORDER BY
            CASE
              WHEN e.id = ? THEN 0
              WHEN lower(e.name) = ? THEN 1
-             WHEN instr(lower(e.name), ?) > 0 THEN 2
-             ELSE 3
+             WHEN lower(e.aliases_json) LIKE ? THEN 2
+             WHEN ({alias_term_order}) THEN 3
+             WHEN instr(lower(e.name), ?) > 0 THEN 4
+             ELSE 5
            END,
            CASE
-             WHEN e.kind IN ('project','program','workstream') THEN 0
-             WHEN e.kind = 'person' THEN 1
-             WHEN e.kind = 'org' THEN 2
-             ELSE 3
+             WHEN e.kind IN ('project','program') THEN 0
+             WHEN e.kind = 'workstream' THEN 1
+             WHEN e.kind = 'person' THEN 2
+             WHEN e.kind = 'org' THEN 3
+             ELSE 4
            END,
            length(e.name) DESC
-         LIMIT 20",
-        ent_f.sql
+         LIMIT 96",
+        ent_f.sql,
+        alias_term_sql = alias_term_sql,
+        alias_term_order = alias_term_order,
     ))?;
     let candidates = stmt
         .query_map(params_from_iter(p), |r| {
@@ -5192,6 +5671,7 @@ fn load_anchor_entity_fast(
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -5199,15 +5679,30 @@ fn load_anchor_entity_fast(
 
     let mut best: Option<(i32, AnchorEntityRow)> = None;
     for cand in candidates {
-        let (ref id, ref kind, _, ref name, _) = cand;
+        let (ref id, ref kind, _, ref name, _, ref aliases_json) = cand;
         let nl = name.trim().to_lowercase();
         if nl.is_empty() {
             continue;
         }
+        let aliases: Vec<String> = serde_json::from_str(aliases_json).unwrap_or_default();
+        let exact_alias = aliases.iter().any(|alias| alias.trim().eq_ignore_ascii_case(q));
+        let contained_alias = aliases
+            .iter()
+            .filter_map(|alias| {
+                let alias_lower = alias.trim().to_lowercase();
+                (alias_lower.chars().count() >= 2
+                    && contains_term_with_boundary(&ql, &alias_lower))
+                    .then_some(alias_lower)
+            })
+            .max_by_key(|alias| alias.chars().count());
         let base_score = if id == q {
             10_000
         } else if nl == ql {
             9_000
+        } else if exact_alias {
+            8_500 + alias_anchor_bonus(kind)
+        } else if let Some(alias) = contained_alias {
+            8_000 + (alias.chars().count() as i32 * 10) + alias_anchor_bonus(kind)
         } else if nl.contains(&ql) {
             // Query is a substring of entity name: prefer closer length match + primary entity kinds.
             5_000 - (nl.chars().count() as i32).min(400) + entity_kind_anchor_bonus(kind)
@@ -5221,7 +5716,7 @@ fn load_anchor_entity_fast(
             best = Some((base_score, cand));
         }
     }
-    if let Some((_, (id, kind, domain, name, summary))) = best {
+    if let Some((_, (id, kind, domain, name, summary, _))) = best {
         return build_anchor_entity_json(conn, scope, policy, id, kind, domain, name, summary)
             .map(Some);
     }
@@ -5315,10 +5810,10 @@ fn load_anchor_entity_fast(
         }
         score += entity_kind_anchor_bonus(&kind);
         if best_tok.as_ref().is_none_or(|(s, _)| score > *s) {
-            best_tok = Some((score, (id, kind, domain, name, summary)));
+            best_tok = Some((score, (id, kind, domain, name, summary, aliases_json)));
         }
     }
-    let Some((_, (id, kind, domain, name, summary))) = best_tok else {
+    let Some((_, (id, kind, domain, name, summary, _))) = best_tok else {
         return Ok(None);
     };
     build_anchor_entity_json(conn, scope, policy, id, kind, domain, name, summary).map(Some)
@@ -6806,9 +7301,9 @@ mod tests {
         )
         .unwrap();
         assert!(pack.related_decisions.iter().all(|d| {
-            !matches!(d.decision.status.as_str(), "dropped" | "superseded")
-                && d.decision.decision_key != "evt:online:gh:pr:demo/repo#74"
-                && d.decision.decision_key != "dec:alpha-old"
+            !matches!(d.status.as_str(), "dropped" | "superseded")
+                && d.decision_key != "evt:online:gh:pr:demo/repo#74"
+                && d.decision_key != "dec:alpha-old"
         }));
 
         // Explicit drop_decisions on an active key works and is idempotent
@@ -8416,5 +8911,573 @@ mod tests {
         assert!(work_priv.entities.is_empty());
         assert!(work_priv.timeline.is_empty());
         assert!(work_priv.recent_facts.is_empty());
+    }
+
+    #[test]
+    fn decision_recall_anchors_projects_and_rejects_generic_or_stale_matches() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let db_path = home.join("ut-kb.sqlite");
+        let store = Store::create(&db_path).unwrap();
+        store
+            .transaction(|tx| {
+                tx.execute_batch(
+                    "INSERT INTO entities(id,kind,domain,name,summary,aliases_json,updated_at) VALUES
+                       ('ent:proj:harbor-east','project','work:project:harbor-east','Harbor East Pilot','Terminal pilot','[]','2026-12-27'),
+                       ('ent:proj:other','project','work:project:other','Other Project','Other work','[]','2026-12-27');",
+                )?;
+                crate::store::rebuild_fts(tx)?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+
+        let pool = ReadPool::open(&db_path).unwrap();
+        let policy = sample_policy();
+        let cfg = UtRuntimeConfig::default();
+
+        let record = |decision_key: &str,
+                      topic: &str,
+                      decision_text: &str,
+                      visibility: &str,
+                      domain: &str,
+                      entity_id: &str,
+                      supersedes_key: Option<&str>| {
+            record_decision_direct(
+                home,
+                None,
+                &policy,
+                &cfg,
+                &DecisionInput {
+                    decision_key: Some(decision_key.into()),
+                    topic: topic.into(),
+                    decision_text: decision_text.into(),
+                    visibility: visibility.into(),
+                    domain: Some(domain.into()),
+                    entity_id: Some(entity_id.into()),
+                    supersedes_key: supersedes_key.map(str::to_owned),
+                    ..Default::default()
+                },
+                true,
+            )
+        };
+
+        record(
+            "dec:harbor:terminal",
+            "Terminal Handover Gate",
+            "Approve the handover gate after rehearsal",
+            "work",
+            "work:project:harbor-east",
+            "ent:proj:harbor-east",
+            None,
+        )
+        .unwrap();
+        record(
+            "dec:harbor:safety",
+            "Crane Safety Rule",
+            "Require dual inspection before berth entry",
+            "work",
+            "work:project:harbor-east",
+            "ent:proj:harbor-east",
+            None,
+        )
+        .unwrap();
+        record(
+            "dec:harbor:private",
+            "Private Harbor Note",
+            "Keep this note outside work scope",
+            "private",
+            "personal:context",
+            "ent:proj:harbor-east",
+            None,
+        )
+        .unwrap();
+        record(
+            "dec:harbor:old",
+            "Legacy Crane Rule",
+            "Use the retired inspection process",
+            "work",
+            "work:project:harbor-east",
+            "ent:proj:harbor-east",
+            None,
+        )
+        .unwrap();
+        record(
+            "dec:harbor:new",
+            "Current Gate Rule",
+            "Use the current inspection process",
+            "work",
+            "work:project:harbor-east",
+            "ent:proj:harbor-east",
+            Some("dec:harbor:old"),
+        )
+        .unwrap();
+        record(
+            "dec:harbor:dropped",
+            "Dropped Crane Rule",
+            "Do not use this dropped process",
+            "work",
+            "work:project:harbor-east",
+            "ent:proj:harbor-east",
+            None,
+        )
+        .unwrap();
+        drop_decisions(
+            home,
+            &cfg,
+            &["dec:harbor:dropped".into()],
+            Some("test drop"),
+            false,
+        )
+        .unwrap();
+        record(
+            "dec:other:generic",
+            "项目进展状态",
+            "跟踪项目进展状态",
+            "work",
+            "work:project:other",
+            "ent:proj:other",
+            None,
+        )
+        .unwrap();
+
+        let pack = build_context_pack(
+            &pool,
+            Some(home),
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &ContextPackQuery {
+                topic: "Harbor East Pilot terminal",
+                entity_id: None,
+                domain: None,
+                lookback_days: 14,
+                token_budget: Some(6000),
+                include_decisions: true,
+                capture_queue_pending: 0,
+            },
+        )
+        .unwrap();
+        let pack_keys: Vec<&str> = pack
+            .related_decisions
+            .iter()
+            .map(|item| item.decision_key.as_str())
+            .collect();
+        assert!(pack_keys.contains(&"dec:harbor:terminal"));
+        assert!(pack_keys.contains(&"dec:harbor:safety"));
+        assert!(pack_keys.contains(&"dec:harbor:private"));
+        assert!(pack_keys.contains(&"dec:harbor:new"));
+        assert!(!pack_keys.contains(&"dec:harbor:old"));
+        assert!(!pack_keys.contains(&"dec:harbor:dropped"));
+        assert!(!pack_keys.contains(&"dec:other:generic"));
+        assert_eq!(pack_keys.first(), Some(&"dec:harbor:terminal"));
+        let terminal_score = pack
+            .related_decisions
+            .iter()
+            .find(|item| item.decision_key == "dec:harbor:terminal")
+            .and_then(|item| item.score)
+            .unwrap();
+        let safety_score = pack
+            .related_decisions
+            .iter()
+            .find(|item| item.decision_key == "dec:harbor:safety")
+            .and_then(|item| item.score)
+            .unwrap();
+        assert!(terminal_score > safety_score);
+        assert!(terminal_score < 1.0);
+
+        let by_project_name = recall_decisions(
+            home,
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &RecallQuery {
+                query: Some("Harbor East Pilot"),
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(by_project_name.iter().any(|item| {
+            item.decision.entity_id.as_deref() == Some("ent:proj:harbor-east")
+        }));
+        let by_project_id = recall_decisions(
+            home,
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &RecallQuery {
+                query: Some("ent:proj:harbor-east"),
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(by_project_id.iter().all(|item| {
+            item.decision.entity_id.as_deref() == Some("ent:proj:harbor-east")
+        }));
+        assert!(!by_project_id.is_empty());
+
+        let generic_only = recall_decisions(
+            home,
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &RecallQuery {
+                query: Some("项目进展状态"),
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(generic_only.is_empty());
+
+        let empty_pack = build_context_pack(
+            &pool,
+            Some(home),
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &ContextPackQuery {
+                topic: "Completely Unrelated Subject",
+                entity_id: None,
+                domain: None,
+                lookback_days: 14,
+                token_budget: Some(6000),
+                include_decisions: true,
+                capture_queue_pending: 0,
+            },
+        )
+        .unwrap();
+        assert!(empty_pack.related_decisions.is_empty());
+
+        let unrelated = recall_decisions(
+            home,
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &RecallQuery {
+                query: Some("完全无关关键词"),
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(unrelated.is_empty());
+
+        let exact_entity = recall_decisions(
+            home,
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &RecallQuery {
+                entity_id: Some("ent:proj:harbor-east"),
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(exact_entity.iter().all(|item| {
+            item.decision.entity_id.as_deref() == Some("ent:proj:harbor-east")
+        }));
+        assert!(!exact_entity.is_empty());
+        let exact_domain = recall_decisions(
+            home,
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &RecallQuery {
+                domain: Some("work:project:harbor-east"),
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(exact_domain
+            .iter()
+            .all(|item| item.decision.domain == "work:project:harbor-east"));
+        assert!(!exact_domain.is_empty());
+
+        let work_pack = build_context_pack(
+            &pool,
+            Some(home),
+            AccessScope::WorkOnly,
+            &policy,
+            &cfg,
+            &ContextPackQuery {
+                topic: "Harbor East Pilot terminal",
+                entity_id: None,
+                domain: None,
+                lookback_days: 14,
+                token_budget: Some(6000),
+                include_decisions: true,
+                capture_queue_pending: 0,
+            },
+        )
+        .unwrap();
+        assert!(work_pack
+            .related_decisions
+            .iter()
+            .all(|item| item.decision_key != "dec:harbor:private"));
+    }
+
+    #[test]
+    fn context_pack_prefers_exact_project_alias_and_sorts_all_anchor_decisions_before_capping() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let db_path = home.join("ut-kb.sqlite");
+        let store = Store::create(&db_path).unwrap();
+        store
+            .transaction(|tx| {
+                tx.execute_batch(
+                    "INSERT INTO entities(id,kind,domain,name,summary,aliases_json,updated_at) VALUES
+                       ('ent:proj:harbor','project','work:project:harbor','Wave Control','Project anchor','[\"Harbor\"]','2026-12-27'),
+                       ('ent:ws:harbor-wave2','workstream','work:project:harbor','Harbor Wave2 Delivery','Longer name','[]','2026-12-27'),
+                       ('ent:ws:harbor-deploy','workstream','work:project:harbor','Harbor deployment Wave2','Alias collision','[]','2026-12-27');",
+                )?;
+                crate::store::rebuild_fts(tx)?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+
+        let policy = sample_policy();
+        let mut cfg = UtRuntimeConfig::default();
+        cfg.context_pack.max_decisions = 2;
+        let record = |key: &str, topic: &str, entity_id: &str| {
+            record_decision_direct(
+                home,
+                None,
+                &policy,
+                &cfg,
+                &DecisionInput {
+                    decision_key: Some(key.into()),
+                    topic: topic.into(),
+                    decision_text: format!("Decision text for {topic}"),
+                    visibility: "work".into(),
+                    domain: Some("work:project:harbor".into()),
+                    entity_id: Some(entity_id.into()),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        };
+        record("dec:anchor:old", "Berth handover gate", "ent:proj:harbor");
+        record("dec:anchor:middle", "Weekly staffing note", "ent:proj:harbor");
+        record("dec:anchor:new", "Current budget note", "ent:proj:harbor");
+        record(
+            "dec:other:harbor-name",
+            "Berth handover gate",
+            "ent:ws:harbor-wave2",
+        );
+
+        let pool = ReadPool::open(&db_path).unwrap();
+        let pack = build_context_pack(
+            &pool,
+            Some(home),
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &ContextPackQuery {
+                topic: "Harbor berth",
+                entity_id: None,
+                domain: None,
+                lookback_days: 14,
+                token_budget: Some(6000),
+                include_decisions: true,
+                capture_queue_pending: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(pack.entities[0]["id"], "ent:proj:harbor");
+        let keys: Vec<&str> = pack
+            .related_decisions
+            .iter()
+            .map(|item| item.decision_key.as_str())
+            .collect();
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains(&"dec:anchor:old"));
+        assert!(keys.contains(&"dec:anchor:middle") || keys.contains(&"dec:anchor:new"));
+        assert!(!keys.contains(&"dec:other:harbor-name"));
+
+        let alias_in_topic = build_context_pack(
+            &pool,
+            None,
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &ContextPackQuery {
+                topic: "Harbor deployment",
+                entity_id: None,
+                domain: None,
+                lookback_days: 14,
+                token_budget: Some(6000),
+                include_decisions: false,
+                capture_queue_pending: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(alias_in_topic.entities[0]["id"], "ent:proj:harbor");
+
+        let compact_pack = build_context_pack(
+            &pool,
+            Some(home),
+            AccessScope::Owner,
+            &policy,
+            &UtRuntimeConfig::default(),
+            &ContextPackQuery {
+                topic: "Harbor berth",
+                entity_id: None,
+                domain: None,
+                lookback_days: 14,
+                token_budget: None,
+                include_decisions: true,
+                capture_queue_pending: 0,
+            },
+        )
+        .unwrap();
+        let compact_json = serde_json::to_string(&compact_pack).unwrap();
+        assert!(compact_pack.completeness.used_tokens <= 1400);
+        assert!(compact_json.contains("\"decision_key\""));
+        assert!(!compact_json.contains("content_sha256"));
+        assert!(!compact_json.contains("source_ref"));
+        let missing_fields: ContextDecision =
+            serde_json::from_value(serde_json::json!({"decision_key": "dec:test", "topic": "Test"}))
+                .unwrap();
+        assert_eq!(missing_fields.decision_text, "");
+    }
+
+    #[test]
+    fn decision_recall_holdout_queries_have_explicit_hits_and_empty_results() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let policy = sample_policy();
+        let cfg = UtRuntimeConfig::default();
+        let record = |key: &str, topic: &str, text: &str| {
+            record_decision_direct(
+                home,
+                None,
+                &policy,
+                &cfg,
+                &DecisionInput {
+                    decision_key: Some(key.into()),
+                    topic: topic.into(),
+                    decision_text: text.into(),
+                    visibility: "work".into(),
+                    domain: Some("work:project:holdout".into()),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        };
+        record("dec:holdout:kestrel", "Kestrel ownership", "Kestrel belongs to the platform team");
+        record("dec:holdout:vehicle", "车型代号登记", "登记车型代号后再入库");
+        record("dec:holdout:berth", "Berth handover", "Berth handover needs a signed gate");
+        record("dec:holdout:security", "Security review", "Security review is required");
+        record("dec:holdout:network", "Network failover", "Network failover uses a standby link");
+        record("dec:holdout:training", "Training schedule", "Training schedule is published weekly");
+        record("dec:holdout:delivery", "交付窗口", "交付窗口需要提前确认");
+        record("dec:holdout:camera", "Camera calibration", "Camera calibration follows the checklist");
+        record("dec:holdout:pricing", "Service pricing", "Service pricing awaits review");
+        record("dec:holdout:staffing", "Staffing rotation", "Staffing rotation is monthly");
+        record("dec:holdout:release", "Release checklist", "Release checklist has four gates");
+        record("dec:holdout:handover", "Operations handover", "Operations handover follows the runbook");
+
+        let queries = [
+            ("Kestrel 归谁", vec!["dec:holdout:kestrel"]),
+            ("车型代号", vec!["dec:holdout:vehicle"]),
+            ("berth handover", vec!["dec:holdout:berth"]),
+            ("security review", vec!["dec:holdout:security"]),
+            ("network failover", vec!["dec:holdout:network"]),
+            ("training schedule", vec!["dec:holdout:training"]),
+            ("车型采购预算", Vec::new()),
+            ("沟通一下交付时间", Vec::new()),
+            ("完全不相关的词", Vec::new()),
+            ("未知编号 ZX-999", Vec::new()),
+            ("合同采购风险", Vec::new()),
+            ("日报进展状态", Vec::new()),
+        ];
+        let mut failures = Vec::new();
+        for (query, expected) in queries {
+            let got = recall_decisions(
+                home,
+                AccessScope::Owner,
+                &policy,
+                &cfg,
+                &RecallQuery {
+                    query: Some(query),
+                    limit: 20,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let actual: Vec<&str> = got
+                .iter()
+                .map(|item| item.decision.decision_key.as_str())
+                .collect();
+            if actual != expected {
+                failures.push(format!("{query:?}: expected={expected:?}, actual={actual:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "holdout mismatches: {failures:?}");
+    }
+
+    #[test]
+    fn anchored_decisions_rank_by_weak_topic_match_before_recency() {
+        let rec = |topic: &str| DecisionRecord {
+            topic: topic.into(),
+            decision_text: topic.into(),
+            domain: "work:project:harbor".into(),
+            entity_id: Some("ent:proj:harbor".into()),
+            ..sample_relevance_record()
+        };
+        let query = "Harbor 手持终端需要做到什么地步";
+        let records = [rec("手持终端只做查询"), rec("泊位排期每周更新"), rec("岸桥巡检双人签字")];
+        let mut stats = DecisionRelevanceStats::default();
+        for r in &records {
+            add_decision_relevance_record(&mut stats, &decision_query_terms(query), r);
+        }
+        let score = |r: &DecisionRecord| {
+            rank_decision_relevance(query, r, Some(&stats)).map_or(0.0, |(s, _)| s)
+        };
+        assert!(score(&records[0]) > score(&records[1]));
+        assert!(score(&records[0]) > score(&records[2]));
+    }
+
+    #[test]
+    fn colloquial_question_recalls_a_distinctive_topic_term() {
+        assert!(query_has_question_marker("对外发言要先审吗"));
+        assert!(!query_has_question_marker("车型采购预算"));
+    }
+
+    fn sample_relevance_record() -> DecisionRecord {
+        DecisionRecord {
+            decision_key: String::new(),
+            topic: String::new(),
+            domain: String::new(),
+            entity_id: None,
+            visibility: "work".into(),
+            trust: "owner_confirmed".into(),
+            kind: "decision".into(),
+            context_summary: String::new(),
+            decision_text: String::new(),
+            rationale: String::new(),
+            expected_outcome: String::new(),
+            confidence: 0.7,
+            revisit_at: None,
+            status: "open".into(),
+            superseded_by: None,
+            supersedes_key: None,
+            source_agent: String::new(),
+            source_artifact: None,
+            source_ref: String::new(),
+            content_sha256: String::new(),
+            version: 1,
+            expected_version: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
     }
 }
