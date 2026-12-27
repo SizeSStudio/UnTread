@@ -2,6 +2,8 @@
 *.env
 .secrets*
 *.local.md
+__pycache__/
+*.pyc
 CLAUDE.local.md
 .ut-work/
 /target/
