@@ -216,6 +216,12 @@ const CHAT_GENERIC_NOISE_PHRASES: &[&str] = &[
     "😊",
 ];
 
+/// Short coordination chatter; only noise when nothing else in the message carries a fact.
+const CHAT_COORDINATION_PHRASES: &[&str] = &[
+    "晚点", "稍等", "马上", "开会", "一个会", "进会", "通话", "拉个会", "拉会", "打个电话", "later",
+    "busy", "in a meeting", "call you",
+];
+
 const CHAT_FACT_SIGNAL_PHRASES: &[&str] = &[
     "今天",
     "明天",
@@ -661,7 +667,13 @@ pub(crate) fn has_explicit_non_broadcast_mention(text: &str) -> bool {
         }
         let name: String = chars[idx + 1..end].iter().collect();
         // Chinese text often follows the broadcast handle without a space.
-        !name.starts_with("所有人") && !matches!(name.to_lowercase().as_str(), "all" | "everyone")
+        let low = name.to_lowercase();
+        let broadcast = ["所有人", "全体成员"].iter().any(|h| low.starts_with(h))
+            || ["all", "everyone"].iter().any(|h| {
+                low.strip_prefix(h)
+                    .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
+            });
+        !broadcast
     })
 }
 
@@ -759,8 +771,19 @@ pub(crate) fn is_low_signal_chat_body(
     {
         return false;
     }
+    let low = signal_body.to_lowercase();
+    let coordination = CHAT_COORDINATION_PHRASES.iter().any(|phrase| {
+        if phrase.is_ascii() {
+            contains_ascii_token(&low, phrase)
+        } else {
+            low.contains(phrase)
+        }
+    });
     is_generic_chat_noise(&signal_body, min_fact_body_chars)
-        || effective_body_chars(&signal_body) <= min_fact_body_chars
+        || (coordination && effective_body_chars(&signal_body) <= min_fact_body_chars)
+        // Length alone only rules out fragments: "对接人换成李工" is short and still a fact. Longer
+        // off-topic chatter is demoted by body relevance instead of dropped.
+        || effective_body_chars(&signal_body) <= min_fact_body_chars.min(4)
 }
 
 fn contains_ascii_token(haystack: &str, needle: &str) -> bool {
@@ -3266,7 +3289,13 @@ mod overview_tests {
         assert!(!is_generic_chat_noise("对接人换成李工", 4));
         assert!(!is_generic_chat_noise("node 起不来", 4));
         assert!(is_generic_chat_noise("好的，谢谢", 4));
+        for fact in ["对接人换成李工", "node 起不来", "API ready"] {
+            assert!(!is_low_signal_chat_body(fact, &cjk_tokens("港区调度"), 12), "{fact}");
+        }
         assert!(!has_explicit_non_broadcast_mention("@所有人请查看公告"));
+        assert!(!has_explicit_non_broadcast_mention("@all请大家确认发布窗口"));
+        assert!(!has_explicit_non_broadcast_mention("@全体成员请确认版本"));
+        assert!(has_explicit_non_broadcast_mention("@Allen请确认版本"));
         assert!(has_explicit_non_broadcast_mention("@Delta请查看公告"));
     }
 

@@ -304,8 +304,10 @@ def _validate_payload(command: str, payload: Any) -> str | None:
     if command == "context-pack":
         if not isinstance(payload, dict):
             return "context-pack JSON must be an object"
-        if not isinstance(payload.get("related_decisions"), list):
-            return "context-pack JSON must contain a related_decisions array"
+        # staffing_summary is omitted when absent; a pack missing any other section is truncated.
+        for section in PACK_RESULT_SECTIONS:
+            if section != "staffing_summary" and not isinstance(payload.get(section), list):
+                return f"context-pack JSON must contain a {section} array"
     if command == "pending":
         if not isinstance(payload, dict):
             return "pending JSON must be an object"

@@ -4073,7 +4073,9 @@ fn decision_query_terms(query: &str) -> Vec<String> {
         "the", "and", "for", "with", "from", "work", "project", "ent", "proj", "status",
         "state", "progress", "update", "report", "项目", "工作", "方案", "文档", "记录",
         "系统", "问题", "推进", "确认", "相关", "目前", "最新", "进展", "管理", "架构",
-        "合作", "沟通", "日报", "周报", "状态",
+        "合作", "沟通", "日报", "周报", "状态", "can", "we", "do", "does", "did", "is", "are",
+        "to", "of", "in", "on", "our", "should", "what", "which", "who", "when", "where", "why",
+        "how",
     ];
     let mut cleaned = query.to_lowercase();
     for term in GENERIC_TERMS.iter().filter(|term| !term.is_ascii()) {
@@ -4178,10 +4180,27 @@ fn load_decision_relevance_stats(
 }
 
 fn query_has_question_marker(query: &str) -> bool {
-    query.contains(['?', '？'])
-        || ["谁", "哪", "吗", "什么", "是否", "如何", "怎么", "为何", "何时", "多少", "要不要", "能不能"]
-            .iter()
-            .any(|marker| query.contains(marker))
+    // "哪" alone also occurs inside names, so only its question forms count.
+    const MARKERS: &[&str] = &[
+        "谁", "吗", "什么", "是否", "如何", "怎么", "为何", "何时", "多少", "哪个", "哪些", "哪里",
+        "哪天", "哪家",
+    ];
+    const LEADING: &[&str] = &[
+        "can", "do", "does", "did", "is", "are", "should", "what", "which", "who", "when", "where",
+        "why", "how",
+    ];
+    if query.contains(['?', '？']) || MARKERS.iter().any(|m| query.contains(m)) {
+        return true;
+    }
+    let first = query.split_whitespace().next().unwrap_or_default();
+    if LEADING.iter().any(|w| first.eq_ignore_ascii_case(w)) {
+        return true;
+    }
+    // A-not-A questions: 要不要, 够不够, 有没有.
+    let chars: Vec<char> = query.chars().collect();
+    chars
+        .windows(3)
+        .any(|w| w[0] == w[2] && matches!(w[1], '不' | '没') && !w[0].is_ascii())
 }
 
 fn query_term_is_identifier(query: &str, term: &str) -> bool {
@@ -4222,7 +4241,10 @@ fn rank_decision_relevance(
 ) -> Option<(f64, bool)> {
     let terms = decision_query_terms(query);
     if terms.is_empty() {
-        return None;
+        // Every word is generic ("系统架构"): only the whole phrase in a topic is evidence.
+        let phrase = query.trim().to_lowercase();
+        return (phrase.chars().count() >= 4 && rec.topic.to_lowercase().contains(&phrase))
+            .then_some((0.8, true));
     }
     let (topic, body, identity) = decision_relevance_haystacks(rec);
     let doc_count = stats.map_or(1, |s| s.total_docs.max(1));
@@ -4335,11 +4357,20 @@ fn recall_decisions_with_cap(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    if let Some(ref query) = query_text
-        && decision_query_terms(query).is_empty()
-    {
-        return Ok(Vec::new());
-    }
+    // The gate stands in for a missing filter. Once the caller names the entity, domain, verdict or
+    // due date, the query only narrows and ranks, and a purely generic one narrows nothing.
+    let has_explicit_filter = [q.entity_id, q.domain, q.verdict, q.due_before]
+        .iter()
+        .any(|v| v.is_some_and(|v| !v.trim().is_empty()));
+    let query_text = query_text
+        .filter(|query| !has_explicit_filter || !decision_query_terms(query).is_empty());
+    let relevance_of = |query: &str, rec: &DecisionRecord, stats: Option<&DecisionRelevanceStats>| {
+        if has_explicit_filter {
+            rank_decision_relevance(query, rec, stats).map(|(score, _)| score)
+        } else {
+            decision_relevance_score(query, rec, stats)
+        }
+    };
 
     let mut results: Vec<DecisionWithCalibration> = Vec::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
@@ -4481,7 +4512,7 @@ fn recall_decisions_with_cap(
             }
             let mut score = if let Some(query) = query_text.as_deref() {
                 let Some(relevance) =
-                    decision_relevance_score(query, &rec, relevance_stats.as_ref())
+                    relevance_of(query, &rec, relevance_stats.as_ref())
                 else {
                     continue;
                 };
@@ -4536,7 +4567,7 @@ fn recall_decisions_with_cap(
                 continue;
             }
             let query_score = if let Some(query) = query_text.as_deref() {
-                let Some(score) = decision_relevance_score(query, &rec, relevance_stats.as_ref()) else {
+                let Some(score) = relevance_of(query, &rec, relevance_stats.as_ref()) else {
                     continue;
                 };
                 Some(score)
@@ -4864,7 +4895,7 @@ pub fn build_context_pack(
         };
         // Decisions outside the anchor are only eligible through absolute lexical relevance.
         if q.entity_id.is_none() {
-            let topical = recall_decisions(
+            let topical = recall_decisions_with_cap(
                 h,
                 scope,
                 policy,
@@ -4877,8 +4908,9 @@ pub fn build_context_pack(
                     verdict: None,
                     due_before: None,
                     include_proposed: false,
-                    limit: max_d,
+                    limit: 0,
                 },
+                usize::MAX,
             )?;
             let existing: HashSet<String> = candidates
                 .iter()
@@ -4973,8 +5005,8 @@ pub fn build_context_pack(
                 })
                 .then_with(|| b.decision.updated_at.cmp(&a.decision.updated_at))
         });
-        candidates.truncate(max_d as usize);
         candidates.extend(proposed_candidates);
+        let mut confirmed_seen = 0usize;
 
         // WorkOnly cross-ref defense: ensure decision.source_artifact (if present) is also allowed.
         let mut work_art_cache: HashMap<String, bool> = HashMap::new();
@@ -5006,6 +5038,13 @@ pub fn build_context_pack(
                     sentinel_redacted += 1;
                     continue;
                 }
+            }
+            // Counted after the visibility checks so hidden items never use up a slot.
+            if !item.unconfirmed_proposal {
+                if confirmed_seen >= max_d as usize {
+                    continue;
+                }
+                confirmed_seen += 1;
             }
             let is_anchor = direct_entity_id.is_some_and(|eid| {
                 item.decision.entity_id.as_deref() == Some(eid)
@@ -5677,6 +5716,7 @@ fn load_anchor_entity_fast(
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
 
+    let mut ambiguous_alias = false;
     let mut best: Option<(i32, AnchorEntityRow)> = None;
     for cand in candidates {
         let (ref id, ref kind, _, ref name, _, ref aliases_json) = cand;
@@ -5714,7 +5754,16 @@ fn load_anchor_entity_fast(
         };
         if best.as_ref().is_none_or(|(s, _)| base_score > *s) {
             best = Some((base_score, cand));
+            ambiguous_alias = false;
+        } else if (8_000..9_000).contains(&base_score)
+            && best.as_ref().is_some_and(|(s, _)| base_score == *s)
+        {
+            ambiguous_alias = true;
         }
+    }
+    // Two equally good alias owners: guessing would pull in the wrong project's decisions.
+    if ambiguous_alias {
+        return Ok(None);
     }
     if let Some((_, (id, kind, domain, name, summary, _))) = best {
         return build_anchor_entity_json(conn, scope, policy, id, kind, domain, name, summary)
@@ -9124,7 +9173,7 @@ mod tests {
             &policy,
             &cfg,
             &RecallQuery {
-                query: Some("项目进展状态"),
+                query: Some("项目最新状态"),
                 limit: 20,
                 ..Default::default()
             },
@@ -9448,8 +9497,70 @@ mod tests {
 
     #[test]
     fn colloquial_question_recalls_a_distinctive_topic_term() {
+        assert!(query_has_question_marker("预算够不够"));
+        assert!(query_has_question_marker("Which decision covers budget"));
+        assert!(!query_has_question_marker("哪吒预算"));
         assert!(query_has_question_marker("对外发言要先审吗"));
         assert!(!query_has_question_marker("车型采购预算"));
+    }
+
+    #[test]
+    fn explicit_filters_replace_the_relevance_gate() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (home, policy, cfg) = (dir.path(), sample_policy(), UtRuntimeConfig::default());
+        for (key, topic, entity) in [
+            ("dec:a", "泊位额度上限", "ent:proj:alpha"),
+            ("dec:b", "系统架构", "ent:proj:beta"),
+        ] {
+            let input = DecisionInput {
+                decision_key: Some(key.into()),
+                topic: topic.into(),
+                decision_text: format!("{topic}已定"),
+                visibility: "work".into(),
+                domain: Some("work:project:demo".into()),
+                entity_id: Some(entity.into()),
+                ..Default::default()
+            };
+            record_decision_direct(home, None, &policy, &cfg, &input, true).unwrap();
+        }
+        let keys = |query: &str, entity_id: Option<&str>| -> Vec<String> {
+            let q = RecallQuery { query: Some(query), entity_id, limit: 10, ..Default::default() };
+            recall_decisions(home, AccessScope::Owner, &policy, &cfg, &q)
+                .unwrap()
+                .into_iter()
+                .map(|d| d.decision.decision_key)
+                .collect()
+        };
+        assert_eq!(keys("项目", Some("ent:proj:alpha")), ["dec:a"]);
+        assert!(keys("项目", None).is_empty());
+        // A topic made only of generic words is still findable by its full phrase.
+        assert_eq!(keys("系统架构", None), ["dec:b"]);
+        assert_eq!(keys("额度够不够", None), ["dec:a"]);
+    }
+
+    #[test]
+    fn shared_alias_does_not_anchor_to_an_arbitrary_project() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("ut-kb.sqlite");
+        let store = Store::create(&db_path).unwrap();
+        store
+            .transaction(|tx| {
+                tx.execute_batch(
+                    r#"INSERT INTO entities(id,kind,domain,name,summary,aliases_json,updated_at) VALUES
+                       ('ent:proj:alpha','project','work:project:alpha','Alpha Yard','a','["港口"]','2026-12-27'),
+                       ('ent:proj:beta','project','work:project:beta','Beta Yard','b','["港口","北港"]','2026-12-27');"#,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        let pool = ReadPool::open(&db_path).unwrap();
+        let conn = pool.connection().unwrap();
+        let anchor = |q: &str| {
+            load_anchor_entity_fast(&conn, AccessScope::Owner, &sample_policy(), q).unwrap()
+        };
+        assert!(anchor("港口").is_none());
+        assert_eq!(anchor("北港").unwrap()["id"], "ent:proj:beta");
     }
 
     fn sample_relevance_record() -> DecisionRecord {
