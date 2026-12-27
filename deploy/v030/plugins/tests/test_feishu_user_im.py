@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 PLUGIN_PATH = Path(__file__).resolve().parents[1] / "feishu-user-im.py"
 
@@ -39,6 +40,77 @@ class FeishuUserImTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
+
+    def _group_cfg(self, **overrides):
+        cfg = self.mod.load_config(
+            PLUGIN_PATH,
+            {
+                "FEISHU_USER_IM_INCLUDE_P2P": "0",
+                "FEISHU_USER_IM_INCLUDE_GROUPS": "1",
+                "FEISHU_USER_IM_CHAT_PAGE_SIZE": "20",
+                "FEISHU_USER_IM_MAX_GROUP_PAGES": "3",
+                "FEISHU_USER_IM_MAX_GROUPS": "50",
+            },
+        )
+        cfg.update(overrides)
+        return cfg
+
+    def test_group_after_twentieth_is_discovered_by_pagination(self) -> None:
+        calls = []
+
+        def fake_run_lark_json(cfg, args, *, deadline=None):
+            token = args[args.index("--page-token") + 1] if "--page-token" in args else ""
+            calls.append(token)
+            if token == "":
+                chats = [
+                    {"chat_id": f"oc_group_{index:02d}", "name": f"Group {index:02d}", "chat_mode": "group"}
+                    for index in range(1, 21)
+                ]
+                return {"data": {"chats": chats, "has_more": True, "page_token": "page-2"}}, None
+            return {
+                "data": {
+                    "chats": [{"chat_id": "oc_group_21", "name": "Group 21", "chat_mode": "group"}],
+                    "has_more": False,
+                }
+            }, None
+
+        with mock.patch.object(self.mod, "run_lark_json", side_effect=fake_run_lark_json):
+            targets = self.mod.discover_chats(self._group_cfg())
+
+        ids = [target["chat_id"] for target in targets]
+        self.assertIn("oc_group_21", ids)
+        self.assertEqual(calls, ["", "page-2"])
+
+    def test_priority_chat_is_discovered_even_when_not_listed(self) -> None:
+        def fake_run_lark_json(cfg, args, *, deadline=None):
+            return {"data": {"chats": [], "has_more": False}}, None
+
+        cfg = self._group_cfg(priority_chat_ids=["oc_priority_unlisted"])
+        with mock.patch.object(self.mod, "run_lark_json", side_effect=fake_run_lark_json):
+            targets = self.mod.discover_chats(cfg)
+
+        self.assertEqual(
+            targets,
+            [{"chat_id": "oc_priority_unlisted", "chat_type": "group", "name": "oc_priority_unlisted"}],
+        )
+
+    def test_exclude_chat_ids_filters_paginated_groups(self) -> None:
+        def fake_run_lark_json(cfg, args, *, deadline=None):
+            return {
+                "data": {
+                    "chats": [
+                        {"chat_id": "oc_noise", "name": "Noise", "chat_mode": "group"},
+                        {"chat_id": "oc_keep", "name": "Keep", "chat_mode": "group"},
+                    ],
+                    "has_more": False,
+                }
+            }, None
+
+        cfg = self._group_cfg(exclude_chat_ids={"oc_noise"})
+        with mock.patch.object(self.mod, "run_lark_json", side_effect=fake_run_lark_json):
+            targets = self.mod.discover_chats(cfg)
+
+        self.assertEqual([target["chat_id"] for target in targets], ["oc_keep"])
 
     def test_p2p_forced_private_self_group_standard_and_cursor_dedupe(self) -> None:
         fake_cli = _write_fake_lark_cli(
