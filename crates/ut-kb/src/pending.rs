@@ -15,6 +15,10 @@ use thiserror::Error;
 
 use crate::model::AccessScope;
 use crate::policy::{ScopePolicy, ScopeTable};
+use crate::search::{
+    has_explicit_non_broadcast_mention, has_reply_request_signal, is_low_signal_chat_body,
+    is_xml_calendar_share_without_request, is_xml_share_without_request,
+};
 use crate::store::{ReadPool, StoreError, normalize_epoch_secs};
 
 const DEFAULT_LOOKBACK_DAYS: u64 = 14;
@@ -207,6 +211,7 @@ struct ParsedMessage {
     ts_secs: i64,
     is_owner: bool,
     mentions_owner: bool,
+    mentions_other: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -222,6 +227,7 @@ struct ConversationAggregate {
     latest_summary: String,
     latest_is_owner: bool,
     latest_mentions_owner: bool,
+    latest_mentions_other: bool,
     owner_participated: bool,
 }
 
@@ -340,6 +346,7 @@ pub fn pending_replies_with_policy(
                         existing.latest_summary = truncate_chars(&latest_msg.body, MAX_SUMMARY_CHARS);
                         existing.latest_is_owner = latest_msg.is_owner;
                         existing.latest_mentions_owner = latest_msg.mentions_owner;
+                        existing.latest_mentions_other = latest_msg.mentions_other;
                     }
                 } else {
                     conversations.insert(
@@ -356,6 +363,7 @@ pub fn pending_replies_with_policy(
                             latest_summary: truncate_chars(&latest_msg.body, MAX_SUMMARY_CHARS),
                             latest_is_owner: latest_msg.is_owner,
                             latest_mentions_owner: latest_msg.mentions_owner,
+                            latest_mentions_other: latest_msg.mentions_other,
                             owner_participated: day_has_owner || latest_msg.is_owner,
                         },
                     );
@@ -378,7 +386,16 @@ pub fn pending_replies_with_policy(
         // Filter closing pleasantries, bare stickers/media placeholders, and ultra-short
         // non-question acknowledgements from others (owner's own "收到"/"好的" already resolved
         // the thread above via `latest_is_owner`).
-        if is_non_actionable_pending_message(&conv.latest_summary) {
+        if is_non_actionable_pending_message(
+            &conv.latest_summary,
+            conv.is_dm,
+            conv.latest_mentions_owner,
+        ) {
+            continue;
+        }
+        // A group message addressed to another participant does not create a reply obligation
+        // for the owner, even when the owner participated earlier in the same conversation.
+        if !conv.is_dm && conv.latest_mentions_other {
             continue;
         }
         // Group chats only qualify as key pending conversations when the owner was explicitly
@@ -478,6 +495,7 @@ fn update_conversation(
             existing.latest_summary = truncate_chars(&msg.body, MAX_SUMMARY_CHARS);
             existing.latest_is_owner = msg.is_owner;
             existing.latest_mentions_owner = msg.mentions_owner;
+            existing.latest_mentions_other = msg.mentions_other;
         }
     } else {
         map.insert(
@@ -494,6 +512,7 @@ fn update_conversation(
                 latest_summary: truncate_chars(&msg.body, MAX_SUMMARY_CHARS),
                 latest_is_owner: msg.is_owner,
                 latest_mentions_owner: msg.mentions_owner,
+                latest_mentions_other: msg.mentions_other,
                 owner_participated: msg.is_owner || artifact_has_owner,
             },
         );
@@ -577,6 +596,7 @@ fn parse_feishu_legacy_transcript(
     );
     let is_owner = owner.is_owner(&last_sender, None);
     let mentions_owner = !is_owner && owner.mentions_owner(&body);
+    let mentions_other = !is_owner && !mentions_owner && has_explicit_non_broadcast_mention(&body);
 
     Some((
         ParsedMessage {
@@ -587,6 +607,7 @@ fn parse_feishu_legacy_transcript(
             ts_secs: art.mtime_secs,
             is_owner,
             mentions_owner,
+            mentions_other,
         },
         has_owner || is_owner,
     ))
@@ -714,6 +735,7 @@ fn parse_feishu_message(
         .unwrap_or(art.mtime_secs);
     let is_owner = owner.is_owner(&resolved_sender_name, sender_id.as_deref());
     let mentions_owner = !is_owner && owner.mentions_owner(&body);
+    let mentions_other = !is_owner && !mentions_owner && has_explicit_non_broadcast_mention(&body);
 
     Some(ParsedMessage {
         conversation_id: conv_id,
@@ -723,6 +745,7 @@ fn parse_feishu_message(
         ts_secs,
         is_owner,
         mentions_owner,
+        mentions_other,
     })
 }
 
@@ -782,6 +805,7 @@ fn parse_wechat_day_artifact(
 
     let is_owner = owner.is_owner(&last_sender, None);
     let mentions_owner = !is_owner && owner.mentions_owner(&body);
+    let mentions_other = !is_owner && !mentions_owner && has_explicit_non_broadcast_mention(&body);
 
     Some((
         ParsedMessage {
@@ -792,6 +816,7 @@ fn parse_wechat_day_artifact(
             ts_secs: art.mtime_secs,
             is_owner,
             mentions_owner,
+            mentions_other,
         },
         day_has_owner,
     ))
@@ -922,74 +947,56 @@ fn is_ineffective_message(body: &str) -> bool {
     false
 }
 
+fn is_pure_card_or_file_share(body: &str) -> bool {
+    let low = body.trim().to_lowercase();
+    if low.is_empty() || has_reply_request_signal(&low) {
+        return false;
+    }
+    if low.starts_with("[image:") && low.find(']') == Some(low.len() - 1) {
+        return true;
+    }
+    [
+        "[文件]", "[file]", "[卡片]", "[card]", "【文件】", "【卡片】", "文件：", "文件:", "卡片：",
+        "卡片:",
+    ]
+    .iter()
+    .any(|marker| low.starts_with(marker))
+        || [
+            "分享了文件", "共享了文件", "发来文件", "发送了文件", "分享文件", "文件分享", "分享了卡片",
+            "发送了卡片",
+        ]
+        .iter()
+        .any(|phrase| low.contains(phrase))
+}
+
 /// Returns true when the latest incoming message from another participant is a closing pleasantry,
 /// bare media/sticker placeholder, or ultra-short non-question ack that does not require a reply.
-fn is_non_actionable_pending_message(body: &str) -> bool {
+fn is_non_actionable_pending_message(body: &str, is_dm: bool, directed_to_owner: bool) -> bool {
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return true;
     }
-    let low = trimmed.to_lowercase();
 
-    // Pure media/sticker placeholders without accompanying text ask.
-    if matches!(
-        low.as_str(),
-        "[表情]" | "[动画表情]" | "[图片]" | "[语音]" | "[视频]" | "[位置]" | "[名片]" | "[红包]"
-    ) {
-        return true;
-    }
-    if (low.starts_with("[图片] local_id=")
-        || low.starts_with("[语音] local_id=")
-        || low.starts_with("[视频] local_id=")
-        || low.starts_with("[表情] local_id="))
-        && trimmed.split_whitespace().count() <= 2
+    if is_xml_calendar_share_without_request(trimmed)
+        || (!is_dm && is_xml_share_without_request(trimmed))
     {
         return true;
     }
-
-    // Strip reaction tokens and punctuation/whitespace to detect pure pleasantry/ack messages.
-    let mut stripped = low.clone();
-    for tag in ["[致敬]", "[抱拳]", "[强]", "[玫瑰]", "[微笑]", "[偷笑]", "[愉快]", "[捂脸]", "[加油]", "[合十]", "[呲牙]", "[ok]", "[good]", "👍", "👌", "🙏", "🤝", "❤️", "😂", "😄", "😊"] {
-        stripped = stripped.replace(tag, " ");
+    if is_dm && is_xml_share_without_request(trimmed) {
+        return false;
     }
-    let tokens: Vec<String> = stripped
-        .split(|c: char| {
-            c.is_whitespace()
-                || matches!(
-                    c,
-                    ',' | '.' | '!' | '?' | '~' | '，' | '。' | '！' | '？' | '～' | '、' | '；' | ';' | '：' | ':' | '…' | '-' | '_' | '（' | '）' | '(' | ')'
-                )
-        })
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect();
 
-    if tokens.is_empty() {
+    if !is_dm && is_pure_card_or_file_share(trimmed) {
         return true;
     }
-
-    const PLEASANTRIES: &[&str] = &[
-        "ok", "okay", "okk", "okkk", "okkkk", "got", "gotit", "thanks", "thx", "ty", "roger",
-        "copy", "noted", "cool", "nice", "great", "good", "yes", "yep", "yeah", "nope", "no",
-        "好的", "好滴", "好哒", "好的呢", "好嘞", "好", "哦", "哦哦", "哦哦哦", "嗯", "嗯嗯",
-        "嗯嗯嗯", "行", "行的", "可以", "没问题", "完美", "收到", "收到啦", "收到了", "明白",
-        "明白了", "了解", "知道了", "谢谢", "感谢", "多谢", "辛苦了", "哈哈", "哈哈哈", "哈哈哈哈",
-        "没", "没有", "对", "对的", "是的", "是", "早", "早安", "晚安", "拜拜", "不客气", "客气了",
-    ];
-    if tokens.iter().all(|tok| PLEASANTRIES.contains(&tok.as_str())) {
-        return true;
-    }
-
-    // Ultra-short (<= 4 chars) non-question incoming blurbs (e.g. "要等哎", "对", "没").
-    if trimmed.chars().count() <= 4
-        && !trimmed.contains('?')
-        && !trimmed.contains('？')
-        && !trimmed.contains('吗')
+    // A bare mention of the owner is a ping, not a closing.
+    if directed_to_owner && trimmed.starts_with(['@', '＠']) && !trimmed.contains(char::is_whitespace)
     {
-        return true;
+        return false;
     }
-
-    false
+    let min_fact_body_chars = if is_dm { 2 } else { 4 };
+    let low_signal = is_low_signal_chat_body(trimmed, &[], min_fact_body_chars);
+    low_signal && (!directed_to_owner || !has_reply_request_signal(trimmed))
 }
 
 fn collapse_whitespace(s: &str) -> String {
@@ -1095,6 +1102,7 @@ fn days_to_civil(z: i64) -> (i64, i64, i64) {
 mod tests {
     use super::*;
     use crate::policy::WorkOnlyRules;
+    use crate::search::{contains_fact_signal, has_direct_question_signal};
     use crate::store::Store;
     use rusqlite::params;
 
@@ -1211,6 +1219,29 @@ mod tests {
                     [],
                 )?;
 
+                // 7. Owner participated earlier, but the latest group message addresses a third
+                // party and must not become a pending reply for the owner.
+                tx.execute(
+                    "INSERT INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,doc_class,lifecycle,lifecycle_source,content_sha256)
+                     VALUES('plugin:feishu-user-im:chat_grp_third:msg_1','feishu_chat','external_source','work:project:gamma',NULL,'source:feishu_chat','source://feishu/grp3','[Gamma Review] Alex Rivera: 我已参与这个群','Alex Rivera: 我已参与这个群',?,'standard','note','canonical','source','s9')",
+                    params![NOW_SECS - 3 * 3600],
+                )?;
+                tx.execute(
+                    "INSERT INTO chunks(id,artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens)
+                     VALUES(10,'plugin:feishu-user-im:chat_grp_third:msg_1','work:project:gamma',NULL,0,'GRP','Chat: Gamma Review (chat_grp_third)\nType: group\nSender: Alex Rivera (usr_owner_01)\nMessage-ID: msg_1\nTime: 2026-12-26T13:00:00Z\n\n我已参与这个群',12)",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,doc_class,lifecycle,lifecycle_source,content_sha256)
+                     VALUES('plugin:feishu-user-im:chat_grp_third:msg_2','feishu_chat','external_source','work:project:gamma',NULL,'source:feishu_chat','source://feishu/grp4','[Gamma Review] Casey: @Taylor 这部分由你跟进，审批记录完整','Casey: @Taylor 这部分由你跟进，审批记录完整',?,'standard','note','canonical','source','s10')",
+                    params![NOW_SECS - 30 * 60],
+                )?;
+                tx.execute(
+                    "INSERT INTO chunks(id,artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens)
+                     VALUES(11,'plugin:feishu-user-im:chat_grp_third:msg_2','work:project:gamma',NULL,0,'GRP','Chat: Gamma Review (chat_grp_third)\nType: group\nSender: Casey (usr_casey_04)\nMessage-ID: msg_2\nTime: 2026-12-26T15:30:00Z\n\n@Taylor 这部分由你跟进，审批记录完整',16)",
+                    [],
+                )?;
+
                 Ok(())
             })
             .unwrap();
@@ -1261,6 +1292,7 @@ mod tests {
         assert_eq!(res.items[2].source_kind, "feishu_chat");
         assert_eq!(res.items[2].priority, "normal");
         assert_eq!(res.items[2].waiting_mins, 45);
+        assert!(!titles.contains(&"Gamma Review"));
     }
 
     #[test]
@@ -1484,5 +1516,131 @@ mod tests {
         .unwrap();
         assert_eq!(res.total_pending, 1);
         assert_eq!(res.items[0].conversation_title, "RealUser");
+    }
+
+    #[test]
+    fn pending_noise_rules_filter_closings_and_shares_but_keep_direct_requests() {
+        assert!(is_non_actionable_pending_message(
+            "收到 谢谢你",
+            true,
+            false
+        ));
+        assert!(!is_non_actionable_pending_message(
+            "[文件] 会议纪要.pdf",
+            true,
+            false
+        ));
+        assert!(is_non_actionable_pending_message("嘿嘿嘿", true, false));
+
+        assert!(!is_non_actionable_pending_message(
+            "下周三上午十点在北门碰面？",
+            true,
+            false
+        ));
+        assert!(!is_non_actionable_pending_message(
+            "项目额度获批 420 万",
+            true,
+            false
+        ));
+        assert!(!is_non_actionable_pending_message(
+            "@Alex 请确认版本",
+            false,
+            true
+        ));
+        assert!(!is_non_actionable_pending_message(
+            "文件发你了，方便看一下吗",
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn explicit_mentions_distinguish_owner_from_third_party() {
+        assert!(has_explicit_non_broadcast_mention("请@Beta看下"));
+        assert!(has_explicit_non_broadcast_mention("＠Delta 请确认"));
+        assert!(!has_explicit_non_broadcast_mention("邮件地址 fake@mailhost"));
+        assert!(!has_explicit_non_broadcast_mention("@all 请大家留意"));
+        assert!(!has_explicit_non_broadcast_mention("@everyone 会议开始"));
+        assert!(!has_explicit_non_broadcast_mention("@所有人 请查看公告"));
+    }
+
+    #[test]
+    fn xml_shares_ignore_tag_attributes_but_keep_outside_requests() {
+        let calendar = r#"<calendar_share open_calendar_id="fake" open_event_id="fake" share_token="fake"> 项目同步"#;
+        let file = r#"<file key="fake" name="demo.md"/>"#;
+        let image = r#"<image width="2048" alt="demo?"/>"#;
+        let file_request = r#"<file key="fake" name="demo.md"/> 请查看并确认"#;
+
+        assert!(is_xml_share_without_request(calendar));
+        assert!(is_xml_share_without_request(file));
+        assert!(is_xml_share_without_request(image));
+        assert!(!is_xml_share_without_request(file_request));
+        assert!(!has_direct_question_signal(image));
+        assert!(!contains_fact_signal(r#"<file key="2026" name="v2?"/>"#));
+    }
+
+    #[test]
+    fn pending_share_policy_differs_between_dms_and_groups() {
+        assert!(is_non_actionable_pending_message(
+            r#"<calendar_share open_event_id="fake"/>"#,
+            true,
+            false
+        ));
+        assert!(!is_non_actionable_pending_message(
+            r#"<file key="fake" name="demo.md"/>"#,
+            true,
+            false
+        ));
+        assert!(is_non_actionable_pending_message(
+            r#"<file key="fake" name="demo.md"/>"#,
+            false,
+            false
+        ));
+        assert!(is_non_actionable_pending_message("[Image: img_fake]", false, false));
+        assert!(is_non_actionable_pending_message("@Delta [强]", false, false));
+        assert!(!is_non_actionable_pending_message("@Alex", false, true));
+        assert!(!is_non_actionable_pending_message(
+            "[Image: img_fake] 这版布局需要改",
+            false,
+            false
+        ));
+        assert!(!is_non_actionable_pending_message(
+            r#"<calendar_share open_event_id="fake"/> 明天几点开始？"#,
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn owner_ack_after_mention_is_filtered_but_substantive_mention_is_kept() {
+        assert!(is_non_actionable_pending_message(
+            "@Alex 收到，谢谢",
+            true,
+            true
+        ));
+        assert!(!is_non_actionable_pending_message(
+            "@Alex 请确认版本",
+            true,
+            true
+        ));
+        assert!(!is_non_actionable_pending_message(
+            "请@Alex确认版本",
+            true,
+            true
+        ));
+        assert!(!is_non_actionable_pending_message(
+            "@Alex 预算额度已更新 420 万",
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn shared_question_and_fact_signals_avoid_single_character_false_positives() {
+        assert!(!has_direct_question_signal("这么安排没问题"));
+        assert!(!has_direct_question_signal("那么先这样"));
+        assert!(has_direct_question_signal("明天几点出发？"));
+        assert!(!contains_fact_signal("没问题"));
+        assert!(contains_fact_signal("风险问题需要今天处理"));
     }
 }

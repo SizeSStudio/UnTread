@@ -200,42 +200,126 @@ const MEDIA_PLACEHOLDERS: &[&str] = &[
     "[附件]",
 ];
 
-const LOW_SIGNAL_NOISE_PHRASES: &[&str] = &[
-    "ok",
-    "okay",
-    "好的",
-    "好哒",
-    "好嘞",
-    "收到",
-    "嗯",
-    "嗯嗯",
-    "明白",
-    "知道了",
-    "了解",
-    "行",
-    "可以",
-    "没问题",
-    "谢谢",
-    "感谢",
-    "晚点",
-    "稍等",
-    "马上",
-    "开会",
-    "一个会",
-    "进会",
-    "通话",
-    "拉个会",
-    "拉会",
-    "打个电话",
+const CHAT_GENERIC_NOISE_PHRASES: &[&str] = &[
     "哈哈",
-    "thanks",
-    "thx",
-    "got it",
-    "sure",
-    "later",
-    "busy",
-    "in a meeting",
-    "call you",
+    "嘿嘿",
+    "笑死了",
+    "随便聊聊",
+    "checking in",
+    "just checking in",
+    "nice one",
+    "what a day",
+    "haha",
+    "lol",
+    "😂",
+    "😄",
+    "😊",
+];
+
+const CHAT_FACT_SIGNAL_PHRASES: &[&str] = &[
+    "今天",
+    "明天",
+    "昨天",
+    "下月",
+    "下周",
+    "本周",
+    "月底",
+    "上午",
+    "下午",
+    "晚上",
+    "现场",
+    "预算",
+    "汇报",
+    "交付",
+    "决定",
+    "确认",
+    "截止",
+    "上线",
+    "发布",
+    "完成",
+    "验收",
+    "提交",
+    "评审",
+    "合同",
+    "方案",
+    "进度",
+    "延期",
+    "阻塞",
+    "风险",
+    "问题",
+    "需要",
+    "安排",
+    "approved",
+    "budget",
+    "deadline",
+    "deliver",
+    "decide",
+    "status",
+];
+
+const CHAT_QUESTION_PHRASES: &[&str] = &[
+    "什么",
+    "怎么",
+    "如何",
+    "是否",
+    "能否",
+    "请问",
+    "几点",
+    "多久",
+    "多少",
+    "可否",
+    "哪个",
+    "哪里",
+    "哪天",
+    "吗",
+];
+
+const CHAT_REQUEST_PHRASES: &[&str] = &[
+    "请查看",
+    "请看",
+    "请确认",
+    "请回复",
+    "看一下",
+    "看下",
+    "帮我",
+    "麻烦",
+    "需要你",
+    "等你反馈",
+    "反馈一下",
+];
+
+const CHAT_REACTION_TOKENS: &[&str] = &[
+    "[致敬]",
+    "[抱拳]",
+    "[强]",
+    "[玫瑰]",
+    "[微笑]",
+    "[偷笑]",
+    "[愉快]",
+    "[捂脸]",
+    "[加油]",
+    "[合十]",
+    "[呲牙]",
+    "[ok]",
+    "[good]",
+    "👍",
+    "👌",
+    "🙏",
+    "🤝",
+    "❤️",
+    "😂",
+    "😄",
+    "😊",
+];
+
+const CHAT_ACK_TOKENS: &[&str] = &[
+    "ok", "okay", "okk", "okkk", "okkkk", "got", "gotit", "thanks", "thx", "ty", "roger",
+    "copy", "noted", "cool", "nice", "great", "good", "yes", "yep", "yeah", "nope", "no",
+    "好的", "好滴", "好哒", "好的呢", "好嘞", "好", "哦", "哦哦", "哦哦哦", "嗯", "嗯嗯",
+    "嗯嗯嗯", "行", "行的", "可以", "没问题", "完美", "收到", "收到啦", "收到了", "明白",
+    "明白了", "了解", "知道了", "谢谢", "谢谢你", "谢谢你了", "谢谢啦", "感谢", "感谢你", "多谢",
+    "多谢你", "辛苦了", "没", "没有", "对", "对的", "是的", "是", "早", "早安", "晚安", "拜拜",
+    "不客气", "客气了",
 ];
 
 fn is_chat_kind(kind: &str) -> bool {
@@ -264,52 +348,90 @@ fn is_chat_header_line(line: &str) -> bool {
 /// the actual message body.
 pub fn strip_chat_metadata_header(raw: &str) -> &str {
     let trimmed = raw.trim_start_matches('\u{feff}');
-    if let Some((head, body)) = trimmed
-        .split_once("\n\n")
-        .or_else(|| trimmed.split_once("\r\n\r\n"))
-    {
-        let header_lines: Vec<&str> = head.lines().filter(|l| !l.trim().is_empty()).collect();
-        if header_lines.len() >= 2 && header_lines.iter().all(|l| is_chat_header_line(l)) {
-            return body.trim();
-        }
-    }
-    trimmed.trim()
+    chat_header_parts(trimmed)
+        .map(|(_, body)| body)
+        .unwrap_or_else(|| trimmed.trim())
 }
 
 fn format_context_snippet(kind: &str, raw: &str, query: &str, max_chars: usize) -> String {
-    let trimmed = raw.trim_start_matches('\u{feff}');
-    if is_chat_kind(kind)
-        && let Some((head, body)) = trimmed
-            .split_once("\n\n")
-            .or_else(|| trimmed.split_once("\r\n\r\n"))
-    {
-        let header_lines: Vec<&str> = head.lines().filter(|l| !l.trim().is_empty()).collect();
-        if header_lines.len() >= 2 && header_lines.iter().all(|l| is_chat_header_line(l)) {
-            let mut sender: Option<&str> = None;
-            let mut time_str: Option<&str> = None;
-            for line in &header_lines {
-                if let Some(rest) = line.trim_start().strip_prefix("Sender:") {
-                    let clean = rest.trim();
-                    sender = Some(
-                        clean
-                            .split_once(" (")
-                            .map(|(name, _)| name.trim())
-                            .unwrap_or(clean),
-                    );
-                } else if let Some(rest) = line.trim_start().strip_prefix("Time:") {
-                    time_str = Some(rest.trim());
-                }
+    if is_chat_kind(kind) {
+        let trimmed = raw.trim_start_matches('\u{feff}');
+        if let Some(((sender, time), body)) = chat_header_parts_with_labels(trimmed) {
+            if body.is_empty() {
+                return String::new();
             }
-            let body_clean = body.trim();
-            let composed = match (time_str, sender) {
-                (Some(t), Some(s)) if !s.is_empty() => format!("[{t}] {s}: {body_clean}"),
-                (None, Some(s)) if !s.is_empty() => format!("{s}: {body_clean}"),
-                _ => body_clean.to_owned(),
+            let prefix = match (time.as_deref(), sender.as_deref()) {
+                (Some(time), Some(sender)) => format!("[{time}] {sender}: "),
+                (None, Some(sender)) => format!("{sender}: "),
+                _ => String::new(),
             };
-            return extract_query_snippet(&composed, query, max_chars);
+            return extract_query_snippet(&format!("{prefix}{body}"), query, max_chars);
         }
     }
     extract_query_snippet(raw, query, max_chars)
+}
+
+fn chat_header_parts(raw: &str) -> Option<((), &str)> {
+    chat_header_parts_with_labels(raw).map(|(_, body)| ((), body))
+}
+
+type ChatHeaderLabels = (Option<String>, Option<String>);
+
+fn chat_header_parts_with_labels(raw: &str) -> Option<(ChatHeaderLabels, &str)> {
+    let mut consumed = 0usize;
+    let mut header_count = 0usize;
+    let mut sender = None;
+    let mut time = None;
+    let mut body_start = None;
+
+    for segment in raw.split_inclusive('\n') {
+        let line = segment.trim_end_matches(['\r', '\n']);
+        if line.trim().is_empty() {
+            if header_count >= 2 {
+                body_start = Some(consumed + segment.len());
+                break;
+            }
+            consumed += segment.len();
+            continue;
+        }
+        if is_chat_header_line(line) {
+            let trimmed_line = line.trim_start();
+            if let Some(rest) = trimmed_line.strip_prefix("Sender:") {
+                let clean = rest.trim();
+                sender = Some(
+                    clean
+                        .split_once(" (")
+                        .map(|(name, _)| name.trim().to_owned())
+                        .unwrap_or_else(|| clean.to_owned()),
+                );
+            } else if let Some(rest) = trimmed_line.strip_prefix("Time:") {
+                let clean = rest.trim();
+                if !clean.is_empty() {
+                    time = Some(clean.to_owned());
+                }
+            }
+            header_count += 1;
+            consumed += segment.len();
+        } else {
+            if header_count < 2 {
+                return None;
+            }
+            body_start = Some(consumed);
+            break;
+        }
+    }
+
+    let body_start = body_start.unwrap_or({
+        if header_count >= 2 {
+            consumed
+        } else {
+            raw.len()
+        }
+    });
+    if header_count < 2 {
+        return None;
+    }
+    Some(((sender, time), raw[body_start..].trim()))
 }
 
 fn is_cjk_or_ascii_punct(c: char) -> bool {
@@ -366,6 +488,18 @@ fn is_pure_media_placeholder(body: &str) -> bool {
     if !matched_any {
         return false;
     }
+    let compact_local_media = [
+        "[图片] local_id=",
+        "[语音] local_id=",
+        "[视频] local_id=",
+        "[表情] local_id=",
+    ]
+    .iter()
+    .any(|prefix| body.trim().to_lowercase().starts_with(prefix))
+        && body.split_whitespace().count() <= 2;
+    if compact_local_media {
+        return true;
+    }
     // Strip leading @mentions (e.g., "@alice [Image]") before checking leftover text.
     let leftover: String = low
         .split_whitespace()
@@ -374,29 +508,259 @@ fn is_pure_media_placeholder(body: &str) -> bool {
     effective_body_chars(&leftover) == 0
 }
 
-fn matches_low_signal_noise(body: &str, extra_patterns: &[String]) -> bool {
-    let low = body.to_lowercase();
-    if MEDIA_PLACEHOLDERS.iter().any(|p| low.contains(p)) {
-        return true;
-    }
-    if LOW_SIGNAL_NOISE_PHRASES.iter().any(|p| {
-        if p.is_ascii() {
-            // Avoid matching ASCII "ok" inside words like "token" or "book".
-            contains_ascii_token(&low, p)
-        } else {
-            low.contains(p)
-        }
-    }) {
-        return true;
-    }
-    matches_extra_noise(&low, extra_patterns)
-}
-
 fn matches_extra_noise(lower_body: &str, extra_patterns: &[String]) -> bool {
     extra_patterns.iter().any(|p| {
         let pat = p.trim().to_lowercase();
         !pat.is_empty() && lower_body.contains(&pat)
     })
+}
+
+fn query_token_coverage(tokens: &[String], text: &str) -> f64 {
+    if tokens.is_empty() {
+        return 1.0;
+    }
+    let low = text.to_lowercase();
+    let matched = tokens.iter().filter(|t| low.contains(t.as_str())).count();
+    matched as f64 / tokens.len() as f64
+}
+
+fn contains_phrase_outside_negation(text: &str, phrase: &str) -> bool {
+    let mut offset = 0usize;
+    while let Some(relative) = text[offset..].find(phrase) {
+        let start = offset + relative;
+        let before = &text[..start];
+        if !before.ends_with('没') && !before.ends_with("没有") {
+            return true;
+        }
+        offset = start + phrase.len();
+    }
+    false
+}
+
+pub(crate) fn contains_fact_signal(body: &str) -> bool {
+    let signal_body = strip_xml_tags(body);
+    signal_body.chars().any(|c| c.is_ascii_digit() || c.is_numeric())
+        || CHAT_FACT_SIGNAL_PHRASES.iter().any(|phrase| {
+            if phrase.is_ascii() {
+                contains_ascii_token(&signal_body.to_lowercase(), phrase)
+            } else {
+                contains_phrase_outside_negation(&signal_body, phrase)
+            }
+        })
+}
+
+pub(crate) fn has_direct_question_signal(body: &str) -> bool {
+    let signal_body = strip_xml_tags(body);
+    signal_body.contains('?')
+        || signal_body.contains('？')
+        || CHAT_QUESTION_PHRASES
+            .iter()
+            .any(|phrase| contains_phrase_outside_negation(&signal_body, phrase))
+}
+
+pub(crate) fn has_reply_request_signal(body: &str) -> bool {
+    let signal_body = strip_xml_tags(body);
+    has_direct_question_signal(&signal_body)
+        || CHAT_REQUEST_PHRASES
+            .iter()
+            .any(|phrase| contains_phrase_outside_negation(&signal_body, phrase))
+}
+
+fn strip_xml_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start + 1..];
+        // A bare "<" is a comparison ("<5 天"), not a tag; dropping what follows would lose facts.
+        let is_tag = tail.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/');
+        match tail.find('>').filter(|_| is_tag) {
+            Some(end) => rest = &tail[end + 1..],
+            None => {
+                out.push('<');
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_chat_mentions(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        if matches!(chars[idx], '@' | '＠')
+            && !is_ascii_email_at(&chars, idx)
+            && idx + 1 < chars.len()
+        {
+            out.push(' ');
+            idx += 1;
+            if chars[idx].is_ascii_alphanumeric() {
+                while idx < chars.len()
+                    && (chars[idx].is_ascii_alphanumeric() || matches!(chars[idx], '_' | '-' | '.'))
+                {
+                    idx += 1;
+                }
+            } else if is_cjk_char(chars[idx]) {
+                let mut consumed = 0usize;
+                while idx < chars.len() && is_cjk_char(chars[idx]) && consumed < 2 {
+                    idx += 1;
+                    consumed += 1;
+                }
+            } else {
+                while idx < chars.len()
+                    && !chars[idx].is_whitespace()
+                    && !chars[idx].is_ascii_punctuation()
+                    && !matches!(chars[idx], '，' | '。' | '！' | '？' | '：' | '；' | '、')
+                {
+                    idx += 1;
+                }
+            }
+            continue;
+        }
+        out.push(chars[idx]);
+        idx += 1;
+    }
+    out
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    (0x4e00..=0x9fff).contains(&(ch as u32))
+}
+
+fn is_ascii_email_at(chars: &[char], at: usize) -> bool {
+    if at == 0 || at + 1 >= chars.len() || !chars[at - 1].is_ascii_alphanumeric() {
+        return false;
+    }
+    let mut right = at + 1;
+    while right < chars.len() {
+        let ch = chars[right];
+        if !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | '+' | '%')) {
+            break;
+        }
+        right += 1;
+    }
+    right > at + 1
+}
+
+pub(crate) fn has_explicit_non_broadcast_mention(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    chars.iter().enumerate().any(|(idx, ch)| {
+        if !matches!(ch, '@' | '＠') || is_ascii_email_at(&chars, idx) || idx + 1 >= chars.len() {
+            return false;
+        }
+        let mut end = idx + 1;
+        while end < chars.len()
+            && !chars[end].is_whitespace()
+            && !chars[end].is_ascii_punctuation()
+            && !matches!(chars[end], '，' | '。' | '！' | '？' | '：' | '；' | '、')
+        {
+            end += 1;
+        }
+        let name: String = chars[idx + 1..end].iter().collect();
+        // Chinese text often follows the broadcast handle without a space.
+        !name.starts_with("所有人") && !matches!(name.to_lowercase().as_str(), "all" | "everyone")
+    })
+}
+
+fn strip_reaction_tokens(text: &str) -> String {
+    CHAT_REACTION_TOKENS
+        .iter()
+        .fold(text.to_owned(), |body, token| body.replace(token, " "))
+}
+
+fn normalized_chat_signal_body(body: &str) -> String {
+    let without_xml = strip_xml_tags(body);
+    let without_mentions = strip_chat_mentions(&without_xml);
+    let without_reactions = strip_reaction_tokens(&without_mentions);
+    without_reactions
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_generic_chat_noise(body: &str, max_residual_chars: usize) -> bool {
+    let low = body.to_lowercase();
+    let tokens: Vec<&str> = low
+        .split(|c: char| {
+            c.is_whitespace()
+                || c.is_ascii_punctuation()
+                || matches!(c, '，' | '。' | '！' | '？' | '～' | '、' | '；' | '：' | '…')
+        })
+        .filter(|token| !token.is_empty())
+        .collect();
+    if !tokens.is_empty()
+        && tokens
+            .iter()
+            .all(|token| CHAT_GENERIC_NOISE_PHRASES.contains(token) || CHAT_ACK_TOKENS.contains(token))
+    {
+        return true;
+    }
+    let residual = CHAT_GENERIC_NOISE_PHRASES
+        .iter()
+        // Single characters and ASCII acks also occur inside ordinary words ("对接", "node").
+        .chain(
+            CHAT_ACK_TOKENS
+                .iter()
+                .filter(|t| !t.is_ascii() && t.chars().count() >= 2),
+        )
+        .fold(low, |body, phrase| body.replace(phrase, " "));
+    effective_body_chars(&residual) <= max_residual_chars
+        && effective_body_chars(body) > effective_body_chars(&residual)
+}
+
+pub(crate) fn is_xml_share_without_request(body: &str) -> bool {
+    let mut saw_share_tag = false;
+    let mut residual = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(start) = rest.find('<') {
+        residual.push_str(&rest[..start]);
+        let Some(end_relative) = rest[start..].find('>') else {
+            return false;
+        };
+        let end = start + end_relative;
+        let tag = rest[start + 1..end].trim_start_matches('/').trim();
+        let name = tag
+            .split(|c: char| c.is_whitespace() || c == '/' || c == '>')
+            .next()
+            .unwrap_or_default();
+        if !matches!(name, "calendar_share" | "file" | "image" | "sticker" | "media") {
+            return false;
+        }
+        saw_share_tag = true;
+        rest = &rest[end + 1..];
+    }
+    residual.push_str(rest);
+    saw_share_tag && !has_reply_request_signal(&residual)
+}
+
+pub(crate) fn is_xml_calendar_share_without_request(body: &str) -> bool {
+    is_xml_share_without_request(body) && body.contains("<calendar_share")
+}
+
+pub(crate) fn is_low_signal_chat_body(
+    body: &str,
+    query_tokens: &[String],
+    min_fact_body_chars: usize,
+) -> bool {
+    if body.trim().is_empty() || is_xml_share_without_request(body) || is_pure_media_placeholder(body) {
+        return true;
+    }
+    let signal_body = normalized_chat_signal_body(body);
+    // Only mentions, reactions or tags were left.
+    if signal_body.is_empty() {
+        return true;
+    }
+    if contains_fact_signal(&signal_body)
+        || has_reply_request_signal(&signal_body)
+        || (!query_tokens.is_empty() && query_token_coverage(query_tokens, &signal_body) > 0.0)
+    {
+        return false;
+    }
+    is_generic_chat_noise(&signal_body, min_fact_body_chars)
+        || effective_body_chars(&signal_body) <= min_fact_body_chars
 }
 
 fn contains_ascii_token(haystack: &str, needle: &str) -> bool {
@@ -581,40 +945,26 @@ pub fn search_for_context_pack(
                 stats.media_or_unparsed_omitted += 1;
                 continue;
             }
-            if chat_like && opts.min_fact_body_chars > 0 {
-                let eff = effective_body_chars(body);
-                if eff == 0
-                    || eff <= 3
-                    || (eff <= opts.min_fact_body_chars
-                        && matches_low_signal_noise(body, opts.extra_noise_patterns))
-                {
-                    stats.filtered_low_signal += 1;
-                    if has_media {
-                        stats.media_or_unparsed_omitted += 1;
-                    }
-                    continue;
+            let low_signal_chat = chat_like
+                && opts.min_fact_body_chars > 0
+                && is_low_signal_chat_body(body, &q_tokens, opts.min_fact_body_chars);
+            let low_signal_pattern = opts.min_fact_body_chars > 0
+                && effective_body_chars(body) <= opts.min_fact_body_chars
+                && matches_extra_noise(&body.to_lowercase(), opts.extra_noise_patterns);
+            if low_signal_chat || low_signal_pattern {
+                stats.filtered_low_signal += 1;
+                if has_media {
+                    stats.media_or_unparsed_omitted += 1;
                 }
-            } else if !opts.extra_noise_patterns.is_empty() && opts.min_fact_body_chars > 0 {
-                let eff = effective_body_chars(body);
-                if eff <= opts.min_fact_body_chars
-                    && matches_extra_noise(&body.to_lowercase(), opts.extra_noise_patterns)
-                {
-                    stats.filtered_low_signal += 1;
-                    if has_media {
-                        stats.media_or_unparsed_omitted += 1;
-                    }
-                    continue;
-                }
+                continue;
             }
         }
 
         let bm25_norm = (c.bm25_abs / max_bm25).clamp(0.0, 1.0);
-        let token_cov = if q_tokens.is_empty() {
-            1.0
+        let token_cov = if chat_like {
+            query_token_coverage(&q_tokens, body)
         } else {
-            let hay = format!("{} {}", c.title, body).to_lowercase();
-            let matched = q_tokens.iter().filter(|t| hay.contains(t.as_str())).count();
-            matched as f64 / q_tokens.len() as f64
+            query_token_coverage(&q_tokens, &format!("{} {}", c.title, body))
         };
         let raw_relevance = bm25_norm * (0.4 + 0.6 * token_cov);
         if opts.min_raw_relevance > 0.0 && raw_relevance < opts.min_raw_relevance {
@@ -889,6 +1239,7 @@ pub fn search_with_policy_and_decay(
             continue;
         }
         used_tokens = used_tokens.saturating_add(c.est);
+        let snippet = format_context_snippet(&c.kind, &c.text, query, 280);
         hits.push(SearchHit {
             chunk_id: c.chunk_id,
             artifact_id: c.artifact_id,
@@ -896,7 +1247,7 @@ pub fn search_with_policy_and_decay(
             kind: c.kind,
             domain: c.domain,
             heading: c.heading,
-            snippet: extract_query_snippet(&c.text, query, 280),
+            snippet,
             score,
             est_tokens: c.est,
             version: c.version,
@@ -2876,5 +3227,93 @@ mod overview_tests {
         // When match is already in head, preserve leading text without ellipsis shift.
         let s3 = extract_query_snippet(&full, "模型配置", 280);
         assert!(s3.starts_with("## 头部模型配置说明"));
+    }
+
+    #[test]
+    fn chat_noise_filter_uses_body_signals_and_keeps_short_facts() {
+        let query_tokens = cjk_tokens("北岸试点进度");
+        assert!(is_low_signal_chat_body(
+            "只是路过哈哈",
+            &query_tokens,
+            12
+        ));
+        assert!(is_low_signal_chat_body(
+            "收到，笑死了",
+            &query_tokens,
+            12
+        ));
+        assert!(!is_low_signal_chat_body(
+            "下周三上午十点在北门碰面？@李四",
+            &query_tokens,
+            12
+        ));
+        assert!(!is_low_signal_chat_body(
+            "客户要求月底前演示",
+            &query_tokens,
+            12
+        ));
+        assert!(!is_low_signal_chat_body(
+            "项目额度获批 420 万",
+            &query_tokens,
+            12
+        ));
+    }
+
+    #[test]
+    fn chat_noise_rules_do_not_hollow_out_ordinary_text() {
+        assert_eq!(strip_xml_tags("时延 <5 天"), "时延 <5 天");
+        assert_eq!(strip_xml_tags("a<b> 正文"), "a 正文");
+        assert!(!is_generic_chat_noise("对接人换成李工", 4));
+        assert!(!is_generic_chat_noise("node 起不来", 4));
+        assert!(is_generic_chat_noise("好的，谢谢", 4));
+        assert!(!has_explicit_non_broadcast_mention("@所有人请查看公告"));
+        assert!(has_explicit_non_broadcast_mention("@Delta请查看公告"));
+    }
+
+    #[test]
+    fn chat_snippet_contains_body_without_metadata_header() {
+        let raw = "Chat: North Pier Pilot (chat_demo)\nType: group\nSender: Demo Teammate (usr_demo)\nMessage-ID: msg_demo\nTime: 2026-12-27T08:15:00Z\n\n项目额度获批 420 万";
+        let snippet = format_context_snippet("feishu_chat", raw, "预算", 240);
+        assert_eq!(snippet, "[2026-12-27T08:15:00Z] Demo Teammate: 项目额度获批 420 万");
+        assert!(!snippet.contains("Chat:"));
+        assert!(!snippet.contains("Message-ID:"));
+
+        let metadata_only = "Chat: North Pier Pilot (chat_demo)\nType: group\nSender: Demo Teammate (usr_demo)\nMessage-ID: msg_demo\nTime: 2026-12-27T08:15:00Z";
+        assert_eq!(format_context_snippet("feishu_chat", metadata_only, "项目", 240), "");
+    }
+
+    #[test]
+    fn chat_noise_holdout_keeps_noise_out_and_short_facts_in() {
+        let query_tokens = cjk_tokens("港区调度");
+        let chatter = [
+            "气氛不错哈哈",
+            "嘿嘿，笑死了",
+            "收到，笑死了",
+            "好耶[微笑]",
+            "nice one, mate",
+            "哈哈哈，随便聊聊",
+            "Just checking in",
+            "what a day lol",
+        ];
+        let facts = [
+            "发布窗口改到周三 14:00",
+            "Budget cap is 750k",
+            "Can we ship build v3 on Friday?",
+            "Risk: gateway timeout at 08:20",
+            "请在周五前提交",
+            "ETA moved to 16:30",
+            "客户要求下周演示",
+            "Decision: use local cache",
+        ];
+        assert!(
+            chatter
+                .iter()
+                .all(|body| is_low_signal_chat_body(body, &query_tokens, 12))
+        );
+        assert!(
+            facts
+                .iter()
+                .all(|body| !is_low_signal_chat_body(body, &query_tokens, 12))
+        );
     }
 }
