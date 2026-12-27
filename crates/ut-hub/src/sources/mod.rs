@@ -251,20 +251,23 @@ pub fn plugin_status_key(id: &str) -> String {
 pub fn plugin_cursor_key(id: &str) -> String {
     format!("source.plugin.{id}.cursor")
 }
+pub const DECISIONS_STATUS_KEY: &str = "source.decisions.status";
 
 /// One row of a sync summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SyncLine {
-    /// `mail:<id>`, `git`, `plugin:<id>`.
+    /// `mail:<id>`, `git`, `plugin:<id>`, `decisions`.
     pub source: String,
     pub status: SourceStatus,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Only {
     Mail,
     Git,
     Plugins,
+    Plugin(String),
+    Decisions,
 }
 
 impl std::str::FromStr for Only {
@@ -274,12 +277,116 @@ impl std::str::FromStr for Only {
             "mail" => Ok(Self::Mail),
             "git" => Ok(Self::Git),
             "plugins" | "plugin" => Ok(Self::Plugins),
-            other => Err(format!("unknown source `{other}` (mail|git|plugins)")),
+            "decisions" | "decision" => Ok(Self::Decisions),
+            other => {
+                if let Some(id) = other.strip_prefix("plugin:").map(str::trim)
+                    && !id.is_empty()
+                {
+                    return Ok(Self::Plugin(id.to_owned()));
+                }
+                Err(format!(
+                    "unknown source `{other}` (mail|git|plugins|plugin:<id>|decisions)"
+                ))
+            }
         }
     }
 }
 
-/// One pass over every enabled source (or only `only`), in order: mail, git, plugins.
+fn has_decisions_workspace(home: &Path) -> bool {
+    let rt_cfg_path = home.join("ut-runtime-config.json");
+    if rt_cfg_path.is_file() {
+        return true;
+    }
+    let default_cfg = ut_kb::UtRuntimeConfig::default();
+    let db_path = default_cfg.decisions.resolve_db_path(home);
+    let ledger_path = default_cfg.decisions.resolve_ledger_path(home);
+    let inbox_path = default_cfg.decisions.resolve_inbox_path(home);
+    let decisions_dir = inbox_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.join("decisions"));
+    db_path.is_file()
+        || ledger_path.is_file()
+        || inbox_path.is_file()
+        || ut_kb::has_pending_draining_files(&decisions_dir)
+}
+
+fn decisions_sync_state_needs_rebuild(sync_state_path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(sync_state_path) else {
+        return false;
+    };
+    match serde_json::from_str::<ut_kb::SyncState>(&raw) {
+        Ok(state) => state.needs_rebuild,
+        Err(_) => true,
+    }
+}
+
+/// Runs decision inbox drain + schema v2 check under `.write.lock` with a zero-write fast path
+/// when `inbox.ndjson` is absent/empty, no leftover draining files exist, no rebuild is flagged,
+/// and `ut-decisions.sqlite` is already at schema `user_version >= 2`.
+pub async fn run_decisions(ctx: &SourcesContext) -> SyncLine {
+    let home = ctx.home.clone();
+    let started = SourceStatus::started();
+    let status = tokio::task::spawn_blocking(move || -> SourceStatus {
+        let mut s = started;
+        let rt_cfg_path = home.join("ut-runtime-config.json");
+        let rt_cfg = match ut_kb::UtRuntimeConfig::load_optional(Some(&rt_cfg_path)) {
+            Ok(c) => c,
+            Err(e) => return s.finish(&[format!("runtime config: {e}")]),
+        };
+        let policy_path = home.join("scope-policy.json");
+        let policy = match ut_kb::ScopePolicy::load_optional_strict(&policy_path) {
+            Ok(Some(p)) => p,
+            Ok(None) => ut_kb::ScopePolicy::default(),
+            Err(e) => return s.finish(&[format!("scope policy: {e}")]),
+        };
+
+        let db_path = rt_cfg.decisions.resolve_db_path(&home);
+        let inbox_path = rt_cfg.decisions.resolve_inbox_path(&home);
+        let decisions_dir = inbox_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| home.join("decisions"));
+        let sync_state_path = decisions_dir.join("sync-state.json");
+
+        let inbox_non_empty = std::fs::metadata(&inbox_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+        let has_draining = ut_kb::has_pending_draining_files(&decisions_dir);
+        let needs_rebuild = decisions_sync_state_needs_rebuild(&sync_state_path);
+        let schema_v2 = db_path.is_file()
+            && ut_kb::decisions_schema_user_version(&db_path)
+                .ok()
+                .flatten()
+                .is_some_and(|v| v >= 2);
+        let dir_ready = decisions_dir.is_dir();
+
+        if !inbox_non_empty && !has_draining && !needs_rebuild && schema_v2 && dir_ready {
+            return s.finish(&[]);
+        }
+
+        match ut_kb::sync_decisions(&home, &policy, &rt_cfg) {
+            Ok(rep) => {
+                s.fetched = rep.inbox_read;
+                s.added = rep.accepted;
+                s.unchanged = rep.deduped;
+                s.skipped = rep.rejected;
+                s.finish(&[])
+            }
+            Err(e) => s.finish(&[format!("decision sync: {e}")]),
+        }
+    })
+    .await
+    .unwrap_or_else(|e| SourceStatus::started().finish(&[format!("decision sync task: {e}")]));
+
+    ctx.save_status(DECISIONS_STATUS_KEY, &status).await;
+    SyncLine {
+        source: "decisions".to_owned(),
+        status,
+    }
+}
+
+/// One pass over every enabled source (or only `only`), in order: mail, git, plugins, decisions.
 pub async fn sync_once(
     ctx: &SourcesContext,
     cfg: &SourcesConfig,
@@ -291,7 +398,7 @@ pub async fn sync_once(
         ctx.clone().with_event_sink(cfg.event_sink.clone())
     };
     let mut out = Vec::new();
-    let want = |o: Only| only.is_none_or(|x| x == o);
+    let want = |o: Only| only.as_ref().is_none_or(|x| *x == o);
     if want(Only::Mail) {
         for a in cfg.mail_accounts() {
             out.push(mail::run_account(&ctx, a).await);
@@ -300,10 +407,21 @@ pub async fn sync_once(
     if want(Only::Git) && cfg.git.enabled {
         out.push(git::run(&ctx, &cfg.git).await);
     }
-    if want(Only::Plugins) {
+    if let Some(Only::Plugin(ref target_id)) = only {
+        for p in cfg.active_plugins() {
+            if p.id == *target_id {
+                out.push(plugin::run(&ctx, p).await);
+            }
+        }
+    } else if want(Only::Plugins) {
         for p in cfg.active_plugins() {
             out.push(plugin::run(&ctx, p).await);
         }
+    }
+    if matches!(only, Some(Only::Decisions))
+        || (only.is_none() && has_decisions_workspace(&ctx.home))
+    {
+        out.push(run_decisions(&ctx).await);
     }
     out
 }
@@ -593,5 +711,70 @@ mod tests {
             .unwrap()
             .unwrap();
         drop(tx);
+    }
+
+    #[tokio::test]
+    async fn decisions_sync_drains_inbox_and_fast_skips_when_idle_and_v2() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let cfg = ut_kb::UtRuntimeConfig::default();
+        let policy = ut_kb::ScopePolicy::default();
+
+        let input = ut_kb::DecisionInput {
+            decision_key: Some("dec:2026-12-27:srcsync1".into()),
+            topic: "Sources sync drain test".into(),
+            decision_text: "Drain inbox automatically via ut sources sync".into(),
+            visibility: "work".into(),
+            domain: Some("work:test".into()),
+            ..Default::default()
+        };
+        ut_kb::append_inbox_proposal(home, None, &policy, &cfg, &input).unwrap();
+
+        let ctx = SourcesContext::for_cli(home, home.join("lark"));
+        let lines = sync_once(&ctx, &SourcesConfig::default(), Some(Only::Decisions)).await;
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].source, "decisions");
+        assert!(lines[0].status.ok, "{:?}", lines[0].status);
+        assert_eq!(lines[0].status.fetched, 1);
+        assert_eq!(lines[0].status.added, 1);
+
+        let db_path = cfg.decisions.resolve_db_path(home);
+        assert_eq!(
+            ut_kb::decisions_schema_user_version(&db_path).unwrap(),
+            Some(2)
+        );
+        let mtime_before = std::fs::metadata(&db_path).unwrap().modified().unwrap();
+
+        // Second pass with empty inbox & v2 DB hits the zero-write fast path.
+        let lines2 = sync_once(&ctx, &SourcesConfig::default(), None).await;
+        assert_eq!(lines2.len(), 1);
+        assert_eq!(lines2[0].source, "decisions");
+        assert!(lines2[0].status.ok, "{:?}", lines2[0].status);
+        assert_eq!(lines2[0].status.fetched, 0);
+        assert_eq!(lines2[0].status.added, 0);
+        let mtime_after = std::fs::metadata(&db_path).unwrap().modified().unwrap();
+        assert_eq!(mtime_before, mtime_after);
+    }
+
+    #[tokio::test]
+    async fn sync_once_supports_single_plugin_filter() {
+        assert_eq!(
+            "plugin:personal-vault".parse::<Only>().unwrap(),
+            Only::Plugin("personal-vault".into())
+        );
+        assert!("plugin:".parse::<Only>().is_err());
+        assert!("personal-vault".parse::<Only>().is_err());
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg = SourcesConfig::parse(
+            "plugins:\n  - id: alpha\n    command: [/bin/sh, -c, 'true']\n  - id: beta\n    command: [/bin/sh, -c, 'true']\n",
+        )
+        .unwrap()
+        .unwrap();
+        let ctx = SourcesContext::for_cli(dir.path(), dir.path().join("lark"));
+        let lines = sync_once(&ctx, &cfg, Some(Only::Plugin("beta".into()))).await;
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].source, "plugin:beta");
+        assert!(lines[0].status.ok, "{:?}", lines[0].status);
     }
 }

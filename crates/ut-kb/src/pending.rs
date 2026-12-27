@@ -17,7 +17,7 @@ use crate::model::AccessScope;
 use crate::policy::{ScopePolicy, ScopeTable};
 use crate::store::{ReadPool, StoreError, normalize_epoch_secs};
 
-const DEFAULT_LOOKBACK_DAYS: u64 = 30;
+const DEFAULT_LOOKBACK_DAYS: u64 = 14;
 const MAX_LOOKBACK_DAYS: u64 = 365;
 const DEFAULT_LIMIT: u32 = 20;
 const MAX_LIMIT: u32 = 100;
@@ -265,6 +265,7 @@ pub fn pending_replies_with_policy(
          FROM artifacts a
          WHERE ({})
            AND a.lifecycle = 'canonical'
+           AND a.mount_id != 'online:feishu'
            AND a.kind IN ({kind_marks})
            AND (CASE WHEN a.mtime > 100000000000 THEN a.mtime / 1000 ELSE a.mtime END) >= ?
          ORDER BY (CASE WHEN a.mtime > 100000000000 THEN a.mtime / 1000 ELSE a.mtime END) DESC, a.id DESC",
@@ -372,6 +373,12 @@ pub fn pending_replies_with_policy(
     for conv in conversations.into_values() {
         // Core pending invariant: latest effective message must NOT be from owner.
         if conv.latest_is_owner {
+            continue;
+        }
+        // Filter closing pleasantries, bare stickers/media placeholders, and ultra-short
+        // non-question acknowledgements from others (owner's own "收到"/"好的" already resolved
+        // the thread above via `latest_is_owner`).
+        if is_non_actionable_pending_message(&conv.latest_summary) {
             continue;
         }
         // Group chats only qualify as key pending conversations when the owner was explicitly
@@ -915,6 +922,76 @@ fn is_ineffective_message(body: &str) -> bool {
     false
 }
 
+/// Returns true when the latest incoming message from another participant is a closing pleasantry,
+/// bare media/sticker placeholder, or ultra-short non-question ack that does not require a reply.
+fn is_non_actionable_pending_message(body: &str) -> bool {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let low = trimmed.to_lowercase();
+
+    // Pure media/sticker placeholders without accompanying text ask.
+    if matches!(
+        low.as_str(),
+        "[表情]" | "[动画表情]" | "[图片]" | "[语音]" | "[视频]" | "[位置]" | "[名片]" | "[红包]"
+    ) {
+        return true;
+    }
+    if (low.starts_with("[图片] local_id=")
+        || low.starts_with("[语音] local_id=")
+        || low.starts_with("[视频] local_id=")
+        || low.starts_with("[表情] local_id="))
+        && trimmed.split_whitespace().count() <= 2
+    {
+        return true;
+    }
+
+    // Strip reaction tokens and punctuation/whitespace to detect pure pleasantry/ack messages.
+    let mut stripped = low.clone();
+    for tag in ["[致敬]", "[抱拳]", "[强]", "[玫瑰]", "[微笑]", "[偷笑]", "[愉快]", "[捂脸]", "[加油]", "[合十]", "[呲牙]", "[ok]", "[good]", "👍", "👌", "🙏", "🤝", "❤️", "😂", "😄", "😊"] {
+        stripped = stripped.replace(tag, " ");
+    }
+    let tokens: Vec<String> = stripped
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ',' | '.' | '!' | '?' | '~' | '，' | '。' | '！' | '？' | '～' | '、' | '；' | ';' | '：' | ':' | '…' | '-' | '_' | '（' | '）' | '(' | ')'
+                )
+        })
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+
+    if tokens.is_empty() {
+        return true;
+    }
+
+    const PLEASANTRIES: &[&str] = &[
+        "ok", "okay", "okk", "okkk", "okkkk", "got", "gotit", "thanks", "thx", "ty", "roger",
+        "copy", "noted", "cool", "nice", "great", "good", "yes", "yep", "yeah", "nope", "no",
+        "好的", "好滴", "好哒", "好的呢", "好嘞", "好", "哦", "哦哦", "哦哦哦", "嗯", "嗯嗯",
+        "嗯嗯嗯", "行", "行的", "可以", "没问题", "完美", "收到", "收到啦", "收到了", "明白",
+        "明白了", "了解", "知道了", "谢谢", "感谢", "多谢", "辛苦了", "哈哈", "哈哈哈", "哈哈哈哈",
+        "没", "没有", "对", "对的", "是的", "是", "早", "早安", "晚安", "拜拜", "不客气", "客气了",
+    ];
+    if tokens.iter().all(|tok| PLEASANTRIES.contains(&tok.as_str())) {
+        return true;
+    }
+
+    // Ultra-short (<= 4 chars) non-question incoming blurbs (e.g. "要等哎", "对", "没").
+    if trimmed.chars().count() <= 4
+        && !trimmed.contains('?')
+        && !trimmed.contains('？')
+        && !trimmed.contains('吗')
+    {
+        return true;
+    }
+
+    false
+}
+
 fn collapse_whitespace(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -1331,5 +1408,81 @@ mod tests {
         assert_eq!(res.items[0].conversation_title, "Quinn");
         assert_eq!(res.items[0].sender, "Quinn");
         assert_eq!(res.items[0].last_message_summary, "麻烦明天前给个反馈");
+    }
+
+    #[test]
+    fn filters_static_online_feishu_mount_and_closing_pleasantry_noise() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("ut-kb.sqlite");
+        let store = Store::create(&db_path).unwrap();
+        store
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO entities(id,kind,domain,name,summary,aliases_json,updated_at)
+                     VALUES('ent:person:owner','person','work:main','Alex Rivera','Owner','[\"林亚历\",\"usr_owner_01\"]','2026-12-26')",
+                    [],
+                )?;
+                // Static archive online:feishu mount must be excluded even if recent
+                tx.execute(
+                    "INSERT INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,doc_class,lifecycle,lifecycle_source,content_sha256)
+                     VALUES('art:online:feishu:dm:oc_old_1','feishu_dm','external_source','work:main',NULL,'online:feishu','source://old/1','[飞书私聊] OldContact','OldContact',?,'private_self','note','canonical','source','o1')",
+                    params![NOW_SECS - 3 * 86_400],
+                )?;
+                tx.execute(
+                    "INSERT INTO chunks(id,artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens)
+                     VALUES(1,'art:online:feishu:dm:oc_old_1','work:main',NULL,0,'DM','# [飞书私聊] OldContact\n- 会话 ID: `oc_old_1`\n\n## 近期对话记录\n- [12-23 10:00] OldContact: 请问下周评审时间定了吗',20)",
+                    [],
+                )?;
+                // Incoming pleasantry ("好的 [致敬]") must not clutter pending
+                tx.execute(
+                    "INSERT INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,doc_class,lifecycle,lifecycle_source,content_sha256)
+                     VALUES('plugin:feishu-user-im:chat_ack:m1','feishu_dm','external_source','work:main',NULL,'source:feishu_dm','source://ack/1','[私聊] AckUser · AckUser: 好的 [致敬]','AckUser: 好的 [致敬]',?,'private_self','note','canonical','source','o2')",
+                    params![NOW_SECS - 3600],
+                )?;
+                tx.execute(
+                    "INSERT INTO chunks(id,artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens)
+                     VALUES(2,'plugin:feishu-user-im:chat_ack:m1','work:main',NULL,0,'DM','Chat: AckUser (chat_ack)\nType: p2p\nSender: AckUser (u_ack)\nMessage-ID: m1\nTime: 2026-12-26T15:00:00Z\n\n好的 [致敬]',8)",
+                    [],
+                )?;
+                // Bare image placeholder must not clutter pending
+                tx.execute(
+                    "INSERT INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,doc_class,lifecycle,lifecycle_source,content_sha256)
+                     VALUES('plugin:wechat-local:wechat_dm:hash_pic:2026-12-26','wechat_dm','external_source','personal:wechat',NULL,'source:wechat_dm','source://pic/1','[PicUser] 微信私聊实录','[图片] local_id=5',?,'private_self','note','canonical','source','o3')",
+                    params![NOW_SECS - 3600],
+                )?;
+                tx.execute(
+                    "INSERT INTO chunks(id,artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens)
+                     VALUES(3,'plugin:wechat-local:wechat_dm:hash_pic:2026-12-26','personal:wechat',NULL,0,'WC','- 会话：PicUser\n\n- `15:00` · **PicUser**: [图片] local_id=5',10)",
+                    [],
+                )?;
+                // Real actionable message MUST still appear
+                tx.execute(
+                    "INSERT INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,doc_class,lifecycle,lifecycle_source,content_sha256)
+                     VALUES('plugin:feishu-user-im:chat_real:m1','feishu_dm','external_source','work:main',NULL,'source:feishu_dm','source://real/1','[私聊] RealUser · RealUser: 合同修订稿发你了，请今天确认','RealUser: 合同修订稿发你了，请今天确认',?,'private_self','note','canonical','source','o4')",
+                    params![NOW_SECS - 1800],
+                )?;
+                tx.execute(
+                    "INSERT INTO chunks(id,artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens)
+                     VALUES(4,'plugin:feishu-user-im:chat_real:m1','work:main',NULL,0,'DM','Chat: RealUser (chat_real)\nType: p2p\nSender: RealUser (u_real)\nMessage-ID: m1\nTime: 2026-12-26T15:30:00Z\n\n合同修订稿发你了，请今天确认',14)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+
+        let pool = ReadPool::open(&db_path).unwrap();
+        let res = pending_replies_with_policy(
+            &pool,
+            AccessScope::Owner,
+            &ScopePolicy::default(),
+            &PendingRepliesQuery {
+                now_secs: Some(NOW_SECS),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.total_pending, 1);
+        assert_eq!(res.items[0].conversation_title, "RealUser");
     }
 }

@@ -70,6 +70,10 @@ struct Line {
     sender_name: Option<String>,
     #[serde(default)]
     message_id: Option<String>,
+    #[serde(default)]
+    sink_text: Option<String>,
+    #[serde(default)]
+    emit_sink_event: Option<bool>,
     /// Optional structured staffing snapshot payload (processed only when `kind == "staffing_snapshot"`
     /// in `work` domain; fail-closed on invalid schema).
     #[serde(default)]
@@ -269,6 +273,8 @@ pub fn parse_output(plugin: &ExternalPluginConfig, stdout: &str) -> Parsed {
             sender_id: non_empty_trimmed(line.sender_id),
             sender_name: non_empty_trimmed(line.sender_name),
             message_id: non_empty_trimmed(line.message_id),
+            sink_text: non_empty_trimmed(line.sink_text),
+            emit_sink_event: line.emit_sink_event,
         });
     }
     out
@@ -809,7 +815,7 @@ EOF"##,
                 )
             );
         }
-        // 5. Work article lands in `source:wechat_article` + `work:intel:wechat`, personal article in `personal:wechat`.
+        // 5. Work article lands in `source:wechat_article` + `work:intel:wechat`, personal article in `archive:wechat_article`.
         assert_eq!(
             row("plugin:wechat-local:wechat_article:biz1_1001_1"),
             (
@@ -823,7 +829,7 @@ EOF"##,
             row("plugin:wechat-local:wechat_article:biz2_1002_1"),
             (
                 "source:wechat_article".into(),
-                "personal:wechat".into(),
+                "archive:wechat_article".into(),
                 "private_self".into(),
                 None
             )

@@ -276,7 +276,7 @@ pub fn strip_chat_metadata_header(raw: &str) -> &str {
     trimmed.trim()
 }
 
-fn format_context_snippet(kind: &str, raw: &str, max_chars: usize) -> String {
+fn format_context_snippet(kind: &str, raw: &str, query: &str, max_chars: usize) -> String {
     let trimmed = raw.trim_start_matches('\u{feff}');
     if is_chat_kind(kind)
         && let Some((head, body)) = trimmed
@@ -306,10 +306,10 @@ fn format_context_snippet(kind: &str, raw: &str, max_chars: usize) -> String {
                 (None, Some(s)) if !s.is_empty() => format!("{s}: {body_clean}"),
                 _ => body_clean.to_owned(),
             };
-            return composed.chars().take(max_chars).collect();
+            return extract_query_snippet(&composed, query, max_chars);
         }
     }
-    raw.chars().take(max_chars).collect()
+    extract_query_snippet(raw, query, max_chars)
 }
 
 fn is_cjk_or_ascii_punct(c: char) -> bool {
@@ -651,7 +651,7 @@ pub fn search_for_context_pack(
             reasons.push("limit".to_owned());
             break;
         }
-        let snippet = format_context_snippet(&c.kind, &c.text, 280);
+        let snippet = format_context_snippet(&c.kind, &c.text, query, 240);
         let snippet_est = estimate_tokens(&snippet).max(1).min(c.est);
         if token_budget > 0 && snippet_est > token_budget - used_tokens {
             stats.budget_truncated = true;
@@ -896,7 +896,7 @@ pub fn search_with_policy_and_decay(
             kind: c.kind,
             domain: c.domain,
             heading: c.heading,
-            snippet: c.text.chars().take(280).collect(),
+            snippet: extract_query_snippet(&c.text, query, 280),
             score,
             est_tokens: c.est,
             version: c.version,
@@ -920,6 +920,181 @@ pub fn search_with_policy_and_decay(
             reasons,
         },
     })
+}
+
+/// Extracts a query-centered snippet of at most `max_chars` characters.
+/// When the best matching tokens appear beyond the leading `max_chars` window (for example in the
+/// second half of a 500-char chunk), the snippet centers around the highest-coverage match window
+/// with a small leading context so downstream callers (including 240-char context-pack truncation)
+/// retain the matched terms. Falls back to the leading `max_chars` characters when matches already
+/// sit in the head or when no query tokens match.
+fn extract_query_snippet(text: &str, query: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        return text.to_owned();
+    }
+
+    let tokens = extract_snippet_tokens(query);
+    if tokens.is_empty() {
+        return chars.into_iter().take(max_chars).collect();
+    }
+
+    let lowered_chars: Vec<char> = text.to_lowercase().chars().collect();
+    // Map each token to all matching char offsets in `lowered_chars`.
+    // Keep only tokens whose char lengths match cleanly with `chars` (same length in almost all
+    // cases; guard against exotic Unicode case-expansion).
+    if lowered_chars.len() != chars.len() {
+        return chars.into_iter().take(max_chars).collect();
+    }
+
+    let mut hits: Vec<(usize, usize)> = Vec::new(); // (char_pos, token_idx)
+    for (tidx, tok) in tokens.iter().enumerate() {
+        let tchars: Vec<char> = tok.chars().collect();
+        if tchars.is_empty() || tchars.len() > lowered_chars.len() {
+            continue;
+        }
+        let mut i = 0usize;
+        while i + tchars.len() <= lowered_chars.len() {
+            if lowered_chars[i..i + tchars.len()] == tchars[..] {
+                hits.push((i, tidx));
+                i += tchars.len();
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    if hits.is_empty() {
+        return chars.into_iter().take(max_chars).collect();
+    }
+    hits.sort_unstable();
+
+    // Target effective span <= 200 chars so downstream 240-char truncation keeps all matched terms.
+    let eff_span = max_chars.min(200);
+    let mut best_start_pos = 0usize;
+    let mut seen_tok = vec![false; tokens.len()];
+
+    // Evaluate leading window first so we never needlessly shift when the head already covers best.
+    let mut head_distinct = 0usize;
+    for &(pos, tidx) in &hits {
+        if pos < eff_span && !seen_tok[tidx] {
+            seen_tok[tidx] = true;
+            head_distinct += 1;
+        }
+    }
+    let mut best_distinct = head_distinct;
+
+    // Sliding window over hit positions to find maximum distinct-token coverage.
+    for left in 0..hits.len() {
+        let start_pos = hits[left].0;
+        let end_limit = start_pos.saturating_add(eff_span);
+        seen_tok.fill(false);
+        let mut distinct = 0usize;
+        for &(pos, tidx) in &hits[left..] {
+            if pos >= end_limit {
+                break;
+            }
+            if !seen_tok[tidx] {
+                seen_tok[tidx] = true;
+                distinct += 1;
+            }
+        }
+        if distinct > best_distinct {
+            best_distinct = distinct;
+            best_start_pos = start_pos;
+        }
+    }
+
+    if best_start_pos == 0 {
+        return chars.into_iter().take(max_chars).collect();
+    }
+
+    // Back up slightly to a nearby newline or whitespace boundary (up to 36 chars) for readability.
+    let desired_start = best_start_pos.saturating_sub(32);
+    let mut win_start = desired_start;
+    if desired_start > 0 {
+        let search_lo = desired_start.saturating_sub(24);
+        if let Some(nl_offset) = (search_lo..best_start_pos)
+            .rev()
+            .find(|&idx| chars[idx] == '\n')
+        {
+            win_start = nl_offset + 1;
+        }
+    }
+    let max_start = chars.len().saturating_sub(max_chars);
+    if win_start > max_start {
+        win_start = max_start;
+    }
+
+    let has_prefix = win_start > 0;
+    let body_cap = if has_prefix {
+        max_chars.saturating_sub(1)
+    } else {
+        max_chars
+    };
+    let win_end = (win_start + body_cap).min(chars.len());
+    let mut out = String::with_capacity(max_chars);
+    if has_prefix {
+        out.push('…');
+    }
+    for &ch in &chars[win_start..win_end] {
+        out.push(ch);
+    }
+    out
+}
+
+fn extract_snippet_tokens(query: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut ascii_buf = String::new();
+    let mut cjk_buf: Vec<char> = Vec::new();
+
+    let flush_ascii = |buf: &mut String, out: &mut Vec<String>| {
+        if buf.len() >= 2 {
+            let low = buf.to_lowercase();
+            if !out.contains(&low) {
+                out.push(low);
+            }
+        }
+        buf.clear();
+    };
+    let flush_cjk = |buf: &mut Vec<char>, out: &mut Vec<String>| {
+        if buf.len() >= 2 {
+            let full: String = buf.iter().collect();
+            if !out.contains(&full) {
+                out.push(full);
+            }
+            // Also include 2-char CJK chunks for partial phrase matching (e.g. long CJK runs).
+            if buf.len() >= 4 {
+                for pair in buf.windows(2).take(6) {
+                    let s: String = pair.iter().collect();
+                    if !out.contains(&s) {
+                        out.push(s);
+                    }
+                }
+            }
+        }
+        buf.clear();
+    };
+
+    for ch in query.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+            flush_cjk(&mut cjk_buf, &mut out);
+            ascii_buf.push(ch);
+        } else if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+            flush_ascii(&mut ascii_buf, &mut out);
+            cjk_buf.push(ch);
+        } else {
+            flush_ascii(&mut ascii_buf, &mut out);
+            flush_cjk(&mut cjk_buf, &mut out);
+        }
+    }
+    flush_ascii(&mut ascii_buf, &mut out);
+    flush_cjk(&mut cjk_buf, &mut out);
+    out.truncate(16);
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2681,5 +2856,25 @@ mod overview_tests {
             elapsed < std::time::Duration::from_millis(200),
             "overview_with_policy took {elapsed:?} on 1k artifacts / 8k chunks (budget < 200ms)"
         );
+    }
+
+    #[test]
+    fn extract_query_snippet_centers_on_deep_matches_for_ascii_and_cjk() {
+        let head = "## 头部模型配置说明\n".repeat(22);
+        let tail = "- 通勤电摩 ModelX 200 MAX 不刷第三方固件\n- 实验室监控仅接受纯局域网断外网 RTSP/ONVIF 自有存储\n";
+        let full = format!("{head}{tail}");
+        assert!(full.chars().count() > 300);
+
+        let s1 = extract_query_snippet(&full, "ModelX 200 通勤电摩 MAX", 280);
+        assert!(s1.contains("ModelX") && s1.contains("通勤电摩") && s1.contains("MAX"), "got: {s1}");
+        assert!(s1.chars().count() <= 280);
+
+        let s2 = extract_query_snippet(&full, "RTSP ONVIF 实验室监控仅接 受纯局域网断", 280);
+        assert!(s2.contains("RTSP") && s2.contains("实验室监控仅接") && s2.contains("受纯局域网断"), "got: {s2}");
+        assert!(s2.chars().count() <= 280);
+
+        // When match is already in head, preserve leading text without ellipsis shift.
+        let s3 = extract_query_snippet(&full, "模型配置", 280);
+        assert!(s3.starts_with("## 头部模型配置说明"));
     }
 }

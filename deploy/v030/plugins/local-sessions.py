@@ -59,6 +59,11 @@ AUTOMATION_ECHO_PREFIXES: tuple[str, ...] = (
     "Tidy-up: tidy your memory",
     "You are working inside Orca, a multi-agent IDE. You are a dispatched worker.",
     "[T3 Code: the agent in T3 thread",
+    "<task-notification",
+    "<system-reminder",
+    "[Background run rules",
+    "# Goal Task:",
+    "Reply with OK.",
 )
 
 # Alma marks non-human user turns via `metadata.source`; only `app` (typed by a person) is kept.
@@ -260,6 +265,19 @@ def _strip_system_wrapper(text: str) -> str:
     return text.strip()
 
 
+def _clean_turn_text(text: str) -> str:
+    """Strips synthetic notification/reminder/memory wrappers across all local session tools."""
+    txt = _strip_system_wrapper(text)
+    txt = re.sub(r"<task-notification\b[\s\S]*?</task-notification>", "", txt)
+    txt = re.sub(r"<system-reminder\b[\s\S]*?</system-reminder>", "", txt)
+    txt = re.sub(r"<pasted_content\b[\s\S]*?</pasted_content>", "[omitted: pasted_content]", txt)
+    txt = re.sub(r"## Relevant Memories[\s\S]*?the other context stores you can search\.", "", txt)
+    txt = txt.strip()
+    if not txt or is_automation_echo_text(txt):
+        return ""
+    return txt
+
+
 def infer_project_hint(
     cwd: str | None,
     fallback_dir: str | None,
@@ -366,7 +384,7 @@ def parse_claude_session(path: Path) -> dict[str, Any] | None:
                 elif etype in {"user", "assistant"}:
                     msg = obj.get("message")
                     if isinstance(msg, dict):
-                        txt = _strip_system_wrapper(_extract_content_text(msg.get("content")))
+                        txt = _clean_turn_text(_extract_content_text(msg.get("content")))
                         if txt:
                             turns.append((etype, txt))
     except OSError as exc:
@@ -430,14 +448,14 @@ def parse_codex_session(path: Path) -> dict[str, Any] | None:
                 elif etype == "response_item" and payload.get("type") == "message":
                     role = str(payload.get("role") or "").lower()
                     if role in {"user", "assistant"}:
-                        txt = _strip_system_wrapper(_extract_content_text(payload.get("content")))
+                        txt = _clean_turn_text(_extract_content_text(payload.get("content")))
                         if txt:
                             turns.append((role, txt))
                 elif etype == "event_msg":
                     ptype = str(payload.get("type") or "")
                     if ptype in {"user_message", "agent_message"}:
                         role = "user" if ptype == "user_message" else "assistant"
-                        txt = _strip_system_wrapper(str(payload.get("message") or payload.get("text") or ""))
+                        txt = _clean_turn_text(str(payload.get("message") or payload.get("text") or ""))
                         if txt:
                             turns.append((role, txt))
     except OSError as exc:
@@ -503,11 +521,11 @@ def parse_antigravity_transcript(path: Path, tool: str) -> dict[str, Any] | None
                                     cwd = cand
                                     break
                 if etype == "USER_INPUT":
-                    txt = _strip_system_wrapper(raw_content)
+                    txt = _clean_turn_text(raw_content)
                     if txt:
                         turns.append(("user", txt))
                 elif etype == "PLANNER_RESPONSE":
-                    txt = raw_content.strip()
+                    txt = _clean_turn_text(raw_content)
                     if txt:
                         turns.append(("assistant", txt))
     except OSError as exc:
@@ -570,11 +588,15 @@ def list_alma_threads(db_path: Path, cutoff_epoch: float) -> list[dict[str, Any]
             meta = json.loads(meta_raw or "{}")
         except json.JSONDecodeError:
             meta = {}
-        if not isinstance(meta, dict) or meta.get("isCron") or meta.get("cronFor"):
+        if not isinstance(meta, dict) or meta.get("isCron") or meta.get("cronFor") or meta.get("botLane"):
+            continue
+        if str(title or "").strip().startswith("Room lane ·"):
             continue
         ts_ms = parse_ts_ms(updated_at)
         if ts_ms is None or ts_ms / 1000 < cutoff_epoch:
             continue
+        bot_dm = meta.get("botDm") if isinstance(meta.get("botDm"), dict) else {}
+        bot_id = str(bot_dm.get("botId") or "")
         threads.append(
             {
                 "id": str(tid),
@@ -584,6 +606,7 @@ def list_alma_threads(db_path: Path, cutoff_epoch: float) -> list[dict[str, Any]
                 "ts_ms": ts_ms,
                 "workspace": str(ws_path or ""),
                 "messages": int(n_msgs or 0),
+                "bot_id": bot_id,
             }
         )
     threads.sort(key=lambda t: t["ts_ms"], reverse=True)
@@ -623,7 +646,7 @@ def parse_alma_thread(db_path: Path, thread: dict[str, Any]) -> dict[str, Any] |
             continue
         if role not in {"user", "assistant"}:
             continue
-        txt = _strip_system_wrapper(_alma_part_text(msg.get("parts")))
+        txt = _clean_turn_text(_alma_part_text(msg.get("parts")))
         if not txt:
             continue
         turns.append((role, txt))
@@ -642,6 +665,7 @@ def parse_alma_thread(db_path: Path, thread: dict[str, Any]) -> dict[str, Any] |
         "fallback_dir": "",
         "branch": "",
         "custom_title": thread.get("title") or "",
+        "bot_id": thread.get("bot_id") or "",
         "turns": turns,
         "ts_ms": latest_ts_ms or thread.get("ts_ms"),
     }
@@ -707,19 +731,25 @@ def build_session_record(
     if len(body) > MAX_BODY_CHARS:
         body = body[: MAX_BODY_CHARS - 1] + "…"
 
+    xiaomi_bot_id = os.environ.get("LOCAL_SESSIONS_XIAOMI_BOT_ID", "").strip()
+    is_xiaomi = bool(xiaomi_bot_id) and str(parsed.get("bot_id") or "") == xiaomi_bot_id
     rec: dict[str, Any] = {
         "id": f"{tool}:{session_id}",
-        "kind": "local_session",
+        "kind": "alma_xiaomi_session" if is_xiaomi else "local_session",
         "title": title,
         "summary": summary,
         "body": body,
         "ts": ts_iso,
-        "sensitivity": sensitivity,
+        "sensitivity": "private_self" if is_xiaomi else sensitivity,
         "category": "note",
         "emit_project_event": False,
+        "emit_sink_event": False,
         "cursor": cursor_token,
     }
-    if project_hint:
+    if is_xiaomi:
+        rec["domain"] = "personal"
+        rec["is_private"] = True
+    elif project_hint:
         rec["project_hint"] = project_hint
     return rec
 

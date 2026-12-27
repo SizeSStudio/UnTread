@@ -19,7 +19,7 @@ use ut_hub::store::rusqlite::{Connection, OpenFlags};
 use ut_kb::importer::{ImportReport, Importer};
 use ut_kb::ingest::IngestReport;
 
-const UT_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|override|relation|people|staffing|view|pending|context-pack|decision|mcp ... | ut sources status|sync [--only mail|git|plugins] | ut status | ut --version";
+const UT_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|override|relation|people|staffing|view|pending|context-pack|decision|mcp ... | ut sources status|sync [--only mail|git|plugins|plugin:<id>|decisions] | ut status | ut --version";
 const KB_USAGE: &str = "usage: ut kb status|import|ingest|parity|ontology|override|relation|people|staffing|view|pending|context-pack|decision|mcp ...";
 
 fn main() -> ExitCode {
@@ -3142,7 +3142,7 @@ fn status() -> ExitCode {
 }
 
 fn sources_command(args: &[String]) -> ExitCode {
-    let usage = "usage: ut sources status [--home DIR] | ut sources sync [--only mail|git|plugins] [--home DIR] [--json]";
+    let usage = "usage: ut sources status [--home DIR] | ut sources sync [--only mail|git|plugins|plugin:<id>|decisions] [--home DIR] [--json]";
     let Some(sub) = args.first().map(String::as_str) else {
         eprintln!("{usage}");
         return ExitCode::from(2);
@@ -3169,13 +3169,30 @@ fn sources_command(args: &[String]) -> ExitCode {
                 },
                 None => None,
             };
-            let Some(cfg) = cfg else {
-                println!(
-                    "no {} — every source is off (see docs/tech/v030/sources.example.yaml)",
-                    ut_hub::sources::SourcesConfig::path(home.root()).display()
-                );
-                return ExitCode::SUCCESS;
+            let cfg = match cfg {
+                Some(c) => c,
+                None if matches!(only, Some(ut_hub::sources::Only::Decisions)) => {
+                    ut_hub::sources::SourcesConfig::default()
+                }
+                None => {
+                    println!(
+                        "no {} — every source is off (see docs/tech/v030/sources.example.yaml)",
+                        ut_hub::sources::SourcesConfig::path(home.root()).display()
+                    );
+                    return ExitCode::SUCCESS;
+                }
             };
+            if let Some(ut_hub::sources::Only::Plugin(ref id)) = only {
+                match cfg.plugins.iter().find(|p| p.id == *id) {
+                    None => {
+                        return fail_code(format!("ut sources sync: unknown plugin `{id}`"));
+                    }
+                    Some(p) if !p.enabled => {
+                        return fail_code(format!("ut sources sync: plugin `{id}` is disabled"));
+                    }
+                    Some(_) => {}
+                }
+            }
             sources_sync(&home, &cfg, only, has_flag(args, "--json"))
         }
         other => {
@@ -3187,7 +3204,8 @@ fn sources_command(args: &[String]) -> ExitCode {
 
 fn sources_status(home: &UtHome, cfg: Option<&ut_hub::sources::SourcesConfig>) -> ExitCode {
     use ut_hub::sources::{
-        GIT_STATUS_KEY, SourceStatus, ago, mail_status_key, plugin_status_key, read_statuses,
+        DECISIONS_STATUS_KEY, GIT_STATUS_KEY, SourceStatus, ago, mail_status_key,
+        plugin_status_key, read_statuses,
     };
     let path = ut_hub::sources::SourcesConfig::path(home.root());
     let Some(cfg) = cfg else {
@@ -3287,6 +3305,10 @@ fn sources_status(home: &UtHome, cfg: Option<&ut_hub::sources::SourcesConfig>) -
             run(&plugin_status_key(&p.id))
         );
     }
+    println!(
+        "decisions auto (with sources sync) · {}",
+        run(DECISIONS_STATUS_KEY)
+    );
     for problem in cfg.problems() {
         println!("problem  {problem}");
     }

@@ -123,6 +123,8 @@ impl ScopeFilter {
 #[serde(deny_unknown_fields)]
 pub struct WorkOnlyRules {
     #[serde(default)]
+    pub allowed_domain_prefixes: Vec<String>,
+    #[serde(default)]
     pub banned_domains: Vec<String>,
     #[serde(default)]
     pub banned_kinds: Vec<String>,
@@ -333,6 +335,8 @@ impl ScopePolicy {
     }
 
     /// Returns true if `domain` is permitted under `WorkOnly` (including exact `"work"`).
+    /// When `work_only.allowed_domain_prefixes` is non-empty, `domain` must also match at least
+    /// one configured prefix (narrowing only — can never widen past `work`/`work:*`).
     pub fn is_allowed_work_domain(&self, domain: &str) -> bool {
         let d = domain.trim();
         if d.is_empty() || is_private_domain(d) {
@@ -340,6 +344,26 @@ impl ScopePolicy {
         }
         if d != "work" && !d.starts_with("work:") {
             return false;
+        }
+        let allow_prefixes: Vec<&str> = self
+            .work_only
+            .allowed_domain_prefixes
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !allow_prefixes.is_empty() {
+            let matched = allow_prefixes.iter().any(|p| {
+                if *p == "work:" {
+                    d == "work" || d.starts_with("work:")
+                } else {
+                    d == *p || d.starts_with(p)
+                }
+            });
+            if !matched {
+                return false;
+            }
         }
         !self
             .work_only
@@ -536,10 +560,15 @@ impl ScopePolicy {
     fn build_work_only_sql_filter(&self, table: ScopeTable, alias: &str) -> ScopeFilter {
         let mut f = ScopeFilter::default();
 
-        // 1. Domain allowlist (fixes exact 'work' AND 'work:*') + private exclusion
+        // 1. Domain allowlist (fixes exact 'work' AND 'work:*') + optional narrower config allowlist + private exclusion
         f.push_and(format!(
             "({alias}.domain = 'work' OR {alias}.domain LIKE 'work:%')"
         ));
+        push_allowed_domain_prefixes(
+            &mut f,
+            &format!("{alias}.domain"),
+            &self.work_only.allowed_domain_prefixes,
+        );
         f.push_and(format!(
             "{alias}.domain NOT IN ('study:personal','self') AND {alias}.domain NOT LIKE 'personal:%' AND {alias}.domain NOT LIKE 'study:%'"
         ));
@@ -651,6 +680,39 @@ fn prefix_upper_bound(prefix: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn push_allowed_domain_prefixes(f: &mut ScopeFilter, col: &str, prefixes: &[String]) {
+    let cleaned: Vec<&str> = prefixes
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return;
+    }
+    let mut clauses = Vec::new();
+    for p in cleaned {
+        let mut sub = Vec::new();
+        if p == "work:" {
+            sub.push(format!("{col} = 'work'"));
+        } else {
+            sub.push(format!("{col} = ?"));
+            f.params.push(SqlValue::Text(p.to_owned()));
+        }
+        if let Some(upper) = prefix_upper_bound(p) {
+            sub.push(format!("({col} >= ? AND {col} < ?)"));
+            f.params.push(SqlValue::Text(p.to_owned()));
+            f.params.push(SqlValue::Text(upper));
+        } else {
+            sub.push(format!("substr({col}, 1, ?) = ?"));
+            f.params.push(SqlValue::Integer(p.chars().count() as i64));
+            f.params.push(SqlValue::Text(p.to_owned()));
+        }
+        clauses.push(format!("({})", sub.join(" OR ")));
+    }
+    f.push_and(format!("({})", clauses.join(" OR ")));
 }
 
 fn push_not_prefixes(f: &mut ScopeFilter, col: &str, prefixes: &[String]) {
@@ -962,5 +1024,65 @@ mod tests {
             ScopePolicy::load_strict(&bad),
             Err(PolicyError::Json { .. })
         ));
+    }
+
+    #[test]
+    fn allowed_domain_prefixes_enforces_work_allowlist_in_memory_and_sql() {
+        let mut p = ScopePolicy::default();
+        p.work_only.allowed_domain_prefixes = vec!["work:".into()];
+        p.work_only.banned_domains = vec!["work:personal-dev".into()];
+
+        assert!(p.is_allowed_work_domain("work"));
+        assert!(p.is_allowed_work_domain("work:project:alpha"));
+        assert!(!p.is_allowed_work_domain("work:personal-dev"));
+        assert!(!p.is_allowed_work_domain("personal:context"));
+        assert!(!p.is_allowed_work_domain("study:personal"));
+        assert!(!p.is_allowed_work_domain("archive:wechat_article"));
+
+        // Narrower prefix restricts to matching work sub-domains only.
+        let mut narrow = ScopePolicy::default();
+        narrow.work_only.allowed_domain_prefixes = vec!["work:project:".into()];
+        assert!(narrow.is_allowed_work_domain("work:project:alpha"));
+        assert!(!narrow.is_allowed_work_domain("work:main"));
+        assert!(!narrow.is_allowed_work_domain("work"));
+
+        // Private prefix in allowed_domain_prefixes can NEVER widen past built-in work_only gate.
+        let mut hostile = ScopePolicy::default();
+        hostile.work_only.allowed_domain_prefixes = vec!["personal:".into()];
+        assert!(!hostile.is_allowed_work_domain("personal:context"));
+        assert!(!hostile.is_allowed_work_domain("work:main"));
+
+        // Verify SQL filter matches in-memory rules on SQLite.
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE artifacts(id TEXT, domain TEXT, sensitivity TEXT, kind TEXT, mount_id TEXT, uri TEXT, entity_id TEXT);
+             INSERT INTO artifacts VALUES('a1','work','standard','markdown','m1','u1',NULL);
+             INSERT INTO artifacts VALUES('a2','work:project:alpha','standard','markdown','m1','u2',NULL);
+             INSERT INTO artifacts VALUES('a3','work:main','standard','markdown','m1','u3',NULL);
+             INSERT INTO artifacts VALUES('a4','personal:context','standard','markdown','m1','u4',NULL);",
+        )
+        .unwrap();
+
+        let f1 = p.sql_filter(AccessScope::WorkOnly, ScopeTable::Artifacts, "a");
+        let mut stmt1 = conn
+            .prepare(&format!("SELECT id FROM artifacts a WHERE {} ORDER BY id", f1.sql))
+            .unwrap();
+        let ids1: Vec<String> = stmt1
+            .query_map(rusqlite::params_from_iter(f1.params), |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(ids1, vec!["a1", "a2", "a3"]);
+
+        let f2 = narrow.sql_filter(AccessScope::WorkOnly, ScopeTable::Artifacts, "a");
+        let mut stmt2 = conn
+            .prepare(&format!("SELECT id FROM artifacts a WHERE {} ORDER BY id", f2.sql))
+            .unwrap();
+        let ids2: Vec<String> = stmt2
+            .query_map(rusqlite::params_from_iter(f2.params), |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(ids2, vec!["a2"]);
     }
 }

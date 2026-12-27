@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
@@ -31,6 +32,190 @@ use crate::store::{ReadPool, normalize_epoch_secs};
 
 const MAX_INBOX_LINE_BYTES: usize = 4096;
 const MAX_SNIPPET_CHARS: usize = 240;
+const DEAD_LETTER_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const DEAD_LETTER_MAX_LINES: usize = 2000;
+const DEAD_LETTER_KEEP_LINES: usize = 1000;
+
+static DRAIN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Resolved runtime paths for the decision ledger, sidecar SQLite, inbox, dead-letter, and locks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionsPaths {
+    pub dir: PathBuf,
+    pub db_path: PathBuf,
+    pub ledger_path: PathBuf,
+    pub inbox_path: PathBuf,
+    pub dead_letter_path: PathBuf,
+    pub sync_state_path: PathBuf,
+    pub inbox_lock_path: PathBuf,
+    pub write_lock_path: PathBuf,
+}
+
+/// Ensures `$UT_HOME/decisions/` (and parent directories for DB and ledger) exist with `0700`
+/// permissions on Unix for the decisions runtime directory.
+pub fn ensure_decisions_dir(
+    home: &Path,
+    cfg: &UtRuntimeConfig,
+) -> Result<DecisionsPaths, DecisionError> {
+    let db_path = cfg.decisions.resolve_db_path(home);
+    let ledger_path = cfg.decisions.resolve_ledger_path(home);
+    let inbox_path = cfg.decisions.resolve_inbox_path(home);
+    let dir = inbox_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.join("decisions"));
+
+    ensure_dir_with_mode(&dir, dir != home)?;
+    if let Some(parent) = db_path.parent()
+        && parent != dir
+    {
+        ensure_dir_with_mode(parent, false)?;
+    }
+    if let Some(parent) = ledger_path.parent()
+        && parent != dir
+    {
+        ensure_dir_with_mode(parent, false)?;
+    }
+
+    Ok(DecisionsPaths {
+        dead_letter_path: dir.join("dead-letter.ndjson"),
+        sync_state_path: dir.join("sync-state.json"),
+        inbox_lock_path: dir.join(".inbox.lock"),
+        write_lock_path: dir.join(".write.lock"),
+        dir,
+        db_path,
+        ledger_path,
+        inbox_path,
+    })
+}
+
+fn ensure_dir_with_mode(dir: &Path, enforce_0700: bool) -> Result<(), DecisionError> {
+    std::fs::create_dir_all(dir).map_err(|e| DecisionError::Io {
+        path: dir.to_path_buf(),
+        source: e,
+    })?;
+    #[cfg(unix)]
+    if enforce_0700 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
+            DecisionError::Io {
+                path: dir.to_path_buf(),
+                source: e,
+            }
+        })?;
+    }
+    #[cfg(not(unix))]
+    let _ = enforce_0700;
+    Ok(())
+}
+
+fn ensure_file_mode_0600(path: &Path) -> Result<(), DecisionError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
+            DecisionError::Io {
+                path: path.to_path_buf(),
+                source: e,
+            }
+        })?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn open_append_0600(path: &Path) -> Result<File, DecisionError> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let f = opts.open(path).map_err(|e| DecisionError::Io {
+        path: path.to_path_buf(),
+        source: e,
+    })?;
+    ensure_file_mode_0600(path)?;
+    Ok(f)
+}
+
+fn acquire_exclusive_lock(lock_path: &Path) -> Result<File, DecisionError> {
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| DecisionError::Io {
+            path: parent.to_path_buf(),
+            source: e,
+        })?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let f = opts.open(lock_path).map_err(|e| DecisionError::Io {
+        path: lock_path.to_path_buf(),
+        source: e,
+    })?;
+    ensure_file_mode_0600(lock_path)?;
+    f.lock().map_err(|e| DecisionError::Io {
+        path: lock_path.to_path_buf(),
+        source: e,
+    })?;
+    Ok(f)
+}
+
+fn now_epoch_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+fn is_draining_filename(name: &str) -> bool {
+    name.starts_with("inbox.draining.") && name.ends_with(".ndjson")
+}
+
+/// Returns `true` if any leftover `inbox.draining.*.ndjson` files exist in `decisions_dir`.
+pub fn has_pending_draining_files(decisions_dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(decisions_dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        if let Some(s) = name.to_str()
+            && is_draining_filename(s)
+            && entry.path().is_file()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn list_draining_files(decisions_dir: &Path) -> Result<Vec<PathBuf>, DecisionError> {
+    if !decisions_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let rd = std::fs::read_dir(decisions_dir).map_err(|e| DecisionError::Io {
+        path: decisions_dir.to_path_buf(),
+        source: e,
+    })?;
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        if let Some(s) = name.to_str()
+            && is_draining_filename(s)
+            && entry.path().is_file()
+        {
+            out.push(entry.path());
+        }
+    }
+    out.sort();
+    Ok(out)
+}
 
 #[derive(Debug, Error)]
 pub enum DecisionError {
@@ -207,6 +392,47 @@ pub struct RejectedProposal {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeadLetterEntry {
+    pub rejected_at: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_version: Option<u64>,
+    pub detail: String,
+    #[serde(default)]
+    pub raw_redacted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_line: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct SyncState {
+    pub last_run_at: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ok_at: Option<String>,
+    pub consecutive_failures: u32,
+    pub inbox_read: u64,
+    pub accepted: u64,
+    pub deduped: u64,
+    pub rejected: u64,
+    #[serde(default)]
+    pub dead_lettered: u64,
+    #[serde(default)]
+    pub malformed: u64,
+    #[serde(default)]
+    pub version_conflicts: u64,
+    pub ledger_total: u64,
+    #[serde(default)]
+    pub needs_rebuild: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct SyncReport {
     pub inbox_read: u64,
@@ -215,6 +441,14 @@ pub struct SyncReport {
     pub rejected: u64,
     #[serde(default)]
     pub version_conflicts: u64,
+    #[serde(default)]
+    pub dead_lettered: u64,
+    #[serde(default)]
+    pub malformed: u64,
+    #[serde(default)]
+    pub draining_files_processed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_letter_path: Option<String>,
     pub ledger_total: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rejected_proposals: Vec<RejectedProposal>,
@@ -806,6 +1040,12 @@ fn validate_and_build_record_at(
         None => format!("dec:{date_prefix}:{}", &sha[..8]),
     };
 
+    if supersedes_key.as_deref() == Some(decision_key.as_str()) {
+        return Err(DecisionError::InvalidInput(format!(
+            "decision_key {decision_key:?} cannot supersede itself"
+        )));
+    }
+
     let status = status_override
         .unwrap_or(match trust {
             DecisionTrust::OwnerConfirmed => "open",
@@ -841,31 +1081,58 @@ fn validate_and_build_record_at(
     })
 }
 
-/// Checks whether the derived `decisions` table has the `version` column (backward-compatible
-/// with pre-optimistic-lock read-only sidecar DBs).
-fn decisions_table_has_version_col(conn: &Connection) -> bool {
+/// Checks whether the derived `decisions` table has a specific column (backward-compatible
+/// with pre-v2 read-only sidecar DBs).
+fn decisions_table_has_col(conn: &Connection, col: &str) -> bool {
     conn.prepare("PRAGMA table_info(decisions)")
         .and_then(|mut st| {
             let cols = st
                 .query_map([], |r| r.get::<_, String>(1))?
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(cols.iter().any(|c| c == "version"))
+            Ok(cols.iter().any(|c| c == col))
         })
         .unwrap_or(false)
 }
 
-/// Returns the latest committed version for `decision_key` (`0` if absent) using strictly
-/// read-only SQLite + `ledger.jsonl` inspection (never opens SQLite for write).
-pub fn current_decision_version_readonly(
+fn decisions_table_has_version_col(conn: &Connection) -> bool {
+    decisions_table_has_col(conn, "version")
+}
+
+fn decisions_table_has_supersedes_col(conn: &Connection) -> bool {
+    decisions_table_has_col(conn, "supersedes_key")
+}
+
+/// Strictly read-only schema version probe (`PRAGMA user_version` + v2 column check).
+/// Returns `Ok(None)` if `db_path` does not exist; returns `Ok(Some(1))` if the DB is missing
+/// v2 columns (`version` or `supersedes_key`) even if `user_version` was bumped manually.
+pub fn decisions_schema_user_version(db_path: &Path) -> Result<Option<i64>, DecisionError> {
+    let Some(conn) = open_decisions_ro(db_path)? else {
+        return Ok(None);
+    };
+    let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if !decisions_table_has_version_col(&conn) || !decisions_table_has_supersedes_col(&conn) {
+        return Ok(Some(uv.min(1)));
+    }
+    Ok(Some(uv))
+}
+
+#[derive(Debug, Clone)]
+struct DecisionReadOnlyState {
+    version: u64,
+    trust: String,
+    status: String,
+}
+
+fn current_decision_state_readonly(
     home: &Path,
     cfg: &UtRuntimeConfig,
     decision_key: &str,
-) -> Result<u64, DecisionError> {
+) -> Result<Option<DecisionReadOnlyState>, DecisionError> {
     let key = decision_key.trim();
     if key.is_empty() {
-        return Ok(0);
+        return Ok(None);
     }
-    let mut best: u64 = 0;
+    let mut db_state: Option<DecisionReadOnlyState> = None;
 
     let db_path = cfg.decisions.resolve_db_path(home);
     if let Some(conn) = open_decisions_ro(&db_path)? {
@@ -874,18 +1141,23 @@ pub fn current_decision_version_readonly(
         } else {
             "1"
         };
-        let found: Option<i64> = conn
+        let found: Option<(i64, String, String)> = conn
             .query_row(
-                &format!("SELECT {ver_col} FROM decisions WHERE decision_key = ?"),
+                &format!("SELECT {ver_col}, trust, status FROM decisions WHERE decision_key = ?"),
                 [key],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        if let Some(v) = found {
-            best = best.max(v.max(1) as u64);
+        if let Some((v, trust, status)) = found {
+            db_state = Some(DecisionReadOnlyState {
+                version: v.max(1) as u64,
+                trust,
+                status,
+            });
         }
     }
 
+    let mut ledger_state: Option<DecisionReadOnlyState> = None;
     let ledger_path = cfg.decisions.resolve_ledger_path(home);
     if ledger_path.is_file()
         && let Ok(f) = File::open(&ledger_path)
@@ -898,32 +1170,75 @@ pub fn current_decision_version_readonly(
             if trimmed.is_empty() {
                 continue;
             }
-            if let Ok(LedgerEntry::Decision(rec)) = serde_json::from_str::<LedgerEntry>(trimmed)
-                && rec.decision_key == key
-            {
-                if ledger_ver == 0 {
-                    ledger_ver = rec.version.max(1);
-                } else if rec.version > ledger_ver {
-                    ledger_ver = rec.version;
-                } else if rec.expected_version == Some(ledger_ver)
-                    || (rec.status == "dropped" && ledger_status.as_deref() != Some("dropped"))
-                    || (ledger_trust.as_deref() == Some("owner_confirmed")
-                        && rec.trust == "agent_proposed")
-                {
-                    ledger_ver = ledger_ver.saturating_add(1);
+            match serde_json::from_str::<LedgerEntry>(trimmed) {
+                Ok(LedgerEntry::Decision(rec)) if rec.decision_key == key => {
+                    if ledger_ver == 0 {
+                        ledger_ver = rec.version.max(1);
+                    } else if rec.version > ledger_ver {
+                        ledger_ver = rec.version;
+                    } else if rec.expected_version == Some(ledger_ver)
+                        || (rec.status == "dropped" && ledger_status.as_deref() != Some("dropped"))
+                        || (ledger_trust.as_deref() == Some("owner_confirmed")
+                            && rec.trust == "agent_proposed")
+                        || (ledger_trust.as_deref() == Some("agent_proposed")
+                            && rec.trust == "owner_confirmed")
+                    {
+                        ledger_ver = ledger_ver.saturating_add(1);
+                    }
+                    ledger_status = Some(rec.status);
+                    ledger_trust = Some(rec.trust);
                 }
-                ledger_status = Some(rec.status);
-                ledger_trust = Some(rec.trust);
+                Ok(LedgerEntry::Calibration(cal))
+                    if cal.decision_key == key && cal.owner_verified =>
+                {
+                    ledger_trust = Some("owner_confirmed".to_owned());
+                    match cal.verdict.as_str() {
+                        "hit" | "miss" => ledger_status = Some("calibrated".to_owned()),
+                        "partial" | "inconclusive" => ledger_status = Some("open".to_owned()),
+                        _ => {}
+                    }
+                }
+                _ => {}
             }
         }
-        best = best.max(ledger_ver);
+        if ledger_ver > 0 {
+            ledger_state = Some(DecisionReadOnlyState {
+                version: ledger_ver,
+                trust: ledger_trust.unwrap_or_else(|| "agent_proposed".to_owned()),
+                status: ledger_status.unwrap_or_else(|| "proposed".to_owned()),
+            });
+        }
     }
 
-    Ok(best)
+    Ok(match (db_state, ledger_state) {
+        (Some(d), Some(l)) => {
+            if l.version >= d.version {
+                Some(l)
+            } else {
+                Some(d)
+            }
+        }
+        (Some(d), None) => Some(d),
+        (None, Some(l)) => Some(l),
+        (None, None) => None,
+    })
 }
 
-/// Appends one validated proposal line to `inbox.ndjson` (`O_APPEND`, `0600`) without touching SQLite
-/// write locks. Used exclusively by read-only `ut kb mcp --allow-decision-inbox`.
+/// Returns the latest committed version for `decision_key` (`0` if absent) using strictly
+/// read-only SQLite + `ledger.jsonl` inspection (never opens SQLite for write).
+pub fn current_decision_version_readonly(
+    home: &Path,
+    cfg: &UtRuntimeConfig,
+    decision_key: &str,
+) -> Result<u64, DecisionError> {
+    Ok(current_decision_state_readonly(home, cfg, decision_key)?
+        .map(|s| s.version)
+        .unwrap_or(0))
+}
+
+/// Appends one validated proposal line to `inbox.ndjson` (`O_APPEND`, `0600`) under `.inbox.lock`
+/// without touching SQLite write locks. Used exclusively by read-only
+/// `ut kb mcp --allow-decision-inbox` and `ut kb decision record --inbox`.
 pub fn append_inbox_proposal(
     home: &Path,
     kb_pool: Option<&ReadPool>,
@@ -931,26 +1246,7 @@ pub fn append_inbox_proposal(
     cfg: &UtRuntimeConfig,
     input: &DecisionInput,
 ) -> Result<RecordOutcome, DecisionError> {
-    let inbox_path = cfg.decisions.resolve_inbox_path(home);
-    if let Some(parent) = inbox_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| DecisionError::Io {
-            path: parent.to_path_buf(),
-            source: e,
-        })?;
-    }
-
-    // Persistent hourly rate limit check over inbox.ndjson (never kept in process memory).
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let recent_count = count_recent_inbox_proposals(&inbox_path, now_secs.saturating_sub(3600));
-    if recent_count >= cfg.decisions.rate_limit_per_hour {
-        return Err(DecisionError::RateLimitExceeded {
-            count: recent_count,
-            limit: cfg.decisions.rate_limit_per_hour,
-        });
-    }
+    let paths = ensure_decisions_dir(home, cfg)?;
 
     let mut record = validate_and_build_record(
         input,
@@ -960,8 +1256,18 @@ pub fn append_inbox_proposal(
         None,
     )?;
 
-    // Pre-write read-only optimistic lock check (never opens SQLite for write).
-    let current_version = current_decision_version_readonly(home, cfg, &record.decision_key)?;
+    // Pre-write read-only optimistic lock & anti-poisoning check (never opens SQLite for write).
+    let existing_state = current_decision_state_readonly(home, cfg, &record.decision_key)?;
+    let current_version = existing_state.as_ref().map(|s| s.version).unwrap_or(0);
+    if let Some(ref st) = existing_state
+        && record.trust == "agent_proposed"
+        && st.trust == "owner_confirmed"
+    {
+        return Err(DecisionError::PolicyViolation(format!(
+            "agent_proposed cannot overwrite or downgrade owner_confirmed decision {:?}; create a new decision_key with supersedes_key instead",
+            record.decision_key
+        )));
+    }
     if let Some(exp) = input.expected_version {
         if exp != current_version {
             return Err(DecisionError::VersionConflict {
@@ -969,6 +1275,14 @@ pub fn append_inbox_proposal(
                 expected_version: exp,
                 current_version,
             });
+        }
+        if let Some(ref st) = existing_state
+            && st.status == "dropped"
+        {
+            return Err(DecisionError::InvalidInput(format!(
+                "decision_key {:?} is dropped and cannot be modified",
+                record.decision_key
+            )));
         }
         record.expected_version = Some(exp);
         record.version = current_version.saturating_add(1);
@@ -990,25 +1304,37 @@ pub fn append_inbox_proposal(
         )));
     }
 
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
+    // Hold millisecond-level `.inbox.lock` around rate-limit count + O_APPEND write to eliminate
+    // TOCTOU races with concurrent `sync_decisions` atomic rename.
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        let _inbox_lock = acquire_exclusive_lock(&paths.inbox_lock_path)?;
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let recent_count =
+            count_recent_inbox_proposals(&paths.inbox_path, now_secs.saturating_sub(3600));
+        if recent_count >= cfg.decisions.rate_limit_per_hour {
+            return Err(DecisionError::RateLimitExceeded {
+                count: recent_count,
+                limit: cfg.decisions.rate_limit_per_hour,
+            });
+        }
+
+        let mut f = open_append_0600(&paths.inbox_path)?;
+        f.write_all(line.as_bytes()).map_err(|e| DecisionError::Io {
+            path: paths.inbox_path.clone(),
+            source: e,
+        })?;
+        f.flush().map_err(|e| DecisionError::Io {
+            path: paths.inbox_path.clone(),
+            source: e,
+        })?;
+        f.sync_data().map_err(|e| DecisionError::Io {
+            path: paths.inbox_path.clone(),
+            source: e,
+        })?;
     }
-    let mut f = opts.open(&inbox_path).map_err(|e| DecisionError::Io {
-        path: inbox_path.clone(),
-        source: e,
-    })?;
-    f.write_all(line.as_bytes()).map_err(|e| DecisionError::Io {
-        path: inbox_path.clone(),
-        source: e,
-    })?;
-    f.flush().map_err(|e| DecisionError::Io {
-        path: inbox_path.clone(),
-        source: e,
-    })?;
 
     let conflict_warnings =
         detect_conflicts_for_record(home, AccessScope::Owner, policy, cfg, &record)?;
@@ -1020,22 +1346,43 @@ pub fn append_inbox_proposal(
         content_sha256: record.content_sha256,
         version: record.version,
         expected_version: record.expected_version,
-        queued_to: Some(inbox_path.display().to_string()),
+        queued_to: Some(paths.inbox_path.display().to_string()),
         conflict_warnings,
     })
 }
 
+fn read_raw_ndjson_lines(path: &Path) -> Result<Vec<String>, DecisionError> {
+    let f = File::open(path).map_err(|e| DecisionError::Io {
+        path: path.to_path_buf(),
+        source: e,
+    })?;
+    let mut lines = Vec::new();
+    let mut reader = BufReader::new(f);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf).map_err(|e| DecisionError::Io {
+            path: path.to_path_buf(),
+            source: e,
+        })?;
+        if n == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&buf).trim().to_owned();
+        if !line.is_empty() {
+            lines.push(line);
+        }
+    }
+    Ok(lines)
+}
+
 fn count_recent_inbox_proposals(inbox_path: &Path, cutoff_secs: i64) -> u32 {
-    let Ok(f) = File::open(inbox_path) else {
+    let Ok(lines) = read_raw_ndjson_lines(inbox_path) else {
         return 0;
     };
     let mut count = 0u32;
-    for line in BufReader::new(f).lines().map_while(Result::ok) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(rec) = serde_json::from_str::<DecisionRecord>(trimmed)
+    for trimmed in lines {
+        if let Ok(rec) = serde_json::from_str::<DecisionRecord>(&trimmed)
             && parse_utc_iso_to_secs(&rec.created_at).is_some_and(|ts| ts >= cutoff_secs)
         {
             count = count.saturating_add(1);
@@ -1045,31 +1392,54 @@ fn count_recent_inbox_proposals(inbox_path: &Path, cutoff_secs: i64) -> u32 {
 }
 
 fn read_inbox_proposals(inbox_path: &Path) -> Vec<DecisionRecord> {
-    let Ok(f) = File::open(inbox_path) else {
+    let Ok(lines) = read_raw_ndjson_lines(inbox_path) else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for line in BufReader::new(f).lines().map_while(Result::ok) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(rec) = serde_json::from_str::<DecisionRecord>(trimmed) {
+    for trimmed in lines {
+        if let Ok(rec) = serde_json::from_str::<DecisionRecord>(&trimmed) {
             out.push(rec);
         }
     }
     out
 }
 
-/// Initializes derived sidecar `ut-decisions.sqlite` schema (standard FTS5, no `content=''`).
-pub fn init_decisions_schema(conn: &Connection) -> Result<(), DecisionError> {
+fn rotate_inbox_to_draining(paths: &DecisionsPaths) -> Result<Option<PathBuf>, DecisionError> {
+    let _inbox_lock = acquire_exclusive_lock(&paths.inbox_lock_path)?;
+    let Ok(meta) = std::fs::metadata(&paths.inbox_path) else {
+        return Ok(None);
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return Ok(None);
+    }
+    let seq = DRAIN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let draining_name = format!(
+        "inbox.draining.{}.{}.{}.ndjson",
+        now_epoch_ms(),
+        std::process::id(),
+        seq
+    );
+    let draining_path = paths.dir.join(draining_name);
+    std::fs::rename(&paths.inbox_path, &draining_path).map_err(|e| DecisionError::Io {
+        path: paths.inbox_path.clone(),
+        source: e,
+    })?;
+    ensure_file_mode_0600(&draining_path)?;
+    Ok(Some(draining_path))
+}
+
+/// Initializes or atomically migrates derived sidecar `ut-decisions.sqlite` to Schema v2
+/// (standard FTS5, no `content=''`) in a single `BEGIN IMMEDIATE` transaction.
+pub fn init_decisions_schema(conn: &mut Connection) -> Result<(), DecisionError> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA busy_timeout = 15000;
-         PRAGMA foreign_keys = ON;
-         BEGIN IMMEDIATE;
-         CREATE TABLE IF NOT EXISTS meta (
+         PRAGMA foreign_keys = ON;",
+    )?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS meta (
              key   TEXT PRIMARY KEY,
              value TEXT NOT NULL
          );
@@ -1090,6 +1460,7 @@ pub fn init_decisions_schema(conn: &Connection) -> Result<(), DecisionError> {
              revisit_at        TEXT,
              status            TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('proposed', 'open', 'calibrated', 'superseded', 'dropped')),
              superseded_by     TEXT,
+             supersedes_key    TEXT,
              source_agent      TEXT NOT NULL DEFAULT '',
              source_artifact   TEXT,
              source_ref        TEXT NOT NULL DEFAULT '',
@@ -1116,19 +1487,28 @@ pub fn init_decisions_schema(conn: &Connection) -> Result<(), DecisionError> {
              model              TEXT NOT NULL DEFAULT '',
              owner_verified     INTEGER NOT NULL DEFAULT 0 CHECK (owner_verified IN (0, 1))
          );
-         CREATE INDEX IF NOT EXISTS idx_cal_decision ON decision_calibrations(decision_id, owner_verified DESC, calibrated_at DESC);
-         INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '2');
-         COMMIT;",
+         CREATE INDEX IF NOT EXISTS idx_cal_decision ON decision_calibrations(decision_id, owner_verified DESC, calibrated_at DESC);",
     )?;
-    // Idempotent in-place migration for pre-existing sidecar `ut-decisions.sqlite` files.
-    if !decisions_table_has_version_col(conn) {
-        conn.execute_batch(
-            "BEGIN IMMEDIATE;
-             ALTER TABLE decisions ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
-             INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '2');
-             COMMIT;",
+    // Idempotent atomic in-place migration for pre-existing v1 `ut-decisions.sqlite` files.
+    if !decisions_table_has_version_col(&tx) {
+        tx.execute_batch(
+            "ALTER TABLE decisions ADD COLUMN version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1);",
         )?;
     }
+    if !decisions_table_has_supersedes_col(&tx) {
+        tx.execute_batch("ALTER TABLE decisions ADD COLUMN supersedes_key TEXT;")?;
+    }
+    if !decisions_table_has_version_col(&tx) {
+        return Err(DecisionError::InvalidInput(
+            "failed to verify version column during schema v2 migration".into(),
+        ));
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '2')",
+        [],
+    )?;
+    tx.commit()?;
+    conn.execute_batch("PRAGMA user_version = 2;")?;
     Ok(())
 }
 
@@ -1139,8 +1519,8 @@ fn open_decisions_rw(db_path: &Path) -> Result<Connection, DecisionError> {
             source: e,
         })?;
     }
-    let conn = Connection::open(db_path)?;
-    init_decisions_schema(&conn)?;
+    let mut conn = Connection::open(db_path)?;
+    init_decisions_schema(&mut conn)?;
     Ok(conn)
 }
 
@@ -1148,36 +1528,55 @@ fn open_decisions_ro(db_path: &Path) -> Result<Option<Connection>, DecisionError
     if !db_path.is_file() {
         return Ok(None);
     }
-    let conn = Connection::open_with_flags(
+    let conn = match Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    ) {
+        Ok(c) => c,
+        Err(e @ rusqlite::Error::SqliteFailure(err, _))
+            if err.code == rusqlite::ErrorCode::CannotOpen && !db_path.exists() =>
+        {
+            let _ = e;
+            return Ok(None);
+        }
+        Err(e) => return Err(DecisionError::Sqlite(e)),
+    };
     conn.busy_timeout(std::time::Duration::from_millis(5000))?;
     conn.execute_batch("PRAGMA query_only = ON;")?;
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='decisions')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_table {
+        // Sidecar DB file exists on disk before `init_decisions_schema` commits its initial schema.
+        return Ok(None);
+    }
     Ok(Some(conn))
 }
 
-fn append_ledger_entry(ledger_path: &Path, entry: &LedgerEntry) -> Result<(), DecisionError> {
+/// Appends one or more entries to `ledger.jsonl` (`0600`) and calls `sync_data()` BEFORE
+/// committing the derived SQLite transaction, ensuring plain-text SoT is always durable first.
+fn append_ledger_entries_durable(
+    ledger_path: &Path,
+    entries: &[LedgerEntry],
+) -> Result<(), DecisionError> {
+    if entries.is_empty() {
+        return Ok(());
+    }
     if let Some(parent) = ledger_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| DecisionError::Io {
             path: parent.to_path_buf(),
             source: e,
         })?;
     }
-    let mut line = serde_json::to_string(entry)?;
-    line.push('\n');
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+    let mut buf = String::new();
+    for entry in entries {
+        buf.push_str(&serde_json::to_string(entry)?);
+        buf.push('\n');
     }
-    let mut f = opts.open(ledger_path).map_err(|e| DecisionError::Io {
-        path: ledger_path.to_path_buf(),
-        source: e,
-    })?;
-    f.write_all(line.as_bytes()).map_err(|e| DecisionError::Io {
+    let mut f = open_append_0600(ledger_path)?;
+    f.write_all(buf.as_bytes()).map_err(|e| DecisionError::Io {
         path: ledger_path.to_path_buf(),
         source: e,
     })?;
@@ -1185,27 +1584,407 @@ fn append_ledger_entry(ledger_path: &Path, entry: &LedgerEntry) -> Result<(), De
         path: ledger_path.to_path_buf(),
         source: e,
     })?;
+    f.sync_data().map_err(|e| DecisionError::Io {
+        path: ledger_path.to_path_buf(),
+        source: e,
+    })?;
     Ok(())
+}
+
+fn build_dead_letter_entry(
+    reason: &str,
+    decision_key: Option<String>,
+    expected_version: Option<u64>,
+    current_version: Option<u64>,
+    detail: String,
+    raw_line: &str,
+) -> DeadLetterEntry {
+    let has_secret = contains_high_risk_secret(raw_line) || contains_high_risk_secret(&detail);
+    DeadLetterEntry {
+        rejected_at: now_utc_iso(),
+        reason: reason.to_owned(),
+        decision_key,
+        expected_version,
+        current_version,
+        detail: if has_secret {
+            "redacted: contains high-risk credential or private key material".to_owned()
+        } else {
+            detail
+        },
+        raw_redacted: has_secret,
+        raw_line: if has_secret {
+            None
+        } else {
+            Some(truncate_chars(raw_line, MAX_INBOX_LINE_BYTES))
+        },
+    }
+}
+
+fn append_dead_letter_entries(
+    dlq_path: &Path,
+    entries: &[DeadLetterEntry],
+) -> Result<(), DecisionError> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = dlq_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| DecisionError::Io {
+            path: parent.to_path_buf(),
+            source: e,
+        })?;
+    }
+    let mut buf = String::new();
+    for entry in entries {
+        buf.push_str(&serde_json::to_string(entry)?);
+        buf.push('\n');
+    }
+    {
+        let mut f = open_append_0600(dlq_path)?;
+        f.write_all(buf.as_bytes()).map_err(|e| DecisionError::Io {
+            path: dlq_path.to_path_buf(),
+            source: e,
+        })?;
+        f.flush().map_err(|e| DecisionError::Io {
+            path: dlq_path.to_path_buf(),
+            source: e,
+        })?;
+        f.sync_data().map_err(|e| DecisionError::Io {
+            path: dlq_path.to_path_buf(),
+            source: e,
+        })?;
+    }
+    rotate_dead_letter_if_needed(dlq_path)?;
+    Ok(())
+}
+
+fn rotate_dead_letter_if_needed(dlq_path: &Path) -> Result<(), DecisionError> {
+    let Ok(meta) = std::fs::metadata(dlq_path) else {
+        return Ok(());
+    };
+    let over_bytes = meta.len() > DEAD_LETTER_MAX_BYTES;
+    let raw = std::fs::read_to_string(dlq_path).map_err(|e| DecisionError::Io {
+        path: dlq_path.to_path_buf(),
+        source: e,
+    })?;
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    if !over_bytes && lines.len() <= DEAD_LETTER_MAX_LINES {
+        return Ok(());
+    }
+    let start = lines.len().saturating_sub(DEAD_LETTER_KEEP_LINES);
+    let mut trimmed = lines[start..].join("\n");
+    if !trimmed.is_empty() {
+        trimmed.push('\n');
+    }
+    let tmp_path = dlq_path.with_extension(format!(
+        "ndjson.tmp.{}.{}",
+        std::process::id(),
+        DRAIN_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp_path).map_err(|e| DecisionError::Io {
+        path: tmp_path.clone(),
+        source: e,
+    })?;
+    f.write_all(trimmed.as_bytes()).map_err(|e| DecisionError::Io {
+        path: tmp_path.clone(),
+        source: e,
+    })?;
+    f.flush().map_err(|e| DecisionError::Io {
+        path: tmp_path.clone(),
+        source: e,
+    })?;
+    f.sync_data().map_err(|e| DecisionError::Io {
+        path: tmp_path.clone(),
+        source: e,
+    })?;
+    drop(f);
+    ensure_file_mode_0600(&tmp_path)?;
+    std::fs::rename(&tmp_path, dlq_path).map_err(|e| DecisionError::Io {
+        path: dlq_path.to_path_buf(),
+        source: e,
+    })?;
+    Ok(())
+}
+
+fn read_sync_state(path: &Path) -> Option<SyncState> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn write_sync_state_atomic(path: &Path, state: &SyncState) -> Result<(), DecisionError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| DecisionError::Io {
+            path: parent.to_path_buf(),
+            source: e,
+        })?;
+    }
+    let json = serde_json::to_string_pretty(state)?;
+    let tmp = path.with_extension(format!(
+        "json.tmp.{}.{}",
+        std::process::id(),
+        DRAIN_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp).map_err(|e| DecisionError::Io {
+        path: tmp.clone(),
+        source: e,
+    })?;
+    f.write_all(json.as_bytes()).map_err(|e| DecisionError::Io {
+        path: tmp.clone(),
+        source: e,
+    })?;
+    f.write_all(b"\n").map_err(|e| DecisionError::Io {
+        path: tmp.clone(),
+        source: e,
+    })?;
+    f.flush().map_err(|e| DecisionError::Io {
+        path: tmp.clone(),
+        source: e,
+    })?;
+    f.sync_data().map_err(|e| DecisionError::Io {
+        path: tmp.clone(),
+        source: e,
+    })?;
+    drop(f);
+    ensure_file_mode_0600(&tmp)?;
+    std::fs::rename(&tmp, path).map_err(|e| DecisionError::Io {
+        path: path.to_path_buf(),
+        source: e,
+    })?;
+    Ok(())
+}
+
+fn commit_or_mark_rebuild(
+    tx: rusqlite::Transaction<'_>,
+    paths: &DecisionsPaths,
+) -> Result<(), DecisionError> {
+    if let Err(e) = tx.commit() {
+        let mut st = read_sync_state(&paths.sync_state_path).unwrap_or_default();
+        st.last_run_at = now_utc_iso();
+        st.ok = false;
+        st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+        st.needs_rebuild = true;
+        st.last_error = Some(format!(
+            "sqlite commit failed after durable ledger append; rebuild required: {e}"
+        ));
+        let _ = write_sync_state_atomic(&paths.sync_state_path, &st);
+        return Err(DecisionError::Sqlite(e));
+    }
+    Ok(())
+}
+
+fn validate_inbox_record_for_sync(
+    rec: &DecisionRecord,
+    policy: &ScopePolicy,
+    cfg: &UtRuntimeConfig,
+) -> Result<(), (&'static str, String)> {
+    if !valid_decision_key(&rec.decision_key) {
+        return Err((
+            "invalid_input",
+            format!("invalid decision_key {:?}", rec.decision_key),
+        ));
+    }
+    if rec.topic.trim().is_empty() || rec.decision_text.trim().is_empty() {
+        return Err((
+            "invalid_input",
+            format!(
+                "inbox proposal {:?} has empty topic or decision_text",
+                rec.decision_key
+            ),
+        ));
+    }
+    if !matches!(rec.visibility.as_str(), "work" | "private") {
+        return Err((
+            "invalid_input",
+            format!("invalid visibility {:?}", rec.visibility),
+        ));
+    }
+    if !matches!(rec.trust.as_str(), "agent_proposed" | "owner_confirmed") {
+        return Err(("invalid_input", format!("invalid trust {:?}", rec.trust)));
+    }
+    if !matches!(
+        rec.kind.as_str(),
+        "decision" | "commitment" | "counsel" | "forecast"
+    ) {
+        return Err(("invalid_input", format!("invalid kind {:?}", rec.kind)));
+    }
+    if !matches!(
+        rec.status.as_str(),
+        "proposed" | "open" | "calibrated" | "superseded" | "dropped"
+    ) {
+        return Err(("invalid_input", format!("invalid status {:?}", rec.status)));
+    }
+    if cfg.decisions.default_trust == DecisionTrust::AgentProposed && rec.trust != "agent_proposed"
+    {
+        return Err((
+            "policy_violation",
+            format!(
+                "inbox proposal {:?} cannot claim trust {:?} when default_trust is agent_proposed",
+                rec.decision_key, rec.trust
+            ),
+        ));
+    }
+    if rec.trust == "agent_proposed" && rec.status != "proposed" {
+        return Err((
+            "policy_violation",
+            format!(
+                "agent_proposed inbox proposal {:?} must have status='proposed' (got {:?})",
+                rec.decision_key, rec.status
+            ),
+        ));
+    }
+    for (field, val) in [
+        ("topic", rec.topic.as_str()),
+        ("decision_text", rec.decision_text.as_str()),
+        ("context_summary", rec.context_summary.as_str()),
+        ("rationale", rec.rationale.as_str()),
+        ("expected_outcome", rec.expected_outcome.as_str()),
+    ] {
+        if contains_high_risk_secret(val) {
+            return Err((
+                "policy_violation",
+                format!("{field} contains high-risk credential or private key material"),
+            ));
+        }
+    }
+    if rec.visibility == "work" {
+        if !policy.is_allowed_work_domain(&rec.domain) {
+            return Err((
+                "policy_violation",
+                format!("domain {:?} is not allowed with visibility='work'", rec.domain),
+            ));
+        }
+        if let Some(ref eid) = rec.entity_id
+            && !policy.is_allowed_work_entity_id(eid)
+        {
+            return Err((
+                "policy_violation",
+                format!("entity_id {eid:?} is banned under work_only policy"),
+            ));
+        }
+        for val in [
+            rec.topic.as_str(),
+            rec.decision_text.as_str(),
+            rec.context_summary.as_str(),
+            rec.rationale.as_str(),
+            rec.expected_outcome.as_str(),
+            rec.source_ref.as_str(),
+        ] {
+            if policy.contains_sentinel(val) {
+                return Err((
+                    "policy_violation",
+                    "work decision contains forbidden private sentinel term".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteAuthority {
+    /// Untrusted/agent proposal (MCP inbox or unconfirmed direct record): cannot overwrite or
+    /// downgrade `owner_confirmed`, and cannot trigger `supersedes_key` transitions.
+    Proposal,
+    /// Owner-authorized live mutation (record `--confirm`, drop, import).
+    Owner,
+    /// Explicit owner-initiated prune (`prune_non_decision_entries`) permitted to lower
+    /// machine-imported entries to `agent_proposed`.
+    OwnerPrune,
+    /// Deterministic replay from `ledger.jsonl` (`rebuild_from_ledger`).
+    LedgerReplay,
+}
+
+struct ExistingDecisionRow {
+    id: i64,
+    content_sha256: String,
+    status: String,
+    trust: String,
+    rationale: String,
+    version: i64,
+    updated_at: String,
+    source_agent: String,
 }
 
 fn upsert_decision_tx(
     tx: &rusqlite::Transaction<'_>,
     rec: &mut DecisionRecord,
+    authority: WriteAuthority,
 ) -> Result<bool, DecisionError> {
     // Check explicit decision_key conflict / optimistic lock / dedup / lifecycle & trust transitions
-    let existing: Option<(i64, String, String, String, String, i64)> = tx
+    let existing: Option<ExistingDecisionRow> = tx
         .query_row(
-            "SELECT id, content_sha256, status, trust, rationale, version FROM decisions WHERE decision_key = ?",
+            "SELECT id, content_sha256, status, trust, rationale, version, updated_at, source_agent FROM decisions WHERE decision_key = ?",
             [rec.decision_key.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            |r| {
+                Ok(ExistingDecisionRow {
+                    id: r.get(0)?,
+                    content_sha256: r.get(1)?,
+                    status: r.get(2)?,
+                    trust: r.get(3)?,
+                    rationale: r.get(4)?,
+                    version: r.get(5)?,
+                    updated_at: r.get(6)?,
+                    source_agent: r.get(7)?,
+                })
+            },
         )
         .optional()?;
-    if let Some((old_id, old_sha, old_status, old_trust, old_rationale, old_ver_i64)) = existing {
+    if let Some(ExistingDecisionRow {
+        id: old_id,
+        content_sha256: old_sha,
+        status: old_status,
+        trust: old_trust,
+        rationale: old_rationale,
+        version: old_ver_i64,
+        updated_at: old_updated_at,
+        source_agent: old_source_agent,
+    }) = existing
+    {
         let old_version = old_ver_i64.max(1) as u64;
+
+        // Anti-poisoning invariant: untrusted proposals (`WriteAuthority::Proposal`) or
+        // `agent_proposed` writes MUST NEVER overwrite or downgrade an `owner_confirmed`
+        // decision (except explicit OwnerPrune or LedgerReplay).
+        if old_trust == "owner_confirmed"
+            && (authority == WriteAuthority::Proposal
+                || (rec.trust == "agent_proposed" && authority == WriteAuthority::Owner))
+        {
+            return Err(DecisionError::PolicyViolation(format!(
+                "agent_proposed cannot overwrite or downgrade owner_confirmed decision {:?}; create a new decision_key with supersedes_key instead",
+                rec.decision_key
+            )));
+        }
 
         // Optimistic lock path: caller explicitly specified `expected_version`.
         if let Some(exp) = rec.expected_version {
             if exp != old_version {
+                // Idempotent crash/ledger replay: if the exact same record instance was already
+                // committed as `exp + 1` (e.g., SIGKILL after SQLite commit before draining file
+                // unlink, or duplicate ledger replay), treat as idempotent dedup instead of
+                // falsely dead-lettering as a version conflict.
+                let is_exact_applied_replay = exp.saturating_add(1) == old_version
+                    && old_sha == rec.content_sha256
+                    && old_updated_at == rec.updated_at
+                    && old_trust == rec.trust
+                    && old_status == rec.status
+                    && old_source_agent == rec.source_agent;
+                if is_exact_applied_replay {
+                    rec.version = old_version;
+                    return Ok(false);
+                }
                 return Err(DecisionError::VersionConflict {
                     decision_key: rec.decision_key.clone(),
                     expected_version: exp,
@@ -1220,22 +1999,14 @@ fn upsert_decision_tx(
                 )));
             }
             if let Some(ref old_key) = rec.supersedes_key {
-                let updated = tx.execute(
-                    "UPDATE decisions SET status = 'superseded', superseded_by = ?, updated_at = ? WHERE decision_key = ?",
-                    params![rec.decision_key.as_str(), rec.updated_at.as_str(), old_key.as_str()],
-                )?;
-                if updated == 0 {
-                    return Err(DecisionError::InvalidInput(format!(
-                        "supersedes_key {old_key:?} does not exist"
-                    )));
-                }
+                apply_supersedes_rule_tx(tx, rec, old_key)?;
             }
             let new_version = old_version.saturating_add(1);
             tx.execute(
                 "UPDATE decisions SET
                     topic = ?, domain = ?, entity_id = ?, visibility = ?, trust = ?, kind = ?,
                     context_summary = ?, decision_text = ?, rationale = ?, expected_outcome = ?,
-                    confidence = ?, revisit_at = ?, status = ?,
+                    confidence = ?, revisit_at = ?, status = ?, supersedes_key = ?,
                     source_agent = ?, source_artifact = ?, source_ref = ?,
                     content_sha256 = ?, version = ?, updated_at = ?
                  WHERE id = ?",
@@ -1253,6 +2024,7 @@ fn upsert_decision_tx(
                     rec.confidence,
                     rec.revisit_at,
                     rec.status,
+                    rec.supersedes_key,
                     rec.source_agent,
                     rec.source_artifact,
                     rec.source_ref,
@@ -1289,22 +2061,43 @@ fn upsert_decision_tx(
             rec.version = old_version;
             return Ok(false);
         }
-        let should_drop = rec.status == "dropped";
-        let should_lower_trust =
-            old_trust == "owner_confirmed" && rec.trust == "agent_proposed";
-        if !should_drop && !should_lower_trust {
+        let should_drop = rec.status == "dropped"
+            && matches!(
+                authority,
+                WriteAuthority::Owner | WriteAuthority::OwnerPrune | WriteAuthority::LedgerReplay
+            );
+        let should_lower_trust = matches!(
+            authority,
+            WriteAuthority::OwnerPrune | WriteAuthority::LedgerReplay
+        ) && old_trust == "owner_confirmed"
+            && rec.trust == "agent_proposed";
+        let should_promote_trust = matches!(
+            authority,
+            WriteAuthority::Owner | WriteAuthority::LedgerReplay
+        ) && old_trust == "agent_proposed"
+            && rec.trust == "owner_confirmed";
+        if !should_drop && !should_lower_trust && !should_promote_trust {
             rec.version = old_version;
             return Ok(false); // idempotent dedup
+        }
+        if should_promote_trust
+            && let Some(ref old_key) = rec.supersedes_key
+        {
+            apply_supersedes_rule_tx(tx, rec, old_key)?;
         }
         let new_status = if should_drop {
             "dropped"
         } else if should_lower_trust && old_status == "open" && rec.status == "proposed" {
             "proposed"
+        } else if should_promote_trust && old_status == "proposed" {
+            "open"
         } else {
             old_status.as_str()
         };
         let new_trust = if should_lower_trust {
             "agent_proposed"
+        } else if should_promote_trust {
+            "owner_confirmed"
         } else {
             old_trust.as_str()
         };
@@ -1315,11 +2108,12 @@ fn upsert_decision_tx(
         };
         let new_version = old_version.saturating_add(1);
         tx.execute(
-            "UPDATE decisions SET status = ?, trust = ?, rationale = ?, version = ?, updated_at = ? WHERE id = ?",
+            "UPDATE decisions SET status = ?, trust = ?, rationale = ?, supersedes_key = COALESCE(?, supersedes_key), version = ?, updated_at = ? WHERE id = ?",
             params![
                 new_status,
                 new_trust,
                 new_rationale,
+                rec.supersedes_key,
                 new_version as i64,
                 rec.updated_at,
                 old_id
@@ -1336,6 +2130,8 @@ fn upsert_decision_tx(
             "INSERT INTO decisions_fts(rowid, topic_tok, body_tok) VALUES(?, ?, ?)",
             params![old_id, topic_tok, body_tok],
         )?;
+        rec.status = new_status.to_owned();
+        rec.trust = new_trust.to_owned();
         rec.version = new_version;
         return Ok(true);
     }
@@ -1384,17 +2180,10 @@ fn upsert_decision_tx(
         return Ok(false);
     }
 
-    // Atomic supersedes_key validation & update
+    // Validate `supersedes_key`; only `owner_confirmed` atomically transitions target to `superseded`.
+    // Unconfirmed `agent_proposed` retains `supersedes_key` metadata until owner `confirm_decision`.
     if let Some(ref old_key) = rec.supersedes_key {
-        let updated = tx.execute(
-            "UPDATE decisions SET status = 'superseded', superseded_by = ?, updated_at = ? WHERE decision_key = ?",
-            params![rec.decision_key.as_str(), rec.updated_at.as_str(), old_key.as_str()],
-        )?;
-        if updated == 0 {
-            return Err(DecisionError::InvalidInput(format!(
-                "supersedes_key {old_key:?} does not exist"
-            )));
-        }
+        apply_supersedes_rule_tx(tx, rec, old_key)?;
     }
 
     rec.version = 1;
@@ -1402,10 +2191,10 @@ fn upsert_decision_tx(
         "INSERT INTO decisions(
             decision_key, topic, domain, entity_id, visibility, trust, kind,
             context_summary, decision_text, rationale, expected_outcome,
-            confidence, revisit_at, status, superseded_by,
+            confidence, revisit_at, status, superseded_by, supersedes_key,
             source_agent, source_artifact, source_ref, content_sha256,
             version, created_at, updated_at
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         params![
             rec.decision_key,
             rec.topic,
@@ -1422,6 +2211,7 @@ fn upsert_decision_tx(
             rec.revisit_at,
             rec.status,
             rec.superseded_by,
+            rec.supersedes_key,
             rec.source_agent,
             rec.source_artifact,
             rec.source_ref,
@@ -1443,6 +2233,53 @@ fn upsert_decision_tx(
         params![row_id, topic_tok, body_tok],
     )?;
     Ok(true)
+}
+
+fn apply_supersedes_rule_tx(
+    tx: &rusqlite::Transaction<'_>,
+    rec: &DecisionRecord,
+    old_key: &str,
+) -> Result<(), DecisionError> {
+    if old_key == rec.decision_key {
+        return Err(DecisionError::InvalidInput(format!(
+            "decision_key {:?} cannot supersede itself",
+            rec.decision_key
+        )));
+    }
+    let target: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT status, superseded_by FROM decisions WHERE decision_key = ?",
+            [old_key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((target_status, target_superseded_by)) = target else {
+        return Err(DecisionError::InvalidInput(format!(
+            "supersedes_key {old_key:?} does not exist"
+        )));
+    };
+    if rec.trust != "owner_confirmed" {
+        // Unconfirmed agent proposals keep `supersedes_key` metadata only; never modify target.
+        return Ok(());
+    }
+    if target_status == "dropped" {
+        return Err(DecisionError::InvalidInput(format!(
+            "supersedes_key {old_key:?} is dropped and cannot be superseded"
+        )));
+    }
+    if target_status == "superseded"
+        && target_superseded_by.as_deref() != Some(rec.decision_key.as_str())
+    {
+        return Err(DecisionError::InvalidInput(format!(
+            "supersedes_key {old_key:?} is already superseded by {:?}",
+            target_superseded_by.unwrap_or_default()
+        )));
+    }
+    tx.execute(
+        "UPDATE decisions SET status = 'superseded', superseded_by = ?, updated_at = ? WHERE decision_key = ?",
+        params![rec.decision_key.as_str(), rec.updated_at.as_str(), old_key],
+    )?;
+    Ok(())
 }
 
 fn apply_calibration_tx(
@@ -1545,7 +2382,8 @@ fn apply_calibration_tx(
     Ok(())
 }
 
-/// Direct CLI record (`ut kb decision record`): appends to `ledger.jsonl` and indexes into `ut-decisions.sqlite`.
+/// Direct CLI record (`ut kb decision record`): validates in SQLite transaction, durably
+/// appends to `ledger.jsonl` (`sync_data`), then commits `ut-decisions.sqlite` under `.write.lock`.
 pub fn record_decision_direct(
     home: &Path,
     kb_pool: Option<&ReadPool>,
@@ -1559,125 +2397,351 @@ pub fn record_decision_direct(
     } else {
         cfg.decisions.default_trust
     };
-    let mut rec = validate_and_build_record(input, kb_pool, policy, trust, None)?;
-    let db_path = cfg.decisions.resolve_db_path(home);
-    let ledger_path = cfg.decisions.resolve_ledger_path(home);
-    let mut conn = open_decisions_rw(&db_path)?;
-    let tx = conn.transaction()?;
-    let inserted = upsert_decision_tx(&tx, &mut rec)?;
-    tx.commit()?;
-    if inserted {
-        append_ledger_entry(&ledger_path, &LedgerEntry::Decision(Box::new(rec.clone())))?;
-    }
-    let conflict_warnings =
-        detect_conflicts_for_record(home, AccessScope::Owner, policy, cfg, &rec)?;
-    let status = if !inserted {
-        "deduped"
-    } else if rec.version > 1 {
-        "updated"
+    let authority = if confirm || trust == DecisionTrust::OwnerConfirmed {
+        WriteAuthority::Owner
     } else {
-        "recorded"
+        WriteAuthority::Proposal
     };
-    Ok(RecordOutcome {
-        status: status.to_owned(),
-        decision_key: rec.decision_key,
-        trust: rec.trust,
-        content_sha256: rec.content_sha256,
-        version: rec.version,
-        expected_version: rec.expected_version,
-        queued_to: None,
-        conflict_warnings,
-    })
+    let mut rec = validate_and_build_record(input, kb_pool, policy, trust, None)?;
+    let paths = ensure_decisions_dir(home, cfg)?;
+    {
+        let _write_lock = acquire_exclusive_lock(&paths.write_lock_path)?;
+        let prev_needs_rebuild = read_sync_state(&paths.sync_state_path)
+            .is_some_and(|s| s.needs_rebuild);
+        if ((!paths.db_path.is_file() && paths.ledger_path.is_file()) || prev_needs_rebuild)
+            && paths.ledger_path.is_file()
+        {
+            rebuild_from_ledger_locked(&paths, cfg)?;
+            if prev_needs_rebuild {
+                clear_needs_rebuild_flag(&paths.sync_state_path);
+            }
+        }
+        let mut conn = open_decisions_rw(&paths.db_path)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let inserted = upsert_decision_tx(&tx, &mut rec, authority)?;
+        if inserted {
+            append_ledger_entries_durable(
+                &paths.ledger_path,
+                &[LedgerEntry::Decision(Box::new(rec.clone()))],
+            )?;
+        }
+        commit_or_mark_rebuild(tx, &paths)?;
+        let conflict_warnings =
+            detect_conflicts_for_record(home, AccessScope::Owner, policy, cfg, &rec)?;
+        let status = if !inserted {
+            "deduped"
+        } else if rec.version > 1 {
+            "updated"
+        } else {
+            "recorded"
+        };
+        Ok(RecordOutcome {
+            status: status.to_owned(),
+            decision_key: rec.decision_key,
+            trust: rec.trust,
+            content_sha256: rec.content_sha256,
+            version: rec.version,
+            expected_version: rec.expected_version,
+            queued_to: None,
+            conflict_warnings,
+        })
+    }
 }
 
-/// Drains `inbox.ndjson` into `ledger.jsonl` + `ut-decisions.sqlite` (single-writer serial path).
+fn clear_needs_rebuild_flag(sync_state_path: &Path) {
+    if let Some(mut st) = read_sync_state(sync_state_path)
+        && st.needs_rebuild
+    {
+        st.needs_rebuild = false;
+        let _ = write_sync_state_atomic(sync_state_path, &st);
+    }
+}
+
+/// Drains `inbox.ndjson` (and any crash-leftover `inbox.draining.*.ndjson`) into
+/// `ledger.jsonl` + `ut-decisions.sqlite` under `.write.lock` (single-writer serial path).
+/// Malformed, conflicting, or policy-violating lines are preserved in `dead-letter.ndjson`
+/// without blocking valid proposals in the same batch.
 pub fn sync_decisions(
     home: &Path,
     policy: &ScopePolicy,
     cfg: &UtRuntimeConfig,
 ) -> Result<SyncReport, DecisionError> {
-    let db_path = cfg.decisions.resolve_db_path(home);
-    let ledger_path = cfg.decisions.resolve_ledger_path(home);
-    let inbox_path = cfg.decisions.resolve_inbox_path(home);
+    let paths = ensure_decisions_dir(home, cfg)?;
+    let _write_lock = acquire_exclusive_lock(&paths.write_lock_path)?;
+    let prev_state = read_sync_state(&paths.sync_state_path);
 
-    // If derived DB is missing but ledger exists, rebuild it first.
-    if !db_path.is_file() && ledger_path.is_file() {
-        rebuild_from_ledger(home, cfg)?;
+    match sync_decisions_locked(home, &paths, policy, cfg, prev_state.as_ref()) {
+        Ok(report) => {
+            let now = now_utc_iso();
+            let state = SyncState {
+                last_run_at: now.clone(),
+                ok: true,
+                last_ok_at: Some(now),
+                consecutive_failures: 0,
+                inbox_read: report.inbox_read,
+                accepted: report.accepted,
+                deduped: report.deduped,
+                rejected: report.rejected,
+                dead_lettered: report.dead_lettered,
+                malformed: report.malformed,
+                version_conflicts: report.version_conflicts,
+                ledger_total: report.ledger_total,
+                needs_rebuild: false,
+                last_error: None,
+            };
+            write_sync_state_atomic(&paths.sync_state_path, &state)?;
+            Ok(report)
+        }
+        Err((err, needs_rebuild)) => {
+            let mut state = prev_state.unwrap_or_default();
+            state.last_run_at = now_utc_iso();
+            state.ok = false;
+            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+            state.needs_rebuild = state.needs_rebuild || needs_rebuild;
+            state.last_error = Some(err.to_string());
+            let _ = write_sync_state_atomic(&paths.sync_state_path, &state);
+            Err(err)
+        }
     }
-    let mut conn = open_decisions_rw(&db_path)?;
+}
+
+fn sync_decisions_locked(
+    home: &Path,
+    paths: &DecisionsPaths,
+    policy: &ScopePolicy,
+    cfg: &UtRuntimeConfig,
+    prev_state: Option<&SyncState>,
+) -> Result<SyncReport, (DecisionError, bool)> {
+    // If derived DB is missing, flagged for rebuild, or a previous sync crashed mid-drain
+    // (leftover `inbox.draining.*.ndjson` while SoT `ledger.jsonl` exists — e.g. SIGKILL after
+    // durable ledger append and before SQLite commit), rebuild SQLite from `ledger.jsonl` first
+    // so draining replay is strictly idempotent with zero duplicate ledger lines.
+    let has_leftover_draining = has_pending_draining_files(&paths.dir);
+    let should_rebuild = paths.ledger_path.is_file()
+        && (!paths.db_path.is_file()
+            || prev_state.is_some_and(|s| s.needs_rebuild)
+            || has_leftover_draining);
+    if should_rebuild {
+        rebuild_from_ledger_locked(paths, cfg).map_err(|e| (e, true))?;
+    }
+
+    let mut conn = open_decisions_rw(&paths.db_path).map_err(|e| (e, false))?;
     let mut report = SyncReport::default();
 
-    if inbox_path.is_file() {
-        let proposals = read_inbox_proposals(&inbox_path);
-        report.inbox_read = proposals.len() as u64;
-        let mut accepted_entries = Vec::new();
+    // Atomically rotate non-empty `inbox.ndjson` into a unique `inbox.draining.*.ndjson` under
+    // `.inbox.lock`, then process any crash-leftover draining files + the newly rotated file.
+    rotate_inbox_to_draining(paths).map_err(|e| (e, false))?;
+    let draining_files = list_draining_files(&paths.dir).map_err(|e| (e, false))?;
+
+    if !draining_files.is_empty() {
+        report.draining_files_processed = draining_files.len() as u64;
+        let authority = if cfg.decisions.default_trust == DecisionTrust::OwnerConfirmed {
+            WriteAuthority::Owner
+        } else {
+            WriteAuthority::Proposal
+        };
+        let mut accepted_entries: Vec<DecisionRecord> = Vec::new();
+        let mut dead_letters: Vec<DeadLetterEntry> = Vec::new();
+
         {
-            let tx = conn.transaction()?;
-            for mut rec in proposals {
-                // Re-validate visibility / policy invariants defensively
-                if rec.visibility == "work" && !policy.is_allowed_work_domain(&rec.domain) {
-                    report.rejected += 1;
-                    report.rejected_proposals.push(RejectedProposal {
-                        decision_key: rec.decision_key,
-                        reason: "policy_violation".to_owned(),
-                        expected_version: rec.expected_version,
-                        current_version: None,
-                        detail: format!("domain {:?} is not allowed with visibility='work'", rec.domain),
-                    });
-                    continue;
-                }
-                match upsert_decision_tx(&tx, &mut rec) {
-                    Ok(true) => {
-                        report.accepted += 1;
-                        accepted_entries.push(rec);
-                    }
-                    Ok(false) => {
-                        report.deduped += 1;
-                    }
-                    Err(DecisionError::VersionConflict {
-                        decision_key,
-                        expected_version,
-                        current_version,
-                    }) => {
-                        report.rejected += 1;
-                        report.version_conflicts += 1;
-                        report.rejected_proposals.push(RejectedProposal {
-                            decision_key: decision_key.clone(),
-                            reason: "version_conflict".to_owned(),
-                            expected_version: Some(expected_version),
-                            current_version: Some(current_version),
-                            detail: format!(
-                                "version conflict for {decision_key:?}: expected_version={expected_version}, current_version={current_version}"
-                            ),
-                        });
-                    }
-                    Err(e) => {
+            // Use `BEGIN IMMEDIATE` so SQLite acquires the WAL write lock upfront (honoring
+            // `busy_timeout`) instead of failing immediately with `SQLITE_BUSY` on a deferred
+            // read->write upgrade when concurrent read-only `append_inbox_proposal` callers hold
+            // read snapshots.
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| (DecisionError::Sqlite(e), false))?;
+            for draining_path in &draining_files {
+                let raw_lines = read_raw_ndjson_lines(draining_path).map_err(|e| (e, false))?;
+                for raw_line in raw_lines {
+                    report.inbox_read += 1;
+                    let mut rec = match serde_json::from_str::<DecisionRecord>(&raw_line) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let detail = format!("malformed inbox JSON: {e}");
+                            report.rejected += 1;
+                            report.malformed += 1;
+                            report.rejected_proposals.push(RejectedProposal {
+                                decision_key: String::new(),
+                                reason: "malformed_json".to_owned(),
+                                expected_version: None,
+                                current_version: None,
+                                detail: detail.clone(),
+                            });
+                            dead_letters.push(build_dead_letter_entry(
+                                "malformed_json",
+                                None,
+                                None,
+                                None,
+                                detail,
+                                &raw_line,
+                            ));
+                            continue;
+                        }
+                    };
+
+                    if let Err((reason, detail)) = validate_inbox_record_for_sync(&rec, policy, cfg)
+                    {
                         report.rejected += 1;
                         report.rejected_proposals.push(RejectedProposal {
-                            decision_key: rec.decision_key,
-                            reason: "rejected".to_owned(),
+                            decision_key: rec.decision_key.clone(),
+                            reason: reason.to_owned(),
                             expected_version: rec.expected_version,
                             current_version: None,
-                            detail: e.to_string(),
+                            detail: detail.clone(),
                         });
+                        dead_letters.push(build_dead_letter_entry(
+                            reason,
+                            Some(rec.decision_key),
+                            rec.expected_version,
+                            None,
+                            detail,
+                            &raw_line,
+                        ));
+                        continue;
+                    }
+
+                    match upsert_decision_tx(&tx, &mut rec, authority) {
+                        Ok(true) => {
+                            report.accepted += 1;
+                            accepted_entries.push(rec);
+                        }
+                        Ok(false) => {
+                            report.deduped += 1;
+                        }
+                        Err(DecisionError::VersionConflict {
+                            decision_key,
+                            expected_version,
+                            current_version,
+                        }) => {
+                            let detail = format!(
+                                "version conflict for {decision_key:?}: expected_version={expected_version}, current_version={current_version}"
+                            );
+                            report.rejected += 1;
+                            report.version_conflicts += 1;
+                            report.rejected_proposals.push(RejectedProposal {
+                                decision_key: decision_key.clone(),
+                                reason: "version_conflict".to_owned(),
+                                expected_version: Some(expected_version),
+                                current_version: Some(current_version),
+                                detail: detail.clone(),
+                            });
+                            dead_letters.push(build_dead_letter_entry(
+                                "version_conflict",
+                                Some(decision_key),
+                                Some(expected_version),
+                                Some(current_version),
+                                detail,
+                                &raw_line,
+                            ));
+                        }
+                        Err(DecisionError::PolicyViolation(detail)) => {
+                            report.rejected += 1;
+                            report.rejected_proposals.push(RejectedProposal {
+                                decision_key: rec.decision_key.clone(),
+                                reason: "policy_violation".to_owned(),
+                                expected_version: rec.expected_version,
+                                current_version: None,
+                                detail: detail.clone(),
+                            });
+                            dead_letters.push(build_dead_letter_entry(
+                                "policy_violation",
+                                Some(rec.decision_key),
+                                rec.expected_version,
+                                None,
+                                detail,
+                                &raw_line,
+                            ));
+                        }
+                        Err(DecisionError::InvalidInput(detail)) => {
+                            report.rejected += 1;
+                            report.rejected_proposals.push(RejectedProposal {
+                                decision_key: rec.decision_key.clone(),
+                                reason: "invalid_input".to_owned(),
+                                expected_version: rec.expected_version,
+                                current_version: None,
+                                detail: detail.clone(),
+                            });
+                            dead_letters.push(build_dead_letter_entry(
+                                "invalid_input",
+                                Some(rec.decision_key),
+                                rec.expected_version,
+                                None,
+                                detail,
+                                &raw_line,
+                            ));
+                        }
+                        Err(e @ DecisionError::Sqlite(_)) | Err(e @ DecisionError::Io { .. }) => {
+                            // Never dead-letter transient storage/I/O errors (e.g. SQLITE_BUSY):
+                            // abort the batch so the transaction rolls back, `inbox.draining.*`
+                            // stays on disk, and the next sync replays cleanly with zero loss.
+                            return Err((e, false));
+                        }
+                        Err(e) => {
+                            let detail = e.to_string();
+                            report.rejected += 1;
+                            report.rejected_proposals.push(RejectedProposal {
+                                decision_key: rec.decision_key.clone(),
+                                reason: "rejected".to_owned(),
+                                expected_version: rec.expected_version,
+                                current_version: None,
+                                detail: detail.clone(),
+                            });
+                            dead_letters.push(build_dead_letter_entry(
+                                "rejected",
+                                Some(rec.decision_key),
+                                rec.expected_version,
+                                None,
+                                detail,
+                                &raw_line,
+                            ));
+                        }
                     }
                 }
             }
-            tx.commit()?;
+
+            // Durable SoT-first ordering:
+            // 1. Archive rejected/malformed lines to dead-letter.ndjson (fsynced).
+            // 2. Append accepted entries to ledger.jsonl (fsynced) BEFORE SQLite commit.
+            //    If ledger write fails, `tx` drops and rolls back so SQLite never leads ledger.
+            // 3. Commit SQLite; if commit fails after ledger fsync, flag `needs_rebuild = true`.
+            if !dead_letters.is_empty() {
+                append_dead_letter_entries(&paths.dead_letter_path, &dead_letters)
+                    .map_err(|e| (e, false))?;
+                report.dead_lettered = dead_letters.len() as u64;
+                report.dead_letter_path = Some(paths.dead_letter_path.display().to_string());
+            }
+            if !accepted_entries.is_empty() {
+                let ledger_entries: Vec<LedgerEntry> = accepted_entries
+                    .iter()
+                    .map(|r| LedgerEntry::Decision(Box::new(r.clone())))
+                    .collect();
+                append_ledger_entries_durable(&paths.ledger_path, &ledger_entries)
+                    .map_err(|e| (e, false))?;
+            }
+            tx.commit().map_err(|e| (DecisionError::Sqlite(e), !accepted_entries.is_empty()))?;
         }
-        for rec in &accepted_entries {
-            append_ledger_entry(&ledger_path, &LedgerEntry::Decision(Box::new(rec.clone())))?;
+
+        // Remove processed draining files only after both ledger and SQLite are durable.
+        for draining_path in &draining_files {
+            std::fs::remove_file(draining_path).map_err(|e| {
+                (
+                    DecisionError::Io {
+                        path: draining_path.clone(),
+                        source: e,
+                    },
+                    false,
+                )
+            })?;
         }
-        // Truncate drained inbox cleanly (keep file with 0600)
-        std::fs::write(&inbox_path, b"").map_err(|e| DecisionError::Io {
-            path: inbox_path.clone(),
-            source: e,
-        })?;
+
         if cfg.decisions.conflict_detection.enabled && !accepted_entries.is_empty() {
-            let active = load_active_decisions_for_conflict(home, AccessScope::Owner, policy, cfg)?;
+            let active = load_active_decisions_for_conflict(home, AccessScope::Owner, policy, cfg)
+                .map_err(|e| (e, false))?;
             let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
             for rec in &accepted_entries {
-                for w in compute_conflicts_against(rec, &active, &cfg.decisions.conflict_detection) {
+                for w in compute_conflicts_against(rec, &active, &cfg.decisions.conflict_detection)
+                {
                     let pair = (w.decision_key.clone(), w.conflicting_key.clone());
                     if seen_pairs.insert(pair) {
                         report.conflict_warnings.push(w);
@@ -1687,29 +2751,42 @@ pub fn sync_decisions(
         }
     }
 
-    report.ledger_total = conn.query_row("SELECT count(*) FROM decisions", [], |r| r.get::<_, i64>(0))? as u64;
+    report.ledger_total = conn
+        .query_row("SELECT count(*) FROM decisions", [], |r| r.get::<_, i64>(0))
+        .map_err(|e| (DecisionError::Sqlite(e), false))? as u64;
     Ok(report)
 }
 
 /// Rebuilds `ut-decisions.sqlite` completely from plain-text `ledger.jsonl` (100% lossless recovery).
 pub fn rebuild_from_ledger(home: &Path, cfg: &UtRuntimeConfig) -> Result<u64, DecisionError> {
-    let db_path = cfg.decisions.resolve_db_path(home);
-    let ledger_path = cfg.decisions.resolve_ledger_path(home);
-    if db_path.is_file() {
-        let _ = std::fs::remove_file(&db_path);
-        let _ = std::fs::remove_file(db_path.with_extension("sqlite-wal"));
-        let _ = std::fs::remove_file(db_path.with_extension("sqlite-shm"));
+    let paths = ensure_decisions_dir(home, cfg)?;
+    let _write_lock = acquire_exclusive_lock(&paths.write_lock_path)?;
+    let replayed = rebuild_from_ledger_locked(&paths, cfg)?;
+    clear_needs_rebuild_flag(&paths.sync_state_path);
+    Ok(replayed)
+}
+
+fn rebuild_from_ledger_locked(
+    paths: &DecisionsPaths,
+    cfg: &UtRuntimeConfig,
+) -> Result<u64, DecisionError> {
+    if paths.db_path.is_file() {
+        let _ = std::fs::remove_file(&paths.db_path);
+        let wal = PathBuf::from(format!("{}-wal", paths.db_path.display()));
+        let shm = PathBuf::from(format!("{}-shm", paths.db_path.display()));
+        let _ = std::fs::remove_file(wal);
+        let _ = std::fs::remove_file(shm);
     }
-    let mut conn = open_decisions_rw(&db_path)?;
-    if !ledger_path.is_file() {
+    let mut conn = open_decisions_rw(&paths.db_path)?;
+    if !paths.ledger_path.is_file() {
         return Ok(0);
     }
-    let f = File::open(&ledger_path).map_err(|e| DecisionError::Io {
-        path: ledger_path.clone(),
+    let f = File::open(&paths.ledger_path).map_err(|e| DecisionError::Io {
+        path: paths.ledger_path.clone(),
         source: e,
     })?;
     let mut replayed = 0u64;
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     for line in BufReader::new(f).lines().map_while(Result::ok) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -1717,7 +2794,7 @@ pub fn rebuild_from_ledger(home: &Path, cfg: &UtRuntimeConfig) -> Result<u64, De
         }
         match serde_json::from_str::<LedgerEntry>(trimmed)? {
             LedgerEntry::Decision(mut rec) => {
-                if upsert_decision_tx(&tx, &mut rec)? {
+                if upsert_decision_tx(&tx, &mut rec, WriteAuthority::LedgerReplay)? {
                     replayed += 1;
                 }
             }
@@ -1791,13 +2868,19 @@ pub fn apply_calibration(
         next_revisit_at: input.next_revisit_at.clone(),
     };
 
-    let db_path = cfg.decisions.resolve_db_path(home);
-    let ledger_path = cfg.decisions.resolve_ledger_path(home);
-    let mut conn = open_decisions_rw(&db_path)?;
-    let tx = conn.transaction()?;
+    let paths = ensure_decisions_dir(home, cfg)?;
+    let _write_lock = acquire_exclusive_lock(&paths.write_lock_path)?;
+    if !paths.db_path.is_file() && paths.ledger_path.is_file() {
+        rebuild_from_ledger_locked(&paths, cfg)?;
+    }
+    let mut conn = open_decisions_rw(&paths.db_path)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     apply_calibration_tx(&tx, &cal, cfg)?;
-    tx.commit()?;
-    append_ledger_entry(&ledger_path, &LedgerEntry::Calibration(Box::new(cal.clone())))?;
+    append_ledger_entries_durable(
+        &paths.ledger_path,
+        &[LedgerEntry::Calibration(Box::new(cal.clone()))],
+    )?;
+    commit_or_mark_rebuild(tx, &paths)?;
     Ok(cal)
 }
 
@@ -1811,13 +2894,16 @@ pub fn import_revisits_jsonl(
         path: revisits_path.to_path_buf(),
         source: e,
     })?;
-    let db_path = cfg.decisions.resolve_db_path(home);
-    let ledger_path = cfg.decisions.resolve_ledger_path(home);
-    let mut conn = open_decisions_rw(&db_path)?;
+    let paths = ensure_decisions_dir(home, cfg)?;
+    let _write_lock = acquire_exclusive_lock(&paths.write_lock_path)?;
+    if !paths.db_path.is_file() && paths.ledger_path.is_file() {
+        rebuild_from_ledger_locked(&paths, cfg)?;
+    }
+    let mut conn = open_decisions_rw(&paths.db_path)?;
     let mut report = ImportRevisitsReport::default();
     let mut newly_imported = Vec::new();
     {
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for line in BufReader::new(f).lines().map_while(Result::ok) {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -1928,17 +3014,19 @@ pub fn import_revisits_jsonl(
                 created_at: created_at.clone(),
                 updated_at: created_at,
             };
-            if upsert_decision_tx(&tx, &mut rec)? {
+            if upsert_decision_tx(&tx, &mut rec, WriteAuthority::Owner)? {
                 report.imported += 1;
                 newly_imported.push(rec);
             } else {
                 report.skipped_existing += 1;
             }
         }
-        tx.commit()?;
-    }
-    for rec in newly_imported {
-        append_ledger_entry(&ledger_path, &LedgerEntry::Decision(Box::new(rec)))?;
+        let ledger_entries: Vec<LedgerEntry> = newly_imported
+            .into_iter()
+            .map(|r| LedgerEntry::Decision(Box::new(r)))
+            .collect();
+        append_ledger_entries_durable(&paths.ledger_path, &ledger_entries)?;
+        commit_or_mark_rebuild(tx, &paths)?;
     }
     Ok(report)
 }
@@ -2051,9 +3139,16 @@ pub fn drop_decisions(
     let reason_str = reason.unwrap_or("").trim().to_owned();
     let db_path = cfg.decisions.resolve_db_path(home);
     let ledger_path = cfg.decisions.resolve_ledger_path(home);
-    if !dry_run && !db_path.is_file() && ledger_path.is_file() {
-        rebuild_from_ledger(home, cfg)?;
-    }
+    let write_guard = if !dry_run {
+        let paths = ensure_decisions_dir(home, cfg)?;
+        let lock = acquire_exclusive_lock(&paths.write_lock_path)?;
+        if !paths.db_path.is_file() && paths.ledger_path.is_file() {
+            rebuild_from_ledger_locked(&paths, cfg)?;
+        }
+        Some((paths, lock))
+    } else {
+        None
+    };
 
     let Some(ro_conn) = open_decisions_ro(&db_path)? else {
         return Err(DecisionError::InvalidInput(format!(
@@ -2068,6 +3163,11 @@ pub fn drop_decisions(
     } else {
         "1"
     };
+    let sup_col = if decisions_table_has_supersedes_col(&ro_conn) {
+        "supersedes_key"
+    } else {
+        "NULL"
+    };
     let mut to_drop: Vec<DecisionRecord> = Vec::new();
     let mut already_dropped: Vec<String> = Vec::new();
     for key in &unique_keys {
@@ -2077,7 +3177,7 @@ pub fn drop_decisions(
                     "SELECT id, decision_key, topic, domain, entity_id, visibility, trust, kind,
                             context_summary, decision_text, rationale, expected_outcome, confidence,
                             revisit_at, status, superseded_by, source_agent, source_artifact,
-                            source_ref, content_sha256, created_at, updated_at, {ver_col}
+                            source_ref, content_sha256, created_at, updated_at, {ver_col}, {sup_col}
                      FROM decisions WHERE decision_key = ?"
                 ),
                 [key.as_str()],
@@ -2105,23 +3205,24 @@ pub fn drop_decisions(
     if dry_run {
         dropped_keys = to_drop.into_iter().map(|r| r.decision_key).collect();
     } else if !to_drop.is_empty() {
-        let mut conn = open_decisions_rw(&db_path)?;
+        let (paths, _lock) = write_guard.expect("write_guard present when !dry_run");
+        let mut conn = open_decisions_rw(&paths.db_path)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut transitioned = Vec::new();
-        {
-            let tx = conn.transaction()?;
-            for mut rec in to_drop {
-                if upsert_decision_tx(&tx, &mut rec)? {
-                    dropped_keys.push(rec.decision_key.clone());
-                    transitioned.push(rec);
-                } else {
-                    already_dropped.push(rec.decision_key);
-                }
+        for mut rec in to_drop {
+            if upsert_decision_tx(&tx, &mut rec, WriteAuthority::Owner)? {
+                dropped_keys.push(rec.decision_key.clone());
+                transitioned.push(rec);
+            } else {
+                already_dropped.push(rec.decision_key);
             }
-            tx.commit()?;
         }
-        for rec in transitioned {
-            append_ledger_entry(&ledger_path, &LedgerEntry::Decision(Box::new(rec)))?;
-        }
+        let ledger_entries: Vec<LedgerEntry> = transitioned
+            .into_iter()
+            .map(|r| LedgerEntry::Decision(Box::new(r)))
+            .collect();
+        append_ledger_entries_durable(&ledger_path, &ledger_entries)?;
+        commit_or_mark_rebuild(tx, &paths)?;
     }
 
     let dropped_count = dropped_keys.len() as u64;
@@ -2152,9 +3253,16 @@ pub fn prune_non_decision_entries(
         .to_owned();
     let db_path = cfg.decisions.resolve_db_path(home);
     let ledger_path = cfg.decisions.resolve_ledger_path(home);
-    if !dry_run && !db_path.is_file() && ledger_path.is_file() {
-        rebuild_from_ledger(home, cfg)?;
-    }
+    let write_guard = if !dry_run {
+        let paths = ensure_decisions_dir(home, cfg)?;
+        let lock = acquire_exclusive_lock(&paths.write_lock_path)?;
+        if !paths.db_path.is_file() && paths.ledger_path.is_file() {
+            rebuild_from_ledger_locked(&paths, cfg)?;
+        }
+        Some((paths, lock))
+    } else {
+        None
+    };
 
     let Some(ro_conn) = open_decisions_ro(&db_path)? else {
         return Ok(PruneDecisionsReport {
@@ -2169,12 +3277,17 @@ pub fn prune_non_decision_entries(
     } else {
         "1"
     };
+    let sup_col = if decisions_table_has_supersedes_col(&ro_conn) {
+        "supersedes_key"
+    } else {
+        "NULL"
+    };
     let rows: Vec<DecisionRecord> = {
         let mut stmt = ro_conn.prepare(&format!(
             "SELECT id, decision_key, topic, domain, entity_id, visibility, trust, kind,
                     context_summary, decision_text, rationale, expected_outcome, confidence,
                     revisit_at, status, superseded_by, source_agent, source_artifact,
-                    source_ref, content_sha256, created_at, updated_at, {ver_col}
+                    source_ref, content_sha256, created_at, updated_at, {ver_col}, {sup_col}
              FROM decisions
              WHERE status != 'dropped'
              ORDER BY id ASC"
@@ -2221,27 +3334,28 @@ pub fn prune_non_decision_entries(
         dropped_keys = to_drop.into_iter().map(|r| r.decision_key).collect();
         lowered_keys = to_lower.into_iter().map(|r| r.decision_key).collect();
     } else if !to_drop.is_empty() || !to_lower.is_empty() {
-        let mut conn = open_decisions_rw(&db_path)?;
+        let (paths, _lock) = write_guard.expect("write_guard present when !dry_run");
+        let mut conn = open_decisions_rw(&paths.db_path)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut transitioned = Vec::new();
-        {
-            let tx = conn.transaction()?;
-            for mut rec in to_drop {
-                if upsert_decision_tx(&tx, &mut rec)? {
-                    dropped_keys.push(rec.decision_key.clone());
-                    transitioned.push(rec);
-                }
+        for mut rec in to_drop {
+            if upsert_decision_tx(&tx, &mut rec, WriteAuthority::Owner)? {
+                dropped_keys.push(rec.decision_key.clone());
+                transitioned.push(rec);
             }
-            for mut rec in to_lower {
-                if upsert_decision_tx(&tx, &mut rec)? {
-                    lowered_keys.push(rec.decision_key.clone());
-                    transitioned.push(rec);
-                }
+        }
+        for mut rec in to_lower {
+            if upsert_decision_tx(&tx, &mut rec, WriteAuthority::OwnerPrune)? {
+                lowered_keys.push(rec.decision_key.clone());
+                transitioned.push(rec);
             }
-            tx.commit()?;
         }
-        for rec in transitioned {
-            append_ledger_entry(&ledger_path, &LedgerEntry::Decision(Box::new(rec)))?;
-        }
+        let ledger_entries: Vec<LedgerEntry> = transitioned
+            .into_iter()
+            .map(|r| LedgerEntry::Decision(Box::new(r)))
+            .collect();
+        append_ledger_entries_durable(&ledger_path, &ledger_entries)?;
+        commit_or_mark_rebuild(tx, &paths)?;
     }
 
     let dropped_count = dropped_keys.len() as u64;
@@ -2318,9 +3432,16 @@ pub fn import_decision_events(
 
     let db_path = cfg.decisions.resolve_db_path(home);
     let ledger_path = cfg.decisions.resolve_ledger_path(home);
-    if !dry_run && !db_path.is_file() && ledger_path.is_file() {
-        rebuild_from_ledger(home, cfg)?;
-    }
+    let write_guard = if !dry_run {
+        let paths = ensure_decisions_dir(home, cfg)?;
+        let lock = acquire_exclusive_lock(&paths.write_lock_path)?;
+        if !paths.db_path.is_file() && paths.ledger_path.is_file() {
+            rebuild_from_ledger_locked(&paths, cfg)?;
+        }
+        Some((paths, lock))
+    } else {
+        None
+    };
 
     // Load existing keys + (entity_id, content_sha256, created_secs) for exact dry-run parity.
     let mut existing_keys: HashSet<String> = HashSet::new();
@@ -2511,33 +3632,39 @@ pub fn import_decision_events(
         return Ok(report);
     }
 
-    let mut conn = open_decisions_rw(&db_path)?;
+    let (paths, _lock) = write_guard.expect("write_guard present when !dry_run");
+    let mut conn = open_decisions_rw(&paths.db_path)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut newly_imported = Vec::new();
-    {
-        let tx = conn.transaction()?;
-        for (mut rec, agent_label) in prepared {
-            match upsert_decision_tx(&tx, &mut rec)? {
-                true => {
-                    report.imported += 1;
-                    *report.by_agent.entry(agent_label).or_insert(0) += 1;
-                    *report.by_visibility.entry(rec.visibility.clone()).or_insert(0) += 1;
-                    *report.by_trust.entry(rec.trust.clone()).or_insert(0) += 1;
-                    newly_imported.push(rec);
-                }
-                false => {
-                    report.skipped += 1;
-                    *report
-                        .skipped_reasons
-                        .entry("duplicate_content_24h".to_owned())
-                        .or_insert(0) += 1;
-                }
+    for (mut rec, agent_label) in prepared {
+        let authority = if rec.trust == "owner_confirmed" {
+            WriteAuthority::Owner
+        } else {
+            WriteAuthority::Proposal
+        };
+        match upsert_decision_tx(&tx, &mut rec, authority)? {
+            true => {
+                report.imported += 1;
+                *report.by_agent.entry(agent_label).or_insert(0) += 1;
+                *report.by_visibility.entry(rec.visibility.clone()).or_insert(0) += 1;
+                *report.by_trust.entry(rec.trust.clone()).or_insert(0) += 1;
+                newly_imported.push(rec);
+            }
+            false => {
+                report.skipped += 1;
+                *report
+                    .skipped_reasons
+                    .entry("duplicate_content_24h".to_owned())
+                    .or_insert(0) += 1;
             }
         }
-        tx.commit()?;
     }
-    for rec in newly_imported {
-        append_ledger_entry(&ledger_path, &LedgerEntry::Decision(Box::new(rec)))?;
-    }
+    let ledger_entries: Vec<LedgerEntry> = newly_imported
+        .into_iter()
+        .map(|r| LedgerEntry::Decision(Box::new(r)))
+        .collect();
+    append_ledger_entries_durable(&ledger_path, &ledger_entries)?;
+    commit_or_mark_rebuild(tx, &paths)?;
     Ok(report)
 }
 
@@ -2560,6 +3687,11 @@ pub fn due_decisions(
     } else {
         "1"
     };
+    let sup_col = if decisions_table_has_supersedes_col(&conn) {
+        "d.supersedes_key"
+    } else {
+        "NULL"
+    };
     let mut sql_params = scope_f.params;
     sql_params.push(SqlValue::Text(before_date.to_owned()));
     sql_params.push(SqlValue::Integer(i64::from(limit.clamp(1, 50))));
@@ -2567,7 +3699,7 @@ pub fn due_decisions(
         "SELECT d.id, d.decision_key, d.topic, d.domain, d.entity_id, d.visibility, d.trust, d.kind,
                 d.context_summary, d.decision_text, d.rationale, d.expected_outcome, d.confidence,
                 d.revisit_at, d.status, d.superseded_by, d.source_agent, d.source_artifact,
-                d.source_ref, d.content_sha256, d.created_at, d.updated_at, {ver_col}
+                d.source_ref, d.content_sha256, d.created_at, d.updated_at, {ver_col}, {sup_col}
          FROM decisions d
          WHERE ({})
            AND d.status = 'open'
@@ -2707,13 +3839,18 @@ fn load_active_decisions_for_conflict(
         } else {
             "1"
         };
+        let sup_col = if decisions_table_has_supersedes_col(&conn) {
+            "d.supersedes_key"
+        } else {
+            "NULL"
+        };
         let mut params = scope_f.params;
         params.push(SqlValue::Text(cutoff_iso));
         let sql = format!(
             "SELECT d.id, d.decision_key, d.topic, d.domain, d.entity_id, d.visibility, d.trust, d.kind,
                     d.context_summary, d.decision_text, d.rationale, d.expected_outcome, d.confidence,
                     d.revisit_at, d.status, d.superseded_by, d.source_agent, d.source_artifact,
-                    d.source_ref, d.content_sha256, d.created_at, d.updated_at, {ver_col}
+                    d.source_ref, d.content_sha256, d.created_at, d.updated_at, {ver_col}, {sup_col}
              FROM decisions d
              WHERE ({})
                AND d.status IN ('open', 'proposed')
@@ -2961,6 +4098,11 @@ pub fn recall_decisions(
         } else {
             "1"
         };
+        let sup_col = if decisions_table_has_supersedes_col(&conn) {
+            "d.supersedes_key"
+        } else {
+            "NULL"
+        };
         let (sql, final_params) = if let Some(expr) = query_expr {
             let mut p = Vec::with_capacity(sql_params.len() + 2);
             p.push(SqlValue::Text(expr));
@@ -2971,7 +4113,7 @@ pub fn recall_decisions(
                     "SELECT d.id, d.decision_key, d.topic, d.domain, d.entity_id, d.visibility, d.trust, d.kind,
                             d.context_summary, d.decision_text, d.rationale, d.expected_outcome, d.confidence,
                             d.revisit_at, d.status, d.superseded_by, d.source_agent, d.source_artifact,
-                            d.source_ref, d.content_sha256, d.created_at, d.updated_at, {ver_col}, abs(bm25(decisions_fts))
+                            d.source_ref, d.content_sha256, d.created_at, d.updated_at, {ver_col}, {sup_col}, abs(bm25(decisions_fts))
                      FROM decisions_fts
                      JOIN decisions d ON d.id = decisions_fts.rowid
                      WHERE decisions_fts MATCH ? AND {}
@@ -2994,7 +4136,7 @@ pub fn recall_decisions(
                     "SELECT d.id, d.decision_key, d.topic, d.domain, d.entity_id, d.visibility, d.trust, d.kind,
                             d.context_summary, d.decision_text, d.rationale, d.expected_outcome, d.confidence,
                             d.revisit_at, d.status, d.superseded_by, d.source_agent, d.source_artifact,
-                            d.source_ref, d.content_sha256, d.created_at, d.updated_at, {ver_col}, 0.0
+                            d.source_ref, d.content_sha256, d.created_at, d.updated_at, {ver_col}, {sup_col}, 0.0
                      FROM decisions d
                      WHERE {}
                      ORDER BY {order}
@@ -3009,7 +4151,7 @@ pub fn recall_decisions(
         let rows = stmt
             .query_map(params_from_iter(final_params), |r| {
                 let (id, rec) = row_to_decision_with_id(r)?;
-                let bm25: f64 = r.get(23)?;
+                let bm25: f64 = r.get(24)?;
                 Ok((id, rec, bm25))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -3126,6 +4268,7 @@ pub fn recall_decisions(
 
 fn row_to_decision_with_id(r: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, DecisionRecord)> {
     let version = r.get::<_, i64>(22)?.max(1) as u64;
+    let supersedes_key: Option<String> = r.get(23)?;
     Ok((
         r.get(0)?,
         DecisionRecord {
@@ -3144,7 +4287,7 @@ fn row_to_decision_with_id(r: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, Deci
             revisit_at: r.get(13)?,
             status: r.get(14)?,
             superseded_by: r.get(15)?,
-            supersedes_key: None,
+            supersedes_key,
             source_agent: r.get(16)?,
             source_artifact: r.get(17)?,
             source_ref: r.get(18)?,
@@ -3244,7 +4387,7 @@ pub fn build_context_pack(
     // after anchor entity so default token budgets never starve project staffing & risk alerts).
     let mut staffing_summary = None;
     let mut staffing_gaps: Vec<ContextGap> = Vec::new();
-    let anchor_entity_id: Option<String> = entities_out
+    let mut anchor_entity_id: Option<String> = entities_out
         .first()
         .and_then(|e| e.get("id"))
         .and_then(serde_json::Value::as_str)
@@ -3255,6 +4398,11 @@ pub fn build_context_pack(
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
         });
+    let mut anchor_domain: Option<String> = entities_out
+        .first()
+        .and_then(|e| e.get("domain"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
     let anchor_name: String = entities_out
         .first()
         .and_then(|e| e.get("name"))
@@ -3293,11 +4441,57 @@ pub fn build_context_pack(
     }
     let ent_leftover = (ent_budget - used_tokens).max(0);
 
-    // 2. Related decisions section (strictly honoring trust + scope)
+    // 2. Briefs / active claims section (fetched before decisions so unused brief budget
+    // can flow into related_decisions without starving claims or exceeding total_budget).
+    let brief_budget = ((total_budget as f64) * w_brief).round() as i64;
+    let mut brief_used = 0i64;
+    let mut claims_out = Vec::new();
+    let claim_rows = claims_filtered_with_policy(
+        kb_pool,
+        scope,
+        policy,
+        &ClaimsQuery {
+            topic: Some(topic),
+            status: None,
+            include_rejected: false,
+            domain: q.domain,
+            entity_id: q.entity_id,
+            artifact_id: None,
+            include_legacy: false,
+            include_superseded: false,
+            include_drafts: false,
+            limit: 6,
+        },
+    )
+    .map_err(|e| DecisionError::Search(e.to_string()))?;
+    for c in claim_rows {
+        let entry = serde_json::json!({
+            "topic": truncate_chars(&c.topic, 120),
+            "text": truncate_chars(&c.text, MAX_SNIPPET_CHARS),
+            "status": c.status,
+            "doc_date": c.doc_date,
+            "source_artifact": c.source_artifact,
+        });
+        if scope == AccessScope::WorkOnly && policy.contains_sentinel(&entry.to_string()) {
+            sentinel_redacted += 1;
+            continue;
+        }
+        let est = estimate_tokens(&entry.to_string());
+        if brief_used + est <= brief_budget && used_tokens + est <= total_budget {
+            brief_used += est;
+            used_tokens += est;
+            claims_out.push(entry);
+        } else if !dropped_sections.iter().any(|s| s == "claims") {
+            dropped_sections.push("claims".to_owned());
+        }
+    }
+    let brief_leftover = (brief_budget - brief_used).max(0);
+
+    // 3. Related decisions section (strictly honoring trust + scope)
     let mut related_decisions = Vec::new();
     let mut recalled_decision_keys: HashSet<String> = HashSet::new();
     let dec_budget = if q.include_decisions {
-        ((total_budget as f64) * w_dec).round() as i64 + ent_leftover
+        ((total_budget as f64) * w_dec).round() as i64 + ent_leftover + brief_leftover
     } else {
         0
     };
@@ -3396,55 +4590,14 @@ pub fn build_context_pack(
             }
         }
     }
-    let dec_leftover = (dec_budget - dec_used).max(0);
-
-    // 3. Briefs / active claims section
-    let brief_budget = ((total_budget as f64) * w_brief).round() as i64 + dec_leftover;
-    let mut brief_used = 0i64;
-    let mut claims_out = Vec::new();
-    let claim_rows = claims_filtered_with_policy(
-        kb_pool,
-        scope,
-        policy,
-        &ClaimsQuery {
-            topic: Some(topic),
-            status: None,
-            include_rejected: false,
-            domain: q.domain,
-            entity_id: q.entity_id,
-            artifact_id: None,
-            include_legacy: false,
-            include_superseded: false,
-            include_drafts: false,
-            limit: 6,
-        },
-    )
-    .map_err(|e| DecisionError::Search(e.to_string()))?;
-    for c in claim_rows {
-        let entry = serde_json::json!({
-            "topic": truncate_chars(&c.topic, 120),
-            "text": truncate_chars(&c.text, MAX_SNIPPET_CHARS),
-            "status": c.status,
-            "doc_date": c.doc_date,
-            "source_artifact": c.source_artifact,
-        });
-        if scope == AccessScope::WorkOnly && policy.contains_sentinel(&entry.to_string()) {
-            sentinel_redacted += 1;
-            continue;
-        }
-        let est = estimate_tokens(&entry.to_string());
-        if brief_used + est <= brief_budget && used_tokens + est <= total_budget {
-            brief_used += est;
-            used_tokens += est;
-            claims_out.push(entry);
-        } else if !dropped_sections.iter().any(|s| s == "claims") {
-            dropped_sections.push("claims".to_owned());
-        }
-    }
-    let brief_leftover = (brief_budget - brief_used).max(0);
+    let dec_leftover = if q.include_decisions {
+        (dec_budget - dec_used).max(0)
+    } else {
+        ent_leftover + brief_leftover
+    };
 
     // 4. Two-stage filtered + time-decayed chunks + recent timeline
-    let chunk_budget = ((total_budget as f64) * w_chunk).round() as i64 + brief_leftover;
+    let chunk_budget = ((total_budget as f64) * w_chunk).round() as i64 + dec_leftover;
     let search_opts = ContextSearchOptions {
         half_life_days,
         min_raw_relevance: cfg.context_pack.min_raw_relevance,
@@ -3465,6 +4618,17 @@ pub fn build_context_pack(
     )
     .map_err(|e| DecisionError::Search(e.to_string()))?;
     let mut recent_facts = Vec::new();
+    let mut facts_overflow: Vec<(i64, serde_json::Value)> = Vec::new();
+    let mut matched_artifact_ids: Vec<String> = Vec::new();
+    // Reserve a modest slice for chronological timeline events once top-3 facts are secured,
+    // so long fact lists never starve the timeline section; any unused reserve is spilled back
+    // to overflow facts after timeline assembly.
+    let timeline_reserve = if total_budget >= 600 {
+        (total_budget / 6).clamp(160, 260)
+    } else {
+        0
+    };
+    let facts_soft_cap = total_budget.saturating_sub(timeline_reserve);
     for hit in search_res.hits {
         let untrusted = is_untrusted_external_kind(&hit.kind);
         let entry = serde_json::json!({
@@ -3482,11 +4646,55 @@ pub fn build_context_pack(
             continue;
         }
         let est = estimate_tokens(&entry.to_string());
-        if used_tokens + est <= total_budget {
+        let cap = if recent_facts.len() < 3 {
+            total_budget
+        } else {
+            facts_soft_cap
+        };
+        if used_tokens + est <= cap {
             used_tokens += est;
+            if matched_artifact_ids.len() < 5 {
+                matched_artifact_ids.push(hit.artifact_id.clone());
+            }
             recent_facts.push(entry);
+        } else if used_tokens + est <= total_budget {
+            if matched_artifact_ids.len() < 5 {
+                matched_artifact_ids.push(hit.artifact_id.clone());
+            }
+            facts_overflow.push((est, entry));
         } else if !dropped_sections.iter().any(|s| s == "recent_facts") {
             dropped_sections.push("recent_facts".to_owned());
+        }
+    }
+
+    // Fallback anchor resolution: if direct name/alias/token lookup found no entity, infer the
+    // dominant scoped entity from the top matched facts so entity & timeline sections still bind.
+    if entities_out.is_empty()
+        && q.entity_id.map(str::trim).is_none_or(str::is_empty)
+        && !matched_artifact_ids.is_empty()
+        && let Some(entry) = infer_anchor_entity_from_artifacts(
+            &kb_conn,
+            scope,
+            policy,
+            &matched_artifact_ids,
+        )?
+    {
+        if scope == AccessScope::WorkOnly && policy.contains_sentinel(&entry.to_string()) {
+            sentinel_redacted += 1;
+        } else {
+            let est = estimate_tokens(&entry.to_string());
+            if used_tokens + est <= total_budget {
+                anchor_entity_id = entry
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                anchor_domain = entry
+                    .get("domain")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                used_tokens += est;
+                entities_out.push(entry);
+            }
         }
     }
 
@@ -3503,22 +4711,48 @@ pub fn build_context_pack(
         let mut ev_params = ev_f.params;
         let mut where_parts = vec![ev_f.sql, "ev.ts >= ?".to_owned()];
         ev_params.push(SqlValue::Text(cutoff_iso));
-        if let Some(dom) = q.domain.map(str::trim).filter(|s| !s.is_empty()) {
+        let explicit_dom = q.domain.map(str::trim).filter(|s| !s.is_empty());
+        let explicit_eid = q.entity_id.map(str::trim).filter(|s| !s.is_empty());
+        let effective_eid = explicit_eid.or(anchor_entity_id.as_deref());
+        if let Some(dom) = explicit_dom {
             where_parts.push("ev.domain = ?".to_owned());
             ev_params.push(SqlValue::Text(dom.to_owned()));
         }
-        if let Some(eid) = q.entity_id.map(str::trim).filter(|s| !s.is_empty()) {
-            where_parts.push("ev.entity_id = ?".to_owned());
-            ev_params.push(SqlValue::Text(eid.to_owned()));
+        if let Some(eid) = effective_eid {
+            if explicit_dom.is_none()
+                && explicit_eid.is_none()
+                && let Some(adom) = anchor_domain
+                    .as_deref()
+                    .filter(|d| d.starts_with("work:project:"))
+            {
+                where_parts.push("(ev.entity_id = ? OR ev.domain = ?)".to_owned());
+                ev_params.push(SqlValue::Text(eid.to_owned()));
+                ev_params.push(SqlValue::Text(adom.to_owned()));
+            } else {
+                where_parts.push("ev.entity_id = ?".to_owned());
+                ev_params.push(SqlValue::Text(eid.to_owned()));
+            }
+        } else if explicit_dom.is_none() {
+            // Unanchored query: match any meaningful topic token in event summary rather than
+            // requiring the full multi-word prompt verbatim.
+            let terms = tokenize_anchor_terms(topic);
+            if terms.is_empty() {
+                where_parts.push("ev.summary LIKE ?".to_owned());
+                ev_params.push(SqlValue::Text(format!("%{topic}%")));
+            } else {
+                let mut likes = Vec::new();
+                for t in terms.into_iter().take(4) {
+                    likes.push("lower(ev.summary) LIKE ?".to_owned());
+                    ev_params.push(SqlValue::Text(format!("%{t}%")));
+                }
+                where_parts.push(format!("({})", likes.join(" OR ")));
+            }
         }
-        let like = format!("%{topic}%");
-        where_parts.push("ev.summary LIKE ?".to_owned());
-        ev_params.push(SqlValue::Text(like));
         let tl_sql = format!(
             "SELECT ev.id, ev.event_key, ev.kind, ev.ts, ev.summary, ev.artifact_id
              FROM events ev
              WHERE {}
-             ORDER BY ev.ts DESC, ev.id DESC
+             ORDER BY CASE WHEN ev.summary LIKE '[8580]%' THEN 1 ELSE 0 END, ev.ts DESC, ev.id DESC
              LIMIT 6",
             where_parts.join(" AND ")
         );
@@ -3562,6 +4796,16 @@ pub fn build_context_pack(
                 dropped_sections.push("timeline".to_owned());
                 break;
             }
+        }
+    }
+
+    // Spill any unused timeline reserve back into overflow facts so budget is never wasted.
+    for (est, entry) in facts_overflow {
+        if used_tokens + est <= total_budget {
+            used_tokens += est;
+            recent_facts.push(entry);
+        } else if !dropped_sections.iter().any(|s| s == "recent_facts") {
+            dropped_sections.push("recent_facts".to_owned());
         }
     }
 
@@ -3793,6 +5037,103 @@ fn query_newest_artifact_mtime_secs(
     Ok(raw.map(normalize_epoch_secs))
 }
 
+fn is_ascii_alnum_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+}
+
+/// Checks whether `needle` (already lowercased) appears inside `haystack` (already lowercased)
+/// while guarding pure-ASCII terms against mid-word collisions (e.g. "ai" inside "email").
+fn contains_term_with_boundary(haystack: &str, needle: &str) -> bool {
+    let n = needle.trim();
+    if n.chars().count() < 2 {
+        return false;
+    }
+    let ascii_only = n.bytes().all(|b| b.is_ascii());
+    if !ascii_only {
+        return haystack.contains(n);
+    }
+    let hb = haystack.as_bytes();
+    let nb = n.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(n) {
+        let idx = start + rel;
+        let end = idx + nb.len();
+        let left_ok = idx == 0 || !is_ascii_alnum_byte(hb[idx - 1]);
+        let right_ok = end == hb.len() || !is_ascii_alnum_byte(hb[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+/// Deterministic tokenizer for anchor entity and timeline matching (ASCII words + CJK runs,
+/// dropping generic noise terms).
+fn tokenize_anchor_terms(text: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "the", "and", "for", "with", "from", "work", "project", "status", "update", "report",
+        "项目", "工作", "方案", "文档", "记录", "系统", "问题", "推进", "确认", "相关", "目前",
+        "最新", "进展", "管理", "架构", "合作", "沟通", "日报", "周报",
+    ];
+    let mut out: Vec<String> = Vec::new();
+    let mut push_tok = |raw: &str| {
+        let t = raw.trim().to_lowercase();
+        if t.chars().count() < 2 || STOP.contains(&t.as_str()) {
+            return;
+        }
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    };
+
+    let mut ascii_buf = String::new();
+    let mut cjk_buf = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+            if !cjk_buf.is_empty() {
+                push_tok(&cjk_buf);
+                cjk_buf.clear();
+            }
+            ascii_buf.push(ch);
+        } else if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+            if !ascii_buf.is_empty() {
+                push_tok(ascii_buf.trim_matches(|c| matches!(c, '.' | '-' | '_')));
+                ascii_buf.clear();
+            }
+            cjk_buf.push(ch);
+        } else {
+            if !ascii_buf.is_empty() {
+                push_tok(ascii_buf.trim_matches(|c| matches!(c, '.' | '-' | '_')));
+                ascii_buf.clear();
+            }
+            if !cjk_buf.is_empty() {
+                push_tok(&cjk_buf);
+                cjk_buf.clear();
+            }
+        }
+    }
+    if !ascii_buf.is_empty() {
+        push_tok(ascii_buf.trim_matches(|c| matches!(c, '.' | '-' | '_')));
+    }
+    if !cjk_buf.is_empty() {
+        push_tok(&cjk_buf);
+    }
+    out
+}
+
+fn entity_kind_anchor_bonus(kind: &str) -> i32 {
+    match kind {
+        "project" | "program" | "workstream" => 30,
+        "person" => 24,
+        "org" => 18,
+        "repo" => 12,
+        _ => 0,
+    }
+}
+
+type AnchorEntityRow = (String, String, String, String, String);
+
 fn load_anchor_entity_fast(
     conn: &Connection,
     scope: AccessScope,
@@ -3805,31 +5146,247 @@ fn load_anchor_entity_fast(
     }
     let ent_f = policy.sql_filter(scope, ScopeTable::Entities, "e");
     let ql = q.to_lowercase();
-    let mut p = Vec::with_capacity(ent_f.params.len() + 5);
+
+    // Stage A: fast direct match (exact id/name, query substring of name, or entity name contained
+    // inside a multi-word query such as "<ProjectName> <Keyword>").
+    let mut p = Vec::with_capacity(ent_f.params.len() + 6);
     p.push(SqlValue::Text(q.to_owned()));
+    p.push(SqlValue::Text(ql.clone()));
     p.push(SqlValue::Text(ql.clone()));
     p.push(SqlValue::Text(ql.clone()));
     p.extend(ent_f.params.clone());
     p.push(SqlValue::Text(q.to_owned()));
-    p.push(SqlValue::Text(ql));
-    let found: Option<(String, String, String, String, String)> = conn
-        .query_row(
-            &format!(
-                "SELECT e.id, e.kind, e.domain, e.name, e.summary
-                 FROM entities e
-                 WHERE (e.id = ? OR lower(e.name) = ? OR instr(lower(e.name), ?) > 0) AND ({})
-                 ORDER BY CASE WHEN e.id = ? THEN 0 WHEN lower(e.name) = ? THEN 1 ELSE 2 END, length(e.name) ASC
-                 LIMIT 1",
-                ent_f.sql
-            ),
-            params_from_iter(p),
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )
-        .optional()?;
-    let Some((id, kind, domain, name, summary)) = found else {
+    p.push(SqlValue::Text(ql.clone()));
+    p.push(SqlValue::Text(ql.clone()));
+    let mut stmt = conn.prepare(&format!(
+        "SELECT e.id, e.kind, e.domain, e.name, e.summary
+         FROM entities e
+         WHERE (
+           e.id = ?
+           OR lower(e.name) = ?
+           OR instr(lower(e.name), ?) > 0
+           OR (length(trim(e.name)) >= 2 AND instr(?, lower(e.name)) > 0)
+         ) AND ({})
+         ORDER BY
+           CASE
+             WHEN e.id = ? THEN 0
+             WHEN lower(e.name) = ? THEN 1
+             WHEN instr(lower(e.name), ?) > 0 THEN 2
+             ELSE 3
+           END,
+           CASE
+             WHEN e.kind IN ('project','program','workstream') THEN 0
+             WHEN e.kind = 'person' THEN 1
+             WHEN e.kind = 'org' THEN 2
+             ELSE 3
+           END,
+           length(e.name) DESC
+         LIMIT 20",
+        ent_f.sql
+    ))?;
+    let candidates = stmt
+        .query_map(params_from_iter(p), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    let mut best: Option<(i32, AnchorEntityRow)> = None;
+    for cand in candidates {
+        let (ref id, ref kind, _, ref name, _) = cand;
+        let nl = name.trim().to_lowercase();
+        if nl.is_empty() {
+            continue;
+        }
+        let base_score = if id == q {
+            10_000
+        } else if nl == ql {
+            9_000
+        } else if nl.contains(&ql) {
+            // Query is a substring of entity name: prefer closer length match + primary entity kinds.
+            5_000 - (nl.chars().count() as i32).min(400) + entity_kind_anchor_bonus(kind)
+        } else if contains_term_with_boundary(&ql, &nl) {
+            // Entity name is embedded inside multi-word topic: prefer longest, most specific name.
+            4_000 + (nl.chars().count() as i32) * 20 + entity_kind_anchor_bonus(kind)
+        } else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(s, _)| base_score > *s) {
+            best = Some((base_score, cand));
+        }
+    }
+    if let Some((_, (id, kind, domain, name, summary))) = best {
+        return build_anchor_entity_json(conn, scope, policy, id, kind, domain, name, summary)
+            .map(Some);
+    }
+
+    // Stage B: tokenized alias / name / id-slug fallback for multi-word queries where the entity
+    // appears via an alias or partial keyword combination.
+    let terms = tokenize_anchor_terms(q);
+    if terms.is_empty() {
+        return Ok(None);
+    }
+    let mut where_or = Vec::new();
+    let mut tp = Vec::new();
+    for tok in terms.iter().take(6) {
+        let pat = format!("%{tok}%");
+        where_or.push("lower(e.name) LIKE ?".to_owned());
+        tp.push(SqlValue::Text(pat.clone()));
+        where_or.push("lower(e.aliases_json) LIKE ?".to_owned());
+        tp.push(SqlValue::Text(pat.clone()));
+        where_or.push("lower(e.id) LIKE ?".to_owned());
+        tp.push(SqlValue::Text(pat));
+    }
+    tp.extend(ent_f.params);
+    let mut tok_stmt = conn.prepare(&format!(
+        "SELECT e.id, e.kind, e.domain, e.name, e.summary, e.aliases_json
+         FROM entities e
+         WHERE ({}) AND ({})
+         LIMIT 64",
+        where_or.join(" OR "),
+        ent_f.sql
+    ))?;
+    let tok_rows = tok_stmt
+        .query_map(params_from_iter(tp), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(tok_stmt);
+
+    let mut best_tok: Option<(i32, AnchorEntityRow)> = None;
+    for (id, kind, domain, name, summary, aliases_json) in tok_rows {
+        let nl = name.trim().to_lowercase();
+        let id_tail = id.rsplit(':').next().unwrap_or("").to_lowercase();
+        let aliases: Vec<String> = serde_json::from_str(&aliases_json).unwrap_or_default();
+
+        let mut score = 0i32;
+        for a in &aliases {
+            let al = a.trim().to_lowercase();
+            if al.chars().count() >= 2 && contains_term_with_boundary(&ql, &al) {
+                score = score.max(200 + (al.chars().count() as i32) * 8);
+            }
+        }
+        let mut matched_terms = 0i32;
+        for tok in &terms {
+            let hit_name = contains_term_with_boundary(&nl, tok)
+                || (nl.chars().count() >= 2 && contains_term_with_boundary(tok, &nl));
+            let hit_alias = aliases.iter().any(|a| {
+                let al = a.trim().to_lowercase();
+                al.chars().count() >= 2 && contains_term_with_boundary(&al, tok)
+            });
+            let hit_slug = id_tail.len() >= 3 && contains_term_with_boundary(&id_tail, tok);
+            if hit_name || hit_alias || hit_slug {
+                matched_terms += 1;
+                if hit_name {
+                    score += 30;
+                } else if hit_alias {
+                    score += 24;
+                } else {
+                    score += 18;
+                }
+            }
+        }
+        // Require either a full alias hit or meaningful token overlap (avoid weak 1-short-ascii hits).
+        let strong_enough = score >= 200
+            || matched_terms >= 2
+            || (matched_terms == 1
+                && terms.iter().any(|t| {
+                    (t.chars().count() >= 3 || !t.is_ascii())
+                        && (contains_term_with_boundary(&nl, t)
+                            || aliases
+                                .iter()
+                                .any(|a| contains_term_with_boundary(&a.to_lowercase(), t)))
+                }));
+        if !strong_enough {
+            continue;
+        }
+        score += entity_kind_anchor_bonus(&kind);
+        if best_tok.as_ref().is_none_or(|(s, _)| score > *s) {
+            best_tok = Some((score, (id, kind, domain, name, summary)));
+        }
+    }
+    let Some((_, (id, kind, domain, name, summary))) = best_tok else {
         return Ok(None);
     };
+    build_anchor_entity_json(conn, scope, policy, id, kind, domain, name, summary).map(Some)
+}
 
+fn infer_anchor_entity_from_artifacts(
+    conn: &Connection,
+    scope: AccessScope,
+    policy: &ScopePolicy,
+    artifact_ids: &[String],
+) -> Result<Option<serde_json::Value>, DecisionError> {
+    if artifact_ids.is_empty() {
+        return Ok(None);
+    }
+    let placeholders = vec!["?"; artifact_ids.len()].join(",");
+    let ent_f = policy.sql_filter(scope, ScopeTable::Entities, "e");
+    let mut params: Vec<SqlValue> = artifact_ids
+        .iter()
+        .map(|s| SqlValue::Text(s.clone()))
+        .collect();
+    params.extend(ent_f.params);
+    let sql = format!(
+        "SELECT e.id, e.kind, e.domain, e.name, e.summary, COUNT(*) AS hit_cnt
+         FROM artifacts a
+         JOIN entities e ON e.id = a.entity_id
+         WHERE a.id IN ({placeholders})
+           AND a.entity_id IS NOT NULL
+           AND e.kind NOT IN ('domain', 'concept')
+           AND ({})
+         GROUP BY e.id
+         ORDER BY hit_cnt DESC,
+           CASE WHEN e.kind IN ('project','program','workstream') THEN 0 ELSE 1 END,
+           e.id ASC
+         LIMIT 1",
+        ent_f.sql
+    );
+    let row: Option<(String, String, String, String, String, i64)> = conn
+        .query_row(&sql, params_from_iter(params), |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
+        .optional()?;
+    let Some((id, kind, domain, name, summary, hit_cnt)) = row else {
+        return Ok(None);
+    };
+    if hit_cnt < 2 && artifact_ids.len() > 1 {
+        return Ok(None);
+    }
+    build_anchor_entity_json(conn, scope, policy, id, kind, domain, name, summary).map(Some)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_anchor_entity_json(
+    conn: &Connection,
+    scope: AccessScope,
+    policy: &ScopePolicy,
+    id: String,
+    kind: String,
+    domain: String,
+    name: String,
+    summary: String,
+) -> Result<serde_json::Value, DecisionError> {
     // Fast indexed lookup on PRIMARY KEY (src, dst, rel) for top-4 outgoing scoped relations.
     let dst_f = policy.sql_filter(scope, ScopeTable::Entities, "ed");
     let mut rp = Vec::with_capacity(dst_f.params.len() + 1);
@@ -3876,14 +5433,14 @@ fn load_anchor_entity_fast(
         }
     }
 
-    Ok(Some(serde_json::json!({
+    Ok(serde_json::json!({
         "id": id,
         "kind": kind,
         "domain": domain,
         "name": name,
         "summary": truncate_chars(&summary, MAX_SNIPPET_CHARS),
         "relations": rels,
-    })))
+    }))
 }
 
 fn is_untrusted_external_kind(kind: &str) -> bool {
@@ -3919,6 +5476,7 @@ mod tests {
         ScopePolicy {
             version: 1,
             work_only: WorkOnlyRules {
+                allowed_domain_prefixes: vec![],
                 banned_domains: vec!["work:personal-dev".into(), "work:session_turn".into()],
                 banned_kinds: vec!["wechat_group".into()],
                 banned_mount_prefixes: vec!["silijian:private".into()],
@@ -5405,64 +6963,85 @@ mod tests {
             }
         ));
 
-        // 6. Read-only MCP inbox pre-check rejects stale expected_version=1 before writing inbox
-        let inbox_stale = append_inbox_proposal(
+        // 6. Anti-poisoning: read-only MCP inbox pre-check rejects ANY `agent_proposed`
+        // targeting an `owner_confirmed` decision (whether stale v1 or matching v2).
+        for exp_ver in [Some(1), Some(2), None] {
+            let inbox_err = append_inbox_proposal(
+                home,
+                None,
+                &policy,
+                &cfg,
+                &DecisionInput {
+                    decision_key: Some("dec:lock:release".into()),
+                    topic: "Release Cutover Cadence".into(),
+                    decision_text: "Agent proposal attempting to touch owner_confirmed".into(),
+                    visibility: "work".into(),
+                    domain: Some("work".into()),
+                    expected_version: exp_ver,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(inbox_err, DecisionError::PolicyViolation(_)),
+                "expected PolicyViolation for expected_version={exp_ver:?}, got {inbox_err:?}"
+            );
+        }
+
+        // 7. Concurrent inbox proposals on an `agent_proposed` draft:
+        // create draft v1 via inbox + sync, then two agents read v1 and queue expected_version=1.
+        // Single-writer sync accepts the first (v1 -> v2) and dead-letters the second with version_conflict.
+        let draft_init = append_inbox_proposal(
             home,
             None,
             &policy,
             &cfg,
             &DecisionInput {
-                decision_key: Some("dec:lock:release".into()),
-                topic: "Release Cutover Cadence".into(),
-                decision_text: "Stale MCP proposal must not queue".into(),
+                decision_key: Some("dec:lock:draft".into()),
+                topic: "Draft Cutover Cadence".into(),
+                decision_text: "Initial agent draft at v1".into(),
                 visibility: "work".into(),
                 domain: Some("work".into()),
-                expected_version: Some(1),
+                expected_version: Some(0),
                 ..Default::default()
             },
         )
-        .unwrap_err();
-        assert!(matches!(
-            inbox_stale,
-            DecisionError::VersionConflict {
-                expected_version: 1,
-                current_version: 2,
-                ..
-            }
-        ));
+        .unwrap();
+        assert_eq!(draft_init.status, "queued");
+        assert_eq!(draft_init.version, 1);
+        let init_sync = sync_decisions(home, &policy, &cfg).unwrap();
+        assert_eq!(init_sync.accepted, 1);
 
-        // 7. Concurrent inbox proposals: two agents both read v2 and queue with expected_version=2.
-        // Single-writer sync accepts the first (v2 -> v3) and rejects the second with version_conflict.
         let q1 = append_inbox_proposal(
             home,
             None,
             &policy,
             &cfg,
             &DecisionInput {
-                decision_key: Some("dec:lock:release".into()),
-                topic: "Release Cutover Cadence".into(),
+                decision_key: Some("dec:lock:draft".into()),
+                topic: "Draft Cutover Cadence".into(),
                 decision_text: "Proposal A: Cut over Wednesday 10:00".into(),
                 visibility: "work".into(),
                 domain: Some("work".into()),
-                expected_version: Some(2),
+                expected_version: Some(1),
                 ..Default::default()
             },
         )
         .unwrap();
         assert_eq!(q1.status, "queued");
-        assert_eq!(q1.version, 3);
+        assert_eq!(q1.version, 2);
         let q2 = append_inbox_proposal(
             home,
             None,
             &policy,
             &cfg,
             &DecisionInput {
-                decision_key: Some("dec:lock:release".into()),
-                topic: "Release Cutover Cadence".into(),
+                decision_key: Some("dec:lock:draft".into()),
+                topic: "Draft Cutover Cadence".into(),
                 decision_text: "Proposal B: Cut over Thursday 14:00 (must conflict)".into(),
                 visibility: "work".into(),
                 domain: Some("work".into()),
-                expected_version: Some(2),
+                expected_version: Some(1),
                 ..Default::default()
             },
         )
@@ -5474,12 +7053,33 @@ mod tests {
         assert_eq!(sync_rep.accepted, 1);
         assert_eq!(sync_rep.rejected, 1);
         assert_eq!(sync_rep.version_conflicts, 1);
+        assert_eq!(sync_rep.dead_lettered, 1);
+        assert!(sync_rep.dead_letter_path.is_some());
         assert_eq!(sync_rep.rejected_proposals.len(), 1);
         assert_eq!(sync_rep.rejected_proposals[0].reason, "version_conflict");
-        assert_eq!(sync_rep.rejected_proposals[0].expected_version, Some(2));
-        assert_eq!(sync_rep.rejected_proposals[0].current_version, Some(3));
+        assert_eq!(sync_rep.rejected_proposals[0].expected_version, Some(1));
+        assert_eq!(sync_rep.rejected_proposals[0].current_version, Some(2));
 
-        // 8. Rebuild from ledger.jsonl restores exact version 3 and winning text (Proposal A)
+        let paths = ensure_decisions_dir(home, &cfg).unwrap();
+        let dlq_raw = std::fs::read_to_string(&paths.dead_letter_path).unwrap();
+        let dlq_entries: Vec<DeadLetterEntry> = dlq_raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(dlq_entries.len(), 1);
+        assert_eq!(dlq_entries[0].reason, "version_conflict");
+        assert_eq!(dlq_entries[0].decision_key.as_deref(), Some("dec:lock:draft"));
+        assert!(
+            dlq_entries[0]
+                .raw_line
+                .as_deref()
+                .unwrap_or("")
+                .contains("Proposal B")
+        );
+
+        // 8. Rebuild from ledger.jsonl restores exact version 2 and winning text (Proposal A),
+        // while `dec:lock:release` remains intact as `owner_confirmed` v2.
         rebuild_from_ledger(home, &cfg).unwrap();
         let after_rebuild = recall_decisions(
             home,
@@ -5487,7 +7087,7 @@ mod tests {
             &policy,
             &cfg,
             &RecallQuery {
-                query: Some("Cutover Cadence"),
+                query: Some("Draft"),
                 include_proposed: true,
                 limit: 5,
                 ..Default::default()
@@ -5495,9 +7095,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(after_rebuild.len(), 1);
-        assert_eq!(after_rebuild[0].decision.version, 3);
+        assert_eq!(after_rebuild[0].decision.decision_key, "dec:lock:draft");
+        assert_eq!(after_rebuild[0].decision.version, 2);
         assert!(after_rebuild[0].decision.decision_text.contains("Proposal A"));
         assert!(!after_rebuild[0].decision.decision_text.contains("Proposal B"));
+
+        let owner_intact = recall_decisions(
+            home,
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &RecallQuery {
+                query: Some("Release"),
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(owner_intact.len(), 1);
+        assert_eq!(owner_intact[0].decision.trust, "owner_confirmed");
+        assert_eq!(owner_intact[0].decision.status, "open");
+        assert_eq!(owner_intact[0].decision.version, 2);
 
         // 9. Backward compatibility: without expected_version, new decision defaults to v1 and
         // same-key different-content still refuses silent overwrite.
@@ -5598,6 +7216,9 @@ mod tests {
         .unwrap();
         drop(conn);
 
+        // Read-only probe detects legacy v1 (< 2) before migration.
+        assert_eq!(decisions_schema_user_version(&db_path).unwrap(), Some(0));
+
         // Read-only recall on legacy v1 DB succeeds and reports version == 1 (never writes).
         let recalled = recall_decisions(
             home,
@@ -5614,7 +7235,35 @@ mod tests {
         assert_eq!(recalled[0].decision.decision_key, "dec:legacy:v1");
         assert_eq!(recalled[0].decision.version, 1);
 
-        // Subsequent optimistic-lock update auto-migrates the sidecar table and bumps to v2.
+        // `sync_decisions` atomically migrates v1 -> v2 (meta.schema_version='2', PRAGMA user_version=2,
+        // `version` column with CHECK (version >= 1), and `supersedes_key` column) while keeping legacy rows.
+        let sync_rep = sync_decisions(home, &policy, &cfg).unwrap();
+        assert_eq!(sync_rep.ledger_total, 1);
+        assert_eq!(decisions_schema_user_version(&db_path).unwrap(), Some(2));
+        {
+            let check_conn = Connection::open(&db_path).unwrap();
+            let meta_ver: String = check_conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'schema_version'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(meta_ver, "2");
+            let uv: i64 = check_conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(uv, 2);
+            // CHECK (version >= 1) constraint enforced at SQLite layer.
+            let bad_insert = check_conn.execute(
+                "INSERT INTO decisions(decision_key, topic, domain, visibility, trust, kind, decision_text, content_sha256, version, created_at, updated_at)
+                 VALUES('dec:bad:ver0', 'Bad Ver', 'work', 'work', 'owner_confirmed', 'decision', 'Invalid zero version', 'sha-0', 0, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
+                [],
+            );
+            assert!(bad_insert.is_err(), "CHECK (version >= 1) must reject version=0");
+        }
+
+        // Subsequent optimistic-lock update bumps migrated row to v2.
         let updated = record_decision_direct(
             home,
             None,
@@ -5633,5 +7282,1139 @@ mod tests {
         )
         .unwrap();
         assert_eq!(updated.version, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_decisions_dir_and_files_enforce_0700_and_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let policy = sample_policy();
+        let cfg = UtRuntimeConfig::default();
+
+        let paths = ensure_decisions_dir(home, &cfg).unwrap();
+        assert!(paths.dir.is_dir());
+        let dir_mode = std::fs::metadata(&paths.dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+
+        append_inbox_proposal(
+            home,
+            None,
+            &policy,
+            &cfg,
+            &DecisionInput {
+                decision_key: Some("dec:perm:1".into()),
+                topic: "Permission Audit".into(),
+                decision_text: "Ensure strict unix file modes on runtime artifacts".into(),
+                visibility: "work".into(),
+                domain: Some("work".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Inject a malformed line so sync creates dead-letter.ndjson too.
+        {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(&paths.inbox_path)
+                .unwrap();
+            writeln!(f, "{{not-valid-json").unwrap();
+        }
+        let inbox_mode = std::fs::metadata(&paths.inbox_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(inbox_mode, 0o600);
+
+        let rep = sync_decisions(home, &policy, &cfg).unwrap();
+        assert_eq!(rep.accepted, 1);
+        assert_eq!(rep.dead_lettered, 1);
+
+        for file in [
+            &paths.ledger_path,
+            &paths.dead_letter_path,
+            &paths.sync_state_path,
+            &paths.inbox_lock_path,
+            &paths.write_lock_path,
+        ] {
+            let mode = std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "expected 0600 for {}", file.display());
+        }
+    }
+
+    #[test]
+    fn anti_poisoning_blocks_agent_downgrade_trust_spoofing_and_unconfirmed_supersede() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let policy = sample_policy();
+        let cfg = UtRuntimeConfig::default();
+        let paths = ensure_decisions_dir(home, &cfg).unwrap();
+
+        // 1. Create an authoritative owner_confirmed decision (v1).
+        let base = record_decision_direct(
+            home,
+            None,
+            &policy,
+            &cfg,
+            &DecisionInput {
+                decision_key: Some("dec:auth:primary".into()),
+                topic: "Authoritative Release Gate".into(),
+                decision_text: "Owner requires full QA signoff before prod".into(),
+                visibility: "work".into(),
+                domain: Some("work:project:alpha".into()),
+                expected_version: Some(0),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(base.trust, "owner_confirmed");
+        assert_eq!(base.version, 1);
+
+        // 2. Direct unconfirmed write (`confirm = false`, trust = agent_proposed) MUST NOT downgrade.
+        let direct_err = record_decision_direct(
+            home,
+            None,
+            &policy,
+            &cfg,
+            &DecisionInput {
+                decision_key: Some("dec:auth:primary".into()),
+                topic: "Authoritative Release Gate".into(),
+                decision_text: "Unconfirmed agent attempting downgrade".into(),
+                visibility: "work".into(),
+                domain: Some("work:project:alpha".into()),
+                expected_version: Some(1),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(direct_err, DecisionError::PolicyViolation(_)));
+
+        // 3. Raw inbox lines attempting (a) agent_proposed downgrade with matching version,
+        //    (b) trust spoofing as owner_confirmed, (c) agent_proposed status=dropped
+        //    are ALL rejected and archived to dead-letter.ndjson.
+        let mut downgrade_rec = validate_and_build_record(
+            &DecisionInput {
+                decision_key: Some("dec:auth:primary".into()),
+                topic: "Authoritative Release Gate".into(),
+                decision_text: "Poisoned downgrade via raw inbox".into(),
+                visibility: "work".into(),
+                domain: Some("work:project:alpha".into()),
+                expected_version: Some(1),
+                ..Default::default()
+            },
+            None,
+            &policy,
+            DecisionTrust::AgentProposed,
+            None,
+        )
+        .unwrap();
+        downgrade_rec.expected_version = Some(1);
+
+        let mut spoofed_trust = downgrade_rec.clone();
+        spoofed_trust.trust = "owner_confirmed".to_owned();
+        spoofed_trust.status = "open".to_owned();
+        spoofed_trust.decision_text = "Spoofed owner_confirmed in inbox".to_owned();
+
+        let mut drop_attempt = downgrade_rec.clone();
+        drop_attempt.status = "dropped".to_owned();
+
+        // 4. Legitimate unconfirmed agent proposal carrying `supersedes_key` MUST NOT mark
+        //    the owner_confirmed target as `superseded`.
+        let supersede_proposal = validate_and_build_record(
+            &DecisionInput {
+                decision_key: Some("dec:auth:agent-alt".into()),
+                topic: "Alternative Release Gate Proposal".into(),
+                decision_text: "Propose staged canary instead of full QA freeze".into(),
+                visibility: "work".into(),
+                domain: Some("work:project:alpha".into()),
+                supersedes_key: Some("dec:auth:primary".into()),
+                ..Default::default()
+            },
+            None,
+            &policy,
+            DecisionTrust::AgentProposed,
+            None,
+        )
+        .unwrap();
+
+        {
+            let mut f = open_append_0600(&paths.inbox_path).unwrap();
+            for rec in [&downgrade_rec, &spoofed_trust, &drop_attempt, &supersede_proposal] {
+                writeln!(f, "{}", serde_json::to_string(rec).unwrap()).unwrap();
+            }
+        }
+
+        let rep = sync_decisions(home, &policy, &cfg).unwrap();
+        assert_eq!(rep.inbox_read, 4);
+        assert_eq!(rep.accepted, 1);
+        assert_eq!(rep.rejected, 3);
+        assert_eq!(rep.dead_lettered, 3);
+        assert!(
+            rep.rejected_proposals
+                .iter()
+                .all(|p| p.reason == "policy_violation")
+        );
+
+        // Verify owner_confirmed target is STILL open, owner_confirmed, version 1, not superseded.
+        let primary = recall_decisions(
+            home,
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &RecallQuery {
+                query: Some("Authoritative Release Gate"),
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(primary.len(), 1);
+        assert_eq!(primary[0].decision.decision_key, "dec:auth:primary");
+        assert_eq!(primary[0].decision.trust, "owner_confirmed");
+        assert_eq!(primary[0].decision.status, "open");
+        assert_eq!(primary[0].decision.superseded_by, None);
+        assert_eq!(primary[0].decision.version, 1);
+        assert!(primary[0].decision.decision_text.contains("full QA signoff"));
+
+        // Verify agent proposal retained `supersedes_key` metadata and stayed `proposed`.
+        let alt = recall_decisions(
+            home,
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &RecallQuery {
+                query: Some("Alternative"),
+                include_proposed: true,
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(alt.len(), 1);
+        assert_eq!(alt[0].decision.decision_key, "dec:auth:agent-alt");
+        assert_eq!(alt[0].decision.trust, "agent_proposed");
+        assert_eq!(alt[0].decision.status, "proposed");
+        assert_eq!(
+            alt[0].decision.supersedes_key.as_deref(),
+            Some("dec:auth:primary")
+        );
+
+        // Verify dropped decision cannot be resurrected via optimistic lock.
+        drop_decisions(home, &cfg, &["dec:auth:primary".into()], Some("retired"), false).unwrap();
+        let resurrect_err = record_decision_direct(
+            home,
+            None,
+            &policy,
+            &cfg,
+            &DecisionInput {
+                decision_key: Some("dec:auth:primary".into()),
+                topic: "Authoritative Release Gate".into(),
+                decision_text: "Attempt to resurrect dropped decision".into(),
+                visibility: "work".into(),
+                domain: Some("work:project:alpha".into()),
+                expected_version: Some(2),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(resurrect_err, DecisionError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn sync_dead_letter_preserves_malformed_conflicts_and_policy_violations_without_blocking_valid() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let policy = sample_policy();
+        let cfg = UtRuntimeConfig::default();
+        let paths = ensure_decisions_dir(home, &cfg).unwrap();
+
+        // Seed an existing draft (v1) and an owner_confirmed decision.
+        record_decision_direct(
+            home,
+            None,
+            &policy,
+            &cfg,
+            &DecisionInput {
+                decision_key: Some("dec:dlq:draft".into()),
+                topic: "DLQ Draft Base".into(),
+                decision_text: "Draft version 1 content".into(),
+                visibility: "work".into(),
+                domain: Some("work".into()),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        record_decision_direct(
+            home,
+            None,
+            &policy,
+            &cfg,
+            &DecisionInput {
+                decision_key: Some("dec:dlq:owner".into()),
+                topic: "DLQ Owner Protected".into(),
+                decision_text: "Owner confirmed baseline".into(),
+                visibility: "work".into(),
+                domain: Some("work".into()),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+
+        let valid_a = validate_and_build_record(
+            &DecisionInput {
+                decision_key: Some("dec:dlq:good-a".into()),
+                topic: "DLQ Valid First".into(),
+                decision_text: "First valid proposal before malformed lines".into(),
+                visibility: "work".into(),
+                domain: Some("work".into()),
+                ..Default::default()
+            },
+            None,
+            &policy,
+            DecisionTrust::AgentProposed,
+            None,
+        )
+        .unwrap();
+
+        let mut stale_conflict = validate_and_build_record(
+            &DecisionInput {
+                decision_key: Some("dec:dlq:draft".into()),
+                topic: "DLQ Draft Base".into(),
+                decision_text: "Stale expected_version=99 must conflict".into(),
+                visibility: "work".into(),
+                domain: Some("work".into()),
+                expected_version: Some(99),
+                ..Default::default()
+            },
+            None,
+            &policy,
+            DecisionTrust::AgentProposed,
+            None,
+        )
+        .unwrap();
+        stale_conflict.expected_version = Some(99);
+
+        let mut owner_downgrade = validate_and_build_record(
+            &DecisionInput {
+                decision_key: Some("dec:dlq:owner".into()),
+                topic: "DLQ Owner Protected".into(),
+                decision_text: "Attempting to overwrite owner_confirmed".into(),
+                visibility: "work".into(),
+                domain: Some("work".into()),
+                expected_version: Some(1),
+                ..Default::default()
+            },
+            None,
+            &policy,
+            DecisionTrust::AgentProposed,
+            None,
+        )
+        .unwrap();
+        owner_downgrade.expected_version = Some(1);
+
+        let mut secret_rec = valid_a.clone();
+        secret_rec.decision_key = "dec:dlq:secret".into();
+        let fake_secret = format!("{}0123456789abcdef", "sk-ant-");
+        secret_rec.decision_text = format!("Leaked key {fake_secret} must be redacted");
+
+        let mut bad_domain_rec = valid_a.clone();
+        bad_domain_rec.decision_key = "dec:dlq:baddomain".into();
+        bad_domain_rec.domain = "work:personal-dev".into();
+        bad_domain_rec.decision_text = "Banned work domain injected into inbox".into();
+
+        let valid_b = validate_and_build_record(
+            &DecisionInput {
+                decision_key: Some("dec:dlq:good-b".into()),
+                topic: "DLQ Valid Last".into(),
+                decision_text: "Second valid proposal after invalid UTF-8 and malformed JSON"
+                    .into(),
+                visibility: "work".into(),
+                domain: Some("work".into()),
+                ..Default::default()
+            },
+            None,
+            &policy,
+            DecisionTrust::AgentProposed,
+            None,
+        )
+        .unwrap();
+
+        {
+            let mut f = open_append_0600(&paths.inbox_path).unwrap();
+            writeln!(f, "{}", serde_json::to_string(&valid_a).unwrap()).unwrap();
+            writeln!(f, "{{\"truncated_json\": true").unwrap();
+            f.write_all(b"\xff\xfe{\"invalid_utf8\":1}\n").unwrap();
+            writeln!(f, "{}", serde_json::to_string(&stale_conflict).unwrap()).unwrap();
+            writeln!(f, "{}", serde_json::to_string(&owner_downgrade).unwrap()).unwrap();
+            writeln!(f, "{}", serde_json::to_string(&secret_rec).unwrap()).unwrap();
+            writeln!(f, "{}", serde_json::to_string(&bad_domain_rec).unwrap()).unwrap();
+            writeln!(f, "{}", serde_json::to_string(&valid_b).unwrap()).unwrap();
+        }
+
+        let rep = sync_decisions(home, &policy, &cfg).unwrap();
+        assert_eq!(rep.inbox_read, 8);
+        assert_eq!(rep.accepted, 2);
+        assert_eq!(rep.rejected, 6);
+        assert_eq!(rep.malformed, 2);
+        assert_eq!(rep.version_conflicts, 1);
+        assert_eq!(rep.dead_lettered, 6);
+        assert_eq!(rep.draining_files_processed, 1);
+        assert!(!has_pending_draining_files(&paths.dir));
+
+        let dlq_raw = std::fs::read_to_string(&paths.dead_letter_path).unwrap();
+        // High-risk secret must NEVER appear raw in dead-letter.ndjson.
+        assert!(!dlq_raw.contains(&fake_secret));
+        let entries: Vec<DeadLetterEntry> = dlq_raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(entries.len(), 6);
+        assert_eq!(
+            entries.iter().filter(|e| e.reason == "malformed_json").count(),
+            2
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e.reason == "version_conflict")
+                .count(),
+            1
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e.reason == "policy_violation")
+                .count(),
+            3
+        );
+        let secret_dlq = entries
+            .iter()
+            .find(|e| e.decision_key.as_deref() == Some("dec:dlq:secret"))
+            .unwrap();
+        assert!(secret_dlq.raw_redacted);
+        assert!(secret_dlq.raw_line.is_none());
+
+        // Both valid proposals (before and after malformed/invalid-UTF8 lines) landed cleanly.
+        let recalled = recall_decisions(
+            home,
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &RecallQuery {
+                query: Some("Valid"),
+                include_proposed: true,
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(recalled.len(), 2);
+
+        // sync-state.json recorded accurate telemetry.
+        let state = read_sync_state(&paths.sync_state_path).unwrap();
+        assert!(state.ok);
+        assert_eq!(state.consecutive_failures, 0);
+        assert_eq!(state.accepted, 2);
+        assert_eq!(state.dead_lettered, 6);
+        assert_eq!(state.malformed, 2);
+        assert_eq!(state.version_conflicts, 1);
+        assert!(!state.needs_rebuild);
+    }
+
+    #[test]
+    fn concurrent_inbox_append_and_sync_never_loses_proposals() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().to_path_buf();
+        let policy = sample_policy();
+        let mut cfg = UtRuntimeConfig::default();
+        cfg.decisions.rate_limit_per_hour = 200;
+
+        let total = 50usize;
+        let writers = 5usize;
+        let per_writer = total / writers;
+
+        std::thread::scope(|s| {
+            for w in 0..writers {
+                let h = home.clone();
+                let p = policy.clone();
+                let c = cfg.clone();
+                s.spawn(move || {
+                    for i in 0..per_writer {
+                        let idx = w * per_writer + i;
+                        append_inbox_proposal(
+                            &h,
+                            None,
+                            &p,
+                            &c,
+                            &DecisionInput {
+                                decision_key: Some(format!("dec:race:{idx:03}")),
+                                topic: format!("Concurrent Proposal {idx:03}"),
+                                decision_text: format!(
+                                    "Concurrent writeback test payload number {idx:03}"
+                                ),
+                                visibility: "work".into(),
+                                domain: Some("work".into()),
+                                expected_version: Some(0),
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap();
+                    }
+                });
+            }
+
+            let h_sync = home.clone();
+            let p_sync = policy.clone();
+            let c_sync = cfg.clone();
+            s.spawn(move || {
+                for _ in 0..10 {
+                    let _ = sync_decisions(&h_sync, &p_sync, &c_sync).unwrap();
+                    std::thread::yield_now();
+                }
+            });
+        });
+
+        // Final drain guarantees every queued item is synced with zero dead-letters or loss.
+        let final_rep = sync_decisions(&home, &policy, &cfg).unwrap();
+        let paths = ensure_decisions_dir(&home, &cfg).unwrap();
+        assert!(
+            !paths.dead_letter_path.exists()
+                || std::fs::read_to_string(&paths.dead_letter_path)
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty(),
+            "concurrent inbox sync must never dead-letter valid proposals: {:?}",
+            std::fs::read_to_string(&paths.dead_letter_path).unwrap_or_default()
+        );
+        assert_eq!(final_rep.ledger_total, total as u64);
+        assert!(!has_pending_draining_files(&paths.dir));
+
+        let ledger_lines = std::fs::read_to_string(&paths.ledger_path)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .count();
+        assert_eq!(ledger_lines, total);
+
+        // Rebuild from ledger confirms 100% lossless parity.
+        let replayed = rebuild_from_ledger(&home, &cfg).unwrap();
+        assert_eq!(replayed, total as u64);
+    }
+
+    #[test]
+    fn crash_recovery_resumes_draining_and_enforces_ledger_before_sqlite_commit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let policy = sample_policy();
+        let cfg = UtRuntimeConfig::default();
+        let paths = ensure_decisions_dir(home, &cfg).unwrap();
+
+        // 1. Pre-seed a crash-leftover `inbox.draining.*.ndjson` file -> sync resumes & cleans up.
+        let leftover = paths.dir.join("inbox.draining.1700000000000.99999.0.ndjson");
+        let rec_leftover = validate_and_build_record(
+            &DecisionInput {
+                decision_key: Some("dec:crash:leftover".into()),
+                topic: "Crash Leftover Recovery".into(),
+                decision_text: "Must be drained from pre-existing draining file".into(),
+                visibility: "work".into(),
+                domain: Some("work".into()),
+                ..Default::default()
+            },
+            None,
+            &policy,
+            DecisionTrust::AgentProposed,
+            None,
+        )
+        .unwrap();
+        std::fs::write(
+            &leftover,
+            format!("{}\n", serde_json::to_string(&rec_leftover).unwrap()),
+        )
+        .unwrap();
+        assert!(has_pending_draining_files(&paths.dir));
+
+        let rep1 = sync_decisions(home, &policy, &cfg).unwrap();
+        assert_eq!(rep1.accepted, 1);
+        assert_eq!(rep1.draining_files_processed, 1);
+        assert!(!leftover.exists());
+        assert!(!has_pending_draining_files(&paths.dir));
+
+        // 2. Simulate unwritable ledger_path (point ledger_path to an existing directory so
+        //    open_append_0600 fails portably regardless of UID/root).
+        let mut broken_cfg = cfg.clone();
+        let blocker_dir = home.join("unwritable-ledger-dir");
+        std::fs::create_dir_all(&blocker_dir).unwrap();
+        broken_cfg.decisions.ledger_path = blocker_dir.to_string_lossy().to_string();
+
+        // 2a. `record_decision_direct` fails AND rolls back SQLite (no SQLite-ahead-of-ledger state).
+        let direct_fail = record_decision_direct(
+            home,
+            None,
+            &policy,
+            &broken_cfg,
+            &DecisionInput {
+                decision_key: Some("dec:crash:rollback-direct".into()),
+                topic: "Rollback Direct Test".into(),
+                decision_text: "Must NOT commit to SQLite if ledger write fails".into(),
+                visibility: "work".into(),
+                domain: Some("work".into()),
+                ..Default::default()
+            },
+            true,
+        );
+        assert!(matches!(direct_fail, Err(DecisionError::Io { .. })));
+        assert_eq!(
+            current_decision_version_readonly(home, &cfg, "dec:crash:rollback-direct").unwrap(),
+            0
+        );
+
+        // 2b. `apply_calibration` also rolls back SQLite if ledger write fails.
+        let cal_fail = apply_calibration(
+            home,
+            &broken_cfg,
+            &CalibrationInput {
+                decision_key: "dec:crash:leftover".into(),
+                run_kind: "owner_manual".into(),
+                verdict: "hit".into(),
+                observed_facts: "Must not persist in SQLite on ledger failure".into(),
+                lesson: "".into(),
+                evidence_refs: vec![],
+                model: "owner".into(),
+                confidence: None,
+                owner_verified: true,
+                next_revisit_at: None,
+            },
+        );
+        assert!(matches!(cal_fail, Err(DecisionError::Io { .. })));
+        let cal_check = recall_decisions(
+            home,
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &RecallQuery {
+                query: Some("Crash Leftover Recovery"),
+                include_proposed: true,
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cal_check.len(), 1);
+        assert!(cal_check[0].latest_calibration.is_none());
+
+        // 2c. `sync_decisions` fails on ledger write -> SQLite rolled back, draining file RETAINED,
+        //     and `sync-state.json` records failure telemetry.
+        append_inbox_proposal(
+            home,
+            None,
+            &policy,
+            &cfg,
+            &DecisionInput {
+                decision_key: Some("dec:crash:sync-retry".into()),
+                topic: "Sync Retry After Ledger Fix".into(),
+                decision_text: "Must survive ledger failure in draining file and land on retry"
+                    .into(),
+                visibility: "work".into(),
+                domain: Some("work".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let sync_fail = sync_decisions(home, &policy, &broken_cfg);
+        assert!(matches!(sync_fail, Err(DecisionError::Io { .. })));
+        assert_eq!(
+            current_decision_version_readonly(home, &cfg, "dec:crash:sync-retry").unwrap(),
+            0
+        );
+        assert!(has_pending_draining_files(&paths.dir));
+        let failed_state = read_sync_state(&paths.sync_state_path).unwrap();
+        assert!(!failed_state.ok);
+        assert_eq!(failed_state.consecutive_failures, 1);
+        assert!(failed_state.last_error.is_some());
+
+        // 3. Restore writable ledger and retry sync -> draining file automatically completes!
+        let sync_ok = sync_decisions(home, &policy, &cfg).unwrap();
+        assert_eq!(sync_ok.accepted, 1);
+        assert_eq!(sync_ok.draining_files_processed, 1);
+        assert!(!has_pending_draining_files(&paths.dir));
+        assert_eq!(
+            current_decision_version_readonly(home, &cfg, "dec:crash:sync-retry").unwrap(),
+            1
+        );
+        let recovered_state = read_sync_state(&paths.sync_state_path).unwrap();
+        assert!(recovered_state.ok);
+        assert_eq!(recovered_state.consecutive_failures, 0);
+        assert!(recovered_state.last_error.is_none());
+    }
+
+    #[test]
+    fn crash_replay_is_idempotent_across_commit_unlink_and_ledger_sigkill_windows() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let policy = sample_policy();
+        let cfg = UtRuntimeConfig::default();
+        let paths = ensure_decisions_dir(home, &cfg).unwrap();
+
+        // 1. Crash window A: SIGKILL AFTER `tx.commit()`, BEFORE removing `inbox.draining.*`
+        //    with an `expected_version = Some(0)` create proposal.
+        let v1_rec = validate_and_build_record(
+            &DecisionInput {
+                decision_key: Some("dec:idemp:crash".into()),
+                topic: "Idempotent Crash Replay".into(),
+                decision_text: "Initial v1 draft guarded by expected_version=0".into(),
+                visibility: "work".into(),
+                domain: Some("work".into()),
+                expected_version: Some(0),
+                source_agent: Some("alma-dev".into()),
+                ..Default::default()
+            },
+            None,
+            &policy,
+            DecisionTrust::AgentProposed,
+            None,
+        )
+        .unwrap();
+        let v1_line = serde_json::to_string(&v1_rec).unwrap();
+
+        std::fs::write(&paths.inbox_path, format!("{v1_line}\n")).unwrap();
+        let first_sync = sync_decisions(home, &policy, &cfg).unwrap();
+        assert_eq!(first_sync.accepted, 1);
+        assert_eq!(first_sync.dead_lettered, 0);
+
+        // Simulate leftover draining file containing the exact already-committed v1 line.
+        let leftover_v1 = paths.dir.join("inbox.draining.1700000000001.4242.0.ndjson");
+        std::fs::write(&leftover_v1, format!("{v1_line}\n")).unwrap();
+        let replay_v1 = sync_decisions(home, &policy, &cfg).unwrap();
+        assert_eq!(replay_v1.inbox_read, 1);
+        assert_eq!(replay_v1.accepted, 0);
+        assert_eq!(replay_v1.deduped, 1);
+        assert_eq!(replay_v1.rejected, 0);
+        assert_eq!(replay_v1.dead_lettered, 0);
+        assert!(!leftover_v1.exists());
+        assert!(!paths.dead_letter_path.exists());
+
+        // 2. Crash window B: SIGKILL AFTER `append_ledger_entries_durable` for v1 -> v2 update
+        //    (`expected_version = Some(1)`), BEFORE `tx.commit()` (SQLite still at v1,
+        //    `sync-state.json` still has `needs_rebuild = false`, draining file still on disk).
+        let mut v2_rec = validate_and_build_record(
+            &DecisionInput {
+                decision_key: Some("dec:idemp:crash".into()),
+                topic: "Idempotent Crash Replay".into(),
+                decision_text: "Updated v2 draft guarded by expected_version=1".into(),
+                visibility: "work".into(),
+                domain: Some("work".into()),
+                expected_version: Some(1),
+                source_agent: Some("alma-dev".into()),
+                ..Default::default()
+            },
+            None,
+            &policy,
+            DecisionTrust::AgentProposed,
+            None,
+        )
+        .unwrap();
+        v2_rec.version = 2;
+        let v2_line = serde_json::to_string(&v2_rec).unwrap();
+
+        // Write v2 to SoT `ledger.jsonl` + leftover draining file, without committing to SQLite.
+        append_ledger_entries_durable(
+            &paths.ledger_path,
+            &[LedgerEntry::Decision(Box::new(v2_rec.clone()))],
+        )
+        .unwrap();
+        let leftover_v2 = paths.dir.join("inbox.draining.1700000000002.4242.1.ndjson");
+        std::fs::write(&leftover_v2, format!("{v2_line}\n")).unwrap();
+
+        let ledger_lines_before = std::fs::read_to_string(&paths.ledger_path)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .count();
+        assert_eq!(ledger_lines_before, 2);
+
+        let replay_v2 = sync_decisions(home, &policy, &cfg).unwrap();
+        assert_eq!(replay_v2.inbox_read, 1);
+        assert_eq!(replay_v2.accepted, 0);
+        assert_eq!(replay_v2.deduped, 1);
+        assert_eq!(replay_v2.rejected, 0);
+        assert_eq!(replay_v2.dead_lettered, 0);
+        assert!(!leftover_v2.exists());
+
+        // Ledger MUST NOT gain duplicate lines; SQLite MUST now reflect v2.
+        let ledger_lines_after = std::fs::read_to_string(&paths.ledger_path)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .count();
+        assert_eq!(ledger_lines_after, 2);
+        assert_eq!(
+            current_decision_version_readonly(home, &cfg, "dec:idemp:crash").unwrap(),
+            2
+        );
+
+        // 3. Repeated sync with empty inbox is a clean no-op, and rebuild matches 100%.
+        let noop_sync = sync_decisions(home, &policy, &cfg).unwrap();
+        assert_eq!(noop_sync.inbox_read, 0);
+        assert_eq!(noop_sync.accepted, 0);
+        assert_eq!(noop_sync.rejected, 0);
+        assert_eq!(noop_sync.dead_lettered, 0);
+        assert_eq!(rebuild_from_ledger(home, &cfg).unwrap(), 2);
+        let recalled = recall_decisions(
+            home,
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &RecallQuery {
+                query: Some("Idempotent Crash Replay"),
+                include_proposed: true,
+                limit: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(recalled.len(), 1);
+        assert_eq!(recalled[0].decision.version, 2);
+        assert!(recalled[0].decision.decision_text.contains("Updated v2"));
+    }
+
+    #[test]
+    fn inbox_rejects_agent_status_spoofing_empty_fields_and_self_supersede() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let policy = sample_policy();
+        let cfg = UtRuntimeConfig::default();
+        let paths = ensure_decisions_dir(home, &cfg).unwrap();
+
+        // 1. Early rejection of self-supersede on both inbox and direct write paths.
+        let self_sup_input = DecisionInput {
+            decision_key: Some("dec:self:loop".into()),
+            topic: "Self Supersede Guard".into(),
+            decision_text: "A decision must never supersede itself".into(),
+            visibility: "work".into(),
+            domain: Some("work".into()),
+            supersedes_key: Some("dec:self:loop".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            append_inbox_proposal(home, None, &policy, &cfg, &self_sup_input),
+            Err(DecisionError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            record_decision_direct(home, None, &policy, &cfg, &self_sup_input, true),
+            Err(DecisionError::InvalidInput(_))
+        ));
+
+        // 2. Crafted inbox lines with `agent_proposed` claiming status='open' or 'calibrated',
+        //    plus empty topic/decision_text -> all dead-lettered, zero rows enter SQLite or due.
+        let base = validate_and_build_record(
+            &DecisionInput {
+                decision_key: Some("dec:spoof:open".into()),
+                topic: "Spoofed Open Proposal".into(),
+                decision_text: "Must not bypass confirmation into status=open".into(),
+                visibility: "work".into(),
+                domain: Some("work".into()),
+                revisit_at: Some("2026-01-01".into()),
+                ..Default::default()
+            },
+            None,
+            &policy,
+            DecisionTrust::AgentProposed,
+            None,
+        )
+        .unwrap();
+
+        let mut spoof_open = base.clone();
+        spoof_open.status = "open".to_owned();
+
+        let mut spoof_calibrated = base.clone();
+        spoof_calibrated.decision_key = "dec:spoof:calibrated".into();
+        spoof_calibrated.status = "calibrated".to_owned();
+
+        let mut empty_text = base.clone();
+        empty_text.decision_key = "dec:spoof:empty".into();
+        empty_text.decision_text = "   ".to_owned();
+
+        {
+            let mut f = open_append_0600(&paths.inbox_path).unwrap();
+            for rec in [&spoof_open, &spoof_calibrated, &empty_text] {
+                writeln!(f, "{}", serde_json::to_string(rec).unwrap()).unwrap();
+            }
+        }
+
+        let rep = sync_decisions(home, &policy, &cfg).unwrap();
+        assert_eq!(rep.inbox_read, 3);
+        assert_eq!(rep.accepted, 0);
+        assert_eq!(rep.rejected, 3);
+        assert_eq!(rep.dead_lettered, 3);
+        assert_eq!(rep.ledger_total, 0);
+
+        let due = due_decisions(home, AccessScope::Owner, &policy, &cfg, "2026-12-31", 10).unwrap();
+        assert!(due.is_empty());
+
+        let dlq_raw = std::fs::read_to_string(&paths.dead_letter_path).unwrap();
+        let entries: Vec<DeadLetterEntry> = dlq_raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            entries.iter().filter(|e| e.reason == "policy_violation").count(),
+            2
+        );
+        assert_eq!(
+            entries.iter().filter(|e| e.reason == "invalid_input").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn ledger_rebuild_preserves_traceability_revisit_at_and_calibrations() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let policy = sample_policy();
+        let cfg = UtRuntimeConfig::default();
+
+        // 1. Record confirmed work decision with revisit_at + source_ref
+        let r1 = record_decision_direct(
+            home,
+            None,
+            &policy,
+            &cfg,
+            &DecisionInput {
+                decision_key: Some("dec:p02:work-1".into()),
+                topic: "Work Architecture Milestone".into(),
+                decision_text: "Adopt unified decision ledger SoT".into(),
+                visibility: "work".into(),
+                domain: Some("work:project:alpha".into()),
+                revisit_at: Some("2027-01-15".into()),
+                source_artifact: Some("art:work:doc:1".into()),
+                source_ref: Some("file:///work/doc/1.md#L10".into()),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(r1.status, "recorded");
+
+        // 2. Record proposed private decision via inbox + sync
+        let r2 = append_inbox_proposal(
+            home,
+            None,
+            &policy,
+            &cfg,
+            &DecisionInput {
+                decision_key: Some("dec:p02:priv-1".into()),
+                topic: "Personal Infra Rule".into(),
+                decision_text: "Keep private inventory isolated".into(),
+                visibility: "private".into(),
+                domain: Some("personal:infra".into()),
+                revisit_at: Some("2027-01-25".into()),
+                source_artifact: Some("plugin:personal-vault:personal-context:infra/inv.md".into()),
+                source_ref: Some("file:///personal/infra/inv.md#L1".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r2.status, "queued");
+        let sync_rep = sync_decisions(home, &policy, &cfg).unwrap();
+        assert_eq!(sync_rep.accepted, 1);
+
+        // 3. Apply a calibration on dec:p02:work-1
+        let cal = apply_calibration(
+            home,
+            &cfg,
+            &CalibrationInput {
+                decision_key: "dec:p02:work-1".into(),
+                run_kind: "auto_digest".into(),
+                verdict: "pending_owner".into(),
+                observed_facts: "Ledger SoT synced on schedule".into(),
+                lesson: "Preserve traceability and revisit schedule".into(),
+                evidence_refs: vec!["art:work:doc:1".into()],
+                model: String::new(),
+                confidence: None,
+                owner_verified: false,
+                next_revisit_at: Some("2027-01-20".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(cal.decision_key, "dec:p02:work-1");
+
+        // 4. Delete SQLite projection and rebuild purely from ledger SoT
+        let paths = ensure_decisions_dir(home, &cfg).unwrap();
+        std::fs::remove_file(&paths.db_path).unwrap();
+        let replayed = rebuild_from_ledger(home, &cfg).unwrap();
+        assert!(replayed >= 3, "expected decisions + calibration replayed, got {replayed}");
+
+        let conn = open_decisions_ro(&paths.db_path).unwrap().expect("rebuilt db");
+        let (open_cnt, rev_cnt, trace_cnt): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*),
+                        SUM(CASE WHEN trim(coalesce(revisit_at,'')) != '' THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN trim(coalesce(source_artifact,'')) != '' OR trim(coalesce(source_ref,'')) != '' THEN 1 ELSE 0 END)
+                 FROM decisions WHERE status IN ('open','proposed')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(open_cnt, 2);
+        assert_eq!(rev_cnt, 2);
+        assert_eq!(trace_cnt, 2);
+
+        let cal_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM decision_calibrations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cal_cnt, 1);
+    }
+
+    #[test]
+    fn context_pack_anchors_multiword_project_and_activates_timeline_under_scope() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let db_path = home.join("ut-kb.sqlite");
+        let store = Store::create(&db_path).unwrap();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let recent_iso = epoch_secs_to_utc_iso(now_secs - 3600);
+        store
+            .transaction(|tx| {
+                tx.execute_batch(&format!(
+                    "INSERT INTO entities(id,kind,domain,name,summary,aliases_json,updated_at) VALUES
+                       ('ent:proj:harbor-east','project','work:project:harbor-east','Harbor East Pilot','Autonomous terminal rollout phase 1','[\"HE-Pilot\"]','2026-12-26'),
+                       ('ent:proj:ai-short','project','work:project:ai-short','AI','Short ASCII entity','[]','2026-12-26'),
+                       ('ent:proj:private-side','project','personal:context','Secret Diary','Private journal','[]','2026-12-26');
+                     INSERT INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,doc_class,lifecycle,lifecycle_source,content_sha256) VALUES
+                       ('art:he:1','markdown','repo_doc','work:project:harbor-east','ent:proj:harbor-east','repo:he','file:///work/he1.md','Harbor East Pilot Berth Plan','Berth schedule and crane integration notes',{now_secs},'public_work','spec','canonical','source','sha-he-1'),
+                       ('art:he:2','feishu_chat','external_source','work:project:harbor-east','ent:proj:harbor-east','source:chat','source://he2','Harbor East Pilot Sync','Confirmed milestone gate for berth two testing',{now_secs},'public_work','note','canonical','source','sha-he-2'),
+                       ('art:he:3','markdown','repo_doc','work:project:harbor-east','ent:proj:harbor-east','repo:he','file:///work/he3.md','Harbor East Pilot Safety','Interlock verification passed across all lanes',{now_secs},'public_work','spec','canonical','source','sha-he-3'),
+                       ('art:he:4','markdown','repo_doc','work:project:harbor-east','ent:proj:harbor-east','repo:he','file:///work/he4.md','Harbor East Pilot Ops','Long operational runbook details for harbor east pilot rollout',{now_secs},'public_work','spec','canonical','source','sha-he-4'),
+                       ('art:priv:1','markdown','note','personal:context','ent:proj:private-side','personal-context','file:///priv/diary.md','Secret Diary Entry','Personal thoughts',{now_secs},'private_self','note','canonical','source','sha-priv-1');
+                     INSERT INTO chunks(id,artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens) VALUES
+                       (1,'art:he:1','work:project:harbor-east','ent:proj:harbor-east',0,'Plan','Harbor East Pilot autonomous terminal rollout berth schedule and crane integration checklist',40),
+                       (2,'art:he:2','work:project:harbor-east','ent:proj:harbor-east',0,'Chat','Harbor East Pilot terminal sync confirmed milestone gate for berth two integration testing',40),
+                       (3,'art:he:3','work:project:harbor-east','ent:proj:harbor-east',0,'Safety','Harbor East Pilot safety interlock verification completed across terminal lanes',40),
+                       (4,'art:he:4','work:project:harbor-east','ent:proj:harbor-east',0,'Ops','Harbor East Pilot terminal operational runbook checklist for night shift handover and monitoring',40),
+                       (5,'art:priv:1','personal:context','ent:proj:private-side',0,'Diary','Secret Diary private reflection',10);
+                     INSERT INTO events(event_key,kind,domain,entity_id,ts,agent,summary,artifact_id,sensitivity) VALUES
+                       ('ev:he:1','feishu_mail','work:project:harbor-east','ent:proj:harbor-east','{recent_iso}','sync','Confirmed berth two test window with operations lead','art:he:2','standard'),
+                       ('ev:he:2','feishu_chat','work:project:harbor-east','ent:proj:harbor-east','{recent_iso}','sync','Safety interlock dry-run signed off','art:he:3','standard'),
+                       ('ev:priv:1','note','personal:context','ent:proj:private-side','{recent_iso}','sync','Private diary event must stay invisible in work_only','art:priv:1','private_self');"
+                ))?;
+                crate::store::rebuild_fts(tx)?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+
+        let pool = ReadPool::open(&db_path).unwrap();
+        let policy = sample_policy();
+        let cfg = UtRuntimeConfig::default();
+
+        // 1) Multi-word topic ("<ProjectName> <Keyword>") anchors entity & populates timeline
+        //    even though event summaries do not literally repeat the full topic string.
+        let pack = build_context_pack(
+            &pool,
+            Some(home),
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &ContextPackQuery {
+                topic: "Harbor East Pilot terminal",
+                entity_id: None,
+                domain: None,
+                lookback_days: 14,
+                token_budget: Some(1200),
+                include_decisions: false,
+                capture_queue_pending: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(pack.entities.len(), 1, "expected anchor entity: {:?}", pack.entities);
+        assert_eq!(pack.entities[0]["id"], "ent:proj:harbor-east");
+        assert!(
+            pack.timeline.len() >= 2,
+            "expected anchored project timeline events, got {:?}",
+            pack.timeline
+        );
+        assert!(pack.recent_facts.len() >= 3);
+
+        // 2) Alias-based multi-word topic also anchors & activates timeline
+        let alias_pack = build_context_pack(
+            &pool,
+            Some(home),
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &ContextPackQuery {
+                topic: "HE-Pilot berth schedule",
+                entity_id: None,
+                domain: None,
+                lookback_days: 14,
+                token_budget: Some(1200),
+                include_decisions: false,
+                capture_queue_pending: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(alias_pack.entities.len(), 1);
+        assert_eq!(alias_pack.entities[0]["id"], "ent:proj:harbor-east");
+        assert!(!alias_pack.timeline.is_empty());
+
+        // 3) ASCII boundary guard: "email" must NOT falsely anchor short entity "AI"
+        let boundary_pack = build_context_pack(
+            &pool,
+            Some(home),
+            AccessScope::Owner,
+            &policy,
+            &cfg,
+            &ContextPackQuery {
+                topic: "email detail summary",
+                entity_id: None,
+                domain: None,
+                lookback_days: 14,
+                token_budget: Some(1200),
+                include_decisions: false,
+                capture_queue_pending: 0,
+            },
+        )
+        .unwrap();
+        assert!(
+            boundary_pack.entities.iter().all(|e| e["id"] != "ent:proj:ai-short"),
+            "short ASCII entity falsely matched inside 'email': {:?}",
+            boundary_pack.entities
+        );
+
+        // 4) WorkOnly scope never anchors private entities or leaks private events
+        let work_priv = build_context_pack(
+            &pool,
+            Some(home),
+            AccessScope::WorkOnly,
+            &policy,
+            &cfg,
+            &ContextPackQuery {
+                topic: "Secret Diary reflection",
+                entity_id: None,
+                domain: None,
+                lookback_days: 14,
+                token_budget: Some(1200),
+                include_decisions: false,
+                capture_queue_pending: 0,
+            },
+        )
+        .unwrap();
+        assert!(work_priv.entities.is_empty());
+        assert!(work_priv.timeline.is_empty());
+        assert!(work_priv.recent_facts.is_empty());
     }
 }

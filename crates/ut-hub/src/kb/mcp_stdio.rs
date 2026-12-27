@@ -840,6 +840,7 @@ mod tests {
         let policy = ScopePolicy {
             version: 1,
             work_only: WorkOnlyRules {
+                allowed_domain_prefixes: vec![],
                 banned_domains: vec!["work:personal-dev".into()],
                 banned_kinds: vec![],
                 banned_mount_prefixes: vec!["repo:side".into()],

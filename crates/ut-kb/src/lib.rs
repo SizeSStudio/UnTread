@@ -56,14 +56,15 @@ pub use ontology_l3::{
 };
 pub use decisions::{
     CalibrationInput, CalibrationRecord, ContextGap, ContextPackCompleteness, ContextPackQuery,
-    ContextPackResult, DecisionConflictWarning, DecisionError, DecisionInput, DecisionRecord,
-    DecisionWithCalibration, DropDecisionsReport, ImportEventsReport, ImportRevisitsReport,
-    LedgerEntry, PruneDecisionsReport, RecallQuery, RecordOutcome, RejectedProposal, SyncReport,
-    append_inbox_proposal, apply_calibration, build_context_pack, contains_high_risk_secret,
-    decision_content_sha256, drop_decisions, due_decisions, import_decision_events,
-    import_revisits_jsonl, init_decisions_schema, list_decision_conflicts,
-    prune_non_decision_entries, rebuild_from_ledger, recall_decisions, record_decision_direct,
-    sync_decisions,
+    ContextPackResult, DeadLetterEntry, DecisionConflictWarning, DecisionError, DecisionInput,
+    DecisionRecord, DecisionWithCalibration, DecisionsPaths, DropDecisionsReport,
+    ImportEventsReport, ImportRevisitsReport, LedgerEntry, PruneDecisionsReport, RecallQuery,
+    RecordOutcome, RejectedProposal, SyncReport, SyncState, append_inbox_proposal,
+    apply_calibration, build_context_pack, contains_high_risk_secret, decision_content_sha256,
+    decisions_schema_user_version, drop_decisions, due_decisions, ensure_decisions_dir,
+    has_pending_draining_files, import_decision_events, import_revisits_jsonl,
+    init_decisions_schema, list_decision_conflicts, prune_non_decision_entries,
+    rebuild_from_ledger, recall_decisions, record_decision_direct, sync_decisions,
 };
 pub use parity::{ParityCounts, ParityError, ParityReport, compare, compare_with_vault};
 pub use pending::{

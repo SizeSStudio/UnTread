@@ -1130,6 +1130,7 @@ def build_day_record(
     local_tz: tzinfo,
     now_ms: int,
     max_messages_per_day: int,
+    delta_msgs: list[tuple[int, int, dict[str, Any]]] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Aggregates one chat's messages for `day_str` (`YYYY-MM-DD`) into one plugin NDJSON item."""
     day_msgs.sort(key=lambda t: (t[0], t[1]))
@@ -1226,12 +1227,40 @@ def build_day_record(
     summary = _clip(summary_raw, MAX_SUMMARY_CHARS)
 
     ext_id = f"{chat_meta['kind']}:{c_hash}:{day_str}"
+    is_archival_wechat = chat_meta["kind"] in {"wechat_intel", "wechat_article"}
+
+    # Build strict incremental sink_text from delta_msgs when available (never re-send full day).
+    effective_delta = list(delta_msgs) if delta_msgs is not None else list(kept_msgs)
+    effective_delta.sort(key=lambda t: (t[0], t[1]))
+    delta_lines: list[str] = []
+    delta_has_other_sender = False
+    delta_lids: list[str] = []
+    for d_ts_ms, d_lid, d_msg in effective_delta:
+        d_clamped, _ = clamp_timestamp_ms(d_ts_ms, now_ms)
+        d_hhmm = datetime.fromtimestamp(d_clamped / 1000.0, tz=timezone.utc).astimezone(local_tz).strftime("%H:%M")
+        d_sender = _resolve_sender_display(d_msg, chat_name, is_dm)
+        d_text, _ = _format_message_content(d_msg)
+        delta_lines.append(f"- `{d_hhmm}` · **{d_sender}**: {d_text}")
+        if d_lid:
+            delta_lids.append(str(d_lid))
+        is_self_msg = bool(d_msg.get("is_self")) or d_sender.strip().lower() in {"我", "me", "self"}
+        if not is_self_msg:
+            delta_has_other_sender = True
+
+    sink_text = "\n".join(delta_lines[-20:]).strip()
+    if delta_lids:
+        msg_id_token = f"{day_str}:{delta_lids[0]}-{delta_lids[-1]}" if delta_lids[0] != delta_lids[-1] else f"{day_str}:{delta_lids[-1]}"
+    else:
+        msg_id_token = f"{day_str}:{last_local_id or total_count}"
+    should_emit_sink = (not is_archival_wechat) and bool(effective_delta) and delta_has_other_sender
+
     record: dict[str, Any] = {
         "id": ext_id,
         "kind": chat_meta["kind"],
         "title": title,
         "summary": summary,
         "body": body,
+        "sink_text": sink_text,
         "ts": ms_to_iso(last_ts_ms or now_ms),
         "domain": chat_meta["domain"],
         "sensitivity": chat_meta["sensitivity"],
@@ -1240,8 +1269,9 @@ def build_day_record(
         "chat_type": chat_meta["chat_type"],
         "sender_id": last_sender_id,
         "sender_name": last_sender_name,
-        "message_id": f"{day_str}:{last_local_id or total_count}",
+        "message_id": msg_id_token,
         "emit_project_event": False,
+        "emit_sink_event": should_emit_sink,
     }
     if not chat_meta["is_private"] and chat_meta.get("project_hint"):
         record["project_hint"] = chat_meta["project_hint"]
@@ -1428,6 +1458,7 @@ def collect_articles(
             "sender_name": account,
             "message_id": key,
             "emit_project_event": False,
+            "emit_sink_event": False,
         }
         out.append(record)
         seen[key] = ts_iso
@@ -1545,6 +1576,7 @@ def collect(
                 continue
 
             buckets: dict[str, list[tuple[int, int, dict[str, Any]]]] = defaultdict(list)
+            delta_buckets: dict[str, list[tuple[int, int, dict[str, Any]]]] = defaultdict(list)
             dirty_days: set[str] = set()
             new_max_ts_ms = last_ts_ms
             new_seen_ids_at_max: set[str] = set(last_seen_ids) if last_ts_ms > 0 else set()
@@ -1578,6 +1610,7 @@ def collect(
 
                 if is_new:
                     dirty_days.add(local_day)
+                    delta_buckets[local_day].append((msg_ts_ms, local_id_int, msg))
 
                 if msg_ts_ms > new_max_ts_ms:
                     new_max_ts_ms = msg_ts_ms
@@ -1600,6 +1633,7 @@ def collect(
                     local_tz=local_tz,
                     now_ms=now,
                     max_messages_per_day=int(cfg["max_messages_per_day"]),
+                    delta_msgs=delta_buckets.get(day_str),
                 )
                 stats["future_clamped"] += clamped_cnt
                 records.append(rec)

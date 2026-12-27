@@ -501,3 +501,91 @@ fn merge_entity_detailed_migrates_all_tables_relations_and_overrides_without_con
     assert_eq!(card.entity.summary, "Human curated summary");
     assert!(card.incoming.iter().any(|e| e.src == "ent:person:pat" && e.confidence == "confirmed"));
 }
+
+#[test]
+fn materialize_skeleton_enriches_stub_person_summaries_without_overwriting_curated_or_leaking_private() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("ut-kb.sqlite");
+    let store = Store::create(&db_path).unwrap();
+    let dana_mail = format!(
+        "From: Dana Wu <{}>\nTo: Evan Li <{}>\nSubject: Port West milestone sync\n\nConfirmed gate schedule.",
+        ["dana", "example-ops.io"].join("@"),
+        ["evan", "example-ops.io"].join("@"),
+    );
+    store
+        .transaction(|tx| {
+            tx.execute_batch(
+                "INSERT INTO entities(id,kind,domain,name,summary,aliases_json,updated_at) VALUES
+                   ('ent:org:example','org','work:main','Example Robotics','Partner org','[\"example\"]','2026-12-20'),
+                   ('ent:proj:port-west','project','work:project:port-west','Port West Pilot','Container yard rollout','[]','2026-12-20'),
+                   ('ent:proj:priv-journal','project','personal:context','Private Journal','Personal notes','[]','2026-12-20'),
+                   ('ent:person:stub-worker','person','work:main','Dana Wu','协作者（本体骨架抽取）','[\"Dana Wu\"]','2026-12-20'),
+                   ('ent:person:curated-lead','person','work:main','Evan Li','首席系统架构师，负责海外交付评审','[\"Evan Li\"]','2026-12-20'),
+                   ('ent:person:isolated','person','work:main','Ghost User','协作者（本体骨架抽取）','[\"Ghost User\"]','2026-12-20');
+                 INSERT INTO artifacts(id,kind,category,domain,entity_id,mount_id,uri,title,summary,mtime,sensitivity,lifecycle,content_sha256) VALUES
+                   ('art:mail:1','feishu_mail','external_source','work:project:port-west','ent:proj:port-west','source:mail','mail://1','Port West milestone sync','Sync',1798000000,'public_work','canonical','sha-m1'),
+                   ('art:priv:1','markdown','note','personal:context','ent:proj:priv-journal','personal-context','file:///priv.md','Private secret note','Secret',1798000000,'private_self','canonical','sha-p1');
+                 INSERT INTO chunks(artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens) VALUES
+                   ('art:priv:1','personal:context','ent:proj:priv-journal',0,'note','Private journal content',10);
+                 INSERT INTO relations(src,dst,rel,weight,confidence,evidence_artifact,evidence_quote,meta_json,first_seen,last_seen) VALUES
+                   ('ent:person:stub-worker','ent:proj:priv-journal','participates_in',1.0,'observed','art:priv:1','should never leak into work summary','{\"visibility\":\"private_self\"}','2026-12-20','2026-12-20');",
+            )?;
+            tx.execute(
+                "INSERT INTO chunks(artifact_id,domain,entity_id,ordinal,heading,raw_text,est_tokens) VALUES('art:mail:1','work:project:port-west','ent:proj:port-west',0,'mail',?,20)",
+                [&dana_mail],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let report = materialize_skeleton(&store).unwrap();
+    assert!(
+        report.stub_summaries_enriched >= 1,
+        "expected stub person summary to be enriched, got {:?}",
+        report
+    );
+
+    let pool = ut_kb::ReadPool::open(&db_path).unwrap();
+    let conn = pool.connection().unwrap();
+
+    let dana_summary: String = conn
+        .query_row(
+            "SELECT summary FROM entities WHERE id='ent:person:stub-worker'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_ne!(dana_summary, "协作者（本体骨架抽取）");
+    assert!(
+        dana_summary.chars().count() >= 12,
+        "enriched summary too short: {dana_summary}"
+    );
+    assert!(
+        dana_summary.contains("Port West Pilot"),
+        "expected project name in summary: {dana_summary}"
+    );
+    assert!(
+        !dana_summary.contains("Private Journal"),
+        "private project leaked into work person summary: {dana_summary}"
+    );
+
+    // Curated summary must never be overwritten.
+    let evan_summary: String = conn
+        .query_row(
+            "SELECT summary FROM entities WHERE id='ent:person:curated-lead'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(evan_summary, "首席系统架构师，负责海外交付评审");
+
+    // Truly isolated stub person with zero relations is left untouched (no fabricated summary).
+    let ghost_summary: String = conn
+        .query_row(
+            "SELECT summary FROM entities WHERE id='ent:person:isolated'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ghost_summary, "协作者（本体骨架抽取）");
+}
