@@ -152,6 +152,8 @@ pub struct OntologyReport {
     pub participates_in_edges: u64,
     pub interacts_with_edges: u64,
     pub workstream_edges: u64,
+    #[serde(default)]
+    pub stub_summaries_enriched: u64,
     pub relation_counts: BTreeMap<String, u64>,
     pub entity_counts: BTreeMap<String, u64>,
     pub alias_warnings: Vec<AliasWarning>,
@@ -1626,12 +1628,363 @@ pub fn materialize_skeleton(store: &Store) -> Result<OntologyReport, StoreError>
             }
         }
 
+        // 4.5 Deterministically enrich stub person summaries from scoped graph facts (0-LLM).
+        report.stub_summaries_enriched = enrich_stub_person_summaries_tx(tx)?;
+
         // 5. Collect summary distributions and generic-alias pollution audit.
         report.entity_counts = count_by_column(tx, "entities", "kind")?;
         report.relation_counts = count_by_column(tx, "relations", "rel")?;
         report.alias_warnings = detect_generic_aliases_conn(tx)?;
         Ok(report)
     })
+}
+
+fn format_channel_label(kind: &str) -> &'static str {
+    match kind {
+        "feishu_mail" => "邮件",
+        "feishu_chat" => "飞书群",
+        "feishu_doc" | "feishu_wiki" => "飞书文档",
+        "git_pr" | "git_issue" | "git_activity" | "git_commit" => "Git",
+        "project_event" | "sdlc_item" => "项目动态",
+        _ => "文档",
+    }
+}
+
+fn format_domain_label(domain: &str) -> String {
+    if let Some(proj) = domain.strip_prefix("work:project:") {
+        return proj.to_owned();
+    }
+    if let Some(rest) = domain.strip_prefix("work:") {
+        return rest.to_owned();
+    }
+    domain.to_owned()
+}
+
+fn is_private_entity_or_domain(id: &str, domain: &str) -> bool {
+    id.starts_with("ent:person:life:")
+        || domain == "self"
+        || domain.starts_with("personal:")
+        || domain == "personal"
+        || domain.starts_with("study:")
+        || domain == "study"
+}
+
+struct PersonSummaryFacts<'a> {
+    domain: &'a str,
+    roster_desc: Option<&'a str>,
+    orgs: &'a [String],
+    projects: &'a [String],
+    peer_count: usize,
+    channels: &'a [String],
+    evidence_count: usize,
+    relation_count: usize,
+}
+
+fn compose_person_summary(f: &PersonSummaryFacts<'_>) -> Option<String> {
+    if f.roster_desc.is_none()
+        && f.orgs.is_empty()
+        && f.projects.is_empty()
+        && f.peer_count == 0
+        && f.evidence_count == 0
+        && f.relation_count == 0
+    {
+        return None;
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(rd) = f.roster_desc.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(rd.to_owned());
+    } else if !f.orgs.is_empty() {
+        let org_list: Vec<&str> = f.orgs.iter().take(2).map(String::as_str).collect();
+        parts.push(format!("{}成员", org_list.join(" / ")));
+    }
+
+    if !f.projects.is_empty() {
+        let shown: Vec<&str> = f.projects.iter().take(2).map(String::as_str).collect();
+        if f.projects.len() > 2 {
+            parts.push(format!("参与{}等{}个项目", shown.join("、"), f.projects.len()));
+        } else {
+            parts.push(format!("参与{}", shown.join("、")));
+        }
+    }
+
+    let ch_str = if f.channels.is_empty() {
+        String::new()
+    } else {
+        f.channels.iter().take(2).cloned().collect::<Vec<_>>().join("/")
+    };
+    let count_n = f.evidence_count.max(f.relation_count);
+
+    if f.peer_count > 0 && !ch_str.is_empty() && count_n > 0 {
+        parts.push(format!("与{}人经{ch_str}协作（{count_n}条记录）", f.peer_count));
+    } else if !ch_str.is_empty() && count_n > 0 {
+        parts.push(format!("经{ch_str}关联{count_n}条协作记录"));
+    } else if f.peer_count > 0 {
+        parts.push(format!("与{}位成员有协作记录（{count_n}条关系）", f.peer_count));
+    } else if count_n > 0 {
+        parts.push(format!("关联{count_n}条本体协作记录"));
+    }
+
+    if parts.is_empty() {
+        return None;
+    }
+    let mut summary = parts.join("；");
+    if summary.chars().count() < 12 {
+        let dlabel = format_domain_label(f.domain);
+        if !dlabel.is_empty() {
+            summary = format!("{dlabel}域协作者；{summary}");
+        }
+    }
+    Some(summary)
+}
+
+/// Deterministically enriches placeholder person summaries (`协作者（本体骨架抽取）`, `在册成员%`,
+/// or empty) from scoped ontology relations, roster/bookings, and evidence channels.
+/// Never overwrites curated or non-stub summaries, and strictly prevents private-to-work leakage.
+fn enrich_stub_person_summaries_tx(tx: &rusqlite::Transaction<'_>) -> Result<u64, StoreError> {
+    let mut stub_stmt = tx.prepare(
+        "SELECT id, domain
+         FROM entities
+         WHERE kind = 'person'
+           AND id != 'ent:person:owner'
+           AND (
+             summary IS NULL
+             OR trim(summary) = ''
+             OR summary = '协作者（本体骨架抽取）'
+             OR summary LIKE '在册成员%'
+           )
+         ORDER BY id ASC",
+    )?;
+    let stubs = stub_stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stub_stmt);
+
+    if stubs.is_empty() {
+        return Ok(0);
+    }
+
+    let has_roster_table: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_people_roster')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    let has_bookings_table: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_staffing_bookings')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+
+    let mut rel_stmt = tx.prepare(
+        "SELECT r.rel, r.weight, r.evidence_artifact, r.meta_json,
+                e2.id, e2.kind, e2.domain, e2.name,
+                a.kind, a.domain, a.sensitivity
+         FROM relations r
+         JOIN entities e2 ON e2.id = CASE WHEN r.src = ?1 THEN r.dst ELSE r.src END
+         LEFT JOIN artifacts a ON a.id = r.evidence_artifact
+         WHERE r.src = ?1 OR r.dst = ?1",
+    )?;
+
+    let mut enriched = 0u64;
+    for (pid, domain) in stubs {
+        let is_work = domain.starts_with("work:") && !is_private_entity_or_domain(&pid, &domain);
+
+        // Optional roster/staffing context for work persons.
+        let mut roster_desc: Option<String> = None;
+        let mut booking_projects: Vec<String> = Vec::new();
+        if is_work && has_roster_table {
+            let roster_row: Option<(String, String, String, String)> = tx
+                .query_row(
+                    "SELECT person_key, coalesce(org,''), coalesce(dept,''), coalesce(role_title,'')
+                     FROM work_people_roster WHERE entity_id = ?1 LIMIT 1",
+                    [&pid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            if let Some((pkey, org, dept, role_title)) = roster_row {
+                let mut rparts = Vec::new();
+                let od = match (org.trim(), dept.trim()) {
+                    ("", "") => String::new(),
+                    (o, "") => o.to_owned(),
+                    ("", d) => d.to_owned(),
+                    (o, d) if o.eq_ignore_ascii_case(d) => o.to_owned(),
+                    (o, d) => format!("{o}/{d}"),
+                };
+                if !od.is_empty() {
+                    rparts.push(od);
+                }
+                if !role_title.trim().is_empty() {
+                    rparts.push(role_title.trim().to_owned());
+                }
+                if !rparts.is_empty() {
+                    roster_desc = Some(rparts.join(" · "));
+                }
+                if has_bookings_table {
+                    let mut bstmt = tx.prepare(
+                        "SELECT DISTINCT project_name FROM work_staffing_bookings
+                         WHERE person_key = ?1 AND trim(coalesce(project_name,'')) != ''
+                         ORDER BY end_date DESC, project_name ASC LIMIT 4",
+                    )?;
+                    let brows = bstmt
+                        .query_map([&pkey], |r| r.get::<_, String>(0))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    booking_projects.extend(brows);
+                }
+            }
+        }
+
+        let mut org_weights: HashMap<String, f64> = HashMap::new();
+        let mut proj_scores: HashMap<String, (i32, f64)> = HashMap::new();
+        let mut peers: HashSet<String> = HashSet::new();
+        let mut channel_counts: HashMap<&'static str, usize> = HashMap::new();
+        let mut evidence_ids: HashSet<String> = HashSet::new();
+        let mut relation_count = 0usize;
+
+        let rows = rel_stmt
+            .query_map([&pid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, f64>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        for (
+            rel,
+            weight,
+            ev_art,
+            meta_json,
+            peer_id,
+            peer_kind,
+            peer_domain,
+            peer_name,
+            art_kind,
+            art_domain,
+            art_sens,
+        ) in rows
+        {
+            if is_work {
+                if is_private_entity_or_domain(&peer_id, &peer_domain) {
+                    continue;
+                }
+                if rel.eq_ignore_ascii_case("family_of")
+                    || meta_json.to_ascii_lowercase().contains("private_self")
+                {
+                    continue;
+                }
+                if art_sens.as_deref() == Some("private_self")
+                    || art_domain
+                        .as_deref()
+                        .is_some_and(|d| is_private_entity_or_domain("", d))
+                {
+                    continue;
+                }
+            }
+            relation_count += 1;
+            if let Some(ref ea) = ev_art
+                && !ea.trim().is_empty()
+            {
+                evidence_ids.insert(ea.clone());
+            }
+            if let Some(ref ak) = art_kind {
+                *channel_counts.entry(format_channel_label(ak)).or_insert(0) += 1;
+            }
+
+            let pname = peer_name.trim();
+            match (rel.as_str(), peer_kind.as_str()) {
+                ("belongs_to", "org") if !pname.is_empty() => {
+                    org_weights
+                        .entry(pname.to_owned())
+                        .and_modify(|w| *w = w.max(weight))
+                        .or_insert(weight);
+                }
+                (
+                    "owns_workstream" | "role_in" | "delivers" | "participates_in",
+                    "project" | "workstream" | "program" | "deliverable" | "repo",
+                ) if !pname.is_empty() => {
+                    let prio = match rel.as_str() {
+                        "owns_workstream" => 4,
+                        "role_in" => 3,
+                        "delivers" => 2,
+                        _ => 1,
+                    };
+                    proj_scores
+                        .entry(pname.to_owned())
+                        .and_modify(|(p, w)| {
+                            *p = (*p).max(prio);
+                            *w += weight;
+                        })
+                        .or_insert((prio, weight));
+                }
+                ("interacts_with", "person") => {
+                    peers.insert(peer_id);
+                }
+                _ => {}
+            }
+        }
+
+        let mut orgs: Vec<(String, f64)> = org_weights.into_iter().collect();
+        orgs.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let org_names: Vec<String> = orgs.into_iter().map(|(n, _)| n).collect();
+
+        let mut projs: Vec<(String, (i32, f64))> = proj_scores.into_iter().collect();
+        projs.sort_by(|a, b| {
+            b.1.0
+                .cmp(&a.1.0)
+                .then_with(|| {
+                    b.1.1
+                        .partial_cmp(&a.1.1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let mut proj_names: Vec<String> = projs.into_iter().map(|(n, _)| n).collect();
+        for bp in booking_projects {
+            if !proj_names.contains(&bp) {
+                proj_names.push(bp);
+            }
+        }
+
+        let mut chs: Vec<(&'static str, usize)> = channel_counts.into_iter().collect();
+        chs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let ch_names: Vec<String> = chs.into_iter().map(|(k, _)| k.to_owned()).collect();
+
+        if let Some(summary) = compose_person_summary(&PersonSummaryFacts {
+            domain: &domain,
+            roster_desc: roster_desc.as_deref(),
+            orgs: &org_names,
+            projects: &proj_names,
+            peer_count: peers.len(),
+            channels: &ch_names,
+            evidence_count: evidence_ids.len(),
+            relation_count,
+        }) {
+            tx.execute(
+                "UPDATE entities SET summary = ?1 WHERE id = ?2",
+                params![summary, pid],
+            )?;
+            enriched += 1;
+        }
+    }
+    drop(rel_stmt);
+    Ok(enriched)
 }
 
 /// Backfills entity-level relations (`owns_project`, `collaborates_on`, `owns_repo`, etc.)

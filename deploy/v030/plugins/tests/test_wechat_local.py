@@ -549,6 +549,43 @@ print(json.dumps({"username": args[1], "messages": page}))
         self.assertIsNone(err)
         self.assertEqual(len(msgs), 135)
 
+    def test_delta_msgs_only_emits_new_sink_text_and_suppresses_self_only(self) -> None:
+        tz = ZoneInfo("Asia/Shanghai")
+        now_ms = 1798350000000
+        meta = {
+            "username": "wx_friend_1",
+            "chat_name": "FriendA",
+            "tier": "dm",
+            "kind": "wechat_dm",
+            "domain": "personal",
+            "sensitivity": "private_self",
+            "is_private": True,
+            "chat_type": "p2p",
+        }
+        m1 = {"local_id": 10, "timestamp": 1798340000, "sender": "FriendA", "is_self": False, "content": "早上好旧消息"}
+        m2 = {"local_id": 11, "timestamp": 1798345000, "sender": "FriendA", "is_self": False, "content": "下午新提问"}
+        m3 = {"local_id": 12, "timestamp": 1798346000, "sender": "我", "is_self": True, "content": "收到"}
+
+        rec_other, _ = self.mod.build_day_record(
+            meta, "2026-12-27",
+            [(1798340000000, 10, m1), (1798345000000, 11, m2)],
+            local_tz=tz, now_ms=now_ms, max_messages_per_day=300,
+            delta_msgs=[(1798345000000, 11, m2)],
+        )
+        self.assertTrue(rec_other["emit_sink_event"])
+        self.assertIn("下午新提问", rec_other["sink_text"])
+        self.assertNotIn("早上好旧消息", rec_other["sink_text"])
+        self.assertEqual(rec_other["message_id"], "2026-12-27:11")
+
+        rec_self, _ = self.mod.build_day_record(
+            meta, "2026-12-27",
+            [(1798340000000, 10, m1), (1798346000000, 12, m3)],
+            local_tz=tz, now_ms=now_ms, max_messages_per_day=300,
+            delta_msgs=[(1798346000000, 12, m3)],
+        )
+        self.assertFalse(rec_self["emit_sink_event"])
+        self.assertEqual(rec_self["message_id"], "2026-12-27:12")
+
 
 if __name__ == "__main__":
     unittest.main()

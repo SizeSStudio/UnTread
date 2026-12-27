@@ -80,6 +80,10 @@ pub struct SourceItem {
     pub sender_name: Option<String>,
     /// Optional upstream message identifier (e.g. Feishu `om_...` or mail id).
     pub message_id: Option<String>,
+    /// Optional incremental text for `event_sink` (falls back to `raw_body`/`summary`).
+    pub sink_text: Option<String>,
+    /// Whether to emit a real-time `SinkEvent` (default `true`; `Some(false)` still persists to KB).
+    pub emit_sink_event: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -573,13 +577,49 @@ fn personal_domain(kind: &str) -> &'static str {
     let low = kind.trim().to_ascii_lowercase();
     if low.contains("mail") {
         "personal:mail"
+    } else if low == "wechat_article" {
+        "archive:wechat_article"
     } else if low == "wechat_intel" {
         "personal:wechat_intel"
     } else if low.starts_with("wechat") {
         "personal:wechat"
+    } else if low == "personal_context" {
+        "personal:context"
+    } else if matches!(
+        low.as_str(),
+        "personal_wiki" | "personal_case" | "personal_writing" | "personal_doc"
+    ) {
+        "personal:wiki"
+    } else if matches!(low.as_str(), "personal_me" | "personal_profile") {
+        "personal:profile"
+    } else if matches!(low.as_str(), "alma_xiaomi_memory" | "alma_xiaomi_session") {
+        "personal:xiaomi"
+    } else if matches!(low.as_str(), "alma_memory" | "alma_bot_memory" | "alma_note") {
+        "personal:alma_memory"
+    } else if matches!(
+        low.as_str(),
+        "alma_activity_summary" | "alma_activity_session"
+    ) {
+        "personal:activity"
+    } else if low == "alma_room_decision" {
+        "personal:room_decision"
+    } else if low == "local_session" {
+        "personal:sessions"
     } else {
         "personal:source"
     }
+}
+
+fn is_local_disk_origin(item: &SourceItem) -> bool {
+    let has_file_url = item
+        .url
+        .as_deref()
+        .is_some_and(|u| u.trim().starts_with("file://"));
+    if !has_file_url {
+        return false;
+    }
+    let low = item.kind.trim().to_ascii_lowercase();
+    low.starts_with("personal_") || low == "alma_note"
 }
 
 fn place(item: &SourceItem, projects: &ProjectIndex) -> Placement {
@@ -712,7 +752,11 @@ pub fn project_event_id(item_id: &str) -> String {
 }
 
 fn mount_id(kind: &str) -> String {
-    format!("source:{kind}")
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "personal_context" => "personal-context".to_owned(),
+        "personal_wiki" => "personal-wiki".to_owned(),
+        _ => format!("source:{kind}"),
+    }
 }
 
 /// Opens (creating if needed) `kb_db`, resolves projects from `hub` and writes `items`. One KB transaction
@@ -928,6 +972,10 @@ fn upsert_into_kb(
             };
             let source_path = if raw_body.is_empty() {
                 None
+            } else if is_local_disk_origin(item) {
+                item.url
+                    .as_deref()
+                    .map(|u| u.trim().trim_start_matches("file://").to_owned())
             } else if state == RowState::Unchanged {
                 let candidate = digest::archive_file_path(
                     kb_db,
@@ -1031,27 +1079,34 @@ fn upsert_into_kb(
                             artifact_id.as_ref().map(|_| &hash)
                         ],
                     )?;
-                    let sink_text_src = if raw_body.is_empty() {
-                        summary.as_str()
-                    } else {
-                        raw_body
-                    };
-                    emitted.push(SinkEvent {
-                        source_kind: item.kind.clone(),
-                        chat_id: item.chat_id.as_deref().unwrap_or("").trim().to_owned(),
-                        chat_type: item.chat_type.as_deref().unwrap_or("").trim().to_owned(),
-                        sender_id: item.sender_id.as_deref().unwrap_or("").trim().to_owned(),
-                        sender_name: item.sender_name.as_deref().unwrap_or("").trim().to_owned(),
-                        message_id: item.message_id.as_deref().unwrap_or("").trim().to_owned(),
-                        title: title.clone(),
-                        text: truncate_utf8_bytes(sink_text_src, MAX_EVENT_TEXT_BYTES),
-                        ts: ts_iso,
-                        sensitivity: p.sensitivity.as_str().to_owned(),
-                        domain: p.domain.clone(),
-                        entity_id: entity.clone(),
-                        artifact_id: artifact_id.clone(),
-                        op,
-                    });
+                    if item.emit_sink_event != Some(false) {
+                        let sink_text_src = item
+                            .sink_text
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(if raw_body.is_empty() {
+                                summary.as_str()
+                            } else {
+                                raw_body
+                            });
+                        emitted.push(SinkEvent {
+                            source_kind: item.kind.clone(),
+                            chat_id: item.chat_id.as_deref().unwrap_or("").trim().to_owned(),
+                            chat_type: item.chat_type.as_deref().unwrap_or("").trim().to_owned(),
+                            sender_id: item.sender_id.as_deref().unwrap_or("").trim().to_owned(),
+                            sender_name: item.sender_name.as_deref().unwrap_or("").trim().to_owned(),
+                            message_id: item.message_id.as_deref().unwrap_or("").trim().to_owned(),
+                            title: title.clone(),
+                            text: truncate_utf8_bytes(sink_text_src, MAX_EVENT_TEXT_BYTES),
+                            ts: ts_iso,
+                            sensitivity: p.sensitivity.as_str().to_owned(),
+                            domain: p.domain.clone(),
+                            entity_id: entity.clone(),
+                            artifact_id: artifact_id.clone(),
+                            op,
+                        });
+                    }
                 }
             }
             // Re-checked here although `place` never attributes personal items: the timeline is work-only.
@@ -1127,15 +1182,16 @@ fn upsert_artifact(
     c: &Connection,
     a: &ArtifactRow<'_>,
 ) -> Result<(RowState, Option<i64>), KbStoreError> {
-    let old: Option<(String, i64)> = c
+    let old: Option<(String, i64, String)> = c
         .query_row(
-            "SELECT content_sha256, mtime FROM artifacts WHERE id=?",
+            "SELECT content_sha256, mtime, mount_id FROM artifacts WHERE id=?",
             [a.id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    if let Some((old_hash, old_mtime)) = &old
+    if let Some((old_hash, old_mtime, old_mount)) = &old
         && old_hash == a.hash
+        && old_mount == a.mount
     {
         return Ok((RowState::Unchanged, Some(*old_mtime)));
     }
@@ -2401,5 +2457,122 @@ projects:
             .len(),
             1
         );
+    }
+
+    #[test]
+    fn personal_vault_mount_migration_and_wechat_article_archive_routing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let kb_db = dir.path().join("ut-kb.sqlite");
+        let items = vec![
+            SourceItem {
+                id: "plugin:personal-vault:personal-context:infra/resource-inventory.md".into(),
+                kind: "personal_context".into(),
+                domain: SourceDomain::Personal,
+                title: "个人资源总账".into(),
+                summary: "[personal-context] infra/resource-inventory.md".into(),
+                body: "personal-vault-ctx-secret inventory body".into(),
+                url: Some("file:///tmp/personal/context/infra/resource-inventory.md".into()),
+                ts_ms: Some(1_798_345_771_000),
+                sensitivity: Some(Sensitivity::PrivateSelf),
+                emit_sink_event: Some(false),
+                ..Default::default()
+            },
+            SourceItem {
+                id: "plugin:personal-vault:documents-personal:wiki/README.md".into(),
+                kind: "personal_wiki".into(),
+                domain: SourceDomain::Personal,
+                title: "Wiki README".into(),
+                summary: "[documents-personal] wiki/README.md".into(),
+                body: "personal-vault-wiki-secret readme body".into(),
+                url: Some("file:///tmp/Documents/Personal/wiki/README.md".into()),
+                ts_ms: Some(1_798_132_828_000),
+                sensitivity: Some(Sensitivity::PrivateSelf),
+                emit_sink_event: Some(false),
+                ..Default::default()
+            },
+            SourceItem {
+                id: "plugin:wechat-local:wechat_article:biz_priv_1".into(),
+                kind: "wechat_article".into(),
+                domain: SourceDomain::Personal,
+                title: "[公众号·示例] 推文标题".into(),
+                summary: "推文摘要".into(),
+                body: "wechat-article-archive-secret body".into(),
+                ts_ms: Some(1_798_340_000_000),
+                sensitivity: Some(Sensitivity::PrivateSelf),
+                emit_sink_event: Some(false),
+                ..Default::default()
+            },
+        ];
+
+        let r1 = upsert_source_records(&kb_db, None, &items).unwrap();
+        assert_eq!(r1.added, 3);
+
+        // Simulate legacy mount_id (`source:personal_context`) with identical content_sha256;
+        // re-upserting must migrate mount_id to `personal-context` rather than returning Unchanged.
+        {
+            let store = KbStore::open(&kb_db).unwrap();
+            store
+                .transaction(|tx| {
+                    tx.execute(
+                        "UPDATE artifacts SET mount_id='source:personal_context' WHERE id=?1",
+                        ["plugin:personal-vault:personal-context:infra/resource-inventory.md"],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let r2 = upsert_source_records(&kb_db, None, &items).unwrap();
+        assert_eq!(r2.updated, 1);
+        assert_eq!(r2.unchanged, 2);
+
+        let pool = ut_kb::store::ReadPool::open(&kb_db).unwrap();
+        let conn = pool.connection().unwrap();
+        let row = |id: &str| -> (String, String, String) {
+            conn.query_row(
+                "SELECT mount_id, domain, sensitivity FROM artifacts WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            row("plugin:personal-vault:personal-context:infra/resource-inventory.md"),
+            (
+                "personal-context".into(),
+                "personal:context".into(),
+                "private_self".into()
+            )
+        );
+        assert_eq!(
+            row("plugin:personal-vault:documents-personal:wiki/README.md"),
+            (
+                "personal-wiki".into(),
+                "personal:wiki".into(),
+                "private_self".into()
+            )
+        );
+        assert_eq!(
+            row("plugin:wechat-local:wechat_article:biz_priv_1"),
+            (
+                "source:wechat_article".into(),
+                "archive:wechat_article".into(),
+                "private_self".into()
+            )
+        );
+
+        // None of the three personal/archive artifacts may leak into WorkOnly search.
+        for secret in [
+            "personal-vault-ctx-secret",
+            "personal-vault-wiki-secret",
+            "wechat-article-archive-secret",
+        ] {
+            assert!(
+                search::search(&pool, AccessScope::WorkOnly, secret, None, 10, 0)
+                    .unwrap()
+                    .hits
+                    .is_empty(),
+                "{secret} leaked to WorkOnly"
+            );
+        }
     }
 }

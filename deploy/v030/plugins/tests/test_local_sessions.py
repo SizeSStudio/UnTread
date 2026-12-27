@@ -495,6 +495,41 @@ class LocalSessionsTests(unittest.TestCase):
         # Unchanged threads are skipped by the per-thread cursor.
         self.assertEqual(run(), [])
 
+    def test_strips_task_notification_in_claude_turns_and_skips_room_lane_title(self) -> None:
+        claude_proj = self.root / "claude" / "-Users-dev-workspaces-MyProj"
+        claude_proj.mkdir(parents=True)
+        sess = claude_proj / "sess-task-notif.jsonl"
+        rows = [
+            {
+                "type": "user",
+                "cwd": "/Users/dev/workspaces/MyProj",
+                "sessionId": "sess-task-notif",
+                "timestamp": "2026-12-26T10:00:00Z",
+                "message": {"content": "请检查构建流水线"},
+            },
+            {
+                "type": "user",
+                "timestamp": "2026-12-26T10:01:00Z",
+                "message": {
+                    "content": "<task-notification><task-id>t1</task-id><status>completed</status></task-notification> 真实补充说明"
+                },
+            },
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-26T10:02:00Z",
+                "message": {"content": "流水线已核查完毕。"},
+            },
+        ]
+        sess.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+
+        env = self._base_env()
+        env["LOCAL_SESSIONS_MAX_AGE_DAYS"] = "365"
+        proc = subprocess.run([sys.executable, str(PLUGIN_PATH)], env=env, capture_output=True, text=True, check=True)
+        recs = [json.loads(l) for l in proc.stdout.splitlines() if l.strip()]
+        self.assertEqual(len(recs), 1)
+        self.assertNotIn("<task-notification>", recs[0]["body"])
+        self.assertIn("真实补充说明", recs[0]["body"])
+
 
 if __name__ == "__main__":
     unittest.main()
