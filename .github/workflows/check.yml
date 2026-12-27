@@ -26,6 +26,8 @@ jobs:
           for f in $sh_files; do bash -n "$f"; done
       - name: collector plugin unit tests
         run: python3 -m unittest discover -s deploy/v030/plugins/tests -v
+      - name: script unit tests
+        run: python3 -m unittest discover -s scripts/test -p 'test_*.py' -v
       - name: v030-pr-autopilot (sensitivity gate, CI verdict classification, sweep dedupe)
         run: bash scripts/test/v030-pr-autopilot.test.sh
       - name: leak guard range tests
