@@ -66,8 +66,18 @@ plugins:
       # LARK_CLI_HOME: /Users/<you>/.local/share/ut-rs/home/lark
       FEISHU_USER_IM_INCLUDE_P2P: "1"
       FEISHU_USER_IM_INCLUDE_GROUPS: "1"
-      # 留空自动拉取近期活跃非静音群；指定后仅拉白名单工作群
+      # 分页拉取近期活跃群，重点群即使不在 chat-list 返回页中也会直接轮询
+      FEISHU_USER_IM_CHAT_PAGE_SIZE: "50"
+      FEISHU_USER_IM_MAX_GROUP_PAGES: "4"
+      FEISHU_USER_IM_MAX_GROUPS: "100"
+      FEISHU_USER_IM_MAX_MESSAGE_PAGES: "5"
+      FEISHU_USER_IM_SYNC_TIMEOUT_SECS: "105"
+      # 留空自动拉取分页内的活跃非静音群；指定后额外保证白名单工作群
       # FEISHU_USER_IM_GROUP_WHITELIST: "oc_group_a,oc_group_b"
+      # 重点群始终加入采集目标，真实 ID 只应放在本机 sources.yaml
+      # FEISHU_USER_IM_PRIORITY_CHAT_IDS: "oc_priority_group"
+      # 排除群优先级高于白名单和重点群
+      # FEISHU_USER_IM_EXCLUDE_CHAT_IDS: "oc_bot_group_1"
       # 已由 Bot 采集的群填在这里避免重复
       # FEISHU_USER_IM_BOT_CHATS: "oc_bot_group_1"
 

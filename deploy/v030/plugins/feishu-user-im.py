@@ -9,6 +9,8 @@ Design guarantees:
   `ut kb mcp --scope work_only` physically isolates owner DMs.
 - Whitelisted or recently active non-bot work groups are tagged `sensitivity = "standard"`
   with full `chat_id`, `chat_type`, `sender_id`, `sender_name`, and `message_id`.
+- Group discovery uses bounded `+chat-list` pagination, with priority chat IDs always polled
+  and excluded chat IDs never polled.
 - Idempotent incremental cursor stored under `$UT_HOME/state/feishu-user-im-cursor.json`
   (or `FEISHU_USER_IM_STATE_FILE`) with bounded `seen_ids` per chat.
 - Fault-tolerant: missing `lark-cli` or per-chat permission errors log warnings to stderr
@@ -24,6 +26,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -172,8 +175,14 @@ def load_config(script_path: Path, env: dict[str, str]) -> dict[str, Any]:
         group_whitelist = env_wl
 
     exclude_chats = set(cfg.get("exclude_chat_ids") or []) | set(cfg.get("bot_chat_ids") or [])
+    exclude_chats.update(_parse_csv(env.get("FEISHU_USER_IM_EXCLUDE_CHAT_IDS")))
     exclude_chats.update(_parse_csv(env.get("FEISHU_USER_IM_EXCLUDE_CHATS")))
     exclude_chats.update(_parse_csv(env.get("FEISHU_USER_IM_BOT_CHATS")))
+
+    priority_chats = list(cfg.get("priority_chat_ids") or [])
+    env_priority = _parse_csv(env.get("FEISHU_USER_IM_PRIORITY_CHAT_IDS"))
+    if env_priority:
+        priority_chats = env_priority
 
     return {
         "lark_cli_bin": env.get("LARK_CLI_BIN", "").strip() or str(cfg.get("lark_cli_bin") or "lark-cli"),
@@ -184,14 +193,27 @@ def load_config(script_path: Path, env: dict[str, str]) -> dict[str, Any]:
         "exclude_muted": _parse_bool(env.get("FEISHU_USER_IM_EXCLUDE_MUTED"), bool(cfg.get("exclude_muted", True))),
         "group_whitelist": [str(x).strip() for x in group_whitelist if str(x).strip()],
         "exclude_chat_ids": {str(x).strip() for x in exclude_chats if str(x).strip()},
+        "priority_chat_ids": [str(x).strip() for x in priority_chats if str(x).strip()],
         "max_p2p": _parse_int(env.get("FEISHU_USER_IM_MAX_P2P"), int(cfg.get("max_p2p", 30)), 1, 100),
-        "max_groups": _parse_int(env.get("FEISHU_USER_IM_MAX_GROUPS"), int(cfg.get("max_groups", 20)), 1, 100),
+        "max_groups": _parse_int(env.get("FEISHU_USER_IM_MAX_GROUPS"), int(cfg.get("max_groups", 100)), 1, 500),
         "page_size": _parse_int(env.get("FEISHU_USER_IM_PAGE_SIZE"), int(cfg.get("page_size", 50)), 1, 50),
+        "chat_page_size": _parse_int(
+            env.get("FEISHU_USER_IM_CHAT_PAGE_SIZE"), int(cfg.get("chat_page_size", 50)), 1, 50
+        ),
+        "max_group_pages": _parse_int(
+            env.get("FEISHU_USER_IM_MAX_GROUP_PAGES"), int(cfg.get("max_group_pages", 4)), 1, 20
+        ),
+        "max_message_pages": _parse_int(
+            env.get("FEISHU_USER_IM_MAX_MESSAGE_PAGES"), int(cfg.get("max_message_pages", 5)), 1, 20
+        ),
         "lookback_hours": _parse_int(
             env.get("FEISHU_USER_IM_LOOKBACK_HOURS"), int(cfg.get("lookback_hours", 24)), 1, 24 * 30
         ),
         "timeout_secs": _parse_int(
             env.get("FEISHU_USER_IM_TIMEOUT_SECS"), int(cfg.get("timeout_secs", 20)), 2, 120
+        ),
+        "sync_timeout_secs": _parse_int(
+            env.get("FEISHU_USER_IM_SYNC_TIMEOUT_SECS"), int(cfg.get("sync_timeout_secs", 105)), 5, 300
         ),
         "tz_name": env.get("FEISHU_IM_TZ", "").strip() or str(cfg.get("tz") or "").strip(),
     }
@@ -226,7 +248,9 @@ def save_state(path: Path, state: dict[str, Any]) -> None:
         raise
 
 
-def run_lark_json(cfg: dict[str, Any], args: list[str]) -> tuple[dict[str, Any] | None, str | None]:
+def run_lark_json(
+    cfg: dict[str, Any], args: list[str], *, deadline: float | None = None
+) -> tuple[dict[str, Any] | None, str | None]:
     cmd = [cfg["lark_cli_bin"], *args]
     child_env = {
         k: v
@@ -235,12 +259,18 @@ def run_lark_json(cfg: dict[str, Any], args: list[str]) -> tuple[dict[str, Any] 
     }
     if cfg["lark_cli_home"]:
         child_env["HOME"] = cfg["lark_cli_home"]
+    timeout_secs = float(cfg["timeout_secs"])
+    if deadline is not None:
+        remaining_secs = deadline - time.monotonic()
+        if remaining_secs <= 0:
+            return None, "sync deadline reached"
+        timeout_secs = min(timeout_secs, remaining_secs)
     try:
         proc = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
-            timeout=cfg["timeout_secs"],
+            timeout=timeout_secs,
             env=child_env,
             check=False,
         )
@@ -281,6 +311,13 @@ def _extract_messages(payload: dict[str, Any]) -> list[dict[str, Any]]:
         if isinstance(val, list):
             return [x for x in val if isinstance(x, dict)]
     return []
+
+
+def _extract_page(payload: dict[str, Any]) -> tuple[bool, str]:
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    has_more = bool(data.get("has_more"))
+    page_token = str(data.get("page_token") or data.get("next_page_token") or "").strip()
+    return has_more, page_token
 
 
 def _extract_sender(msg: dict[str, Any]) -> tuple[str, str]:
@@ -329,34 +366,71 @@ def _extract_content_text(msg: dict[str, Any]) -> str:
     return stripped
 
 
-def discover_chats(cfg: dict[str, Any]) -> list[dict[str, str]]:
-    """Returns normalized list of `{chat_id, chat_type, name}` targets."""
-    targets: list[dict[str, str]] = []
-    seen_ids: set[str] = set()
-    excluded = cfg["exclude_chat_ids"]
+def _list_chats(
+    cfg: dict[str, Any],
+    *,
+    chat_type: str,
+    page_size: int,
+    max_pages: int,
+    exclude_muted: bool,
+    deadline: float | None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    listed: list[dict[str, Any]] = []
+    page_token = ""
+    seen_tokens: set[str] = set()
 
-    if cfg["include_p2p"]:
+    for _ in range(max_pages):
         args = [
             "im",
             "+chat-list",
             "--as",
             "user",
             "--types",
-            "p2p",
+            chat_type,
             "--sort",
             "active_time",
             "--page-size",
-            str(cfg["max_p2p"]),
+            str(page_size),
             "--format",
             "json",
         ]
-        if cfg["exclude_muted"]:
+        if exclude_muted:
             args.append("--exclude-muted")
-        payload, err = run_lark_json(cfg, args)
+        if page_token:
+            args.extend(["--page-token", page_token])
+
+        payload, err = run_lark_json(cfg, args, deadline=deadline)
+        if err:
+            return listed, err
+        listed.extend(_extract_chats(payload or {}))
+        has_more, next_token = _extract_page(payload or {})
+        if not has_more or not next_token or next_token in seen_tokens:
+            break
+        seen_tokens.add(next_token)
+        page_token = next_token
+
+    return listed, None
+
+
+def discover_chats(cfg: dict[str, Any], *, deadline: float | None = None) -> list[dict[str, str]]:
+    """Returns normalized list of `{chat_id, chat_type, name}` targets."""
+    targets: list[dict[str, str]] = []
+    seen_ids: set[str] = set()
+    excluded = cfg["exclude_chat_ids"]
+
+    if cfg["include_p2p"]:
+        listed_p2p, err = _list_chats(
+            cfg,
+            chat_type="p2p",
+            page_size=cfg["max_p2p"],
+            max_pages=1,
+            exclude_muted=cfg["exclude_muted"],
+            deadline=deadline,
+        )
         if err:
             _warn(f"p2p chat-list failed: {err}")
-        elif payload is not None:
-            for chat in _extract_chats(payload)[: cfg["max_p2p"]]:
+        else:
+            for chat in listed_p2p[: cfg["max_p2p"]]:
                 cid = str(chat.get("chat_id") or "").strip()
                 if not cid or cid in excluded or cid in seen_ids:
                     continue
@@ -373,68 +447,61 @@ def discover_chats(cfg: dict[str, Any]) -> list[dict[str, str]]:
 
     if cfg["include_groups"]:
         whitelist: list[str] = cfg["group_whitelist"]
+        priority: list[str] = cfg["priority_chat_ids"]
         known_names: dict[str, str] = {}
-        args = [
-            "im",
-            "+chat-list",
-            "--as",
-            "user",
-            "--types",
-            "group",
-            "--sort",
-            "active_time",
-            "--page-size",
-            str(max(cfg["max_groups"], len(whitelist), 20)),
-            "--format",
-            "json",
-        ]
-        if cfg["exclude_muted"] and not whitelist:
-            args.append("--exclude-muted")
-        payload, err = run_lark_json(cfg, args)
+        listed_groups, err = _list_chats(
+            cfg,
+            chat_type="group",
+            page_size=cfg["chat_page_size"],
+            max_pages=cfg["max_group_pages"],
+            exclude_muted=cfg["exclude_muted"] and not whitelist,
+            deadline=deadline,
+        )
         if err:
             _warn(f"group chat-list failed: {err}")
-            listed_groups: list[dict[str, Any]] = []
-        else:
-            listed_groups = _extract_chats(payload or {})
-            for chat in listed_groups:
-                cid = str(chat.get("chat_id") or "").strip()
-                if cid:
-                    known_names[cid] = str(chat.get("name") or cid).strip()
+        for chat in listed_groups:
+            cid = str(chat.get("chat_id") or "").strip()
+            if cid:
+                known_names[cid] = str(chat.get("name") or cid).strip()
 
-        if whitelist:
-            for cid in whitelist:
-                if cid in excluded or cid in seen_ids:
-                    continue
-                seen_ids.add(cid)
-                targets.append(
-                    {
-                        "chat_id": cid,
-                        "chat_type": "group",
-                        "name": known_names.get(cid, cid),
-                    }
-                )
-        else:
-            added_groups = 0
-            for chat in listed_groups:
-                if added_groups >= cfg["max_groups"]:
-                    break
-                cid = str(chat.get("chat_id") or "").strip()
-                if not cid or cid in excluded or cid in seen_ids:
-                    continue
-                if str(chat.get("chat_status") or "normal") not in {"", "normal"}:
-                    continue
-                # Skip p2p entries if a CLI returned mixed results.
-                if str(chat.get("chat_mode") or "").lower() == "p2p":
-                    continue
-                seen_ids.add(cid)
-                added_groups += 1
-                targets.append(
-                    {
-                        "chat_id": cid,
-                        "chat_type": "group",
-                        "name": str(chat.get("name") or cid).strip(),
-                    }
-                )
+        requested_groups: list[str] = []
+        for cid in [*priority, *whitelist]:
+            normalized = str(cid).strip()
+            if normalized and normalized not in requested_groups:
+                requested_groups.append(normalized)
+
+        for cid in requested_groups:
+            if cid in excluded or cid in seen_ids:
+                continue
+            seen_ids.add(cid)
+            targets.append(
+                {
+                    "chat_id": cid,
+                    "chat_type": "group",
+                    "name": known_names.get(cid, cid),
+                }
+            )
+
+        added_groups = 0
+        for chat in listed_groups:
+            if added_groups >= cfg["max_groups"]:
+                break
+            cid = str(chat.get("chat_id") or "").strip()
+            if not cid or cid in excluded or cid in seen_ids:
+                continue
+            if str(chat.get("chat_status") or "normal") not in {"", "normal"}:
+                continue
+            if str(chat.get("chat_mode") or "").lower() == "p2p":
+                continue
+            seen_ids.add(cid)
+            added_groups += 1
+            targets.append(
+                {
+                    "chat_id": cid,
+                    "chat_type": "group",
+                    "name": str(chat.get("name") or cid).strip(),
+                }
+            )
 
     return targets
 
@@ -520,7 +587,8 @@ def collect(
     local_tz = resolve_local_tz(cfg.get("tz_name") or None)
     state = load_state(cfg["state_file"])
     chat_cursors: dict[str, Any] = state.setdefault("chats", {})
-    targets = discover_chats(cfg)
+    deadline = time.monotonic() + cfg["sync_timeout_secs"]
+    targets = discover_chats(cfg, deadline=deadline)
     if not targets:
         return []
 
@@ -529,6 +597,9 @@ def collect(
     state_dirty = False
 
     for chat in targets:
+        if time.monotonic() >= deadline:
+            _warn("sync deadline reached; remaining chats skipped")
+            break
         cid = chat["chat_id"]
         entry = chat_cursors.get(cid) if isinstance(chat_cursors.get(cid), dict) else {}
         last_ts_ms = int(entry.get("last_ts_ms") or 0)
@@ -555,29 +626,45 @@ def collect(
                 * 1000
             )
 
-        args = [
-            "im",
-            "+chat-messages-list",
-            "--as",
-            "user",
-            "--chat-id",
-            cid,
-            "--start",
-            ms_to_iso(start_ms),
-            "--order",
-            "asc",
-            "--page-size",
-            str(cfg["page_size"]),
-            "--no-reactions",
-            "--format",
-            "json",
-        ]
-        payload, err = run_lark_json(cfg, args)
-        if err:
-            _warn(f"chat {cid} ({chat['chat_type']}) skipped: {err}")
-            continue
+        messages: list[dict[str, Any]] = []
+        page_token = ""
+        seen_page_tokens: set[str] = set()
+        message_err: str | None = None
+        for _ in range(cfg["max_message_pages"]):
+            args = [
+                "im",
+                "+chat-messages-list",
+                "--as",
+                "user",
+                "--chat-id",
+                cid,
+                "--start",
+                ms_to_iso(start_ms),
+                "--order",
+                "asc",
+                "--page-size",
+                str(cfg["page_size"]),
+                "--no-reactions",
+                "--format",
+                "json",
+            ]
+            if page_token:
+                args.extend(["--page-token", page_token])
+            payload, err = run_lark_json(cfg, args, deadline=deadline)
+            if err:
+                message_err = err
+                break
+            messages.extend(_extract_messages(payload or {}))
+            has_more, next_token = _extract_page(payload or {})
+            if not has_more or not next_token or next_token in seen_page_tokens:
+                break
+            seen_page_tokens.add(next_token)
+            page_token = next_token
 
-        messages = _extract_messages(payload or {})
+        if message_err:
+            _warn(f"chat {cid} ({chat['chat_type']}) message page stopped: {message_err}")
+        if not messages and message_err:
+            continue
         new_last_ts = last_ts_ms
         new_seen = list(seen_ids_list)
 
